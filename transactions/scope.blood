@@ -164,14 +164,20 @@ pub fn Scope.require_direct(s: Scope) -> () fails { Error } {
 /// binds across the whole request. Called by `Batch.run` and `Batch.to_d1`, and worth calling directly
 /// when a query is assembled somewhere else.
 pub fn Scope.check_submission(s: Scope, ops: [sql.BatchOp]) -> () fails { Error } {
+    check_parts(s, ops, [])?
+}
+
+priv fn check_parts(s: Scope, ops: [sql.BatchOp], tail: [sql.BatchOp]) fails { Error } {
+    let size = ops.len() + tail.len()
     if s.aborted && s.tx is .In(id) { fail Error.TxAborted { tx_id: id } }
-    if ops.len() == 0u64 { fail Error.EmptyBatch }
+    if size == 0u64 { fail Error.EmptyBatch }
     let limit: u64 = Scope.max_statements(s)
-    if limit > 0u64 && ops.len() > limit { fail Error.TooManyStatements { count: ops.len(), limit } }
+    if limit > 0u64 && size > limit { fail Error.TooManyStatements { count: size, limit } }
     let ceiling: u64 = Scope.max_request_binds(s)
     if ceiling == 0u64 { return }
     let total: u64 = 0u64
     for op in ops { total += op.params.len() }
+    for op in tail { total += op.params.len() }
     if total > ceiling { fail Error.TooManyBinds { count: total, limit: ceiling } }
 }
 
@@ -267,7 +273,7 @@ pub fn Scope.returning_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs
 priv fn dispatch(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.BatchOut needs { TxState, sql.Db } fails { Error, sql.Error } {
     ensure_active(s)?
     let accepted: Sql = Scope.accepts(s, move q)?
-    let out: Rendered = Sql.render_all_within(accepted, s.dialect, Scope.max_binds(s))?
+    let out: Rendered = render_owned(move accepted, s.dialect, Scope.max_binds(s))?
     sql.Db.run(s.tx, kind, out.sql, out.params.view_of(), s.stmt)?
 }
 

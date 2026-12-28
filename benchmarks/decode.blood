@@ -116,6 +116,16 @@ priv fn t_bool(row: Vec<Option<str>>, i: u64) -> bool fails { BenchError } {
     t_str(row, i)? == "t"
 }
 
+@inline
+priv fn direct_user(row: Vec<Option<Vec<u8>>>) -> UserRow fails { pg.Error } {
+    UserRow {
+        id: bf_postgres.text_i64(row, 0u64)?,
+        name: bf_postgres.text_str(row, 1u64)?,
+        score: bf_postgres.text_i64(row, 2u64)?,
+        active: bf_postgres.text_bool(row, 3u64)?,
+    }
+}
+
 /// Materialize the same records directly from the driver's text-format cells.
 priv fn decode_direct(move shape: Shape, move res: pg.QueryResult) -> RowSet fails { pg.Error } {
     if shape == Shape.Affected {
@@ -124,6 +134,9 @@ priv fn decode_direct(move shape: Shape, move res: pg.QueryResult) -> RowSet fai
     let pg.QueryResult { rows, .. } = move res
     match shape {
         Shape.Count => {
+            if rows.len() == 1 {
+                return RowSet.OneCount(Single { v: bf_postgres.text_i64(rows[0], 0)? })
+            }
             let out: Vec<Single> = Vec.with_capacity<Single>(rows.len())
             for row in move rows {
                 out.push(Single { v: bf_postgres.text_i64(row, 0u64)? })
@@ -131,15 +144,9 @@ priv fn decode_direct(move shape: Shape, move res: pg.QueryResult) -> RowSet fai
             RowSet.Count(out)
         }
         Shape.User => {
+            if rows.len() == 1 { return RowSet.OneUser(direct_user(rows[0])?) }
             let out: Vec<UserRow> = Vec.with_capacity<UserRow>(rows.len())
-            for row in move rows {
-                out.push(UserRow {
-                    id: bf_postgres.text_i64(row, 0u64)?,
-                    name: bf_postgres.text_str(row, 1u64)?,
-                    score: bf_postgres.text_i64(row, 2u64)?,
-                    active: bf_postgres.text_bool(row, 3u64)?,
-                })
-            }
+            for row in move rows { out.push(direct_user(row)?) }
             RowSet.User(out)
         }
         Shape.Order => {
@@ -169,7 +176,7 @@ priv fn decode_direct(move shape: Shape, move res: pg.QueryResult) -> RowSet fai
         Shape.Json => {
             let out: Vec<JsonRow> = Vec.with_capacity<JsonRow>(rows.len())
             for row in move rows {
-                out.push(JsonRow { id: bf_postgres.text_i64(row, 0u64)?, meta: bf_postgres.text_str(row, 1u64)? })
+                out.push(JsonRow { id: bf_postgres.text_i64(row, 0u64)?, meta: bf_postgres.into_text_str(move row, 1u64)? })
             }
             RowSet.Json(out)
         }

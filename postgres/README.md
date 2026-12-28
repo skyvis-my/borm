@@ -84,6 +84,8 @@ throughput or total bytes copied.
 
 For a fixed projection, pass each row of a `pg.QueryResult` directly to the
 field readers. For example, `text_i64(row, 0)?` parses the first column.
+When a large text field is the last value needed, `into_text_str(move row, 1)?`
+consumes the row and passes the selected buffer to the UTF-8 decoder.
 Missing columns, SQL NULL and malformed values raise `pg.Error.Codec`.
 Use the described codec path for nullable columns or binary formats.
 These readers depend on the caller's knowledge of projection order and

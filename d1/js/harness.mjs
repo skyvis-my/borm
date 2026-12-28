@@ -261,10 +261,15 @@ async function main() {
       const { sweep } = await import("../../benchmarks/pools.mjs")
       const version = execFileSync(workerd, ["--version"], { encoding: "utf8" }).match(/workerd ([\d-]+)/)?.[1]
       if (!version) throw Error("unknown workerd version")
-      await sweep("d1", version, async () => async () => {
-        const result = await call({ op: "run", case: 3, a0: 11 })
-        if (result.verdict !== 0 || result.roundTrips !== 1) throw Error("D1 lookup failed")
+      let inserted = 0
+      await sweep("d1", version, async () => async write => {
+        const result = await call({ op: "run", case: write ? 2 : 3, a0: write ? 100000 + ++inserted : 11 })
+        if (result.verdict !== 0 || result.roundTrips !== 1) throw Error("D1 load operation failed")
       }, process.env.BF_D1_LOAD === "long" ? 4096 : 1024)
+      if (inserted) {
+        const rows = await call({ op: "probe", sql: "SELECT count(*) AS n FROM users WHERE id > 100000", binds: [] })
+        if (rows.row.n !== inserted) throw Error("D1 write count mismatch")
+      }
     }
     if (process.env.BF_D1_TIMINGS) {
       const samples = []

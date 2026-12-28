@@ -49,14 +49,22 @@ The optional dynamic filter now alternates between NULL and a bound score
 on successive appearances. Older samples always bound the score. These
 changes limit direct timing comparisons with the archive.
 
-Each cell shares
-one rendered plan and its measured planning cost. Render validation is
+For `dynamic_filters`, the top-level SQL and bind fields describe iteration
+zero for compatibility. Use `variants[variant_cycle[iter % variant_cycle.length]]`
+with the recorded sample's `iter` to recover the actual layout. The eight-step
+cycle has four SQL forms and five bind layouts. The optional score uses
+`null_positions: [1]` for SQL NULL and an empty list for a bound integer.
+Positions are one-based. Fixed workloads have empty variant lists.
+Archived manifests without these fields only provide an example.
+
+Each cell shares one rendered plan and its measured planning cost. Render validation is
 outside the timer. The raw and Borm paths both use automatic prepare,
 the same statement hash, ordered wire values and typed row shapes.
 The raw baseline converts each row into a vector of optional strings.
 Borm uses its integer binder and reads required fields directly with
 `bf_postgres.text_i64`, `text_bool` and `text_str`. Both arms materialize
-the full typed result before checksumming it. The Borm arm executes
+the full typed result before checksumming it. Borm stores a single count
+or user record inline and allocates a vector for multiple rows. The Borm arm executes
 bf_postgres.query, exec and Batch.run. Short calls use inline parameter
 arrays for one to four binds and six-field inserts. The transaction case uses driver BEGIN and COMMIT on both sides. The SQL
 builder paths use sql.pg with preparation forced off or on. The fifth
@@ -125,3 +133,48 @@ comparison keeps its existing pool. For a deployment, reserve server
 capacity for other workloads and divide the connection budget across
 replicas. Rerun with representative writes, network latency and contention
 before applying these sizes to a different workload.
+
+## Mixed reads and writes
+
+Run `make pool-mixed` for new samples, or `make pool-mixed-verify` to replay
+[the mixed defaults](../adapters/mixed-pools.json). The same local binaries
+and environment variables as the read sweep are required. Each trial has
+128 outstanding callers. Every fifth request writes in the 80/20 trial,
+and every second request writes in the 50/50 trial. Reads use a stable
+indexed key. Each write is a separate autocommit insert into a disposable
+table. D1 inserts a user with a unique ID. The harness verifies the write
+acknowledgement and checks the total persisted rows after the run.
+
+Each candidate runs three trials of 1,000 operations per mix, followed by
+three 4,000-operation trials per mix at the selected size. SQLite uses
+200 and 800 operations respectively, and queues the mixed workload on one handle.
+Trials with eight competing writers failed, and serializing writes alone
+still produced errors with concurrent readers on separate handles. The read-only profile remains
+separate. Include queue time when interpreting the recorded p95.
+
+Keep each sweep's JSON files in a separate directory. Run
+`node benchmarks/mixed-profile.mjs build/mixed-first build/mixed` to
+combine runs. Each size is scored by its worst throughput relative to the
+peak for each mix and run, and its worst p95 relative to that mix's best
+p95. Among sizes within 10% of the best throughput score, choose the
+smallest within 15% of the best remaining latency score.
+
+### Applying the limits
+
+Use `bf_postgres.Pool.open_mixed(url, server_version, budget)` for the
+native PostgreSQL pool. It retains full session resets. Existing explicit
+pool configurations take precedence by continuing to use `Pool.open`.
+For external connection managers, import `mixedLimit` from
+[the adapter helper](../adapters/mixed-pools.mjs) and pass the adapter
+key, exact version and available per-instance budget. It rejects untested
+versions. Share one `sqliteWriter()` queue per file within the process.
+The D1 limit is concurrent requests per instance on the measured workerd
+build. It does not configure Cloudflare's internal pool.
+
+Allocate the server budget across replicas and applications before using
+these limits. The native benchmark uses one persistent connection per
+process, with IPC and request queueing included. The five PostgreSQL arms
+use sql.pg underneath, including the bf_postgres query path. Measurements
+do not include the full reset cost of a shared native pool. These local
+starting points assume independent inserts, without hot-row updates,
+long transactions, remote network latency or production durability settings.

@@ -64,7 +64,7 @@ pub fn Insert.build_upto(i: Insert, d: Dialect, limit: u64) -> Query fails { Bui
     check_insert(i, d)?
     let binds = i.cols.len() * i.rows.len() + i.conflict_bind_count()
     if binds > limit { fail .BindLimit { binds, limit } }
-    insert_statement(i, d, i.rows)?
+    insert_statement(i, d, i.rows, binds)?
 }
 
 /// Render one statement per chunk, each within `d`'s bind ceiling, in row order.
@@ -83,16 +83,16 @@ pub fn Insert.chunks_upto(i: Insert, d: Dialect, limit: u64) -> Vec<Query> fails
     let overhead = i.conflict_bind_count()
     if per_row == 0 {
         if overhead > limit { fail .BindLimit { binds: overhead, limit } }
-        return [insert_statement(i, d, [])?]
+        return [insert_statement(i, d, [], overhead)?]
     }
     if overhead >= limit { fail .BindLimit { binds: overhead + per_row, limit } }
     let fit: u64 = (limit - overhead) / per_row
     if fit == 0 { fail .ChunkTooSmall { row_binds: per_row, limit } }
-    let out: Vec<Query> = []
+    let out = Vec.with_capacity<Query>(1 + (i.rows.len() - 1) / fit)
     let at: u64 = 0
     while at < i.rows.len() {
         let end = std.num.min(at + fit, i.rows.len())
-        out.push(insert_statement(i, d, i.rows[at..end]))?
+        out.push(insert_statement(i, d, i.rows[at..end], (end - at) * per_row + overhead))?
         at = end
     }
     out
@@ -100,7 +100,7 @@ pub fn Insert.chunks_upto(i: Insert, d: Dialect, limit: u64) -> Vec<Query> fails
 
 /// Binds the conflict clause contributes to every statement.
 priv fn Insert.conflict_bind_count(i: Insert) -> u64 {
-    conflict_binds(i.conflict.clone())
+    conflict_binds(i.conflict)
 }
 
 /// What has to hold for the whole statement, independently of how its rows are chunked. The SET list,
@@ -120,8 +120,17 @@ priv fn check_insert(i: Insert, d: Dialect) fails { BuildError } {
     }
     // Names are resolved before coverage, so a misspelled column reads as an unknown column rather
     // than as some other column being left out.
-    for c in i.cols {
-        check_column(i.table, c)?
+    // A single row needs no auxiliary allocation. Bulk writes resolve
+    // names once, keeping the input order even for reordered projections.
+    let indices = Vec.new<u64>()
+    if i.rows.len() == 1 {
+        for c in i.cols { check_column(i.table, c)? }
+    } else if i.table.columns.len() > 0 {
+        indices.reserve(i.cols.len())
+        for c in i.cols {
+            let index = i.table.lookup(c) ?? fail .UnknownColumn { table: i.table.qualified_name(), column: c.clone() }
+            indices.push(index)
+        }
     }
     check_covered(i)?
     if i.cols.len() > 0 {
@@ -129,8 +138,12 @@ priv fn check_insert(i: Insert, d: Dialect) fails { BuildError } {
             if i.rows[r].len() != i.cols.len() {
                 fail .RowShape { row: r, expected: i.cols.len(), found: i.rows[r].len() }
             }
-            for c in 0..i.cols.len() {
-                check_value(i.table, i.cols[c], i.rows[r][c])?
+            if i.rows.len() == 1 {
+                for c in 0..i.cols.len() { check_value(i.table, i.cols[c], i.rows[r][c])? }
+            } else {
+                for c in 0..indices.len() {
+                    check_cell(i.table.columns[indices[c]], i.cols[c], i.rows[r][c])?
+                }
             }
         }
     }
@@ -189,9 +202,9 @@ priv fn check_target(target: ConflictTarget, t: Table, d: Dialect) fails { Build
     }
 }
 
-priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>]) -> Query fails { BuildError } {
+priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>], bind_count: u64) -> Query fails { BuildError } {
     let sql: str = ""
-    let binds: Vec<Value> = []
+    let binds = Vec.with_capacity<Value>(bind_count)
     write_insert_header(mut sql, i.table, i.cols, i.mode, d)?
     if i.cols.len() > 0 {
         sql.push(" VALUES ")
@@ -204,7 +217,6 @@ priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>]) -> Query fai
             for c in 0..r.len() {
                 if !first_col { sql.push(", ") }
                 first_col = false
-                check_value(i.table, i.cols[c], r[c])?
                 push_bind_cloned(mut sql, mut binds, d, r[c])
             }
             sql.push(")")
@@ -212,7 +224,7 @@ priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>]) -> Query fai
     } else {
         sql.push(d.default_values())
     }
-    write_conflict(mut sql, mut binds, i.table, i.conflict.clone(), d)?
+    write_conflict(mut sql, mut binds, i.table, i.conflict, d)?
     push_returning(mut sql, d, i.returning, i.table)?
     Query { sql, binds }
 }
@@ -233,7 +245,7 @@ priv fn write_insert_header(mut sql: str, table: Table, cols: [str], mode: Inser
     }
 }
 
-priv fn write_conflict(mut sql: str, mut binds: Vec<Value>, table: Table, move conflict: Option<Conflict>, d: Dialect) fails { BuildError } {
+priv fn write_conflict(mut sql: str, mut binds: Vec<Value>, table: Table, conflict: Option<Conflict>, d: Dialect) fails { BuildError } {
     match conflict {
         .None => {},
         .Some(c) => {

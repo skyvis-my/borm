@@ -49,7 +49,8 @@ async function trial(slots, count, every = 0) {
 }
 
 export async function sweep(adapter, version, open, count = 4096) {
-  if (mixed) count = 1000
+  const fileWrites = mixed && adapter === "sqlite"
+  if (mixed) count = fileWrites ? 200 : 1000
   async function measure(size, requests) {
     const slots = []
     try {
@@ -59,6 +60,19 @@ export async function sweep(adapter, version, open, count = 4096) {
         for (const result of batch) if (result.status === 'fulfilled') slots.push(result.value)
         const failure = batch.find(result => result.status === 'rejected')
         if (failure) throw failure.reason
+      }
+      // SQLite permits one writer. Include the wait for it in request latency.
+      if (fileWrites) {
+        const { sqliteWriter } = await import('../adapters/mixed-pools.mjs')
+        const writeOne = sqliteWriter()
+        for (const [i, run] of slots.entries()) {
+          const gated = write => {
+            if (!write) return run(false)
+            return writeOne(() => run(true))
+          }
+          gated.close = run.close
+          slots[i] = gated
+        }
       }
       await Promise.all(slots.map(run => run()))
       await trial(slots, 512)
@@ -87,7 +101,7 @@ export async function sweep(adapter, version, open, count = 4096) {
     return
   }
   const candidates = []
-  for (const size of sizes) candidates.push(await measure(size, count))
+  for (const size of fileWrites ? [1] : sizes) candidates.push(await measure(size, count))
   const best = mixed ? selectMixed(candidates) : selectSize(candidates)
   const validation = await measure(best.size, count * 4)
   const report = {adapter, version, clients, candidates, selected: best.size, validation}

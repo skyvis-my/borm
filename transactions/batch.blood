@@ -172,7 +172,7 @@ pub fn Batch.scalar_opt<T: sql.FromVal>(mut b: Batch, move q: Sql) -> OptSlot<T>
 /// Submit the batch as one call and keep every slot's result.
 pub fn Batch.run(move b: Batch) -> BatchResults needs { TxState, sql.Db } fails { Error, sql.Error } {
     let Batch { scope, ops, tail, head: _ } = move b
-    for op in tail { ops.push(op.clone()) }
+    for op in move tail { ops.push(move op) }
     ensure_active(scope)?
     Scope.check_submission(scope, ops.view_of())?
     let outs: Vec<sql.BatchOut> = sql.Db.run_batch(Scope.tx(scope), ops.view_of())?
@@ -196,13 +196,12 @@ pub fn Batch.discard(move b: Batch) {
 /// statements than the cap, and no more binds across the submission than the request ceiling. Statements
 /// are already individually ceiling-checked as they are queued, so this is the whole-submission half.
 pub fn Batch.check(b: Batch) -> () fails { Error } {
-    let all: Vec<sql.BatchOp> = Batch.ops(b)
-    Scope.check_submission(b.scope, all.view_of())?
+    check_parts(b.scope, b.ops.view_of(), b.tail.view_of())?
 }
 
 /// Render one statement for the batch's dialect and queue it.
 priv fn push_op(mut b: Batch, kind: sql.BatchKind, move q: Sql) -> u64 fails { Error } {
-    let out: Rendered = Sql.render_all_within(q, b.dialect(), Scope.max_binds(b.scope))?
+    let out: Rendered = render_owned(move q, b.dialect(), Scope.max_binds(b.scope))?
     push(mut b, sql.BatchOp { kind, sql: out.sql, params: move out.params, stmt_id: Scope.stmt_id(b.scope) })
 }
 

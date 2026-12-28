@@ -287,3 +287,12 @@ pool-sweep: bench-build
 	tools/with-mysql tools/load-mysql
 	tools/load-sqlite
 	BF_D1_LOAD=1 $(MAKE) d1-worker
+
+.PHONY: pool-mixed
+pool-mixed:
+	mkdir -p build/mixed
+	BF_MIXED=1 $(MAKE) pool-sweep
+
+.PHONY: pool-mixed-verify
+pool-mixed-verify:
+	BF_POOL_PROFILE=adapters/mixed-pools.json $(MAKE) pool-mixed

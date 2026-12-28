@@ -152,11 +152,13 @@ pub fn Sql.render(s: Sql, d: sql.Dialect) -> str fails { Error } {
 /// such as D1 keeps one submission inside its own request limit.
 pub fn Sql.render_within(s: Sql, d: sql.Dialect, max_binds: u64) -> str fails { Error } {
     check_count(if d is .Mysql { s.holes.len() } else { s.vals.len() }, max_binds)?
+    if s.holes.is_empty() { return s.text.clone() }
+    let marker = if d.caps().dollar_params { "$" } else { "?" }
     let out: str = ""
     let mut_from: u64 = 0u64
     for h in s.holes {
         if h.at > mut_from { out.push(s.text[mut_from..h.at]) }
-        out.push(if d.caps().dollar_params { "$" } else { "?" })
+        out.push(marker)
         if !(d is .Mysql) { out.push_u64(h.slot + 1u64) }
         mut_from = h.end
     }
@@ -179,6 +181,18 @@ pub fn Sql.render_all_within(s: Sql, d: sql.Dialect, max_binds: u64) -> Rendered
         return Rendered { sql: sql_text, params }
     }
     Rendered { sql: sql_text, params: clone_binds(s.vals) }
+}
+
+/// Executors own the statement. Numbered placeholders reuse the original values.
+/// MySQL needs an expanded vector only when a slot is referenced more than once.
+/// New slots are always introduced in order by bind, append and import.
+priv fn render_owned(move q: Sql, d: sql.Dialect, max_binds: u64) -> Rendered fails { Error } {
+    if d is .Mysql && q.holes.len() != q.vals.len() {
+        return q.render_all_within(d, max_binds)?
+    }
+    let text = q.render_within(d, max_binds)?
+    let Sql { vals, .. } = move q
+    Rendered { sql: text, params: move vals }
 }
 
 /// Import SQL that already carries placeholders for `d`, binding `binds` to them in order.

@@ -30,3 +30,24 @@ test "optional score alternates on successive occurrences of the same predicate"
     optional_score(mut d, 9, 300)
     assert d.binds.items == [Bind.Null, Bind.Int(200), Bind.Null]
 }
+
+test "the dynamic manifest reconstructs all SQL forms and both optional bind layouts" {
+    let cfg = Config {
+        url: "", out_dir: "", rounds: 1, iterations: 60, warmup: 10, seed: 0,
+        users: 1000, orders_per_user: 5, wide_rows: 1000, bulk_rows: 100, tx_statements: 5,
+        pss: false, git_sha: "", blood: "", pg: "", host: "",
+    }
+    let (variants, cycle) = filter_layouts(cfg)?
+    assert variants.len() == 5
+    assert cycle.len() == 8
+    assert variants[cycle[1]].sql == variants[cycle[5]].sql
+    assert variants[cycle[1]].null_positions == [1u64]
+    assert variants[cycle[5]].null_positions.is_empty()
+    for iter in cfg.warmup..(cfg.warmup + 16) {
+        let p = plan(Workload.DynamicFilters, iter, cfg)?
+        let v = variants[cycle[iter % cycle.len()]]
+        assert v.sql[0] == p.specs[0].text
+        assert v.binds == p.bind_total()
+        assert v.bind_types == p.specs[0].binds.type_names()
+    }
+}

@@ -1,0 +1,28 @@
+namespace bf_postgres
+
+test "mixed defaults honor the instance budget and reject unsupported releases" {
+    assert mixed_config("17.12 (Homebrew)", 100)?.max_size == 16
+    assert mixed_config("18.7", 100)?.max_size == 48
+    assert mixed_config("19.0", 100)?.max_size == 80
+    assert mixed_config("19.0", 4)?.max_size == 4
+    assert (try mixed_config("19.0", 0)).is_err()
+    assert (try mixed_config("19.1", 100)).is_err()
+}
+
+test "mixed pool applies the smaller deployment budget to live leases" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url = url_or_fail()?
+        let p = Pool.open_mixed(url, "17.12", 1)?
+        defer move p.close()
+        let held = p.acquire()?
+        let overflow: Option<Lease> = try p.acquire()
+        p.release(move held)
+        match move overflow {
+            .Some(extra) => { p.discard(move extra); assert false },
+            .None => assert p.stats().rejected_full == 1
+        }
+        assert i64_cell(p.query(Stmt.of("SELECT 1")?, [])?, 0, 0)? == 1
+        assert p.created == 1
+    }
+}

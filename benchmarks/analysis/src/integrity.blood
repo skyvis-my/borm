@@ -107,40 +107,57 @@ priv fn placeholders(workloads: Vec<std.json.Value>) -> (u64, Vec<std.json.Value
     let statements: u64 = 0
     for workload in workloads {
         let w = field(workload, "name")
-        let sql = items(get(workload, "sql"))
-        let total: u64 = 0
-        for i in 0..sql.len() {
-            let text = sql[i].as_str() ?? ""
-            let found = digits_in(text)
-            statements += 1
-            if text.contains("?") {
-                violations.push(obj([("workload", string(w)), ("statement", uint(i)),
-                                     ("detail", string("statement contains a '?' placeholder"))]))
-            }
-            let ordered = true
-            let numbers: Vec<std.json.Value> = []
-            for j in 0..found.len() {
-                numbers.push(uint(found[j]))
-                if found[j] != j + 1 { ordered = false }
-            }
-            if !ordered {
-                violations.push(obj([("workload", string(w)), ("statement", uint(i)),
-                                     ("found", array(move numbers)), ("detail", string("placeholders are not ordered $$1..$$n"))]))
-            }
-            total += found.len()
+        statements += check_layout(w, workload, mut violations)
+        let variants = items(get(workload, "variants"))
+        for i in 0..variants.len() {
+            statements += check_layout("$w variant $i", variants[i], mut violations)
         }
-        let declared = count(workload, "binds")
-        if total != declared {
-            violations.push(obj([("workload", string(w)),
-                                 ("detail", string("statements bind $total values, manifest claims binds=$declared"))]))
+        let cycle = items(get(workload, "variant_cycle"))
+        if cycle.is_empty() != variants.is_empty() {
+            violations.push(obj([("workload", string(w)), ("detail", string("incomplete variant schedule"))]))
         }
-        let types = get(workload, "bind_types").len()
-        if types != total {
-            violations.push(obj([("workload", string(w)),
-                                 ("detail", string("bind_types lists $types entries for $total placeholders"))]))
+        for index in cycle {
+            if (index.as_u64() ?? std.u64.MAX) >= variants.len() {
+                violations.push(obj([("workload", string(w)), ("detail", string("unknown variant index"))]))
+            }
         }
     }
     (statements, move violations)
+}
+
+priv fn check_layout(w: str, workload: std.json.Value, mut violations: Vec<std.json.Value>) -> u64 {
+    let sql = items(get(workload, "sql"))
+    let total: u64 = 0
+    for i in 0..sql.len() {
+        let text = sql[i].as_str() ?? ""
+        let found = digits_in(text)
+        if text.contains("?") {
+            violations.push(obj([("workload", string(w)), ("statement", uint(i)),
+                                 ("detail", string("statement contains a '?' placeholder"))]))
+        }
+        let ordered = true
+        let numbers: Vec<std.json.Value> = []
+        for j in 0..found.len() {
+            numbers.push(uint(found[j]))
+            if found[j] != j + 1 { ordered = false }
+        }
+        if !ordered {
+            violations.push(obj([("workload", string(w)), ("statement", uint(i)),
+                                 ("found", array(move numbers)), ("detail", string("placeholders are not ordered $$1..$$n"))]))
+        }
+        total += found.len()
+    }
+    let declared = count(workload, "binds")
+    if total != declared {
+        violations.push(obj([("workload", string(w)),
+                             ("detail", string("statements bind $total values, manifest claims binds=$declared"))]))
+    }
+    let types = get(workload, "bind_types").len()
+    if types != total {
+        violations.push(obj([("workload", string(w)),
+                             ("detail", string("bind_types lists $types entries for $total placeholders"))]))
+    }
+    sql.len()
 }
 
 priv fn coverage(cells: Vec<Cell>, measured: Vec<str>, required: Vec<str>) -> std.json.Value {

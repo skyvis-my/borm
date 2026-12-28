@@ -350,3 +350,16 @@ test "mysql repeats bind values per occurrence and counts every marker against t
     assert out.params == [sql.int(42), sql.text("second"), sql.int(42)]
     assert (try stmt.render_all_within(.Mysql, 2)).err() == .Some(Error.TooManyBinds { count: 3, limit: 2 })
 }
+
+test "owned rendering keeps numbered slots and expands repeated anonymous markers" {
+    let q = Sql.literal("SELECT ")
+    let slot = q.bind("value")?
+    q.push(", ")
+    q.bind_slot(slot)?
+    for d in [sql.Dialect.Postgres, sql.Dialect.Sqlite, sql.Dialect.Mysql] {
+        let expected = q.render_all(d)?
+        assert render_owned(q.clone(), d, 2)? == expected
+    }
+    let over: Result<Rendered, Error> = try render_owned(move q, sql.Dialect.Mysql, 1)
+    assert over is .Err(Error.TooManyBinds { count: 2, limit: 1 })
+}

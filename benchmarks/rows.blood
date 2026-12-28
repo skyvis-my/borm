@@ -70,6 +70,8 @@ pub fn Shape.name(s: Shape) -> str {
 pub enum RowSet {
     /// Statement produced no rows (`exec`-shaped).
     Empty,
+    OneCount(Single),
+    OneUser(UserRow),
     Count(Vec<Single>),
     User(Vec<UserRow>),
     Order(Vec<OrderRow>),
@@ -80,6 +82,7 @@ pub enum RowSet {
 pub fn RowSet.rows(r: RowSet) -> u64 {
     match r {
         RowSet.Empty => 0u64,
+        RowSet.OneCount(_) | RowSet.OneUser(_) => 1u64,
         RowSet.Count(x) => x.len(),
         RowSet.User(x) => x.len(),
         RowSet.Order(x) => x.len(),
@@ -94,17 +97,14 @@ pub fn RowSet.checksum(r: RowSet) -> i64 {
     let acc: i64 = 0i64
     match r {
         RowSet.Empty => acc,
+        RowSet.OneCount(x) => mix(acc, x.v),
+        RowSet.OneUser(x) => mix_user(acc, x),
         RowSet.Count(xs) => {
             for x in xs { acc = mix(acc, x.v) }
             acc
         }
         RowSet.User(xs) => {
-            for x in xs {
-                acc = mix(acc, x.id)
-                acc = mix_str(acc, x.name)
-                acc = mix(acc, x.score)
-                acc = mix(acc, if x.active { 1i64 } else { 0i64 })
-            }
+            for x in xs { acc = mix_user(acc, x) }
             acc
         }
         RowSet.Order(xs) => {
@@ -140,6 +140,8 @@ pub fn RowSet.payload_bytes(r: RowSet) -> u64 {
     let n: u64 = 0u64
     match r {
         RowSet.Empty => n,
+        RowSet.OneCount(_) => 8u64,
+        RowSet.OneUser(x) => 24u64 + x.name.len(),
         RowSet.Count(xs) => xs.len() * 8u64,
         RowSet.User(xs) => {
             for x in xs { n += x.name.len() }
@@ -178,4 +180,10 @@ priv fn mix_str(acc: i64, s: str) -> i64 {
         h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
     }
     (h ^ 0xffu64).to_i64() * 1099511628211i64
+}
+
+@inline
+priv fn mix_user(acc: i64, x: UserRow) -> i64 {
+    let named = mix_str(mix(acc, x.id), x.name)
+    mix(mix(named, x.score), if x.active { 1i64 } else { 0i64 })
 }

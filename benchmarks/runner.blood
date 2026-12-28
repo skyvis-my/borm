@@ -61,10 +61,20 @@ pub struct ArmSpec {
     pub prepare: str,
 }
 
-/// One workload, as the manifest describes it: the arms are comparable only because this text and
-/// these binds are what each of them actually sends.
+/// Distinct SQL and ordered bind layouts for a varying statement.
+@derive(std.Json)
+pub struct StatementVariant {
+    pub sql: Vec<str>,
+    pub binds: u64,
+    pub bind_types: Vec<str>,
+    pub null_positions: Vec<u64>,
+}
+
+/// Top-level SQL and bind fields retain the iteration-zero example for older readers.
 @derive(std.Json)
 pub struct WorkloadSpec {
+    pub variants: Vec<StatementVariant>,
+    pub variant_cycle: Vec<u64>,
     pub name: str,
     pub statements: u64,
     pub tx: bool,
@@ -248,6 +258,35 @@ priv fn structural_gaps(pool: sql.pg.Pool, cfg: Config) -> Vec<Gap> needs {
 
 priv fn encode_sample(s: Sample) -> str { std.json.encode(s) }
 
+/// Generate the schedule from the same planner as measured calls, outside the timer.
+/// A cycle entry indexes variants by the recorded iteration, including the warmup offset.
+priv fn filter_layouts(cfg: Config) -> (Vec<StatementVariant>, Vec<u64>) fails { BenchError } {
+    let variants: Vec<StatementVariant> = []
+    let cycle: Vec<u64> = []
+    for iter in 0u64..8u64 {
+        let p = plan(Workload.DynamicFilters, iter, cfg)?
+        let s = p.specs[0]
+        let types = s.binds.type_names()
+        let nulls: Vec<u64> = []
+        for i in 0u64..s.binds.len() {
+            if s.binds.items[i] is Bind.Null { nulls.push(i + 1) }
+        }
+        let index: u64 = 0
+        for v in variants {
+            if v.sql[0] == s.text && v.bind_types == types && v.null_positions == nulls { break }
+            index += 1
+        }
+        if index == variants.len() {
+            variants.push(StatementVariant {
+                sql: [s.text.clone()], binds: s.binds.len(),
+                bind_types: move types, null_positions: move nulls,
+            })
+        }
+        cycle.push(index)
+    }
+    (move variants, move cycle)
+}
+
 priv fn manifest(
     cfg: Config, gaps: Vec<Gap>, n: u64, failed: u64, checked: u64, rss0: u64, wall_ns: u64,
 ) -> Manifest fails { BenchError } {
@@ -270,7 +309,12 @@ priv fn manifest(
             let names = s.binds.type_names()
             for t in names { bt.push(t.clone()) }
         }
+        let (variants, cycle): (Vec<StatementVariant>, Vec<u64>) = if w == Workload.DynamicFilters {
+            filter_layouts(cfg)?
+        } else { ([], []) }
         ws.push(WorkloadSpec {
+            variants: move variants,
+            variant_cycle: move cycle,
             name: Workload.name(w),
             statements: p.statements,
             tx: p.tx,
