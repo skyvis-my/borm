@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Disposable cluster. Never inherit an application connection.
+set -euo pipefail
+root=$(mktemp -d /tmp/bloodflow-pg.XXXXXXXX)
+export PGDATA="$root/data" PGHOST="$root" PGUSER=bloodflow PGDATABASE=postgres
+unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGPASSWORD PGOPTIONS DATABASE_URL
+export PGPORT=5432
+cleanup() {
+  if [[ -f "$PGDATA/postmaster.pid" ]]; then
+    pg_ctl -D "$PGDATA" -m immediate -w stop >/dev/null || return 1
+  fi
+  rm -rf "$root"
+}
+trap cleanup EXIT
+initdb -D "$PGDATA" -U "$PGUSER" -A trust --no-locale -E UTF8 >/dev/null
+pg_ctl -D "$PGDATA" -l "$root/server.log" -o "-k $root -c listen_addresses='' -p $PGPORT" -w start >/dev/null || { cat "$root/server.log"; exit 1; }
+export BLOODFLOW_TEST_DSN="host=$root port=$PGPORT user=$PGUSER dbname=$PGDATABASE"
+"$@"

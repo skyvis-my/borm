@@ -1,0 +1,49 @@
+# Compatibility evidence
+
+Bloodflow targets Blood 0.0.25. The development machine also has 0.0.23.
+The helper in `bloodflow/` and the synthetic consumer in `examples/native/`
+pass test, check, lint and native compilation on both versions. Run
+`make compat` with both toolchains installed. This isolates the consumer
+from the workspace pin. It does not establish compatibility of any database
+adapter or of an existing application.
+
+## What the tests establish
+
+| Surface | Positive case | Negative case | Scope |
+| --- | --- | --- | --- |
+| Generic dispatch | Typed id and inferred row, one callback per call | Propagates a missing row and rejects a string id | `make native`, `tools/negative` |
+| JSON derive | Compiled Notice encoder | No JSON validation claim | `make native` |
+| PostgreSQL | Default, null, bound Unicode, returning, update and delete | Duplicate key and required field, recovery via savepoint | `make oracle`, upstream SQL only |
+| SQLite | Same probes on an in-memory database | Same constraints and recovery | `make oracle`, upstream SQL only |
+| D1 | Requires a Worker binding | SQLite alone cannot establish D1 behavior | Separate adapter gate |
+
+Blood 0.0.25 rejected inference of a fourth generic parameter for a callback
+with a polymorphic failure set in the dispatch helper. Returning an inferred
+`Result` keeps the same three type parameters for fallible and infallible
+callbacks. Generated queries can call a driver directly. The example's
+callback is a fixture and does no I/O.
+
+## Upstream inventory
+
+The four JSON files in this directory list named TypeScript exports from
+the package root, PostgreSQL, SQLite, query builders, D1, node-postgres,
+migrators and the available Kit API entry points. They do not enumerate
+every overload or establish parity. Keep the stable pair (ORM 0.45.4 and
+Kit 0.31.11) separate from the 1.0.0-rc.6 pair.
+
+To regenerate, create a temporary directory, install TypeScript 5.9.3
+there and unpack each named npm tarball under `NAME@VERSION/package`.
+Run `node tools/inventory.cjs /path/to/temp` from this checkout.
+`tools/upstream` regenerates both dialect fixtures from the two local
+TypeScript schemas after moving aside the old stable and rc directories.
+Expect new snapshot UUIDs and timestamps. Stable Kit writes a journal and
+table dictionaries. The RC writes a timestamped directory and a flat
+array of DDL entities. The SQL differs in explicit primary key nullability
+and PostgreSQL index spelling. The behavior probes run both variants.
+
+## Design references
+
+- [Drizzle](https://github.com/drizzle-team/drizzle-orm) and [drizzle-rs](https://github.com/themixednuts/drizzle-rs) inform schema declaration, queries and migrations.
+- [Blood](https://github.com/anomalyco/blood) and [workers-rs](https://github.com/cloudflare/workers-rs) inform native capability boundaries and the asynchronous host interface.
+- [sqlc](https://github.com/sqlc-dev/sqlc), [SQLx](https://github.com/launchbadge/sqlx) and [Diesel](https://github.com/diesel-rs/diesel) inform ahead-of-time query generation, offline checks and typed projections.
+- [Kysely](https://github.com/kysely-org/kysely) motivates explicit SQL escape hatches. [Atlas](https://github.com/ariga/atlas) separates schema comparison from versioned execution. [pgx](https://github.com/jackc/pgx) distinguishes physical connections from pools.
