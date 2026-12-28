@@ -10,7 +10,7 @@ from ._errors import InvalidSchemaError
 from ._util import (
     DIALECT_POSTGRES,
     DIALECT_SQLITE,
-    MIGRATIONS_TABLE,
+    EXCLUDED_TABLES,
     ORIGIN_EXPLICIT,
     ORIGIN_PRIMARY,
     ORIGIN_UNIQUE,
@@ -96,12 +96,12 @@ def _validate_table(table: dict, path: str, seen_tables: set, issues: list) -> N
     if identity in seen_tables:
         issues.append(_issue(ERROR, f"{path}.name", f"duplicate table {identity!r}"))
     seen_tables.add(identity)
-    if name == MIGRATIONS_TABLE:
+    if name in EXCLUDED_TABLES:
         issues.append(
             _issue(
                 WARNING,
                 f"{path}.name",
-                f"{MIGRATIONS_TABLE} is migration state and is excluded by pull()",
+                f"{name} is migration state and is excluded by pull()",
             )
         )
 

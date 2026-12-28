@@ -34,7 +34,7 @@ DIALECT_POSTGRES = "postgres"
 #: Migration history table owned by :mod:`migrate`; never part of the schema a
 #: user authored, so it is excluded from ``pull`` results by default.
 MIGRATIONS_TABLE = "_bloodflow_migrations"
-EXCLUDED_TABLES = frozenset({MIGRATIONS_TABLE})
+EXCLUDED_TABLES = frozenset({MIGRATIONS_TABLE, "_bloodflow_backfill_progress"})
 
 ORIGIN_PRIMARY = "primary"
 ORIGIN_UNIQUE = "unique"

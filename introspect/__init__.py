@@ -34,7 +34,7 @@ returns a plain, JSON-serialisable dict::
       ]
     }
 
-``_bloodflow_migrations`` is never returned: it is migration state, not
+Bloodflow history and backfill tables are excluded as migration state, outside
 application schema. A value of ``None`` means "this catalog does not report it",
 which is different from an empty list meaning "there are none".
 
@@ -117,7 +117,7 @@ def pull(
     ``schema`` limits the read to one PostgreSQL namespace or SQLite database
     (``main`` by default for SQLite, every non-system schema for PostgreSQL).
     ``exclude`` names tables to skip; it always also skips driver-internal
-    objects and defaults to ``{_bloodflow_migrations}``.
+    objects and defaults to ``EXCLUDED_TABLES``.
     """
     adapter = make_fetch(conn, dialect=dialect, fetch=fetch)
     excluded = frozenset(exclude or ()) | EXCLUDED_TABLES

@@ -29,7 +29,7 @@ class SurfaceTestCase(unittest.TestCase):
     def test_constants(self):
         self.assertEqual(1, introspect.CONTRACT_VERSION)
         self.assertEqual("_bloodflow_migrations", introspect.MIGRATIONS_TABLE)
-        self.assertEqual(frozenset({introspect.MIGRATIONS_TABLE}), introspect.EXCLUDED_TABLES)
+        self.assertEqual(frozenset({introspect.MIGRATIONS_TABLE, "_bloodflow_backfill_progress"}), introspect.EXCLUDED_TABLES)
         self.assertEqual(("sqlite", "postgres"),
                          (introspect.DIALECT_SQLITE, introspect.DIALECT_POSTGRES))
         self.assertEqual(("primary", "unique", "explicit"),
