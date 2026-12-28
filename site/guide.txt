@@ -173,6 +173,18 @@ WHERE ("created_at", "id") > ($1, $2)
 ORDER BY "created_at" ASC, "id" ASC LIMIT 10
 ~~~
 For descending order the comparison reverses. Mixed directions expand into comparisons for each key. Keep the filter and sort order fixed between pages. If either changes, start with an empty cursor again.
+## Mix sort directions
+For a leaderboard, sort by descending score and ascending id. With a cursor of 90 points and id 11, include lower scores and any remaining players with 90 points and a larger id. Bind 90, 90 and 11 in that order.
+~~~SQL
+SELECT "score", "id" FROM "runs"
+WHERE ("score" < $1) OR (("score" = $2) AND ("id" > $3))
+ORDER BY "score" DESC, "id" ASC LIMIT 5
+~~~
+## Order nullable values
+Choose a position for nulls to keep PostgreSQL and SQLite in agreement. Without an explicit position, a null cursor value raises Error.NullCursorValue.
+~~~Blood
+let key = bf_select.SeekKey.asc(bf_select.column<i64>("score")).nulls(.Last)
+~~~
 # relations||Eager relations
 Fetch related rows in stages. This plan from the catalog example loads the authors, the two newest posts for each author, and the author of every post in three statements, whatever the row count. Run make eager from the checkout to execute it on PostgreSQL.
 ## Build a plan
@@ -485,24 +497,50 @@ A batch started from sp.batch joins the transaction, and the rows it writes undo
 Run make native from the checkout. The harness starts a disposable cluster and points BF_TX_TEST_URL at it, so the suite covers recorded scopes, in-memory SQLite and PostgreSQL.
 The backend cases exercise a unique violation inside a savepoint and confirm the outer transaction still commits. A D1 Worker has no interactive scope, so use an atomic batch there.
 # migrations||Migrations and drift
-Continue in the disposable project from CLI and Studio. Review schema changes before applying SQL and verify the resulting database against the expected schema.
+Continue in the disposable project from CLI and Studio. Three things hold state: the schema files describe what you want, the migration directory records what was generated, and the database keeps its own history table. Most confusing failures are one of them falling behind the others.
 ## Review changes
-Edit the JSON schema created by init. Check it, inspect the plan and generate the next migration. Read the SQL file before applying it, especially for column drops or renames.
+Edit the JSON schema that init wrote, then ask the CLI what it would generate. Check opens no connection and prints one summary line per input plus whether the schema is ahead of the newest snapshot. Plan runs the same comparison and prints each statement with the reason it is safe or destructive.
 ~~~Shell
 bloodflow check
 bloodflow plan
-bloodflow generate
-bloodflow status
+bloodflow plan --sql-only
 ~~~
-## Apply and verify
+A step that loses data is marked. A dropped column carries the reason that every value stored in it is deleted, and a rename you did not declare arrives as an add plus a destructive drop. The rename flag does not reach the planner in this build, so declare the intent by editing the generated file before the first apply.
+## Generate and apply
+Generate writes the numbered SQL file, a matching snapshot under migrations/meta and a journal entry holding the file checksum. Nothing runs against a database, so read the file and its breakpoint markers before applying it.
 ~~~Shell
+bloodflow generate --name add_order_note
+bloodflow migrate --dry-run
 bloodflow migrate
-bloodflow drift
-bloodflow verify
 ~~~
-On SQLite, verify replays migrations into a temporary database and checks a second run for idempotence. On PostgreSQL supply a separate empty database with --scratch-url. Never point scratch operations at application data.
-## Recover from drift
-Compare the migration history, committed checksums and live schema before retrying. Restore modified historical files and put subsequent changes in a new migration. The schema planner currently covers tables, columns, keys and indexes. Review views, triggers and sequences separately.
+Migrate applies pending files in journal order and records each one in the database. One file is one unit, so a statement that fails halfway through a table rebuild leaves the original table in place and the earlier files stay applied. The error names the file, the statement index and the line.
+Files holding destructive statements are blocked and nothing is applied. Migrate then exits with code 5 and lists the file and the statement kind. Re-run with --allow-destructive only after reading the plan. A rebuild that adds a not-null column counts as a drop-table step, so a change you read as additive can still need the flag.
+## Read the history
+Status joins the recorded history with the files on disk. Each row shows the state, the local checksum, the recorded checksum, the statement count and the applied time, and the header counts migrations that the database knows about but the directory no longer holds.
+~~~Shell
+bloodflow status
+bloodflow status --exit-code
+bloodflow status --json
+~~~
+Use --exit-code in a pipeline; it returns 4 when a migration is pending. Use --json for the same report as one machine readable document.
+## Verify the chain
+Verify replays every migration into a temporary database, applies the directory a second time to prove idempotence, reconciles the recorded history and diffs the replayed result against the schema files. It prints one line per stage and a total.
+~~~Shell
+bloodflow verify
+bloodflow verify --live
+~~~
+Verify reports a passing total with the replay stage skipped when it cannot build a scratch database. On PostgreSQL pass --scratch-url pointing at an empty database you own. On D1 the stage is skipped because there is no local replay harness. Never point a scratch operation at application data, and read the skip count before treating a passing run as proof.
+## Detect drift
+Drift reads the live schema and compares it with what the project expects. It prints the repair direction, the reverse direction and a name level summary, so you see what the database has that the files do not and the other way round.
+~~~Shell
+bloodflow drift
+bloodflow drift --against schema
+bloodflow drift --against replay
+~~~
+The default comparison is against the newest snapshot. Use schema to compare with the schema files, and replay to compare with a scratch SQLite database built from the migration files. Drift found is exit code 4; --zero-on-drift keeps the exit code at zero for reporting. Drift can be clean while verify fails, and verify can pass while drift reports a change, because one reads the directory and the other reads the database.
+## Recover
+If an attempt failed, inspect both the history row and the database before retrying. Correct any partial changes first. Never edit a migration that has already been applied.
+For an existing database, compare its schema with the intended migration history. Run bloodflow baseline --dry-run to review the files. Only use bloodflow baseline --yes when the database already contains those changes. It records the files without executing their SQL.
 # introspection||Inspect a database
 Read the schema a live database actually has, then compare it with what the project expects. The pull and drift commands use a read-only connection.
 ## Prepare a project
