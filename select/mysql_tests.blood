@@ -1,0 +1,36 @@
+namespace bf_select
+
+test "a joined query renders with backticks and plain question-mark binds" {
+    let u = qualified<i64>("u", "id")
+    let s = Select.new(row2(u.clone(), qualified<str>("o", "ref")))
+        .from_aliased("users", "u")
+        .join(.Inner, Source.aliased("orders", "o"), .Some(equal(u.clone(), qualified<i64>("o", "user_id"))))
+        .r#where(compare(qualified<i64>("u", "tenant"), .Eq, Bind.I64(7)))
+        .r#where(in_values(qualified<str>("o", "status"), [Bind.Text("paid"), Bind.Text("refund")]))
+        .order(Order.desc(qualified<i64>("o", "placed_at")))
+        .limit(20)
+    let out = s.render(.Mysql)?
+    assert out.sql ==
+        "SELECT `u`.`id`, `o`.`ref` FROM `users` AS `u` INNER JOIN `orders` AS `o` ON `u`.`id` = `o`.`user_id` WHERE (`u`.`tenant` = ?) AND (`o`.`status` IN (?, ?)) ORDER BY `o`.`placed_at` DESC LIMIT 20"
+    assert out.binds == [Bind.I64(7), Bind.Text("paid"), Bind.Text("refund")]
+}
+
+test "MySQL leaves placeholders anonymous where SQLite numbers them" {
+    let q = Select.new(row1(column<i64>("id")))
+        .from_table("events")
+        .r#where(compare(column<i64>("id"), .Gt, Bind.I64(3)))
+        .r#where(is_null(column<i64>("deleted_at")))
+    let lite = q.render(.Sqlite)?
+    let my = q.render(.Mysql)?
+    assert lite.sql == r#"SELECT "id" FROM "events" WHERE ("id" > ?1) AND ("deleted_at" IS NULL)"#
+    assert my.sql == "SELECT `id` FROM `events` WHERE (`id` > ?) AND (`deleted_at` IS NULL)"
+    assert my.binds == lite.binds
+}
+
+test "DISTINCT ON is PostgreSQL-only, so MySQL refuses it" {
+    let q = Select.new(row1(column<i64>("user_id")))
+        .from_table("events")
+        .distinct_on([Fragment.ident("user_id")])
+    assert (try q.render(.Mysql)).err() ==
+        .Some(Error.UnsupportedClause { clause: "DISTINCT ON", dialect: .Mysql })
+}

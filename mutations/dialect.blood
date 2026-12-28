@@ -2,34 +2,55 @@ namespace bf_mutations
 
 /// Target SQL dialect.
 ///
-/// Placeholders differ between them; identifier quoting does not, so both are rendered with
-/// double quotes and `"` doubled inside. Quoting is never optional: PostgreSQL folds an unquoted
-/// name to lower case, which silently renames a mixed-case column.
+/// The three differ in both placeholders and identifier quoting. PostgreSQL uses `$n` and SQLite `?n`
+/// numbered placeholders, while MySQL 8 uses a bare, unnumbered `?`. PostgreSQL and SQLite quote
+/// identifiers with `"` (doubled inside); MySQL quotes with a backtick (doubled inside). Quoting is
+/// never optional: an unquoted name is case folded by the server and may collide with a reserved word.
 @derive(Copy, Eq, Ord, Show)
 pub enum Dialect {
     Postgres
     Sqlite
+    Mysql
 }
 
-/// A statement feature that only one of the two dialects can express.
+/// A statement feature that not every dialect can express.
 @derive(Copy, Eq, Ord, Show)
 pub enum Feature {
     /// `INSERT OR REPLACE` / `INSERT OR IGNORE` — SQLite only; PostgreSQL spells the same intent as
-    /// `ON CONFLICT`.
+    /// `ON CONFLICT` and MySQL as `ON DUPLICATE KEY UPDATE` / `INSERT IGNORE`, neither of which this
+    /// builder emits.
     InsertOr
-    /// `ON CONFLICT ON CONSTRAINT name` — PostgreSQL only; SQLite names the unique index instead.
+    /// `ON CONFLICT ON CONSTRAINT name` — PostgreSQL only; SQLite names the unique index instead, and
+    /// MySQL has no `ON CONFLICT` clause at all.
     OnConstraint
     DefaultConflict
+    /// The whole `ON CONFLICT ... DO ...` upsert clause — PostgreSQL and SQLite spell it this way;
+    /// MySQL 8 has only `ON DUPLICATE KEY UPDATE`, which this builder does not emit, so a conflict
+    /// clause is refused there rather than rendered as invalid syntax.
+    OnConflict
+    /// The `RETURNING` clause — PostgreSQL and SQLite support it; MySQL 8 has no `RETURNING` for DML.
+    Returning
 }
 
-/// The placeholder token for the 1-based bind position `n`: `$1` for PostgreSQL, `?1` for SQLite.
+/// The placeholder token for the 1-based bind position `n`.
 ///
-/// Numbered rather than bare `?` keeps the SQL text readable against `Query.binds` and lets a
-/// placeholder appear twice without duplicating its bind.
+/// Numbered rather than bare `?` for PostgreSQL and SQLite keeps the SQL text readable against
+/// `Query.binds` and lets a placeholder appear twice without duplicating its bind. MySQL has only the
+/// bare, positional `?`, so it ignores `n`; binds there follow strictly left to right.
 pub fn Dialect.placeholder(d: Dialect, n: u64) -> str {
     match d {
         .Postgres => "$$${n}",
         .Sqlite => "?${n}",
+        .Mysql => "?",
+    }
+}
+
+/// The character that delimits a quoted identifier: `"` for PostgreSQL and SQLite, a backtick for
+/// MySQL.
+pub fn Dialect.quote_char(d: Dialect) -> str {
+    match d {
+        .Mysql => "`",
+        _ => "\"",
     }
 }
 
@@ -37,11 +58,13 @@ pub fn Dialect.placeholder(d: Dialect, n: u64) -> str {
 ///
 /// PostgreSQL counts parameters in a 16-bit field of the extended-protocol message. SQLite's default
 /// `SQLITE_MAX_VARIABLE_NUMBER` is 32766 since 3.32 (999 before it), and a build may raise it, so a
-/// caller that knows its own limit passes it to `*_upto`.
+/// caller that knows its own limit passes it to `*_upto`. MySQL caps a prepared statement at 65,535
+/// parameter markers, the same width as PostgreSQL's count field.
 pub fn Dialect.params_limit(d: Dialect) -> u64 {
     match d {
         .Postgres => 65_535,
         .Sqlite => 32_766,
+        .Mysql => 65_535,
     }
 }
 
@@ -50,13 +73,28 @@ pub fn Dialect.supports(d: Dialect, f: Feature) -> bool {
         (.Sqlite, .InsertOr) => true,
         (.Postgres, .OnConstraint) => true,
         (.Postgres, .DefaultConflict) => true,
+        (.Postgres, .OnConflict) => true,
+        (.Sqlite, .OnConflict) => true,
+        (.Postgres, .Returning) => true,
+        (.Sqlite, .Returning) => true,
         _ => false,
     }
 }
 
-/// `name` as a quoted identifier.
+/// The no-column insert form, as the trailing half of `INSERT INTO t <suffix>`. PostgreSQL and SQLite
+/// use the standard `DEFAULT VALUES`; MySQL does not accept that keyword, so an all-defaults row is
+/// written as an empty column list paired with an empty value tuple.
+pub fn Dialect.default_values(d: Dialect) -> str {
+    match d {
+        .Mysql => " () VALUES ()",
+        _ => " DEFAULT VALUES",
+    }
+}
+
+/// `name` as a quoted identifier, using the dialect's own delimiter with any embedded copy doubled.
 pub fn Dialect.quote(d: Dialect, name: str) -> str fails { BuildError } {
     if name.len() == 0 { fail .EmptyIdent }
-    let escaped = std.text.join(name.split("\""), "\"\"")
-    "\"${escaped}\""
+    let marker = d.quote_char()
+    let escaped = std.text.join(name.split(marker), "${marker}${marker}")
+    "${marker}${escaped}${marker}"
 }

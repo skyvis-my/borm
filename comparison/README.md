@@ -1,6 +1,6 @@
 # Prepared reads on pgbench data
 
-Run `make compare-pg` from the repository root with Blood 0.0.25, Bun, Python 3.13
+Run `make compare-pg` from the repository root with Blood 0.0.25, Bun
 and PostgreSQL 17, 18 and 19 including pgbench. Set `PG17_BIN`, `PG18_BIN` and
 `PG19_BIN` to override Homebrew or Debian paths. The runner creates a fresh
 loopback cluster per version and removes it on exit. It does not use a project
@@ -12,8 +12,15 @@ database. Results, raw nanosecond samples and an HTML chart go in
 [Results](results.md) on Apple M4 Pro with Bun 1.5.0, Drizzle ORM 0.45.4
 using its Bun SQL adapter, and a Blood 0.0.25 release binary. The
 [compressed samples](samples.tar.gz) contain exact SQL, trial order, client
-and server versions and all 324,000 timings. To regenerate the tables,
-extract the archive into `build/comparison` and run `python3 comparison/report.py`.
+and server versions and all 324,000 timings. To regenerate the tables from
+the repository root, run
+
+```sh
+mkdir -p build/comparison
+tar -xzf comparison/samples.tar.gz -C build/comparison
+blood build compare_pg.report.main --release -o build/compare-report
+./build/compare-report
+```
 
 - The standard scale-one pgbench dataset has 100,000 accounts, ten tellers
   and one branch. Balances use `(aid * 31) % 100000` followed by vacuum and
@@ -23,6 +30,7 @@ extract the archive into `build/comparison` and run `python3 comparison/report.p
   local connection, one outstanding query and prepared statement reuse.
   Each of six client orderings runs twice. Each workload warms for 200 reads
   before 1,000 measured reads per trial. Workload order is fixed.
+  New sample files record the client sequence in each trial's `order` field.
 - Timing covers bind construction through result delivery. Every row and
   balance is checked after timing. PostgreSQL returns text. Blood reads
   native driver rows and Drizzle materializes JavaScript objects. This
@@ -45,9 +53,15 @@ extract the archive into `build/comparison` and run `python3 comparison/report.p
 Run `make parity-pg` to measure just raw Blood pg and Bloodflow. It exits
 unsuccessfully if any p95 interval fails to establish the +1% budget.
 [Paired results](parity.md) use the same SQL, binds and pgbench data as the
-three-client run. To reproduce the statistics without PostgreSQL, extract
-[paired samples](paired.tar.gz) into `build/comparison` and run
-`python3 comparison/parity.py --gate`.
+three-client run. Use the [paired samples](paired.tar.gz) to reproduce
+the statistics without PostgreSQL.
+
+```sh
+mkdir -p build/comparison
+tar -xzf comparison/paired.tar.gz -C build/comparison
+blood build compare_pg.parity.main --release -o build/compare-parity
+./build/compare-parity --gate
+```
 
 The original raw pg client alone varied substantially between processes.
 For example, PostgreSQL 19 branch join p95 spanned 36.792–59.791 µs over
@@ -66,6 +80,8 @@ changes and a 10,000-resample paired block bootstrap with seed 271828.
 Intervals are per comparison, assuming representative blocks. Rate is
 the reciprocal of mean timed latency, excluding validation. Thresholds
 are +0.5% p50, +1% p95, +2% p99 and −1% rate. Rounding is for display only.
+The Blood reports use Blood's seeded random stream for the bootstrap.
+Archived confidence bounds can differ slightly when regenerated.
 
 The prepared `bf_postgres.query` passes the SQL and precomputed hash directly
 to `pg.Conn.query`. On this Apple Silicon host, compiling the original

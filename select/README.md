@@ -3,8 +3,10 @@
 See [the catalog read](../examples/catalog/main.blood) for a complete
 query using `bf_select` and `bloodflow.sql_driver.select_params`.
 The builder keeps the SQL and the ordered bind list separate. Pick
-`.Postgres` for numbered dollar placeholders or `.Sqlite` for numbered
-question marks. Run `make pg-matrix` and `make compound` at the repository root.
+`.Postgres` for numbered dollar placeholders, `.Sqlite` for numbered
+question marks or `.Mysql` for anonymous question marks and backtick-quoted
+names. MySQL refuses `DISTINCT ON`, `FULL JOIN` and explicit NULL ordering.
+See the [MySQL example](../examples/mysql/main.blood). Run `make pg-matrix` and `make compound` at the repository root.
 
 Projection helpers infer tuple shapes for one to four expressions.
 Declare column types and mark nullable results with `.nulled()`, including
@@ -16,6 +18,16 @@ supplied types.
 Use a stable, unique ordering for keyset pagination, with a primary key
 as the last tie breaker. Pass the entire ordering to `seek`. Omit separate
 ordering and offset clauses. The first page uses an empty cursor.
+
+A `NULL` cursor value is refused unless that key names where `NULL` sorts,
+with `SeekKey.asc(c).nulls(.First)` or `.nulls(.Last)`. Such a key carries
+the clause into the `ORDER BY` of every page and compares branch by branch
+with `IS NULL` tests, because a row-value comparison swallows a `NULL`
+component. PostgreSQL defaults to `ASC NULLS LAST` and SQLite to
+`ASC NULLS FIRST`, so naming the position is also what makes the two
+engines walk the same order. A `NULL` cursor under `.Last` matches nothing
+and ends the walk; under `.First` it resumes at every non-null row. Keys
+that name no position keep the engine default and must not hold `NULL`.
 
 Use trusted SQL templates only with raw fragments. `Fragment.from_sql`
 treats every question mark as a bind marker, including those in strings

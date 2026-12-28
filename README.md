@@ -3,7 +3,7 @@
 [Documentation](https://skyvis-my.github.io/bloodflow-site/) · [Run SQL in your browser](https://skyvis-my.github.io/bloodflow-site/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/bloodflow-site/overview.html#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
 
 Bloodflow is an experimental database toolkit for **Blood 0.0.25**. Build
-typed queries for PostgreSQL, SQLite and Cloudflare D1, generate binders
+typed queries for PostgreSQL, [MySQL 8](mysql/README.md), SQLite and Cloudflare D1, generate binders
 and decoders, and review migrations before applying them.
 
 ## Prepared PostgreSQL performance
@@ -41,7 +41,7 @@ for inserts, bulk writes, JSONB, transactions and large reads. Use
 ## Run a typed query
 
 Bloodflow supports only Blood 0.0.25. Install it with Clang 16 or later and PostgreSQL with `initdb`, `psql`
-and `pg_ctl` on PATH. Run as a regular user with Python 3 available.
+and `pg_ctl` on PATH. Run as a regular user. The disposable PostgreSQL harness uses OpenSSL to generate a temporary password.
 
 ```sh
 blood pkg fetch
@@ -59,13 +59,10 @@ the underlying driver and derived decoder directly.
 ## Local verification
 
 ```sh
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install 'psycopg[binary]==3.3.11'
 make check
 ```
 
-Use Python 3.13 for the reference checks. The negative compiler test prints an expected type error.
+Install the SQLite command-line client (3.38 or newer) for the reference checks. The negative compiler test prints an expected type error.
 The PostgreSQL and SQLite reference tests execute checked-in migrations from
 both Drizzle versions. No Cloudflare credentials are required for those tests.
 
@@ -81,8 +78,7 @@ for the native API, fallback behavior and concurrency limits.
 
 ## Inspect a schema
 
-Use [introspect.pull](introspect/README.md) with a SQLite or psycopg 3
-connection. Run `make introspection` to test catalog reads, validation
+Use [bf_introspect.pull](introspect/README.md) with the dialect, database URL and schema. Run `make introspection` to test catalog reads, validation
 and schema reconstruction against disposable databases.
 
 ## Compile static queries
@@ -95,15 +91,15 @@ edit the [input groups](codegen/fixtures/codegen.json) and run the
 
 ## Import Drizzle snapshots
 
-Use [`snapshots.load`](snapshots/README.md) with a snapshot file or migration
-directory. Pass the returned schema’s `to_dict()` result to `diff.plan`.
+Use [`bf_snapshots.load`](snapshots/README.md) with a snapshot file or migration
+directory. Pass the canonical JSON to `bf_diff.plan`.
 Run `make snapshots` to test import, canonical serialization and migration
 replay with the [upstream fixtures](fixtures/upstream). The catalog test
 covers Kit 0.31.11 and 1.0.0-rc.6 on SQLite and PostgreSQL.
 
 ## Plan schema changes
 
-Use [`diff.plan`](diff/README.md) with the result of `introspect.pull` and
+Use [`bf_diff.plan`](diff/README.md) with the result of `bf_introspect.pull` and
 a target schema. Each step includes SQL, a reason and a destructive-change
 flag. Review the plan before execution. The planner currently covers tables,
 columns, keys and indexes. It does not compare views, triggers or sequences.
@@ -113,8 +109,8 @@ Run `make schema-diff` for disposable PostgreSQL and SQLite tests.
 
 ## Apply migrations
 
-Use [the migration engine](migrate/README.md) with an existing SQLite or
-psycopg connection. Run `make migrations` to exercise adoption of an existing
+Use [the migration engine](migrate/README.md) with a SQLite path or
+PostgreSQL URL. Run `make migrations` to exercise adoption of an existing
 catalog, upgrades, replay, checksum drift and recovery from a failed migration.
 
 ## Try the fixtures
@@ -163,10 +159,10 @@ Use `make parity-pg` for the [paired p95 gate](comparison/parity.md) on the same
 
 ## Use the checkout CLI
 
-With the project's Python environment active, start in the checkout root.
-PostgreSQL requires psycopg 3. This example uses a temporary SQLite project.
+Start in the checkout root with `sqlite3` and `psql` on PATH. This example uses a temporary SQLite project.
 
 ```sh
+make cli-build
 export PATH="$PWD/bin:$PATH"
 cd "$(mktemp -d)"
 export BLOODFLOW_DB_URL=dev.db
@@ -179,10 +175,13 @@ bloodflow verify
 bloodflow studio --query 'SELECT 1 AS probe'
 ```
 
-Use `bloodflow studio` to serve the local inspector on loopback.
+Use `bloodflow studio` to serve the local inspector on loopback. The inspector
+handles one request at a time and defaults to read-only queries.
 For PostgreSQL, use `init --dialect postgresql`, provide a disposable database
 URL through the environment and give `verify --scratch-url` a separate empty
-database. Run `make cli-check` in the checkout to test both workflows.
+database. PostgreSQL `drift --against replay` creates and drops its own scratch
+database, so the role needs `CREATEDB`. The default snapshot comparison
+requires no such privilege. Run `make cli-check` in the checkout to test both workflows.
 
 ## Transactions
 

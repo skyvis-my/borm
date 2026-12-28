@@ -1,0 +1,148 @@
+namespace bf_cli
+
+pub struct Project {
+    path: str,
+    root: str,
+    doc: std.json.Value,
+    dialect: str,
+    directory: str,
+    meta: str,
+}
+
+pub fn resolve(root: str, path: str) -> str {
+    if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize(std.path.join(root, path)) }
+}
+
+pub fn cwd() -> str needs { std.sys.Process } fails { Error } {
+    run("pwd", ["-P"])?.trim().clone()
+}
+
+pub fn directory_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.list(path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn list(directory: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let entries = std.sys.Fs.list(directory) ?? []
+    for entry in entries {
+        if (entry.kind == .File || entry.kind == .Symlink) && entry.name.ends_with(suffix) {
+            paths.push(std.path.join(directory, entry.name))
+        }
+    }
+    paths.sort()
+    paths
+}
+
+pub fn dialect_name(name: str) -> str fails { Error } {
+    match std.text.ascii_lower_str(name.trim()) {
+        "sqlite" => "sqlite",
+        "postgres" => "postgresql",
+        "pg" => "postgresql",
+        "postgresql" => "postgresql",
+        "d1" => "d1",
+        other => fail invalid("unknown dialect '$other'; expected sqlite, postgresql or d1"),
+    }
+}
+
+priv fn discover(start: str) -> str needs { std.sys.Fs } {
+    let folder = start.clone()
+    while !folder.is_empty() {
+        for name in ["bloodflow.json", "bloodflow.config.json"] {
+            let candidate = std.path.join(folder, name)
+            if exists(candidate) && !directory_exists(candidate) { return candidate }
+        }
+        let parent = std.path.parent(folder) ?? ""
+        if parent == folder { break }
+        folder = parent
+    }
+    ""
+}
+
+pub fn configured_url(doc: std.json.Value) -> str {
+    txt_or(doc, "db", txt_or(doc, "dbUrl", txt(doc, "db_url")))
+}
+
+pub fn project(args: Args, required: bool) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let start = cwd()?
+    let explicit = args.opt("config")
+    let candidate = if explicit.is_empty() {
+        discover(start)
+    } else {
+        let chosen = resolve(start, explicit)
+        if directory_exists(chosen) { discover(chosen) } else { chosen }
+    }
+    if candidate.is_empty() && (required || !explicit.is_empty()) {
+        fail Error { code: 3, message: "no bloodflow.json found", hint: "Run `bloodflow init` first, or pass --config /path/to/bloodflow.json." }
+    }
+    if !candidate.is_empty() && !exists(candidate) {
+        fail invalid("$candidate: config file not found")
+    }
+    let doc = if candidate.is_empty() { object([]) } else { read_json(candidate)? }
+    let root = if candidate.is_empty() { start } else { std.path.parent(candidate) ?? start }
+    let configured = configured_url(doc)
+    let env_key = txt_or(doc, "dbEnv", txt(doc, "db_url_env"))
+    let env_url = std.sys.Env.var(env_key) ?? ""
+    let url = args.pick("db-url", if env_url.is_empty() { configured } else { env_url })
+    let inferred = if url.starts_with("postgresql://") || url.starts_with("postgres://") { "postgresql" } else { "sqlite" }
+    let dialect = dialect_name(args.pick("dialect", txt_or(doc, "dialect", inferred)))?
+    let default_dir = resolve(root, txt_or(doc, "out", "migrations"))
+    let folder = resolve(root, args.pick("directory", default_dir))
+    let meta = if folder == default_dir {
+        resolve(root, txt_or(doc, "meta", std.path.join(folder, "meta")))
+    } else {
+        std.path.join(folder, "meta")
+    }
+    Project { path: candidate, root: root, dialect: dialect, directory: folder, meta: meta, doc: doc }
+}
+
+pub fn schema_entries(p: Project, args: Args) -> Vec<str> fails { Error } {
+    let paths = args.all("schema")
+    if !paths.is_empty() { return paths }
+    let configured = get(p.doc, "schema")
+    match configured {
+        .Null => ["schema"],
+        .Str { value } => [value.clone()],
+        .List { .. } => texts(configured),
+        _ => fail invalid("${p.path}: \"schema\" must be a string or list"),
+    }
+}
+
+pub fn database_url(p: Project, args: Args) -> str needs { std.sys.Env } fails { Error } {
+    let name = txt_or(p.doc, "dbEnv", txt(p.doc, "db_url_env"))
+    let env = if name.is_empty() { "" } else { std.sys.Env.var(name) ?? "" }
+    let raw = args.pick("db-url", if env.is_empty() { configured_url(p.doc) } else { env })
+    if raw.is_empty() {
+        fail Error { code: 1, message: "no connection URL configured", hint: "Pass --db-url or configure db/dbEnv." }
+    }
+    if p.dialect != "sqlite" && p.dialect != "d1" { return raw }
+    if raw == ":memory:" || raw.starts_with("file:") { return raw }
+    if raw.starts_with("sqlite:///") {
+        let path = raw[10..raw.len()].clone()
+        if path == ":memory:" { return ":memory:" }
+        return resolve(p.root, path)
+    }
+    if raw.contains("://") { fail failure("unsupported SQLite URL") }
+    resolve(p.root, raw)
+}
+
+pub fn connection(p: Project, url: str, readonly: bool) -> std.json.Value needs { std.sys.Fs } {
+    let driver = if p.dialect == "d1" { "sqlite" } else { p.dialect.clone() }
+    let target = url.clone()
+    if driver == "postgresql" {
+        let prefix = if url.starts_with("postgresql://") { 13 } else { 11 }
+        if url.len() >= prefix {
+            let rest = url[prefix..url.len()].clone()
+            let pieces = rest.split("@")
+            target = pieces[pieces.len() - 1].split("?")[0].clone()
+        }
+    }
+    object([
+        ("driver", string(driver)), ("dialect", string(p.dialect)),
+        ("target", string(target)), ("readOnly", boolean(readonly)),
+        ("exists", if driver == "sqlite" && url != ":memory:" { boolean(exists(url)) } else { .Null }),
+        ("server", .Null),
+    ])
+}

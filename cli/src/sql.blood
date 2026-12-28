@@ -1,0 +1,204 @@
+namespace bf_cli
+
+/// Split SQL and extract unquoted tokens, skipping comments and quoted values.
+pub fn sql_parts(sql: str) -> (Vec<str>, Vec<str>) {
+    sql_parts_for(sql, true)
+}
+
+pub fn sql_parts_for(sql: str, postgres: bool) -> (Vec<str>, Vec<str>) {
+    let (statements, tokens, _) = scan_sql(sql, postgres, false)
+    (statements, tokens)
+}
+
+pub struct SqlToken {
+    text: str,
+    offset: u64,
+}
+
+/// Unquoted words, opaque quoted tokens, and SQL delimiters at depth zero.
+pub fn sql_top_tokens(sql: str, postgres: bool) -> Vec<SqlToken> {
+    let (_, _, tokens) = scan_sql(sql, postgres, true)
+    tokens
+}
+
+priv fn scan_sql(sql: str, postgres: bool, track_top: bool) -> (Vec<str>, Vec<str>, Vec<SqlToken>) {
+    let statements: Vec<str> = []
+    let tokens: Vec<str> = []
+    let top: Vec<SqlToken> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    let parens: u64 = 0
+    let has_code = false
+    while i < sql.len() {
+        let byte = sql.byte(i)
+        let next = if i + 1 < sql.len() { sql.byte(i + 1) } else { 0 }
+        if byte == 45 && next == 45 {
+            while i < sql.len() && sql.byte(i) != 10 && (!postgres || sql.byte(i) != 13) { i += 1 }
+        } else if byte == 47 && next == 42 {
+            i += 2
+            depth = 1
+            while i + 1 < sql.len() && depth > 0 {
+                if postgres && sql.byte(i) == 47 && sql.byte(i + 1) == 42 {
+                    depth += 1
+                    i += 2
+                } else if sql.byte(i) == 42 && sql.byte(i + 1) == 47 {
+                    depth -= 1
+                    i += 2
+                } else { i += 1 }
+            }
+            if depth > 0 { i = sql.len() }
+        } else if byte == 39 || byte == 34 || (!postgres && (byte == 96 || byte == 91)) {
+            has_code = true
+            if track_top && parens == 0 { top.push(SqlToken { text: "", offset: i }) }
+            let escapes = postgres && byte == 39 && i > 0 && std.text.ascii_lower(sql.byte(i - 1)) == 101 && (i < 2 || !pg_ident(sql.byte(i - 2)))
+            let quote = if byte == 91 { 93 } else { byte }
+            i += 1
+            while i < sql.len() {
+                if escapes && sql.byte(i) == 92 && i + 1 < sql.len() {
+                    i += 2
+                    continue
+                }
+                if sql.byte(i) == quote {
+                    i += 1
+                    if i == sql.len() || sql.byte(i) != quote { break }
+                }
+                i += 1
+            }
+        } else if postgres && byte == 36 && (i == 0 || !pg_ident(sql.byte(i - 1))) {
+            has_code = true
+            let end = i + 1
+            while end < sql.len() && (word(sql.byte(end)) || sql.byte(end) >= 128) { end += 1 }
+            if end < sql.len() && sql.byte(end) == 36 && (end == i + 1 || sql.byte(i + 1) < 48 || sql.byte(i + 1) > 57) {
+                if track_top && parens == 0 { top.push(SqlToken { text: "", offset: i }) }
+                let tag = sql[i..end + 1].clone()
+                let close = sql.find_from(tag, end + 1) ?? sql.len()
+                i = if close == sql.len() { close } else { close + tag.len() }
+            } else { i += 1 }
+        } else if byte == 59 {
+            if has_code { statements.push(sql[start..i].trim().clone()) }
+            has_code = false
+            i += 1
+            start = i
+        } else if word(byte) || byte >= 128 {
+            has_code = true
+            let begin = i
+            while i < sql.len() && (word(sql.byte(i)) || sql.byte(i) >= 128 || (postgres && sql.byte(i) == 36)) { i += 1 }
+            if sql.is_char_boundary(begin) && sql.is_char_boundary(i) {
+                let text = std.text.ascii_lower_str(sql[begin..i].clone())
+                if track_top && parens == 0 { top.push(SqlToken { text: text.clone(), offset: begin }) }
+                tokens.push(move text)
+            }
+        } else {
+            if byte > 32 { has_code = true }
+            if track_top {
+                if byte == 41 && parens > 0 { parens -= 1 }
+                if parens == 0 && (byte == 40 || byte == 41 || byte == 44 || byte == 46) {
+                    top.push(SqlToken { text: sql[i..i + 1].clone(), offset: i })
+                }
+                if byte == 40 { parens += 1 }
+            }
+            i += 1
+        }
+    }
+    if has_code && start < sql.len() { statements.push(sql[start..sql.len()].trim().clone()) }
+    (statements, tokens, top)
+}
+
+priv fn pg_ident(byte: u8) -> bool { word(byte) || byte >= 128 || byte == 36 }
+
+priv fn word(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+pub fn statement_kind(sql: str) -> str {
+    let (_, tokens) = sql_parts(sql)
+    let first = tokens.get(0) ?? ""
+    let second = tokens.get(1) ?? ""
+    match first {
+        "select" => "query",
+        "with" => "query-with",
+        "create" => if second == "unique" { "create-index" } else { "$first-$second" },
+        "drop" => "$first-$second",
+        "alter" => {
+            if tokens.contains("rename") { "rename" }
+            else if tokens.contains("column") && tokens.contains("add") { "add-column" }
+            else if tokens.contains("column") && tokens.contains("drop") { "drop-column" }
+            else if tokens.contains("column") && tokens.contains("alter") { "alter-column" }
+            else { "alter-table" }
+        },
+        "" => "other",
+        _ => first,
+    }
+}
+
+pub fn risk(sql: str) -> (str, str) {
+    let (_, tokens) = sql_parts(sql)
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        let next = tokens.get(i + 1) ?? ""
+        if token == "truncate" { return ("truncate", "deletes all rows") }
+        if token == "drop" {
+            match next {
+                "table" => return ("drop-table", "removes the table and every row in it"),
+                "column" => return ("drop-column", "removes column data permanently"),
+                "schema" => return ("drop-scope", "removes a whole schema or database"),
+                "database" => return ("drop-scope", "removes a whole schema or database"),
+                "constraint" => return ("drop-constraint", "removes an enforced invariant"),
+                _ => {},
+            }
+        }
+        if token == "delete" && next == "from" && !tokens.contains("where") {
+            return ("delete-all", "DELETE without WHERE removes every row")
+        }
+    }
+    ("", "")
+}
+
+pub fn allow_read(sql: str) -> bool {
+    allow_read_for(sql, false)
+}
+
+pub fn allow_read_for(sql: str, postgres: bool) -> bool {
+    let (statements, tokens) = sql_parts_for(sql, postgres)
+    if statements.len() != 1 || tokens.is_empty() || sql.trim().starts_with(".") || sql.trim().starts_with("\\") {
+        return false
+    }
+    if !postgres && tokens[0] == "pragma" {
+        if sql.contains("=") { return false }
+        let name = tokens.get(1) ?? ""
+        return "table_info table_xinfo table_list index_info index_xinfo index_list foreign_key_list database_list compile_options".split(" ").contains(name)
+    }
+    if !"select with explain values show".split(" ").contains(tokens[0]) { return false }
+    for word in "insert update delete replace merge create alter drop truncate attach detach pragma vacuum copy into load_extension writefile readfile dblink".split(" ") {
+        if tokens.contains(word) { return false }
+    }
+    true
+}
+
+pub fn statements(steps: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in steps {
+        let (parts, _) = sql_parts(txt(step, "sql"))
+        for part in parts { out.push(part.clone()) }
+    }
+    out
+}
+
+pub fn render_sql(steps: [std.json.Value], breaks: bool, header: [str]) -> str {
+    let out = ""
+    for line in header { out.push("-- $line\n") }
+    if header.len > 0 && steps.len > 0 { out.push("\n") }
+    let separator = if breaks { "\n\n--> statement-breakpoint\n\n" } else { "\n\n" }
+    let chunk: u64 = 0
+    for step in steps {
+        let sql = txt(step, "sql").trim().clone()
+        if sql.is_empty() { continue }
+        if chunk > 0 { out.push(separator) }
+        out.push(sql)
+        if !sql.ends_with(";") { out.push(";") }
+        chunk += 1
+    }
+    if chunk > 0 { out.push("\n") }
+    out
+}

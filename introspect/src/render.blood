@@ -1,0 +1,285 @@
+namespace bf_introspect
+
+/// Render the ordered SQL statements in a catalog model as one script.
+pub fn render(model: str) -> str fails { Error } {
+    let statements = render_statements(model)?
+    if statements.is_empty() { return "" }
+    "${std.text.join(statements, ";\n")};\n"
+}
+
+/// Render statements independently so callers can execute them via a driver.
+pub fn render_statements(model: str) -> Vec<str> fails { Error } {
+    let schema = parse(model)?
+    if !schema.is_object() { fail .Render { detail: "schema must be an object" } }
+    let entries = field(schema, "tables")
+    if !entries.is_null() && !entries.is_array() { fail .Render { detail: "tables must be a list" } }
+    let tables = array(entries)
+    tables.sort_by(table_order)
+    let dialect = text(schema, "dialect")
+    match dialect {
+        "sqlite" => render_sqlite(tables)?,
+        "postgres" => render_postgres(tables)?,
+        _ => fail .Render { detail: "unsupported dialect '$dialect'" },
+    }
+}
+
+priv fn table_order(a: std.json.Value, b: std.json.Value) -> Ordering {
+    let order = std.text.cmp(text(a, "schema"), text(b, "schema"))
+    if order != .Equal { return order }
+    std.text.cmp(text(a, "name"), text(b, "name"))
+}
+
+priv fn strip_semicolon(value: str) -> str {
+    let trimmed = std.text.trim_end(value)
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == ';' {
+        end -= 1
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn required_name(item: std.json.Value, key: str) -> str fails { Error } {
+    let name = text(item, key)
+    if name.is_empty() { fail .Render { detail: "missing identifier '$key'" } }
+    name
+}
+
+priv fn table_name(table: std.json.Value) -> str fails { Error } {
+    qualify(text(table, "schema"), required_name(table, "name")?)
+}
+
+priv fn names(columns: Vec<std.json.Value>) -> str fails { Error } {
+    let quoted: Vec<str> = []
+    for column in columns {
+        let name = column.as_str() ?? ""
+        if name.is_empty() { fail .Render { detail: "expected a column name" } }
+        quoted.push(quote(name))
+    }
+    std.text.join(quoted, ", ")
+}
+
+priv fn render_sqlite(tables: Vec<std.json.Value>) -> Vec<str> fails { Error } {
+    let statements: Vec<str> = []
+    for table in tables {
+        let definition = text(table, "definition")
+        if definition.is_empty() {
+            statements.push(sqlite_create_table(table)?)
+        } else {
+            statements.push(strip_semicolon(definition))
+        }
+        for index in items(table, "indexes") {
+            let origin = text(index, "origin")
+            if (origin == "primary" || origin == "unique") && !flag(index, "partial") { continue }
+            statements.push(sqlite_index(table, index)?)
+        }
+    }
+    statements
+}
+
+priv fn sqlite_create_table(table: std.json.Value) -> str fails { Error } {
+    let clauses: Vec<str> = []
+    for column in items(table, "columns") {
+        if !flag(column, "hidden") {
+            clauses.push(column_ddl(column, true)?)
+        }
+    }
+    let primary = items(table, "primaryKey")
+    if !primary.is_empty() { clauses.push("PRIMARY KEY (${names(primary)?})") }
+    for index in items(table, "indexes") {
+        if text(index, "origin") == "unique" && !flag(index, "partial") {
+            clauses.push("UNIQUE (${names(items(index, "columns"))?})")
+        }
+    }
+    for key in items(table, "foreignKeys") {
+        clauses.push(sqlite_foreign_key(key)?)
+    }
+    "CREATE TABLE ${table_name(table)?} (\n  ${std.text.join(clauses, ",\n  ")}\n)"
+}
+
+priv fn sqlite_default(value: str) -> str {
+    let t = value.trim()
+    if t.is_empty() { return t }
+    let b = t.byte(0)
+    if (b >= '0' && b <= '9') || (t.is_char_boundary(1) && "'\"`[Xx+-(".contains(t[0..1])) {
+        return t
+    }
+    let bare = ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "SYSDATE", "SYSTIME", "SYSTIMESTAMP", "NULL", "TRUE", "FALSE"]
+    let upper = std.text.upper(t)
+    for word in bare {
+        if upper == word { return t }
+    }
+    "($t)"
+}
+
+priv fn sqlite_foreign_key(key: std.json.Value) -> str fails { Error } {
+    let target = quote(required_name(key, "referencedTable")?)
+    let child = names(items(key, "columns"))?
+    let clause = "FOREIGN KEY ($child) REFERENCES $target"
+    let referenced = items(key, "referencedColumns")
+    if !referenced.is_empty() { clause.push(" (${names(referenced)?})") }
+    let match_type = text(key, "match")
+    let on_delete = text(key, "onDelete")
+    let on_update = text(key, "onUpdate")
+    if !match_type.is_empty() && std.text.upper(match_type) != "NONE" { clause.push(" MATCH $match_type") }
+    if !on_delete.is_empty() && on_delete != "NO ACTION" { clause.push(" ON DELETE $on_delete") }
+    if !on_update.is_empty() && on_update != "NO ACTION" { clause.push(" ON UPDATE $on_update") }
+    clause
+}
+
+priv fn sqlite_index(table: std.json.Value, index: std.json.Value) -> str fails { Error } {
+    let definition = text(index, "definition")
+    if !definition.is_empty() { return strip_semicolon(definition) }
+    let name = required_name(index, "name")?
+    let predicate = text(index, "predicate")
+    if flag(index, "expressions") {
+        fail .Render { detail: "index '$name' has key expressions and needs its stored definition" }
+    }
+    if flag(index, "partial") && predicate.is_empty() {
+        fail .Render { detail: "partial index '$name' has no predicate text" }
+    }
+    let unique = if flag(index, "unique") { "UNIQUE " } else { "" }
+    let target = quote(required_name(table, "name")?)
+    let ddl = "CREATE ${unique}INDEX ${quote(name)} ON $target (${names(items(index, "columns"))?})"
+    if !predicate.is_empty() { ddl.push(" WHERE $predicate") }
+    ddl
+}
+
+priv fn column_ddl(column: std.json.Value, sqlite: bool) -> str fails { Error } {
+    let name = required_name(column, "name")?
+    let definition = quote(name)
+    let data_type = text(column, "type")
+    if !data_type.is_empty() { definition.push(" $data_type") }
+    if !flag(column, "nullable") { definition.push(" NOT NULL") }
+    let generated = field(column, "generated")
+    if !generated.is_null() {
+        let expression = text(generated, "expression")
+        if expression.is_empty() { fail .Render { detail: "generated column '$name' has no expression" } }
+        let mode = text(generated, "mode")
+        let keyword = match mode {
+            "stored" => "STORED",
+            "virtual" => "VIRTUAL",
+            _ => fail .Render { detail: "unknown generated column mode for '$name'" },
+        }
+        definition.push(" GENERATED ALWAYS AS ($expression) $keyword")
+        return definition
+    }
+    let identity = text(column, "identity")
+    if !sqlite && !identity.is_empty() {
+        let keyword = if identity == "always" { "ALWAYS" } else { "BY DEFAULT" }
+        definition.push(" GENERATED $keyword AS IDENTITY")
+        let sequence = field(column, "sequence")
+        if !field(sequence, "start").is_null() {
+            definition.push(" (${sequence_options(sequence)?})")
+        }
+        return definition
+    }
+    if field(column, "default").as_str() is .Some(default_value) {
+        let value = if sqlite { sqlite_default(default_value) } else { default_value.clone() }
+        definition.push(" DEFAULT $value")
+    }
+    definition
+}
+
+priv fn render_postgres(tables: Vec<std.json.Value>) -> Vec<str> fails { Error } {
+    let statements: Vec<str> = []
+    let ownership: Vec<str> = []
+    let created = Set.new<str>()
+    for table in tables {
+        for column in items(table, "columns") {
+            let sequence = field(column, "sequence")
+            if !text(column, "identity").is_empty() || field(sequence, "start").is_null() { continue }
+            let name = qualify(text(sequence, "schema"), required_name(sequence, "name")?)
+            if !created.insert(name.clone()) { continue }
+            statements.push("CREATE SEQUENCE $name\n  ${sequence_options(sequence)?}")
+            if flag(sequence, "owned") {
+                let owner = table_name(table)?
+                let col = quote(required_name(column, "name")?)
+                ownership.push("ALTER SEQUENCE $name OWNED BY $owner.$col")
+            }
+        }
+    }
+    for table in tables {
+        statements.push(pg_create_table(table)?)
+    }
+    for stmt in ownership {
+        statements.push(stmt.clone())
+    }
+    for table in tables {
+        let target = table_name(table)?
+        for check in items(table, "checkConstraints") {
+            if field(check, "validated").as_bool() == .Some(false) {
+                let name = quote(required_name(check, "name")?)
+                let definition = text(check, "definition")
+                let suffix = if definition.ends_with(" NOT VALID") { "" } else { " NOT VALID" }
+                statements.push("ALTER TABLE $target ADD CONSTRAINT $name $definition$suffix")
+            }
+        }
+        for index in items(table, "indexes") {
+            let origin = text(index, "origin")
+            if origin == "primary" || origin == "unique" { continue }
+            let name = required_name(index, "name")?
+            let constraint = text(index, "constraint")
+            if !constraint.is_empty() {
+                fail .Render { detail: "index '$name' backs unsupported constraint '$constraint'" }
+            }
+            let definition = text(index, "definition")
+            if definition.is_empty() { fail .Render { detail: "index '$name' has no catalog definition to replay" } }
+            statements.push(strip_semicolon(definition))
+        }
+    }
+    // A foreign key can depend on a stand-alone unique index on another table.
+    for table in tables {
+        let target = table_name(table)?
+        for key in items(table, "foreignKeys") {
+            let name = required_name(key, "name")?
+            let definition = text(key, "definition")
+            if definition.is_empty() { fail .Render { detail: "foreign key '$name' has no catalog definition to replay" } }
+            statements.push("ALTER TABLE $target ADD CONSTRAINT ${quote(name)} $definition")
+        }
+    }
+    statements
+}
+
+priv fn pg_create_table(table: std.json.Value) -> str fails { Error } {
+    let target = table_name(table)?
+    if text(table, "kind") == "partitioned" {
+        fail .Render { detail: "partitioned table $target has no partition boundaries in the schema" }
+    }
+    let clauses: Vec<str> = []
+    for column in items(table, "columns") {
+        clauses.push(column_ddl(column, false)?)
+    }
+    for index in items(table, "indexes") {
+        let origin = text(index, "origin")
+        if origin != "primary" && origin != "unique" { continue }
+        let constraint = text(index, "constraint")
+        if constraint.is_empty() {
+            fail .Render { detail: "index '${text(index, "name")}' has no backing constraint name" }
+        }
+        let kind = if origin == "primary" { "PRIMARY KEY" } else { "UNIQUE" }
+        clauses.push("CONSTRAINT ${quote(constraint)} $kind (${names(items(index, "columns"))?})")
+    }
+    for check in items(table, "checkConstraints") {
+        if field(check, "validated").as_bool() == .Some(false) { continue }
+        let name = quote(required_name(check, "name")?)
+        clauses.push("CONSTRAINT $name ${text(check, "definition")}")
+    }
+    "CREATE TABLE $target (\n  ${std.text.join(clauses, ",\n  ")}\n)"
+}
+
+priv fn sequence_number(sequence: std.json.Value, key: str) -> i64 fails { Error } {
+    let .Some(n) = field(sequence, key).as_i64() else {
+        fail .Render { detail: "sequence '${text(sequence, "name")}' needs numeric $key" }
+    }
+    n
+}
+
+priv fn sequence_options(sequence: std.json.Value) -> str fails { Error } {
+    let increment = sequence_number(sequence, "increment")?
+    let minimum = sequence_number(sequence, "minimum")?
+    let maximum = sequence_number(sequence, "maximum")?
+    let start = sequence_number(sequence, "start")?
+    let cache = sequence_number(sequence, "cache")?
+    let cycle = if flag(sequence, "cycle") { "CYCLE" } else { "NO CYCLE" }
+    "INCREMENT BY $increment MINVALUE $minimum MAXVALUE $maximum START WITH $start CACHE $cache $cycle"
+}

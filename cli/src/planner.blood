@@ -1,0 +1,100 @@
+namespace bf_cli
+
+pub fn renames(p: Project, args: Args) -> str needs { std.sys.Fs } fails { Error } {
+    let sources: Vec<str> = []
+    let targets: Vec<str> = []
+    if args.has("renames") {
+        let file = resolve(p.root, args.opt("renames"))
+        let content = parse(read(file)?, file)?
+        match content {
+            .Object { .. } => {
+                if get(content, "sources") is .List { .. } {
+                    for source in texts(get(content, "sources")) { sources.push(source.clone()) }
+                    for target in texts(get(content, "targets")) { targets.push(target.clone()) }
+                } else if !(get(content, "tables") is .Null) || !(get(content, "columns") is .Null) {
+                    return std.json.encode(content)
+                } else {
+                    for entry in fields(content) {
+                        sources.push(entry.0.clone())
+                        targets.push(text(entry.1))
+                    }
+                }
+            },
+            .List { .. } => return std.json.encode(content),
+            _ => fail invalid("$file: expected an object or list of {from,to}"),
+        }
+    } else {
+        for pair in args.all("rename") {
+            let split = pair.find(":") catch { NotFound { .. } => fail invalid("--rename '$pair': expected old:new") }
+            let source = pair[0..split].trim().clone()
+            let target = pair[split + 1..pair.len()].trim().clone()
+            if sources.contains(source) { fail invalid("--rename: duplicate source name") }
+            sources.push(move source)
+            targets.push(move target)
+        }
+    }
+    if sources.len() != targets.len() { fail invalid("rename sources and targets must have equal lengths") }
+    let entries: Vec<std.json.Value> = []
+    for i in 0..sources.len() {
+        if sources[i].is_empty() || targets[i].is_empty() { fail invalid("--rename: both names are required") }
+        entries.push(object([("from", string(sources[i])), ("to", string(targets[i]))]))
+    }
+    if sources.is_empty() { return "" }
+    std.json.encode(array(entries))
+}
+
+pub fn plan_steps(before: std.json.Value, after: std.json.Value, rename_map: str) -> Vec<std.json.Value> fails { Error } {
+    let steps = bf_diff.plan(std.json.encode(before), std.json.encode(after), rename_map) catch {
+        error => fail invalid(bf_diff.message(error))
+    }
+    let out: Vec<std.json.Value> = []
+    for step in items(parse(steps, "diff plan")?) {
+        let sql = txt(step, "sql")
+        let (kind, detail) = risk(sql)
+        let risks = if kind.is_empty() { array([]) } else {
+            array([object([("kind", string(kind)), ("detail", string(detail)), ("severity", string("destructive"))])])
+        }
+        out.push(with_fields(step, [
+            ("index", unsigned(out.len())), ("kind", string(statement_kind(sql))),
+            ("risks", risks), ("table", get(step, "table")),
+        ]))
+    }
+    out
+}
+
+pub fn blocked(steps: [std.json.Value]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for step in steps {
+        if bool_or(step, "destructive", false) { out.push(get(step, "index")) }
+    }
+    out
+}
+
+pub fn plan_summary(steps: [std.json.Value]) -> std.json.Value {
+    let destructive = blocked(steps)
+    let counts = Map.new<str, u64>()
+    for step in steps {
+        let kind = txt(step, "kind")
+        let count = counts.get(kind) ?? 0
+        counts.insert(move kind, count + 1)
+    }
+    let kinds = std.json.object()
+    for kind in counts.keys_view() { kinds.push(kind, unsigned(counts.get(kind) ?? 0)) }
+    object([
+        ("steps", unsigned(steps.len)), ("statements", unsigned(statements(steps).len())),
+        ("destructive", unsigned(destructive.len())), ("destructiveSteps", array(destructive)),
+        ("kinds", kinds.finish()),
+    ])
+}
+
+pub fn describe_plan(steps: [std.json.Value]) -> str {
+    if steps.len == 0 { return "  no changes\n" }
+    let out = "  ${steps.len} step(s), ${blocked(steps).len()} destructive\n"
+    for step in steps {
+        let marker = if bool_or(step, "destructive", false) { " [destructive]" } else { "" }
+        out.push("  ${txt(step, "sql")}$marker\n")
+        let reason = txt(step, "reason")
+        if !reason.is_empty() { out.push("    $reason\n") }
+    }
+    out
+}

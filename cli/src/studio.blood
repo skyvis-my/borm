@@ -1,0 +1,334 @@
+namespace bf_cli
+
+pub struct Studio {
+    project: Project,
+    schema: std.json.Value,
+    url: str,
+    readonly: bool,
+    limit: u64,
+}
+
+pub fn health(s: Studio) -> std.json.Value needs { std.sys.Fs } {
+    let p = s.project
+    let dirs = p.root.split("/")
+    object([
+        ("ok", boolean(true)), ("project", string(txt_or(p.doc, "projectName", dirs[dirs.len()-1]))),
+        ("dialect", string(p.dialect)), ("tables", unsigned(items(get(s.schema, "tables")).len())),
+        ("connection", if s.url.is_empty() { .Null } else { connection(p, s.url, s.readonly) }),
+        ("readOnly", boolean(s.readonly)), ("directory", string(p.meta))
+    ])
+}
+pub const STUDIO_PAGE: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodflow Studio</title>
+<style>
+:root { color-scheme: light dark; --line: #8884; --accent: #4b7; }
+body { margin: 0; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+header { padding: 10px 16px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: baseline; }
+main { display: grid; grid-template-columns: 280px 1fr; min-height: calc(100vh - 52px); }
+nav { border-right: 1px solid var(--line); overflow: auto; }
+nav button { display: block; width: 100%; text-align: left; padding: 6px 12px; background: none; border: 0;
+  border-bottom: 1px solid var(--line); cursor: pointer; font: inherit; }
+nav button.active, nav button:hover { background: #4b72; }
+section { padding: 12px 16px; overflow: auto; }
+table { border-collapse: collapse; margin: 8px 0; }
+th, td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; white-space: nowrap; }
+th { font-weight: 600; }
+textarea { width: 100%; height: 90px; font: inherit; padding: 8px; box-sizing: border-box; }
+.row { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+pre { white-space: pre-wrap; word-break: break-word; }
+.bad { color: #e5484d; }
+.muted { opacity: .7 }
+.pill { border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Bloodflow Studio</strong>
+  <span id="meta" class="muted">loading...</span>
+  <span class="pill" id="mode"></span>
+</header>
+<main>
+  <nav id="tables"></nav>
+  <section>
+    <div id="detail"></div>
+    <h3>Query</h3>
+    <div class="row">
+      <textarea id="sql" spellcheck="false" placeholder="select * from users limit 10"></textarea>
+    </div>
+    <div class="row">
+      <button id="run">Run</button>
+      <button id="plan">Explain</button>
+      <span id="status" class="muted"></span>
+    </div>
+    <pre id="result"></pre>
+    <h3>Migrations</h3>
+    <div id="migrations" class="muted"></div>
+  </section>
+</main>
+<script>
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = String(text);
+  if (cls) node.className = cls;
+  return node;
+}
+function renderTable(target, columns, rows) {
+  target.textContent = "";
+  if (!columns || !columns.length) { target.textContent = "(no tabular result)"; return; }
+  const table = el("table");
+  const head = el("tr");
+  columns.forEach(function (name) { head.appendChild(el("th", name)); });
+  table.appendChild(head);
+  (rows || []).forEach(function (row) {
+    const tr = el("tr");
+    row.forEach(function (cell) { tr.appendChild(el("td", cell === null ? "NULL" : cell)); });
+    table.appendChild(tr);
+  });
+  target.appendChild(table);
+}
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const body = await response.json();
+  if (!response.ok || body.ok === false) throw new Error(body.error || ("HTTP " + response.status));
+  return body;
+}
+let schema = null;
+async function boot() {
+  try {
+    const health = await api("/api/health");
+    document.getElementById("meta").textContent =
+      health.project + " - " + health.dialect + " - " + (health.connection ? health.connection.target : "offline");
+    document.getElementById("mode").textContent = health.readOnly ? "read-only" : "writes allowed";
+    const payload = await api("/api/schema");
+    schema = payload.schema;
+    const nav = document.getElementById("tables");
+    nav.textContent = "";
+    (schema.tables || []).forEach(function (table) {
+      const button = el("button", table.name + " (" + table.columns.length + ")");
+      button.onclick = function () { show(table.name, button); };
+      nav.appendChild(button);
+    });
+    if (schema.tables.length) show(schema.tables[0].name, nav.firstChild);
+    const migrations = await api("/api/migrations");
+    const box = document.getElementById("migrations");
+    box.textContent = "";
+    if (!migrations.migrations.length) { box.appendChild(el("span", "no migration files")); }
+    migrations.migrations.forEach(function (migration) {
+      box.appendChild(el("div", migration.name + " - " + migration.state + " - " +
+        migration.statements + " statement(s) - " + migration.bytes + " bytes"));
+    });
+  } catch (error) { document.getElementById("meta").textContent = String(error); }
+}
+function show(name, button) {
+  document.querySelectorAll("nav button").forEach(function (item) { item.classList.remove("active"); });
+  if (button) button.classList.add("active");
+  const table = (schema.tables || []).find(function (item) { return item.name === name; });
+  const detail = document.getElementById("detail");
+  detail.textContent = "";
+  detail.appendChild(el("h3", name));
+  const columns = ["column", "type", "null", "default"];
+  const rows = table.columns.map(function (column) {
+    return [column.name, column.type, column.nullable ? "yes" : "no",
+            column.default === null || column.default === undefined ? "-" : JSON.stringify(column.default)];
+  });
+  renderTable(detail, columns, rows);
+  const pk = (table.primaryKey && table.primaryKey.columns || []).join(", ");
+  if (pk) detail.appendChild(el("div", "primary key: " + pk, "muted"));
+  (table.indexes || []).forEach(function (index) {
+    detail.appendChild(el("div", "index " + index.name + " (" + index.columns.join(", ") + ")" +
+      (index.unique ? " unique" : ""), "muted"));
+  });
+  (table.foreignKeys || []).forEach(function (key) {
+    detail.appendChild(el("div", "fk " + key.name + " (" + key.columns.join(", ") + ") -> " +
+      key.table + "(" + key.foreignColumns.join(", ") + ")", "muted"));
+  });
+  api("/api/table?name=" + encodeURIComponent(name) + "&limit=5").then(function (payload) {
+    if (payload.rowCount === null) return;
+    detail.appendChild(el("div", "rows: " + payload.rowCount, "muted"));
+    if (payload.rows) renderTable(detail, payload.columns, payload.rows);
+  }).catch(function (error) { detail.appendChild(el("div", String(error), "bad")); });
+}
+async function execute(explain) {
+  const status = document.getElementById("status");
+  const out = document.getElementById("result");
+  status.textContent = "running...";
+  out.textContent = "";
+  try {
+    const payload = await api("/api/query", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sql: document.getElementById("sql").value, explain: explain }) });
+    if (payload.plan) renderTable(out, payload.plan.columns, payload.plan.rows);
+    if (payload.rows) renderTable(out, payload.columns, payload.rows);
+    status.textContent = (payload.rowCount || 0) + " row(s) in " + payload.elapsedMs + " ms";
+  } catch (error) { status.textContent = ""; out.appendChild(el("span", String(error), "bad")); }
+}
+document.getElementById("run").onclick = function () { execute(false); };
+document.getElementById("plan").onclick = function () { execute(true); };
+document.getElementById("sql").addEventListener("keydown", function (event) {
+  if ((event.metaKey || event.ctrlKey) && event.key === "Enter") execute(false);
+});
+boot();
+</script>
+</body>
+</html>
+"##
+
+priv fn query_arg(target: str, key: str) -> str fails { Error } {
+    let parts = target.split("?")
+    if parts.len() < 2 { return "" }
+    for pair in parts[1].split("&") {
+        if !pair.starts_with("$key=") { continue }
+        let value = ""
+        std.enc.push_percent_decode(mut value, pair[key.len()+1..pair.len()].clone().replace("+", " ")) catch {
+            std.Malformed { .. } => fail invalid("invalid URL escape")
+        }
+        return value
+    }
+    ""
+}
+
+priv fn studio_problem(status: u64, reason: str) -> (u64, std.json.Value) {
+    (status, object([("ok", boolean(false)), ("error", string(reason))]))
+}
+
+priv fn studio_history(s: Studio) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let p = s.project
+    let history = if s.url.is_empty() { "{}" } else {
+        bf_migrate.run("status", p.dialect, s.url, p.directory, "{}") ?? "{}"
+    }
+    let status = parse(history, "migration status")?
+    let files = migration_files(p)?
+    let records: Vec<std.json.Value> = []
+    let orphans: Vec<str> = []
+    let states = Map.new<str, str>()
+    for group in ["applied", "pending", "failed", "interrupted"] {
+        for entry in items(get(status, group)) {
+            let id = txt_or(entry, "migration_id", text(entry))
+            states.insert(id.clone(), group.clone())
+        }
+    }
+    for file in files {
+        let (stmts, _) = sql_parts_for(file.sql, p.dialect == "postgresql")
+        let state = states.remove(file.stem) ?? "unknown"
+        records.push(object([("name", string(file.name)), ("bytes", unsigned(file.sql.len())),
+            ("statements", unsigned(stmts.len())), ("checksum", string(file.checksum[0..12].clone())), ("state", string(state))]))
+    }
+    for key in states.keys_view() { orphans.push(key.clone()) }
+    object([("ok", boolean(true)), ("directory", string(p.directory)), ("migrations", array(records)),
+            ("orphans", strings(orphans)), ("journal", reconciliation(p, files)?)])
+}
+
+pub fn endpoint(s: Studio, method: str, target: str, body: str) -> (u64, std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let path = target.split("?")[0].clone()
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len()-1].clone() }
+    if path == "/api/health" || path == "/health" { return (200, health(s)) }
+    if path == "/api/schema" {
+        return (200, object([("ok", boolean(true)), ("schema", s.schema.clone()), ("summary", schema_summary(s.schema))]))
+    }
+    if path == "/api/migrations" { return (200, studio_history(s)?) }
+    if path == "/api/query" {
+        if method != "POST" { return studio_problem(405, "POST required") }
+        let doc = document(body, "request")?
+        let sql = txt(doc, "sql")
+        if sql.trim().is_empty() { return studio_problem(400, "sql is required") }
+        let result = studio_query(s, sql, bool_or(doc, "explain", false))?
+        return (uint(result, "status"), result)
+    }
+    if path == "/api/table" {
+        let name = query_arg(target, "name")?
+        let cap = std.num.min(std.num.parse_u64(query_arg(target, "limit")?) ?? s.limit, s.limit)
+        for table in items(get(s.schema, "tables")) {
+            if txt(table, "name") != name { continue }
+            if s.url.is_empty() {
+                return (200, object([("ok", boolean(true)), ("table", table.clone()), ("rowCount", .Null), ("rows", .Null)]))
+            }
+            let quoted = "\"${name.replace("\"", "\"\"")}\""
+            let count = studio_query(s, "SELECT count(*) AS n FROM $quoted", false)?
+            if !bool_or(count, "ok", false) { return (uint(count, "status"), count) }
+            let totals = items(get(count, "rows"))
+            if totals.is_empty() || items(totals[0]).is_empty() { fail failure("missing table count") }
+            let rows = studio_query(s, "SELECT * FROM $quoted LIMIT $cap", false)?
+            if !bool_or(rows, "ok", false) { return (uint(rows, "status"), rows) }
+            return (200, with_fields(rows, [("ok", boolean(true)), ("table", table.clone()), ("rowCount", items(totals[0])[0].clone())]))
+        }
+        return studio_problem(404, "unknown table '$name'")
+    }
+    studio_problem(404, "no such endpoint: $path")
+}
+
+pub fn studio(args: Args) -> Report needs { std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let p = project(args, true)?
+    let model = project_schema(p, args) catch {
+        e => {
+            if args.has("print") { fail e }
+            std.sys.Stdio.eprintln("project schema unavailable: ${e.message}")
+            SchemaSource { model: empty_schema(p.dialect), source: "" }
+        }
+    }
+    let url = if args.has("print") { "" } else { database_url(p, args) ?? "" }
+    let limit = std.num.parse_i64(args.pick("limit", "50")) ?? 50
+    let s = Studio { project: p.clone(), schema: studio_schema(model.model), url: url,
+        limit: std.num.clamp(limit, 1, 500).to_u64(), readonly: !args.has("allow-write") }
+    if args.has("print") {
+        let human = "schema ${p.dialect} (${txt(health(s), "project")})\n"
+        for t in items(get(s.schema, "tables")) {
+            let columns = items(get(t, "columns"))
+            let pk = texts(get(get(t, "primaryKey"), "columns"))
+            let key = if pk.is_empty() { "-" } else { std.text.join(pk, ", ") }
+            human.push("${txt(t, "name")}  [${columns.len()} column(s), pk: $key]\n")
+            human.push("  column  type  null  default\n")
+            for col in columns {
+                let nulls = if bool_or(col, "nullable", true) { "null" } else { "not null" }
+                let value = get(col, "default")
+                let fallback = if value is .Null { "-" } else { std.json.encode(value) }
+                human.push("  ${txt(col, "name")}  ${txt(col, "type")}  $nulls  $fallback\n")
+            }
+            for idx in items(get(t, "indexes")) {
+                let unique = if bool_or(idx, "unique", false) { " unique" } else { "" }
+                human.push("  index ${txt(idx, "name")} (${std.text.join(texts(get(idx, "columns")), ", ")})$unique\n")
+            }
+            for fk in items(get(t, "foreignKeys")) {
+                let local_names = std.text.join(texts(get(fk, "columns")), ", ")
+                let targets = std.text.join(texts(get(fk, "foreignColumns")), ", ")
+                human.push("  fk ${txt(fk, "name")} ($local_names) -> ${txt(fk, "table")}($targets)\n")
+            }
+            human.push("\n")
+        }
+        return report(object([("mode", string("print")), ("health", health(s)),
+            ("schema", s.schema.clone()), ("summary", schema_summary(s.schema))]), human)
+    }
+    if args.has("query") || args.has("file") { return studio_headless(s, args)? }
+    let config = get(p.doc, "studio")
+    let host = args.pick("host", txt_or(config, "host", "127.0.0.1"))
+    let default_port = if get(config, "port") is .Null { 4929u64 } else { uint(config, "port") }
+    let port = std.num.parse_u64(args.pick("port", "$default_port")) ?? 65536
+    if port > 65535 { fail usage("port must be between 0 and 65535") }
+    serve_studio(s, host, port, args.has("json"))?
+    report(object([]), "")
+}
+
+test "Studio URL values decode escaped UTF-8 and delimiters only after splitting fields" {
+    assert query_arg("/api/table?limit=1&name=Caf%C3%A9+%26+Tea%3D2", "name")? == "Café & Tea=2"
+    assert (try query_arg("/api/table?name=%FF", "name")).is_err()
+}
+
+test "Studio API keeps full counts when a table preview is capped and returns HTTP errors for denied queries" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bf-studio")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let url = "$dir/dev.db"
+        let _ = run("sqlite3", [url.clone(), "CREATE TABLE \"a&b\"(id INTEGER); INSERT INTO \"a&b\" VALUES(1),(2);"])?
+        let p = Project { path: "", root: dir.clone(), doc: object([]), dialect: "sqlite", directory: dir.clone(), meta: dir.clone() }
+        let s = Studio { project: p, schema: document(r#"{"tables":[{"name":"a&b"}]}"#, "schema")?,
+            url: url, readonly: true, limit: 1 }
+        let (code, preview) = endpoint(s, "GET", "/api/table?name=a%26b&limit=9", "")?
+        assert code == 200
+        assert uint(preview, "rowCount") == 2
+        assert items(get(preview, "rows")).len() == 1
+        assert endpoint(s, "POST", "/api/query", r#"{"sql":"DELETE FROM t"}"#)?.0 == 403
+    }
+}

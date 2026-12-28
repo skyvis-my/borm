@@ -1,0 +1,246 @@
+namespace bf_d1kit
+
+/// Scripted faults for the in-process SQLite REST contract double.
+@derive(Copy, Eq)
+pub enum FaultKind { Timeout, Http, ShortBatch, CommitWithoutHistory }
+
+pub struct Fault {
+    pub kind: FaultKind
+    pub remaining: u64 = 1
+    pub only_write: bool = true
+    pub commit: bool = false
+    pub status: u64 = 500
+    pub code: u64 = 7503
+    pub message: str = "database temporarily unavailable"
+    pub retry_after: Option<str> = .None
+}
+
+pub service FakeD1Control {
+    fn enqueue(fault: Fault)
+    fn requests() -> Vec<Request>
+    fn writes() -> u64
+    fn run(statement: Statement) fails { Error }
+}
+
+priv linear struct FakeD1State {
+    priv db: SqliteDatabase
+    priv faults: Vec<Fault>
+    priv requests: Vec<Request>
+    priv writes: u64
+    priv databases: Map<str, std.json.Value>
+    priv next: u64
+}
+
+priv fn fake_description(id: str, name: str) -> std.json.Value {
+    let data = std.json.object()
+    data.push("uuid", json_text(id))
+    data.push("name", json_text(name))
+    std.json.ObjectBuilder.finish(move data)
+}
+
+priv fn open_fake() -> std.sync.Shared<std.sync.Mutex<FakeD1State>> needs { std.sys.Fs } fails { Error } {
+    let db = open_local(":memory:")?
+    let databases = Map.new<str, std.json.Value>()
+    databases.insert("database", fake_description("database", "demo"))
+    std.sync.Shared.new_mutex(FakeD1State {
+        db: move db, faults: [], requests: [], writes: 0, databases: move databases, next: 1
+    })
+}
+
+priv fn close_fake_state(move state: FakeD1State) needs { std.sys.Fs } {
+    let FakeD1State { db: db, faults: _, requests: _, writes: _, databases: _, next: _ } = move state
+    SqliteDatabase.close(move db)
+}
+
+priv fn close_fake(move state: std.sync.Shared<std.sync.Mutex<FakeD1State>>) needs { std.sys.Fs } {
+    state.release_mutex_with { move value => close_fake_state(move value) }
+}
+
+pub layer HttpTransport.FakeD1: HttpTransport, FakeD1Control needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeD1State>> = open_fake()?
+    defer close_fake(move state)
+
+    fn send(request: Request) -> Response fails { Error } {
+        state.with_mutex { mut fake => fake_send(mut fake, request)? }
+    }
+    fn enqueue(fault: Fault) { state.with_mutex { mut fake => fake.faults.push(fault.clone()) } }
+    fn requests() -> Vec<Request> { state.with_mutex { mut fake => fake.requests.clone() } }
+    fn writes() -> u64 { state.with_mutex { mut fake => fake.writes } }
+    fn run(statement: Statement) fails { Error } {
+        state.with_mutex { mut fake => let _ = fake.db.exec([statement.clone()])? }
+    }
+}
+
+priv fn fake_envelope(status: u64, body: std.json.Value, code: u64 = 0, message: str = "", delay: Option<str> = .None) -> Response {
+    let envelope = std.json.object()
+    let entries: Vec<std.json.Value> = []
+    if code > 0 {
+        let detail = std.json.object()
+        detail.push("code", std.json.Value.from_u64(code))
+        detail.push("message", json_text(message))
+        entries.push(std.json.ObjectBuilder.finish(move detail))
+    }
+    envelope.push("success", std.json.Value.Bool { value: code == 0 })
+    envelope.push("errors", json_list(move entries))
+    envelope.push("result", body)
+    let headers = Map.new<str, str>()
+    if delay is .Some(wait) { headers.insert("Retry-After", wait.clone()) }
+    Response { status: status, headers: move headers, body: std.json.ObjectBuilder.finish(move envelope).encode() }
+}
+
+priv fn fake_statement(result: std.json.Value) -> Statement fails { Error } {
+    let sql = json_string(result, "sql")
+    let params: Vec<bf_sqlite.Value> = []
+    if json_field(result, "params") is .List { items: values } {
+        for i in 0..values.len() { params.push(value_from_json(values[i])?) }
+    }
+    Statement { sql: move sql, params: move params }
+}
+
+priv fn fake_query_rows(rows: bf_sqlite.ResultSet, raw: bool) -> std.json.Value fails { Error } {
+    let records: Vec<std.json.Value> = []
+    for row in rows.rows {
+        let values: Vec<std.json.Value> = []
+        let object = std.json.object()
+        for i in 0..row.values.len() {
+            let value = value_json(row.values[i])?
+            if raw { values.push(move value) } else { object.push(rows.columns[i].name, value) }
+        }
+        records.push(if raw { json_list(move values) } else { std.json.ObjectBuilder.finish(move object) })
+    }
+    if !raw { return json_list(move records) }
+    let result = std.json.object()
+    let columns: Vec<std.json.Value> = []
+    for column in rows.columns { columns.push(json_text(column.name)) }
+    result.push("columns", json_list(move columns))
+    result.push("rows", json_list(move records))
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn fake_result(data: std.json.Value, changes: i64) -> std.json.Value {
+    let meta = std.json.object()
+    meta.push("changes", std.json.Value.from_i64(changes))
+    let entry = std.json.object()
+    entry.push("success", std.json.Value.Bool { value: true })
+    entry.push("results", data)
+    entry.push("meta", std.json.ObjectBuilder.finish(move meta))
+    std.json.ObjectBuilder.finish(move entry)
+}
+
+priv fn take_fault(mut fake: FakeD1State, safe: bool) -> Option<Fault> {
+    for fault in mut fake.faults {
+        if fault.remaining > 0 && (!fault.only_write || !safe) {
+            fault.remaining -= 1
+            return .Some(fault.clone())
+        }
+    }
+    .None
+}
+
+priv fn fake_batch(mut fake: FakeD1State, input: std.json.Value, fault: Option<Fault>) -> Response
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .List { items: items } = input else { return fake_envelope(400, .Null, 7500, "invalid D1 batch") }
+    let statements: Vec<Statement> = []
+    let incomplete = fault is .Some(f) && f.kind == .ShortBatch
+    let partial = fault is .Some(f) && f.kind == .CommitWithoutHistory
+    for i in 0..items.len() {
+        let statement = fake_statement(items[i])?
+        if !partial || leading_keyword(statement.sql) == "create" && !statement.sql.contains(DEFAULT_HISTORY_TABLE) {
+            statements.push(move statement)
+        }
+    }
+    if (try fake.db.exec(statements.view_of())) is .Err(e) {
+        let index = if e is .TransactionFailed { result: bad } { (bad.failed_index ?? 0) + 1 } else { 1 }
+        return fake_envelope(400, .Null, 7500, "D1_EXEC_ERROR: Error in line $index: ${e.message()}")
+    }
+    if fault is .Some(f) && (f.kind == .Timeout || f.kind == .CommitWithoutHistory) {
+        fail Error.Indeterminate { message: "scripted lost response after commit" }
+    }
+    let results: Vec<std.json.Value> = []
+    if !incomplete {
+        for _ in 0..statements.len() { results.push(fake_result(json_list([]), 0)) }
+    }
+    fake_envelope(200, json_list(move results))
+}
+
+priv fn fake_query(mut fake: FakeD1State, statement: Statement, raw: bool) -> Response
+    needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let parsed = split_statements(statement.sql)
+    let results: Vec<std.json.Value> = []
+    for i in 0..parsed.len() {
+        let sql = parsed[i]
+        let key = leading_keyword(sql)
+        let part = if i == 0 { stmt(sql, statement.params) } else { stmt(sql) }
+        if key == "select" || key == "explain" || key == "pragma" {
+            let rows = fake.db.all(part) catch { e => return fake_envelope(400, .Null, 7500, "D1_EXEC_ERROR: ${e.message()}") }
+            results.push(fake_result(fake_query_rows(rows, raw)?, rows.changes))
+        } else {
+            let changed = fake.db.changes()
+            if (try fake.db.exec([part])) is .Err(e) {
+                return fake_envelope(400, .Null, 7500, "D1_EXEC_ERROR: ${e.message()}")
+            }
+            results.push(fake_result(json_list([]), fake.db.changes() - changed))
+        }
+    }
+    fake_envelope(200, json_list(move results))
+}
+
+priv fn fake_admin(mut fake: FakeD1State, request: Request, path: str, payload: std.json.Value) -> Response {
+    let last = std.path.file_name(path) ?? ""
+    if last == "export" {
+        let body = std.json.object()
+        if json_string(payload, "current_bookmark").is_empty() {
+            body.push("status", json_text("active"))
+            body.push("at_bookmark", json_text("export-bookmark"))
+        } else {
+            body.push("status", json_text("complete"))
+            body.push("signed_url", json_text("https://invalid.example/export.sql"))
+        }
+        return fake_envelope(200, std.json.ObjectBuilder.finish(move body))
+    }
+    if path.ends_with("/d1/database") && request.method == "GET" {
+        let records: Vec<std.json.Value> = []
+        for id in fake.databases.keys_view() {
+            records.push(fake.databases.lookup(id) ?? std.json.Value.Null)
+        }
+        return fake_envelope(200, json_list(move records))
+    }
+    if path.ends_with("/d1/database") && request.method == "POST" {
+        let id = "database-${fake.next}"
+        fake.next += 1
+        let row = fake_description(id, json_string(payload, "name"))
+        fake.databases.insert(move id, row.clone())
+        return fake_envelope(200, row)
+    }
+    if fake.databases.lookup(last) is .Some(record) {
+        if request.method == "DELETE" { let _ = fake.databases.remove(last) }
+        return fake_envelope(200, record)
+    }
+    fake_envelope(404, .Null, 7501, "database not found")
+}
+
+priv fn fake_send(mut fake: FakeD1State, request: Request) -> Response needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    fake.requests.push(Request { headers: request.redacted_headers(), ..request.clone() })
+    let url_end = request.url.find("?") ?? request.url.len()
+    let path = request.url[0..url_end]
+    let payload = std.json.Value.parse(request.body ?? "{}") ?? std.json.Value.Null
+    let batch = json_field(payload, "batch")
+    let sql = json_string(payload, "sql")
+    let query = path.ends_with("/query") || path.ends_with("/raw")
+    let writes = if query { !batch.is_null() || (!is_read_only(sql) && leading_keyword(sql) != "pragma") } else { !request.safe }
+    if writes { fake.writes += 1 }
+    let fault = take_fault(mut fake, !writes)
+    if fault is .Some(f) {
+        if f.kind == .Http { return fake_envelope(f.status, .Null, f.code, f.message, f.retry_after) }
+        if f.kind == .Timeout && !f.commit { fail Error.Indeterminate { message: "scripted timeout before commit" } }
+    }
+    if !batch.is_null() { return fake_batch(mut fake, batch, fault)? }
+    if query {
+        let response = fake_query(mut fake, fake_statement(payload)?, path.ends_with("/raw"))?
+        if fault is .Some(f) && f.kind == .Timeout {
+            fail Error.Indeterminate { message: "scripted timeout after execution" }
+        }
+        return response
+    }
+    fake_admin(mut fake, request, path, payload)
+}

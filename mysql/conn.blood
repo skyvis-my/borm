@@ -1,0 +1,128 @@
+namespace bf_mysql
+
+@repr(transparent)
+@derive(Copy)
+pub struct Handle { priv raw: u64 }
+
+pub extern service Client {
+    priv fn connect(host: std.ffi.CStr, port: u32, socket: std.ffi.CStr, user: std.ffi.CStr, password: std.ffi.CStr, database: std.ffi.CStr, mut code: [u32]) -> Option<Handle> = "bf_mysql_open"
+    priv fn prepare(h: Handle, statement: [u8], count: u64) -> i32 = "bf_mysql_prepare"
+    priv fn reset(h: Handle) = "bf_mysql_reset"
+    priv fn bind(h: Handle, index: u64, kind: u8, integer: i64, real: f64, data: [u8]) -> i32 = "bf_mysql_bind"
+    priv fn execute(h: Handle) -> i32 = "bf_mysql_execute"
+    priv fn width(h: Handle) -> u64 = "bf_mysql_width"
+    priv fn changes(h: Handle) -> u64 = "bf_mysql_changes"
+    priv fn insert_id(h: Handle) -> u64 = "bf_mysql_insert_id"
+    priv fn next(h: Handle) -> i32 = "bf_mysql_next"
+    priv fn size(h: Handle, index: u64) -> i64 = "bf_mysql_size"
+    priv fn read(h: Handle, index: u64, mut data: [u8]) -> i32 = "bf_mysql_read"
+    priv fn transaction(h: Handle, operation: u8) -> i32 = "bf_mysql_transaction"
+    priv fn close(handle: Handle) = "bf_mysql_close"
+}
+
+pub linear struct Conn {
+    priv handle: Handle
+}
+
+pub fn Conn.close(move c: Conn) needs { Client } {
+    let Conn { handle } = move c
+    Client.close(handle)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Database(u32)
+    Arity
+    ClientFailure
+    InvalidConfig
+    UnsupportedValue
+}
+
+pub struct Config {
+    pub host: str = "127.0.0.1"
+    pub port: u32 = 3306
+    pub socket: str = ""
+    pub user: str
+    pub password: str
+    pub database: str
+}
+
+priv fn cstr(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(value) catch { _ => fail .InvalidConfig }
+}
+
+pub fn Conn.open(config: Config) -> Conn needs { Client } fails { Error } {
+    provide { std.mem.Arena } {
+        let code: [u32; 1] = [0]
+        let h = Client.connect(cstr(config.host)?, config.port, cstr(config.socket)?,
+            cstr(config.user)?, cstr(config.password)?, cstr(config.database)?, mut code)
+        let .Some(handle) = h else { fail .Database(code[0]) }
+        Conn { handle }
+    }
+}
+
+/// Rows in projection order, using MySQL's string representation for scalars
+/// and the original bytes for binary columns. NULL is distinct from empty.
+pub struct ResultSet {
+    pub rows: Vec<Vec<Option<Vec<u8>>>> = []
+    pub changes: u64 = 0
+    pub insert_id: u64 = 0
+}
+
+priv fn check_status(code: i32) fails { Error } {
+    if code == -2 { fail .Arity }
+    if code < 0 { fail .ClientFailure }
+    if code > 0 { fail .Database(code.to_u32()) }
+}
+
+pub fn Conn.run(mut c: Conn, statement: str, params: [sql.Val]) -> ResultSet needs { Client } fails { Error } {
+    let h = c.handle
+    defer Client.reset(h)
+    check_status(Client.prepare(h, statement, params.len()))?
+    for i in 0..params.len() {
+        let code = match params[i] {
+            .Null => Client.bind(h, i, 0, 0, 0.0, ""),
+            .Bool(v) => Client.bind(h, i, 1, if v { 1 } else { 0 }, 0.0, ""),
+            .Int(v) => Client.bind(h, i, 1, v, 0.0, ""),
+            .Real(v) => Client.bind(h, i, 2, 0, v, ""),
+            .Text(v) => Client.bind(h, i, 3, 0, 0.0, v),
+            .Bytes(v) => Client.bind(h, i, 4, 0, 0.0, v),
+            _ => fail .UnsupportedValue,
+        }
+        check_status(code)?
+    }
+    check_status(Client.execute(h))?
+    let width = Client.width(h)
+    if width == 0 {
+        return ResultSet { changes: Client.changes(h), insert_id: Client.insert_id(h) }
+    }
+    let result = ResultSet {}
+    loop {
+        let status = Client.next(h)
+        if status == -3 { break }
+        check_status(status)?
+        let row: Vec<Option<Vec<u8>>> = []
+        for i in 0..width {
+            let size = Client.size(h, i)
+            if size < 0 { row.push(.None) } else {
+                let bytes = std.bytes.Bytes.zeroed(size.to_u64())
+                if size > 0 { check_status(Client.read(h, i, mut bytes.slice_mut(0, size.to_u64())))? }
+                row.push(.Some(bytes.into_vec()))
+            }
+        }
+        result.rows.push(row)
+    }
+    result
+}
+
+pub fn Conn.begin(mut c: Conn) needs { Client } fails { Error } {
+    check_status(Client.transaction(c.handle, 0))?
+}
+
+pub fn Conn.commit(mut c: Conn) needs { Client } fails { Error } {
+    check_status(Client.transaction(c.handle, 1))?
+}
+
+pub fn Conn.rollback(mut c: Conn) needs { Client } fails { Error } {
+    check_status(Client.transaction(c.handle, 2))?
+}

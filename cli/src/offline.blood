@@ -1,0 +1,127 @@
+namespace bf_cli
+
+pub fn plan_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails { Error } {
+    let target = project_schema(p, args)?
+    let base = base_schema(p, args)?
+    let steps = plan_steps(base.model, target.model, renames(p, args)?)?
+    let rendered = render_sql(steps, !args.has("no-breakpoints"), [])
+    let stats = plan_summary(steps)
+    let count = uint(stats, "destructive")
+    if args.has("fail-on-destructive") && count > 0 {
+        fail confirm("plan contains $count destructive change(s)", "Inspect with bloodflow plan.", .Null)
+    }
+    let files = migration_files(p)?
+    let data = object([
+        ("dialect", string(p.dialect)), ("from", string(base.source)), ("to", string(target.source)),
+        ("directory", string(p.directory)), ("changed", boolean(!steps.is_empty())),
+        ("summary", stats), ("steps", array(steps)), ("statements", strings(statements(steps))),
+        ("sql", string(rendered)), ("onDisk", reconciliation(p, files)?),
+    ])
+    let human = if args.has("sql-only") { rendered.clone() } else { "plan ${base.source} -> ${target.source}\n${describe_plan(steps)}" }
+    report(with_sql_output(p, args, data, rendered)?, human)
+}
+
+priv fn with_sql_output(p: Project, args: Args, data: std.json.Value, sql: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if !args.has("output") { return data.clone() }
+    let path = resolve(p.root, args.opt("output"))
+    write(path, sql)?
+    with_fields(data, [("output", string(path))])
+}
+
+pub fn diff_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails { Error } {
+    let before_path = args.position.get(0) ?? args.opt("from")
+    let after_path = args.position.get(1) ?? args.opt("to")
+    if before_path.is_empty() || after_path.is_empty() { fail usage("diff needs two documents") }
+    let from = resolve(p.root, before_path)
+    let to = resolve(p.root, after_path)
+    let before = schema_file(from)?
+    let after = schema_file(to)?
+    let steps = plan_steps(before, after, renames(p, args)?)?
+    let changes = structural(before, after)
+    let description = describe_changes(changes)
+    let changed = !steps.is_empty() || !description.is_empty()
+    let rendered = render_sql(steps, true, [])
+    if args.has("fail-on-change") && changed {
+        let reasons = if description.is_empty() { "${steps.len()} plan step(s)" } else { std.text.join(description, "\n  ") }
+        fail Error { code: 3, message: "documents differ: $to\n  $reasons", hint: "Drop --fail-on-change to accept the difference." }
+    }
+    let data = object([
+        ("before", object([("path", string(from)), ("origin", string("schema")), ("summary", schema_summary(before))])),
+        ("after", object([("path", string(to)), ("origin", string("schema")), ("summary", schema_summary(after))])),
+        ("changed", boolean(changed)), ("structural", changes), ("summary", plan_summary(steps)),
+        ("steps", array(steps)), ("sql", string(rendered)),
+    ])
+    let human = if args.has("sql-only") { rendered.clone() } else { "diff $from -> $to\n" }
+    if !args.has("sql-only") {
+        for change in description { human.push("  $change\n") }
+        if !args.has("summary-only") { human.push(describe_plan(steps)) }
+    }
+    report(with_sql_output(p, args, data, rendered)?, human)
+}
+
+pub fn generate(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if args.has("dry-run") { return generate_locked(p, args)? }
+    let guard = std.sys.Fs.lock_path(p.path) catch {
+        _ => fail failure("could not lock ${p.meta} for generation")
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    generate_locked(p, args)?
+}
+
+priv fn generate_locked(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let base = base_schema(p, args)?
+    let target = project_schema(p, args)?
+    let steps = plan_steps(base.model, target.model, renames(p, args)?)?
+    let stats = plan_summary(steps)
+    let files = migration_files(p)?
+    let prior = journal(p)?
+    let entries = items(get(prior, "entries"))
+    let number = next_number(files, entries)
+    let tag = "${number}_${slug(args.opt("name"))}"
+    let sql_path = std.path.join(p.directory, "$tag.sql")
+    let snap_path = std.path.join(p.meta, "${number}_snapshot.json")
+    let journal_path = std.path.join(p.meta, "_journal.json")
+    let paths = object([("sql", string(sql_path)), ("snapshot", string(snap_path)), ("journal", string(journal_path))])
+    let payload = object([
+        ("dialect", string(p.dialect)), ("base", string(base.source)), ("target", string(target.source)),
+        ("directory", string(p.directory)), ("tag", string(tag)), ("changed", boolean(!steps.is_empty())),
+        ("summary", stats.clone()), ("steps", array(steps)), ("files", paths.clone()), ("dryRun", boolean(args.has("dry-run"))),
+    ])
+    let human = "generate $tag\n${describe_plan(steps)}"
+    if steps.is_empty() { return report(payload, human) }
+    let count = uint(stats, "destructive")
+    if args.has("fail-on-destructive") && count > 0 {
+        fail confirm("$count destructive change(s) in $tag; refusing to write a migration", "Review bloodflow plan.", .Null)
+    }
+    if args.has("dry-run") { return report(payload, human) }
+    if exists(sql_path) || exists(snap_path) {
+        fail failure("migration paths for $tag already exist")
+    }
+    let header: Vec<str> = ["bloodflow migration $tag", "dialect: ${p.dialect}"]
+    if count > 0 { header.push("contains $count destructive statement(s) - review before applying") }
+    let breaks = !args.has("no-breakpoints")
+    let sql = render_sql(steps, breaks, header)
+    let serialized = snapshot_text(target.model)?
+    let digest = checksum(sql)
+    let when = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    entries.push(object([
+        ("idx", unsigned(entries.len())), ("version", string("7")), ("when", unsigned(when)),
+        ("tag", string(tag)), ("breakpoints", boolean(breaks)), ("dialect", string(p.dialect)),
+        ("checksum", string(digest)),
+    ]))
+    let final_journal = with_fields(prior, [("entries", array(entries)), ("dialect", string(p.dialect))])
+    let checksums = std.json.object()
+    for file in files { checksums.push(file.name, string(file.checksum)) }
+    checksums.push("$tag.sql", string(digest))
+    write(sql_path, sql)?
+    write(snap_path, serialized)?
+    write_json(std.path.join(p.meta, "checksums.json"), object([
+        ("version", unsigned(1)), ("algorithm", string("sha256")), ("files", checksums.finish()),
+    ]))?
+    write_json(journal_path, final_journal)?
+    human.push("  wrote $sql_path\n  wrote $snap_path\n  next: bloodflow migrate\n")
+    report(with_fields(payload, [
+        ("written", with_fields(paths, [("checksum", string(digest))])),
+        ("journal", final_journal), ("next", string("bloodflow migrate")),
+    ]), human)
+}

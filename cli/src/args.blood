@@ -1,0 +1,150 @@
+namespace bf_cli
+
+pub const VERSION: str = "0.1.0"
+pub const COMMANDS: str = "init generate plan migrate status check pull push diff drift baseline verify export explain benchmark studio"
+
+pub struct Args {
+    command: str = "",
+    flags: Map<str, Vec<str>> = Map.new(),
+    position: Vec<str> = [],
+    help: bool = false,
+    version: bool = false,
+}
+
+pub fn Args.all(a: Args, flag: str) -> Vec<str> {
+    a.flags.get(flag) ?? []
+}
+
+pub fn Args.opt(a: Args, flag: str) -> str {
+    let values = a.all(flag)
+    if values.is_empty() { "" } else { values[values.len() - 1].clone() }
+}
+
+pub fn Args.pick(a: Args, flag: str, fallback: str) -> str {
+    let value = a.opt(flag)
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+pub fn Args.has(a: Args, flag: str) -> bool {
+    a.flags.contains(flag)
+}
+
+pub fn options(command: str) -> (str, str) {
+    let db = "db-url dialect"
+    let directory = "directory"
+    let plans = "rename renames"
+    let destructive = "allow-destructive fail-on-destructive"
+    match command {
+        "init" => ("dir dialect db-url name schema-dir directory", "no-example force dry-run"),
+        "generate" => ("schema $plans $directory from name", "$destructive no-breakpoints dry-run"),
+        "plan" => ("schema $plans $directory from to output", "$destructive sql-only no-breakpoints"),
+        "migrate" => ("$db $directory", "$destructive dry-run skip-risk-check"),
+        "status" => ("$db $directory", "exit-code quiet-summary"),
+        "check" => ("schema $directory", "strict pending"),
+        "pull" => ("$db out snapshot-out include exclude", "print compare force with-history-table"),
+        "push" => ("$db schema $plans snapshot-out", "$destructive dry-run no-verify"),
+        "diff" => ("from to $plans output", "$destructive sql-only summary-only fail-on-change"),
+        "drift" => ("$db schema $directory $plans against", "zero-on-drift"),
+        "baseline" => ("$db $directory to", "dry-run yes force"),
+        "verify" => ("$db schema $directory $plans scratch-url", "live skip-replay"),
+        "export" => ("schema format out title", "force"),
+        "explain" => ("$db schema $directory $plans from to sql file migration", ""),
+        "benchmark" => ("schema $directory reps warmup case out baseline max-regression", ""),
+        "studio" => ("$db schema $directory host port query file limit", "print explain allow-write json-lines"),
+        _ => ("", ""),
+    }
+}
+
+priv fn alias(name: str, command: str) -> str {
+    match name {
+        "-h" => "help",
+        "-q" => "quiet",
+        "-v" => "verbose",
+        "-s" => "schema",
+        "-d" => "directory",
+        "--migrations" => "directory",
+        "-o" => if command == "diff" || command == "plan" { "output" } else { "out" },
+        "-f" => "file",
+        "-e" => "sql",
+        _ => if name.starts_with("--") { name[2..name.len()].clone() } else { name.clone() },
+    }
+}
+
+pub fn parse_args(argv: [str]) -> Args fails { Error } {
+    let args = Args {}
+    let i: u64 = 0
+    let literal = false
+    while i < argv.len {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "--" && !literal {
+            literal = true
+            continue
+        }
+        if !literal && arg.starts_with("-") {
+            let equal = arg.find("=") ?? arg.len()
+            let name = alias(arg[0..equal].clone(), args.command)
+            if name == "help" { args.help = true; return args }
+            if name == "version" && args.command.is_empty() { args.version = true; return args }
+            let (value_options, bool_options) = options(args.command)
+            let needs_value = name == "config" || value_options.split(" ").contains(name)
+            let is_bool = "json quiet verbose".split(" ").contains(name) || bool_options.split(" ").contains(name)
+            if !needs_value && !is_bool {
+                fail usage("unrecognized arguments: $arg")
+            }
+            let value = ""
+            if needs_value {
+                if equal < arg.len() {
+                    value = arg[equal + 1..arg.len()].clone()
+                } else {
+                    if i == argv.len || argv[i].starts_with("--") {
+                        fail usage("argument --$name: expected one argument")
+                    }
+                    value = argv[i].clone()
+                    i += 1
+                }
+            } else if equal < arg.len() {
+                fail usage("argument --$name: ignored explicit argument")
+            }
+            let values = args.flags.get(name) ?? []
+            values.push(move value)
+            args.flags.insert(move name, move values)
+        } else if args.command.is_empty() {
+            if !COMMANDS.split(" ").contains(arg) {
+                fail usage("unknown command: $arg")
+            }
+            args.command = arg
+        } else {
+            if args.command != "diff" || args.position.len() == 2 {
+                fail usage("unrecognized arguments: $arg")
+            }
+            args.position.push(move arg)
+        }
+    }
+    for flag in ["port", "limit", "reps", "warmup"] {
+        if args.has(flag) {
+            let _ = std.num.parse_i64(args.opt(flag)) catch {
+                std.Malformed { .. } => fail usage("argument --$flag: invalid int value")
+                std.Overflow { .. } => fail usage("argument --$flag: invalid int value")
+            }
+        }
+    }
+    for entry in [("against", "snapshot schema replay"), ("format", "sql snapshot json markdown all")] {
+        if args.has(entry.0) && !entry.1.split(" ").contains(args.opt(entry.0)) {
+            fail usage("argument --${entry.0}: invalid choice")
+        }
+    }
+    args
+}
+
+pub fn help_text(command: str) -> str {
+    if command.is_empty() {
+        return "usage: bloodflow [--config PATH] [--json] [-q] [-v] command\n\nBloodflow typed SQL and migrations tooling\n\nCommands\n  ${std.text.join(COMMANDS.split(" "), "\n  ")}\n\nRun bloodflow command --help for command options.\n"
+    }
+    let (values, switches) = options(command)
+    let out = "usage: bloodflow $command [options]\n\n"
+    for flag in values.split(" ") { if !flag.is_empty() { out.push("  --$flag VALUE\n") } }
+    for flag in switches.split(" ") { if !flag.is_empty() { out.push("  --$flag\n") } }
+    out.push("  --config PATH\n  --json\n  -q, --quiet\n  -v, --verbose\n")
+    out
+}

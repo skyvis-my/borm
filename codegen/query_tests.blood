@@ -70,6 +70,76 @@ test "a marker in text is not a parameter, even in a baked statement" {
     assert pg("SELECT id FROM t -- $1", 0).validate().is_none()
 }
 
+// A MySQL statement is baked with anonymous `?` markers, so the slot count the scanner reports is
+// the number of markers, in order. What `validate` can then catch is a marker count that disagrees
+// with `param_count`, and any statement whose markers are not anonymous question marks at all.
+
+test "baked mysql sql validates against its marker count" {
+    assert my("SELECT ?, ?", 2).validate().is_none()
+    assert my("SELECT 1", 0).validate().is_none()
+    assert my("SELECT ? FROM t WHERE a = ? AND b = ?", 3).validate().is_none()
+}
+
+test "a mysql marker written inside text or a comment is not a parameter" {
+    assert my("SELECT '?', id FROM t WHERE id = ?", 1).validate().is_none()
+    assert my("SELECT `a?b`, id FROM `t?` WHERE id = ?", 1).validate().is_none()
+    assert my("SELECT id FROM t # ?", 0).validate().is_none()
+    assert my("SELECT id FROM t /* ? */ WHERE a = ?", 1).validate().is_none()
+}
+
+test "one mysql marker more than declared is out of range" {
+    assert my("SELECT ?, ?", 1).validate() == .Some(ShapeError.PlaceholderRange {
+        query: "q",
+        dialect: Dialect.Mysql,
+        slot: 2,
+        param_count: 1
+    })
+}
+
+test "one mysql marker fewer than declared is a gap" {
+    let err = my("SELECT ?", 2).validate()
+    assert err == .Some(ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Mysql,
+        missing: 2,
+        param_count: 2
+    })
+    assert message_of(err) == "query `q` baked for mysql never uses slot 2 of 2 parameters"
+}
+
+test "sql baked for another dialect does not validate as mysql" {
+    assert pg("SELECT $1", 1).validate().is_none()
+    let from_pg = my("SELECT $1", 1).validate()
+    assert from_pg == .Some(ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Mysql,
+        missing: 1,
+        param_count: 1
+    })
+    // Numbered markers are the dangerous case: read as anonymous ones they would keep the right
+    // count and bind the values in the wrong order, so the digits are what refuse them.
+    let from_lite = my("SELECT ?2, ?1", 2).validate()
+    assert from_lite == .Some(ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Mysql,
+        missing: 1,
+        param_count: 2
+    })
+}
+
+test "mysql sql read as postgres is a gap, and as sqlite is still legal" {
+    let crossed = pg("SELECT ?", 1).validate()
+    assert crossed == .Some(ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Postgres,
+        missing: 1,
+        param_count: 1
+    })
+    // SQLite accepts anonymous `?` with the same positional rule as MySQL, so this one swap is not
+    // a shape error but a real statement. Only the numbered form distinguishes the two dialects.
+    assert lite("SELECT ?, ?", 2).validate().is_none()
+}
+
 priv fn pg(sql: str, count: u64) -> StaticQuery {
     StaticQuery {
         name: "q",
@@ -85,6 +155,16 @@ priv fn lite(sql: str, count: u64) -> StaticQuery {
         name: "q",
         sql: sql.clone(),
         dialect: Dialect.Sqlite,
+        param_count: count,
+        column_count: 1
+    }
+}
+
+priv fn my(sql: str, count: u64) -> StaticQuery {
+    StaticQuery {
+        name: "q",
+        sql: sql.clone(),
+        dialect: Dialect.Mysql,
         param_count: count,
         column_count: 1
     }

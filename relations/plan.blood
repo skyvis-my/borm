@@ -12,8 +12,8 @@ pub fn Key.values(k: Key) -> Vec<Value> { k.tuple.clone() }
 
 pub fn Key.tag(k: Key) -> str { key_tag(k.tuple.clone()) }
 
-priv fn qualified(table: str, column: str) -> str {
-    "${quote_ident(table)}.${quote_ident(column)}"
+priv fn qualified(d: Dialect, table: str, column: str) -> str {
+    "${d.quote_ident(table)}.${d.quote_ident(column)}"
 }
 
 priv fn path_eq(a: [str], b: [str]) -> bool {
@@ -320,11 +320,11 @@ pub fn Plan.query_for_parent(p: Plan, index: u64, key: Key, move dialect: Dialec
     p.render(stage, [key.clone()], dialect)
 }
 
-priv fn render_order(mut sql: Sql, stage: Stage) {
+priv fn render_order(mut sql: Sql, stage: Stage, d: Dialect) {
     for i in 0..stage.order.len() {
         if i > 0 { sql.raw(", ") }
         let .Some(term) = stage.order.get_view(i) else { break }
-        sql.raw(qualified(stage.table, term.column.clone()))
+        sql.raw(qualified(d, stage.table, term.column.clone()))
         sql.raw(" ")
         sql.raw(term.direction.sql())
     }
@@ -339,28 +339,28 @@ priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Que
         sql.raw("SELECT ")
         for i in 0..stage.columns.len() {
             if i > 0 { sql.raw(", ") }
-            sql.raw(quote_ident(stage.columns[i]))
+            sql.raw(dialect.quote_ident(stage.columns[i]))
         }
         sql.raw(" FROM (")
     }
     sql.raw("SELECT ")
     for i in 0..stage.columns.len() {
         if i > 0 { sql.raw(", ") }
-        sql.raw(qualified(stage.table, stage.columns[i].clone()))
+        sql.raw(qualified(dialect, stage.table, stage.columns[i]))
     }
     if ranked {
         sql.raw(", ROW_NUMBER() OVER (PARTITION BY ")
         for i in 0..stage.own_keys.len() {
             if i > 0 { sql.raw(", ") }
-            sql.raw(qualified(stage.table, stage.own_keys[i]))
+            sql.raw(qualified(dialect, stage.table, stage.own_keys[i]))
         }
         sql.raw(" ORDER BY ")
-        render_order(mut sql, stage)
+        render_order(mut sql, stage, dialect)
         sql.raw(") AS ")
-        sql.raw(quote_ident(rank))
+        sql.raw(dialect.quote_ident(rank))
     }
     sql.raw(" FROM ")
-    sql.raw(quote_ident(stage.table))
+    sql.raw(dialect.quote_ident(stage.table))
 
     let filtered = false
     if !stage.is_root() && !keys.is_empty() {
@@ -370,20 +370,20 @@ priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Que
     }
     for f in stage.filters.view_of() {
         sql.raw(if filtered { " AND " } else { " WHERE " })
-        p.render_filter(mut sql, stage.table, f)
+        p.render_filter(mut sql, stage.table, f, dialect)
         filtered = true
     }
     if ranked {
         sql.raw(") AS bf_children WHERE ")
-        sql.raw(quote_ident(rank))
+        sql.raw(dialect.quote_ident(rank))
         sql.raw(" <= ")
         sql.raw(std.text.show(stage.limit ?? 0))
         sql.raw(" ORDER BY ")
-        sql.raw(quote_ident(rank))
+        sql.raw(dialect.quote_ident(rank))
     } else {
         if !stage.order.is_empty() {
             sql.raw(" ORDER BY ")
-            render_order(mut sql, stage)
+            render_order(mut sql, stage, dialect)
         }
         if stage.limit is .Some(n) {
             sql.raw(" LIMIT ")
@@ -394,11 +394,12 @@ priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Que
 }
 
 /// The key predicate for one level: one column uses `IN`, and a composite key uses a row-value
-/// `IN` on Postgres or an OR of AND groups on SQLite, which has no row-value constructor.
+/// `IN` where the server has a row-value constructor (PostgreSQL, MySQL 8) or an OR of AND groups
+/// where it does not (SQLite).
 priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], dialect: Dialect) {
     if stage.own_keys.len() == 1 {
         let only = stage.own_keys[0].clone()
-        sql.raw(qualified(stage.table, only))
+        sql.raw(qualified(dialect, stage.table, only))
         sql.raw(" IN (")
         for i in 0..keys.len() {
             if i > 0 { sql.raw(", ") }
@@ -408,11 +409,11 @@ priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], diale
         sql.raw(")")
         return
     }
-    if dialect is .Postgres {
+    if dialect.supports_row_values() {
         sql.raw("(")
         for j in 0..stage.own_keys.len() {
             if j > 0 { sql.raw(", ") }
-            sql.raw(qualified(stage.table, stage.own_keys[j].clone()))
+            sql.raw(qualified(dialect, stage.table, stage.own_keys[j]))
         }
         sql.raw(") IN (")
         for i in 0..keys.len() {
@@ -427,7 +428,7 @@ priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], diale
         for i in 0..keys.len() {
             if i > 0 { sql.raw(" OR ") }
             sql.raw("(")
-            p.render_tuple_eq(mut sql, stage, keys, i)
+            p.render_tuple_eq(mut sql, stage, keys, i, dialect)
             sql.raw(")")
         }
         sql.raw(")")
@@ -442,35 +443,35 @@ priv fn Plan.render_tuple(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: 
     }
 }
 
-priv fn Plan.render_tuple_eq(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: u64) {
+priv fn Plan.render_tuple_eq(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: u64, dialect: Dialect) {
     for j in 0..stage.own_keys.len() {
         if j > 0 { sql.raw(" AND ") }
-        sql.raw(qualified(stage.table, stage.own_keys[j].clone()))
+        sql.raw(qualified(dialect, stage.table, stage.own_keys[j]))
         sql.raw(" = ")
         let v = keys[at].tuple.get_cloned(j) ?? Value.null()
         sql.bind(stage.own_keys[j].clone(), v)
     }
 }
 
-priv fn Plan.render_filter(p: Plan, mut sql: Sql, table: str, f: Filter) {
+priv fn Plan.render_filter(p: Plan, mut sql: Sql, table: str, f: Filter, dialect: Dialect) {
     match f {
         .IsNull { column } => {
-            sql.raw(qualified(table, column))
+            sql.raw(qualified(dialect, table, column))
             sql.raw(" IS NULL")
         }
         .IsNotNull { column } => {
-            sql.raw(qualified(table, column))
+            sql.raw(qualified(dialect, table, column))
             sql.raw(" IS NOT NULL")
         }
         .Cmp { column, op, value } => {
-            sql.raw(qualified(table, column))
+            sql.raw(qualified(dialect, table, column))
             sql.raw(" ")
             sql.raw(op.sql())
             sql.raw(" ")
             sql.bind(column.clone(), value.clone())
         }
         .In { column, values } => {
-            sql.raw(qualified(table, column))
+            sql.raw(qualified(dialect, table, column))
             sql.raw(" IN (")
             for i in 0..values.len() {
                 if i > 0 { sql.raw(", ") }

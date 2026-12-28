@@ -1,0 +1,260 @@
+namespace bf_diff
+
+priv struct RestatedForeign {
+    current: ForeignKey,
+    declared: ForeignKey,
+}
+
+priv struct ForeignChanges {
+    kept: Vec<RestatedForeign>,
+    added: Vec<ForeignKey>,
+    dropped: Vec<RestatedForeign>,
+}
+
+priv fn translate_columns(cols: [str], mapping: Map<str, str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for column in cols {
+        names.push(mapping.lookup(std.text.lower(column)) ?? column.clone())
+    }
+    names
+}
+
+priv fn restate_foreign(source: Table, target: Table, renames: RenameMap) -> Vec<RestatedForeign> {
+    let keys: Vec<RestatedForeign> = []
+    let mapping = column_translations(renames, source.name, target.name)
+    for key in source.foreign {
+        let fk = key.clone()
+        let moved = table_target(renames, key.ref_table)
+        fk.columns = translate_columns(key.columns, mapping)
+        fk.ref_table = moved.clone()
+        fk.ref_columns = translate_columns(key.ref_columns, column_translations(renames, key.ref_table, moved))
+        keys.push(RestatedForeign { current: fk, declared: key.clone() })
+    }
+    keys
+}
+
+priv fn find_foreign(keys: [ForeignKey], signature: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if foreign_signature(keys[i]) == signature {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn match_foreign(source: Table, target: Table, renames: RenameMap) -> ForeignChanges {
+    let result = ForeignChanges { kept: [], added: [], dropped: [] }
+    let old: Set<str> = Set.new()
+    for fk in restate_foreign(source, target, renames) {
+        let signature = foreign_signature(fk.current)
+        old.insert(signature.clone())
+        if find_foreign(target.foreign, signature).is_some() {
+            result.kept.push(fk.clone())
+        } else {
+            result.dropped.push(fk.clone())
+        }
+    }
+    for fk in target.foreign {
+        if !old.contains(foreign_signature(fk)) {
+            result.added.push(fk.clone())
+        }
+    }
+    result
+}
+
+priv fn detached_key(owner: str, fk: ForeignKey) -> str {
+    "${std.json.encode(std.text.lower(owner))}|${foreign_signature(fk)}"
+}
+
+priv fn key_blocked(columns: [str], owner: str, blocked: Map<str, Set<str>>) -> bool {
+    if blocked.get_view(std.text.lower(owner)) is .Some(names) {
+        for column in columns {
+            if names.contains(std.text.lower(column)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn detach_keys(mut changes: Vec<Change>, mut restore: Vec<Change>, before: Schema, after: Schema,
+                    pairs: [TablePair], renames: RenameMap) -> Set<str> {
+    let blocked: Map<str, Set<str>> = Map.new()
+    let detached: Set<str> = Set.new()
+    for pair in pairs {
+        let source = before.tables[pair.source].clone()
+        let target = after.tables[pair.target].clone()
+        let columns = match_columns(source, target, renames)
+        let names: Set<str> = Set.new()
+        for i in columns.dropped {
+            names.insert(std.text.lower(source.columns[i].name))
+        }
+        for kept in columns.kept {
+            let old = source.columns[kept.source].clone()
+            let new = target.columns[kept.target].clone()
+            if type_change(.Postgres, old.declared, new.declared) != "equal" {
+                names.insert(std.text.lower(old.name))
+                names.insert(std.text.lower(new.name))
+            }
+        }
+        if !names.is_empty() {
+            blocked.insert(std.text.lower(source.name), names.clone())
+            blocked.insert(std.text.lower(target.name), names)
+        }
+    }
+    if blocked.len() == 0 {
+        return detached
+    }
+
+    for pair in pairs {
+        let source = before.tables[pair.source].clone()
+        let target = after.tables[pair.target].clone()
+        for fk in restate_foreign(source, target, renames) {
+            let key = fk.current.clone()
+            if !key_blocked(key.columns, target.name, blocked) && !key_blocked(key.ref_columns, key.ref_table, blocked) {
+                continue
+            }
+            detached.insert(detached_key(target.name, key))
+            let name = foreign_name(source, fk.declared)
+            drop_foreign(mut changes, source, target, fk.declared,
+                "foreign key '$name' is detached from ${target.name} before the columns it uses are rewritten; it is not enforced between the two statements")
+            if find_foreign(target.foreign, foreign_signature(key)) is .Some(i) {
+                add_foreign(mut restore, target, target.foreign[i], "the columns it uses were rewritten and the key is unchanged")
+            }
+        }
+    }
+    detached
+}
+
+priv fn change_primary(mut changes: Vec<Change>, source: Table, target: Table, changed: bool) {
+    let alter = alter_table(.Postgres, target)
+    let old = primary_name(source)
+    let new = primary_name(target)
+    if !changed {
+        if !source.primary.columns.is_empty() && !same_name(old, new) {
+            step(mut changes, "post", "rename_constraint", target.name,
+                "$alter RENAME CONSTRAINT ${quote(.Postgres, old)} TO ${quote(.Postgres, new)}", false,
+                "primary key constraint '$old' is renamed to '$new' because the table it is named after changed; the columns it covers are unchanged")
+        }
+        return
+    }
+    if !source.primary.columns.is_empty() {
+        step(mut changes, "contract", "drop_primary_key", target.name, "$alter DROP CONSTRAINT ${quote(.Postgres, old)}", true,
+            "primary key (${std.text.join(source.primary.columns, ", ")}) on ${target.name} is removed or replaced; row identity disappears and foreign keys aimed at it stop being enforceable")
+    }
+    if !target.primary.columns.is_empty() {
+        step(mut changes, "post", "add_primary_key", target.name, "$alter ADD ${primary_sql(.Postgres, target)}", false,
+            "primary key (${std.text.join(target.primary.columns, ", ")}) is enforced on ${target.name}; it fails if existing rows are duplicated or NULL in those columns")
+    }
+}
+
+priv fn change_foreign(mut changes: Vec<Change>, source: Table, target: Table, diff: ForeignChanges, detached: Set<str>) {
+    for fk in diff.dropped {
+        if !detached.contains(detached_key(target.name, fk.current)) {
+            let name = foreign_name(source, fk.declared)
+            drop_foreign(mut changes, source, target, fk.declared, "foreign key '$name' on ${target.name} is removed")
+        }
+    }
+    for fk in diff.kept {
+        if detached.contains(detached_key(target.name, fk.current)) {
+            continue
+        }
+        let i = find_foreign(target.foreign, foreign_signature(fk.current)) ?? 0
+        let old = foreign_name(source, fk.declared)
+        let new = foreign_name(target, target.foreign[i])
+        if !same_name(old, new) {
+            step(mut changes, "post", "rename_constraint", target.name,
+                "${alter_table(.Postgres, target)} RENAME CONSTRAINT ${quote(.Postgres, old)} TO ${quote(.Postgres, new)}", false,
+                "constraint '$old' is renamed to '$new' because the table or column it is named after changed; the rule it enforces is unchanged")
+        }
+    }
+    for fk in diff.added {
+        add_foreign(mut changes, target, fk, "it was added to the existing table ${target.name}")
+    }
+}
+
+priv fn find_index_name(indexes: [Index], name: str) -> Option<u64> {
+    for i in 0..indexes.len() {
+        if same_name(indexes[i].name, name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_index_signature(indexes: [Index], signature: str) -> Option<u64> {
+    for i in 0..indexes.len() {
+        if index_signature(indexes[i]) == signature {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct IndexPair {
+    old: u64,
+    new: u64,
+}
+
+priv fn change_indexes(mut changes: Vec<Change>, dialect: Dialect, source: Table, target: Table) {
+    let relabelled: Vec<IndexPair> = []
+    let renamed_old: Set<u64> = Set.new()
+    let renamed_new: Set<u64> = Set.new()
+    for i in 0..target.indexes.len() {
+        let index = target.indexes[i].clone()
+        if find_index_signature(source.indexes, index_signature(index)) is .Some(j) {
+            if !same_name(source.indexes[j].name, index.name) {
+                relabelled.push(IndexPair { old: j, new: i })
+                renamed_old.insert(j)
+                renamed_new.insert(i)
+            }
+        }
+    }
+    relabelled.sort_by { a, b => index_signature(target.indexes[a.new]).cmp(index_signature(target.indexes[b.new])) }
+    for pair in relabelled {
+        let old = source.indexes[pair.old].clone()
+        let new = target.indexes[pair.new].clone()
+        if dialect == .Postgres {
+            step(mut changes, "post", "rename_index", target.name,
+                "ALTER INDEX ${quote(dialect, old.name)} RENAME TO ${quote(dialect, new.name)}", false,
+                "index '${old.name}' is renamed to '${new.name}'; the definition and the rows are untouched")
+        } else {
+            drop_index(mut changes, dialect, target, old, "index '${old.name}' becomes '${new.name}' and SQLite has no index rename", false)
+            create_index(mut changes, dialect, target, new, "index '${new.name}' replaces '${old.name}'")
+        }
+    }
+    for i in 0..target.indexes.len() {
+        if renamed_new.contains(i) {
+            continue
+        }
+        let index = target.indexes[i].clone()
+        if find_index_name(source.indexes, index.name) is .Some(j) {
+            let old = source.indexes[j].clone()
+            if index_signature(old) != index_signature(index) {
+                let note = if old.unique { "; until the replacement exists nothing prevents duplicate values" } else { "" }
+                drop_index(mut changes, dialect, target, old,
+                    "index '${old.name}' no longer matches the schema and is rebuilt as '${index.name}'$note", old.unique)
+                create_index(mut changes, dialect, target, index, "index '${index.name}' replaces '${old.name}'")
+            }
+        }
+    }
+    for i in 0..target.indexes.len() {
+        let index = target.indexes[i].clone()
+        if !renamed_new.contains(i) && find_index_name(source.indexes, index.name).is_none() &&
+            find_index_signature(source.indexes, index_signature(index)).is_none() {
+            create_index(mut changes, dialect, target, index, "index '${index.name}' is new")
+        }
+    }
+    for i in 0..source.indexes.len() {
+        let index = source.indexes[i].clone()
+        if !renamed_old.contains(i) && find_index_name(target.indexes, index.name).is_none() {
+            let note = if index.unique {
+                ", removing the guarantee that (${std.text.join(index.columns, ", ")}) stays unique"
+            } else {
+                ", so only lookup speed changes and no row is touched"
+            }
+            drop_index(mut changes, dialect, target, index, "index '${index.name}' is dropped from ${target.name}$note", index.unique)
+        }
+    }
+}

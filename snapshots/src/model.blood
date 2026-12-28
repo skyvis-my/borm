@@ -1,0 +1,409 @@
+namespace bf_snapshots
+
+priv fn object_required(value: std.json.Value, context: str) fails { Error } {
+    if !value.is_object() { fail invalid("$context: expected an object") }
+}
+
+priv fn require_text(value: std.json.Value, key: str, context: str) fails { Error } {
+    let item = get(value, key)
+    if !item.is_str() || string(item) == "" {
+        fail invalid("'$key' is required and must be a nonempty string [$context]")
+    }
+}
+
+priv fn optional_text(value: std.json.Value, key: str, context: str) fails { Error } {
+    let item = get(value, key)
+    if !item.is_null() && !item.is_str() { fail invalid("'$key' must be a string [$context]") }
+}
+
+priv fn bool_field(value: std.json.Value, key: str, fallback: bool) -> std.json.Value fails { Error } {
+    let item = get(value, key)
+    if item.is_null() { return b(fallback) }
+    if !item.is_bool() { fail invalid("'$key' must be a boolean") }
+    item
+}
+
+priv fn array_field(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { Error } {
+    let item = get(value, key)
+    if item.is_null() { return [] }
+    if !item.is_array() { fail invalid("'$key' must be an array") }
+    list(item)
+}
+
+priv fn strings(value: std.json.Value, key: str) -> Vec<str> fails { Error } {
+    let result: Vec<str> = []
+    for item in array_field(value, key)? {
+        if !item.is_str() { fail invalid("'$key' must be an array of strings") }
+        result.push(string(item))
+    }
+    result
+}
+
+priv fn string_array(value: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    let result: Vec<std.json.Value> = []
+    for item in strings(value, key)? { result.push(s(item)) }
+    arr(result)
+}
+
+priv fn normalized_number(value: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    let item = get(value, key)
+    if item.is_null() || item.is_bool() { return item }
+    if integer(item) is .Some(n) { return std.json.Value.from_i64(n) }
+    if item.is_number() && !item.encode().contains(".") && !std.text.lower(item.encode()).contains("e") { return item }
+    fail invalid("'$key' must be an integer")
+}
+
+priv fn add_true(mut result: std.json.Value, value: std.json.Value, key: str) {
+    if truth(get(value, key)) { put(mut result, key, b(true)) }
+}
+
+priv fn add_map(mut result: std.json.Value, value: std.json.Value, key: str, keep_empty: bool) fails { Error } {
+    let item = get(value, key)
+    if item.is_null() || (!keep_empty && !truth(item)) { return }
+    object_required(item, key)?
+    put(mut result, key, sorted_object(item, false))
+}
+
+priv fn canonical_column(raw: std.json.Value) -> std.json.Value fails { Error } {
+    object_required(raw, "column")?
+    require_text(raw, "name", "column")?
+    require_text(raw, "type", "column")?
+    optional_text(raw, "typeSchema", "column")?
+    optional_text(raw, "uniqueName", "column")?
+    let out = obj()
+    copy_fields(mut out, raw, ["name", "type"])
+    put(mut out, "nullable", bool_field(raw, "nullable", true)?)
+    put(mut out, "default", canonical_json(get(raw, "default")))
+    copy_present(mut out, raw, ["typeSchema"])
+    let dimensions = normalized_number(raw, "dimensions")?
+    if truth(dimensions) { put(mut out, "dimensions", move dimensions) }
+    add_true(mut out, raw, "autoincrement")
+    copy_present(mut out, raw, ["isUnique", "uniqueName", "nullsNotDistinct"])
+    let generated = get(raw, "generated")
+    if !generated.is_null() {
+        object_required(generated, "generated")?
+        require_text(generated, "kind", "generated")?
+        require_text(generated, "as", "generated")?
+        let normalized = obj()
+        copy_fields(mut normalized, generated, ["kind", "as"])
+        put(mut out, "generated", move normalized)
+    }
+    add_map(mut out, raw, "identity", true)?
+    out
+}
+
+priv fn canonical_index_column(raw: std.json.Value) -> std.json.Value fails { Error } {
+    let out = obj()
+    if raw.is_str() {
+        put(mut out, "expression", raw.clone())
+    } else {
+        object_required(raw, "index column")?
+        require_text(raw, "expression", "index column")?
+        optional_text(raw, "opclass", "index column")?
+        put(mut out, "expression", get(raw, "expression"))
+    }
+    put(mut out, "isExpression", bool_field(raw, "isExpression", false)?)
+    put(mut out, "ascending", bool_field(raw, "ascending", true)?)
+    put(mut out, "nullsFirst", bool_field(raw, "nullsFirst", false)?)
+    copy_present(mut out, raw, ["opclass"])
+    out
+}
+
+priv fn canonical_index(raw: std.json.Value) -> std.json.Value fails { Error } {
+    object_required(raw, "index")?
+    require_text(raw, "name", "index")?
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    let cols: Vec<std.json.Value> = []
+    for item in array_field(raw, "columns")? { cols.push(canonical_index_column(item)?) }
+    put(mut out, "columns", arr(cols))
+    put(mut out, "unique", bool_field(raw, "unique", false)?)
+    copy_present(mut out, raw, ["where", "method"])
+    add_true(mut out, raw, "concurrently")
+    add_map(mut out, raw, "with", false)?
+    out
+}
+
+priv fn canonical_pk(raw: std.json.Value) -> std.json.Value fails { Error } {
+    if !truth(raw) { return .Null }
+    object_required(raw, "primaryKey")?
+    optional_text(raw, "name", "primaryKey")?
+    let columns = string_array(raw, "columns")?
+    if columns.len() == 0 { fail invalid("primary key must list at least one column") }
+    let out = obj()
+    put(mut out, "columns", move columns)
+    copy_present(mut out, raw, ["name"])
+    if truth(bool_field(raw, "explicit", false)?) { put(mut out, "explicit", b(true)) }
+    out
+}
+
+priv fn action(raw: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    let value = get(raw, key)
+    if value.is_null() { return s("NO ACTION") }
+    optional_text(raw, key, "foreignKey")?
+    let parts: Vec<str> = []
+    let trimmed = string(value).trim().replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    for part in trimmed.split(" ") { if part != "" { parts.push(part.clone()) } }
+    let token = std.text.upper(std.text.join(parts, " "))
+    match token {
+        "NO ACTION" | "RESTRICT" | "CASCADE" | "SET NULL" | "SET DEFAULT" => s(token),
+        _ => fail invalid("'$key' has invalid referential action '$token'")
+    }
+}
+
+priv fn canonical_fk(raw: std.json.Value) -> std.json.Value fails { Error } {
+    object_required(raw, "foreignKey")?
+    require_text(raw, "name", "foreignKey")?
+    require_text(raw, "referencedTable", "foreignKey")?
+    optional_text(raw, "referencedSchema", "foreignKey")?
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    put(mut out, "columns", string_array(raw, "columns")?)
+    copy_fields(mut out, raw, ["referencedTable"])
+    put(mut out, "referencedColumns", string_array(raw, "referencedColumns")?)
+    put(mut out, "onDelete", action(raw, "onDelete")?)
+    put(mut out, "onUpdate", action(raw, "onUpdate")?)
+    copy_present(mut out, raw, ["referencedSchema"])
+    out
+}
+
+priv fn canonical_constraint(raw: std.json.Value, kind: str) -> std.json.Value fails { Error } {
+    object_required(raw, kind)?
+    require_text(raw, "name", kind)?
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    if kind == "checkConstraints" {
+        require_text(raw, "value", kind)?
+        copy_fields(mut out, raw, ["value"])
+    } else {
+        put(mut out, "columns", string_array(raw, "columns")?)
+        copy_present(mut out, raw, ["nullsNotDistinct"])
+    }
+    out
+}
+
+priv fn canonical_columns(raw: std.json.Value) -> std.json.Value fails { Error } {
+    let out: Vec<std.json.Value> = []
+    for item in array_field(raw, "columns")? { out.push(canonical_column(item)?) }
+    arr(out)
+}
+
+priv fn require_columns(item: std.json.Value, known: Set<str>, context: str) fails { Error } {
+    let cols = strings(item, "columns")?
+    if cols.is_empty() { fail invalid("$context must list at least one column") }
+    for name in cols {
+        if !known.contains(name) { fail diagnostic("invalid_reference", "$context references undeclared column '$name'") }
+    }
+}
+
+priv fn canonical_table(raw: std.json.Value) -> std.json.Value fails { Error } {
+    object_required(raw, "table")?
+    require_text(raw, "name", "table")?
+    optional_text(raw, "schema", "table")?
+    let label = "table '${qualified(field(raw, "schema"), field(raw, "name"))}'"
+    let out = obj()
+    copy_fields(mut out, raw, ["name", "schema"])
+    let cols = canonical_columns(raw)?
+    let known: Set<str> = Set.new()
+    for column in list(cols) {
+        let name = field(column, "name")
+        if !known.insert(name.clone()) { fail diagnostic("duplicate_entity", "$label declares columns more than once: $name") }
+    }
+    put(mut out, "columns", move cols)
+    let pk = canonical_pk(get(raw, "primaryKey"))?
+    if !pk.is_null() { require_columns(pk, known, "$label: primary key")? }
+    put(mut out, "primaryKey", move pk)
+    for kind in ["indexes", "foreignKeys", "uniqueConstraints", "checkConstraints"] {
+        let items: Vec<std.json.Value> = []
+        for item in array_field(raw, kind)? {
+            let normalized = match kind {
+                "indexes" => canonical_index(item)?,
+                "foreignKeys" => canonical_fk(item)?,
+                _ => canonical_constraint(item, kind)?
+            }
+            let name = field(normalized, "name")
+            if kind == "indexes" {
+                for part in list(get(normalized, "columns")) {
+                    let expression = field(part, "expression")
+                    if !truth(get(part, "isExpression")) && !known.contains(expression) {
+                        fail diagnostic("invalid_reference", "$label: index '$name' references undeclared column '$expression'")
+                    }
+                }
+            }
+            if kind == "uniqueConstraints" || kind == "foreignKeys" {
+                require_columns(normalized, known, "$label: $kind '$name'")?
+            }
+            if kind == "foreignKeys" && get(normalized, "columns").len() != get(normalized, "referencedColumns").len() {
+                fail invalid("$label: foreign key '$name' maps ${get(normalized, "columns").len()} column(s) onto ${get(normalized, "referencedColumns").len()}")
+            }
+            items.push(move normalized)
+        }
+        items.sort_by { a, z => field(a, "name").cmp(field(z, "name")) }
+        put(mut out, kind, arr(items))
+    }
+    put(mut out, "isRLSEnabled", b(truth(get(raw, "isRLSEnabled"))))
+    out
+}
+
+priv fn canonical_other(raw: std.json.Value, kind: str) -> std.json.Value fails { Error } {
+    object_required(raw, kind)?
+    require_text(raw, "name", kind)?
+    optional_text(raw, "schema", kind)?
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    match kind {
+        "enums" => {
+            copy_fields(mut out, raw, ["schema"])
+            put(mut out, "values", string_array(raw, "values")?)
+        },
+        "views" => {
+            copy_fields(mut out, raw, ["schema", "definition"])
+            put(mut out, "materialized", bool_field(raw, "materialized", false)?)
+            put(mut out, "isExisting", bool_field(raw, "isExisting", false)?)
+            let columns = canonical_columns(raw)?
+            if columns.len() > 0 { put(mut out, "columns", move columns) }
+            add_map(mut out, raw, "with", false)?
+            copy_present(mut out, raw, ["using", "tablespace"])
+            add_true(mut out, raw, "withNoData")
+        },
+        "sequences" => {
+            copy_fields(mut out, raw, ["schema"])
+            for key in ["startWith", "incrementBy", "minValue", "maxValue", "cacheSize"] {
+                let n = normalized_number(raw, key)?
+                if !n.is_null() { put(mut out, key, move n) }
+            }
+            copy_present(mut out, raw, ["cycle"])
+        },
+        "roles" => {
+            copy_present(mut out, raw, ["superuser", "createDb", "createRole", "inherit", "canLogin", "replication", "bypassRls", "connLimit", "password", "validUntil"])
+        },
+        "policies" => {
+            for key in ["table", "as", "for"] { optional_text(raw, key, kind)? }
+            copy_present(mut out, raw, ["schema", "table", "as", "for"])
+            let roles = string_array(raw, "roles")?
+            if roles.len() > 0 { put(mut out, "roles", move roles) }
+            copy_present(mut out, raw, ["using", "withCheck"])
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn rename_arity(kind: str) -> u64 {
+    match kind { "schema" => 1, "table" => 2, "column" => 3, _ => 0 }
+}
+
+priv fn canonical_rename(raw: std.json.Value) -> std.json.Value fails { Error } {
+    object_required(raw, "rename")?
+    let kind = field(raw, "kind")
+    let arity = rename_arity(kind)
+    if arity == 0 { fail invalid("'kind' must be schema, table or column [rename]") }
+    let out = obj()
+    put(mut out, "kind", s(kind))
+    for side in ["from", "to"] {
+        let parts = string_array(raw, side)?
+        if parts.len() != arity { fail invalid("a $kind rename $side path has ${parts.len()} components, expected $arity") }
+        put(mut out, side, move parts)
+    }
+    out
+}
+
+priv fn identity_cmp(a: std.json.Value, z: std.json.Value) -> std.Ordering {
+    let schema = field(a, "schema").cmp(field(z, "schema"))
+    if schema != .Equal { return schema }
+    field(a, "name").cmp(field(z, "name"))
+}
+
+priv fn rename_cmp(a: std.json.Value, z: std.json.Value) -> std.Ordering {
+    let kind = field(a, "kind").cmp(field(z, "kind"))
+    if kind != .Equal { return kind }
+    for side in ["from", "to"] {
+        let left = list(get(a, side))
+        let right = list(get(z, side))
+        for i in 0..left.len() {
+            let part = string(left[i]).cmp(string(right[i]))
+            if part != .Equal { return part }
+        }
+    }
+    .Equal
+}
+
+priv fn canonical_schema(raw: std.json.Value) -> std.json.Value fails { Error } {
+    let version = if has(raw, "formatVersion") { get(raw, "formatVersion") } else { std.json.Value.from_i64(1) }
+    if !version.is_number() || version.as_i64().is_none() {
+        fail invalid("snapshot formatVersion must be an integer")
+    }
+    if version.as_i64() != .Some(1) {
+        fail diagnostic("unsupported_version", "snapshot formatVersion ${version.encode()} is not the 1 this tool writes")
+    }
+    require_text(raw, "dialect", "snapshot")?
+    let dialect = field(raw, "dialect")
+    if dialect != "postgresql" && dialect != "sqlite" && dialect != "mysql" {
+        fail diagnostic("unsupported_dialect", "unsupported dialect '$dialect'")
+    }
+    let out = obj()
+    put(mut out, "format", s("bloodflow.snapshot"))
+    put(mut out, "formatVersion", std.json.Value.from_i64(1))
+    copy_fields(mut out, raw, ["dialect", "id"])
+    put(mut out, "prevIds", string_array(raw, "prevIds")?)
+    let schemas = strings(raw, "schemas")?
+    schemas.sort()
+    let schema_items: Vec<std.json.Value> = []
+    let seen_schemas: Set<str> = Set.new()
+    for name in schemas {
+        if !seen_schemas.insert(name.clone()) { fail diagnostic("duplicate_entity", "schemas declares '$name' more than once") }
+        schema_items.push(s(name))
+    }
+    put(mut out, "schemas", arr(schema_items))
+    for kind in ["enums", "tables", "views", "sequences", "roles", "policies", "renames"] {
+        let items: Vec<std.json.Value> = []
+        for raw_item in array_field(raw, kind)? {
+            let item = match kind {
+                "tables" => canonical_table(raw_item)?,
+                "renames" => canonical_rename(raw_item)?,
+                _ => canonical_other(raw_item, kind)?
+            }
+            items.push(move item)
+        }
+        if kind == "renames" {
+            items.sort_by { a, z => rename_cmp(a, z) }
+        } else {
+            items.sort_by { a, z => identity_cmp(a, z) }
+            for i in 1..items.len() {
+                if identity_cmp(items[i - 1], items[i]) == .Equal {
+                    let name = qualified(field(items[i], "schema"), field(items[i], "name"))
+                    fail diagnostic("duplicate_entity", "$kind '$name' is declared more than once")
+                }
+            }
+        }
+        put(mut out, kind, arr(items))
+    }
+    validate_references(out)?
+    out
+}
+
+priv fn validate_references(raw: std.json.Value) fails { Error } {
+    let tables = list(get(raw, "tables"))
+    let declared: Set<str> = Set.new()
+    for table in tables {
+        let name = field(table, "name")
+        declared.insert(name.clone())
+        declared.insert(qualified(field(table, "schema"), name))
+    }
+    for table in tables {
+        for fk in list(get(table, "foreignKeys")) {
+            let name = field(fk, "referencedTable")
+            let target = qualified(field(fk, "referencedSchema"), name)
+            if !declared.contains(target) && !declared.contains(name) {
+                fail diagnostic("invalid_reference", "foreign key '${field(fk, "name")}' references undeclared table '$target'")
+            }
+        }
+    }
+    for policy in list(get(raw, "policies")) {
+        let name = field(policy, "table")
+        let target = qualified(field(policy, "schema"), name)
+        if has(policy, "table") && !declared.contains(target) && !declared.contains(name) {
+            fail diagnostic("invalid_reference", "policy '${field(policy, "name")}' is attached to undeclared table '$target'")
+        }
+    }
+}

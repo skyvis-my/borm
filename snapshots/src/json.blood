@@ -1,0 +1,150 @@
+namespace bf_snapshots
+
+
+pub struct Error {
+    pub code: str,
+    pub detail: str,
+    pub path: Option<str>
+}
+
+pub fn message(error: Error) -> str {
+    if error.path is .Some(path) { return "$path: ${error.detail}" }
+    error.detail.clone()
+}
+
+priv fn diagnostic(code: str, detail: str) -> Error {
+    Error { code: code.clone(), detail: detail.clone(), path: .None }
+}
+
+priv fn invalid(detail: str) -> Error {
+    diagnostic("malformed_snapshot", detail)
+}
+
+priv fn located(error: Error, path: str) -> Error {
+    if error.path.is_some() { return error.clone() }
+    Error { code: error.code.clone(), detail: error.detail.clone(), path: .Some(path.clone()) }
+}
+
+priv fn parse(source: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(source) catch { error => fail invalid("invalid JSON: ${error.format()}") }
+}
+
+priv fn render(value: std.json.Value) -> str fails { Error } {
+    let pretty = std.json.format_pretty(value.encode()) catch { error => fail invalid(error.format()) }
+    "$pretty\n"
+}
+
+priv fn obj() -> std.json.Value {
+    std.json.object().finish()
+}
+
+priv fn arr(items: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: items.items.clone() }
+}
+
+priv fn s(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn b(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+priv fn get(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+priv fn has(value: std.json.Value, key: str) -> bool {
+    value.get_view(key).is_some()
+}
+
+priv fn put(mut value: std.json.Value, key: str, move item: std.json.Value) {
+    let previous = std.mem.replace(mut value, .Null)
+    match move previous {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    values[i] = move item
+                    value = .Object { keys: move keys, values: move values }
+                    return
+                }
+            }
+            keys.push(key.clone())
+            values.push(move item)
+            value = .Object { keys: move keys, values: move values }
+        },
+        other => { value = move other }
+    }
+}
+
+priv fn list(value: std.json.Value) -> Vec<std.json.Value> {
+    if value is .List { items } { Vec { items: items.clone() } } else { [] }
+}
+
+priv fn keys(value: std.json.Value) -> Vec<str> {
+    if value is .Object { keys, .. } { Vec { items: keys.clone() } } else { [] }
+}
+
+priv fn string(value: std.json.Value) -> str {
+    value.as_str() ?? ""
+}
+
+priv fn field(value: std.json.Value, key: str) -> str {
+    string(get(value, key))
+}
+
+priv fn truth(item: std.json.Value) -> bool {
+    match item {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { .. } => (item.as_f64() ?? 0.0) != 0.0,
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0
+    }
+}
+
+priv fn first(a: std.json.Value, z: std.json.Value) -> std.json.Value {
+    if a.is_null() { z.clone() } else { a.clone() }
+}
+
+priv fn integer(value: std.json.Value) -> Option<i64> {
+    if value.is_str() { (try std.num.parse_i64(string(value).trim())).ok() } else { value.as_i64() }
+}
+
+priv fn copy_fields(mut target: std.json.Value, source: std.json.Value, names: Vec<str>) {
+    for name in names { put(mut target, name, get(source, name)) }
+}
+
+priv fn copy_present(mut target: std.json.Value, source: std.json.Value, names: Vec<str>) {
+    for name in names {
+        let value = get(source, name)
+        if !value.is_null() { put(mut target, name, move value) }
+    }
+}
+
+priv fn sorted_object(value: std.json.Value, drop_null: bool) -> std.json.Value {
+    let names = keys(value)
+    names.sort()
+    let result = obj()
+    for name in names {
+        let item = get(value, name)
+        if !drop_null || !item.is_null() { put(mut result, name, canonical_json(item)) }
+    }
+    result
+}
+
+priv fn qualified(schema: str, name: str) -> str {
+    if schema == "" { name.clone() } else { "$schema.$name" }
+}
+
+// Freeform maps sort recursively. Array positions and schema field order are significant.
+priv fn canonical_json(value: std.json.Value) -> std.json.Value {
+    if value.is_object() { return sorted_object(value, false) }
+    if value.is_array() {
+        let items: Vec<std.json.Value> = []
+        for item in list(value) { items.push(canonical_json(item)) }
+        return arr(items)
+    }
+    value.clone()
+}

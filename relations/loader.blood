@@ -26,6 +26,8 @@ pub struct Loader {
     priv dialect: Dialect
     priv fed: Vec<Vec<Row>>
     priv issued: Vec<u64>
+    priv budgets: Vec<u64>
+    priv ceiling: u64
     priv keys: Vec<Vec<Key>>
 }
 
@@ -39,7 +41,8 @@ pub fn Loader.new(move plan: Plan, dialect: Dialect) -> Loader {
         issued.push(0)
         keys.push([])
     }
-    Loader { plan, dialect, fed, issued, keys }
+    let ceiling: u64 = if dialect is .Sqlite { 32766 } else { 65535 }
+    Loader { plan, dialect, fed, budgets: issued.clone(), issued, keys, ceiling }
 }
 
 pub fn Loader.dialect_of(l: Loader) -> Dialect { l.dialect }
@@ -64,27 +67,64 @@ pub fn Loader.keys_for(l: Loader, index: u64) -> Vec<Key> fails { RelationsError
     out
 }
 
-/// The statements for one level, counted as they are handed out. A batched level returns one
-/// statement, or none when its parents produced no keys. Window ranking preserves per-parent limits.
+/// Lower the parameter ceiling for a connection with a smaller limit.
+pub fn Loader.with_bind_limit(move l: Loader, limit: u64) -> Loader {
+    l.ceiling = std.num.min(limit, l.ceiling)
+    l
+}
+
+pub fn Loader.bind_limit(l: Loader) -> u64 { l.ceiling }
+
+/// Keys are deduplicated before splitting so one parent's rows stay together.
+/// Feed the concatenated results of all statements once for this stage.
 pub fn Loader.queries(mut l: Loader, index: u64) -> Vec<Query> fails { RelationsError } {
     let .Some(stage) = l.plan.stage_at(index) else {
         fail RelationsError.UnknownStage { index }
     }
-    if stage.is_root() {
-        let .Some(root) = l.plan.query_at(0, [], l.dialect)? else {
-            fail RelationsError.UnknownStage { index: 0 }
-        }
-        l.issued[0] += 1
-        return [root]
-    }
     let keys = l.keys_for(index)?
-    l.keys[index] = keys.clone()
-    if keys.is_empty() { return [] }
-    let .Some(whole) = l.plan.query_at(index, keys.view_of(), l.dialect)? else {
-        fail RelationsError.UnknownStage { index }
+    if !stage.is_root() && keys.is_empty() {
+        l.keys[index] = []
+        return []
     }
-    l.issued[index] += 1
-    [whole]
+    let fixed: u64 = 0
+    for f in stage.filters.view_of() {
+        match f {
+            .Cmp { .. } => fixed += 1,
+            .In { values, .. } => fixed += values.len(),
+            _ => (),
+        }
+    }
+    let arity = stage.parent_keys.len()
+    if fixed + arity > l.ceiling {
+        fail RelationsError.BindBudgetExceeded { path: stage.path.clone(), limit: l.ceiling }
+    }
+    let queries: Vec<Query> = []
+    if stage.is_root() {
+        let .Some(root) = l.plan.query_at(index, [], l.dialect)? else {
+            fail RelationsError.UnknownStage { index }
+        }
+        queries.push(root)
+    } else {
+        let size = (l.ceiling - fixed) / arity
+        // SQLite renders composite keys as an OR tree. Leave room for filters
+        // and the surrounding query under its default expression depth.
+        if arity > 1 && !l.dialect.supports_row_values() {
+            size = std.num.min(size, 500)
+        }
+        let start: u64 = 0
+        while start < keys.len() {
+            let end = std.num.min(keys.len(), start + size)
+            let .Some(query) = l.plan.query_at(index, keys.view_of()[start..end], l.dialect)? else {
+                fail RelationsError.UnknownStage { index }
+            }
+            queries.push(query)
+            start = end
+        }
+    }
+    l.keys[index] = keys
+    if l.issued[index] == 0 { l.budgets[index] = queries.len() }
+    l.issued[index] += queries.len()
+    queries
 }
 
 /// Hand a level the rows its statement returned, in the order they came back.
@@ -128,7 +168,7 @@ pub fn Loader.stats(l: Loader) -> Stats {
 }
 
 pub fn Loader.audit(l: Loader) -> Audit {
-    l.plan.audit(l.row_counts(), l.issued())
+    audit_levels(l.plan, l.row_counts(), l.issued(), l.budgets.view_of())
 }
 
 /// Nested rows for the whole plan, plus the round-trip report.

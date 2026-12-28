@@ -31,23 +31,29 @@ priv fn Ctx.text(mut c: Ctx, s: str) {
     c.out.push_str(s)
 }
 
-/// Emit one parameter as `$n` on Postgres or `?n` on SQLite, and record its value.
+/// Emit one parameter as `$n` on Postgres, `?n` on SQLite, or a bare `?` on MySQL, and record its
+/// value. MySQL fills its placeholders by position, so the bind order is the whole contract.
 priv fn Ctx.bind(mut c: Ctx, move b: Bind) {
-    c.text(if c.dialect is .Postgres { "$" } else { "?" })
-    c.out.push_u64(c.binds.len() + 1)
+    if c.dialect is .Mysql {
+        c.text("?")
+    } else {
+        c.text(if c.dialect is .Postgres { "$" } else { "?" })
+        c.out.push_u64(c.binds.len() + 1)
+    }
     c.binds.push(b)
 }
 
-/// Validate and quote a dotted identifier. Every part is double-quoted, so letter case and reserved
-/// words survive exactly as written.
+/// Validate and quote a dotted identifier. Every part is quoted, so letter case and reserved words
+/// survive exactly as written.
 priv fn Ctx.ident(mut c: Ctx, name: str) fails { Error } {
     if !is_identifier(name) { fail Error.BadIdentifier { name: name.clone() } }
+    let quote = c.dialect.quote()
     let head = true
     for part in name.split(".") {
         if !head { c.text(".") }
-        c.text("\"")
+        c.text(quote)
         c.text(part)
-        c.text("\"")
+        c.text(quote)
         head = false
     }
 }
@@ -80,10 +86,18 @@ priv fn Ctx.query(mut c: Ctx, q: Query) fails { Error } {
                 fail Error.MixedSetPrecedence { earlier: before, later: link.kind }
             }
         }
+        if c.dialect is .Mysql && !link.rhs.ctes.is_empty() {
+            // MySQL parenthesises an operand as a `query_expression_body`, and its `WITH` clause
+            // belongs to the enclosing query expression, so a nested one is a syntax error. Hoist the
+            // entry onto the outer query instead.
+            fail Error.UnsupportedClause { clause: "WITH in a set operand", dialect: c.dialect }
+        }
         c.text(" ")
         c.text(set_keyword(link.kind))
         if link.all { c.text(" ALL") }
         if c.dialect is .Sqlite {
+            // SQLite has neither the ALL variants nor a bare compound operand — MySQL gained
+            // INTERSECT and EXCEPT, with ALL, in 8.0.31 — so it needs the nesting below.
             if link.all && !(link.kind is .Union) {
                 fail Error.UnsupportedClause { clause: "INTERSECT ALL / EXCEPT ALL", dialect: c.dialect }
             }
@@ -134,7 +148,7 @@ priv fn Ctx.ctes(mut c: Ctx, q: Query) fails { Error } {
 priv fn Ctx.core(mut c: Ctx, q: Query) fails { Error } {
     c.text("SELECT ")
     if !q.distinct_on.is_empty() {
-        if c.dialect is .Sqlite {
+        if !(c.dialect is .Postgres) {
             fail Error.UnsupportedClause { clause: "DISTINCT ON", dialect: c.dialect }
         }
         c.text("DISTINCT ON (")
@@ -174,6 +188,11 @@ priv fn Ctx.core(mut c: Ctx, q: Query) fails { Error } {
             c.source(j.source)?
         } else {
             if j.on is .None { fail Error.MissingJoinCondition { kind: j.kind } }
+            if j.kind is .Full && c.dialect is .Mysql {
+                // MySQL has no FULL OUTER JOIN at any version; emulate it with a UNION of a LEFT and
+                // an anti-joined RIGHT if the shape is needed.
+                fail Error.UnsupportedClause { clause: "FULL JOIN", dialect: c.dialect }
+            }
             c.text(" ")
             c.text(join_keyword(j.kind))
             c.text(" ")
@@ -232,6 +251,11 @@ priv fn Ctx.tail(mut c: Ctx, q: Query) fails { Error } {
             c.fragment(o.expr)?
             c.text(if o.dir is .Asc { " ASC" } else { " DESC" })
             if o.nulls is .Some(nulls) {
+                if c.dialect is .Mysql {
+                    // MySQL has no NULLS FIRST / NULLS LAST. Prepend an `IS NULL` sort term by hand
+                    // if the placement matters.
+                    fail Error.UnsupportedClause { clause: "NULLS FIRST / NULLS LAST", dialect: c.dialect }
+                }
                 c.text(if nulls is .First { " NULLS FIRST" } else { " NULLS LAST" })
             }
             head = false
@@ -241,12 +265,23 @@ priv fn Ctx.tail(mut c: Ctx, q: Query) fails { Error } {
         c.text(" LIMIT ")
         c.out.push_u64(n)
     } else if q.offset is .Some(_) {
-        // Both databases need a LIMIT before OFFSET; ALL and -1 mean "no ceiling".
-        if c.dialect is .Postgres { c.text(" LIMIT ALL") } else { c.text(" LIMIT -1") }
+        // Every database needs a LIMIT before OFFSET.
+        c.text(" LIMIT ")
+        c.text(unlimited_limit(c.dialect))
     }
     if q.offset is .Some(n) {
         c.text(" OFFSET ")
         c.out.push_u64(n)
+    }
+}
+
+/// The `LIMIT` value that means "no ceiling": `ALL` and `-1` on Postgres and SQLite, and the largest
+/// row count MySQL accepts, since it spells neither of those.
+priv fn unlimited_limit(d: Dialect) -> str {
+    match d {
+        .Postgres => "ALL"
+        .Sqlite => "-1"
+        .Mysql => "18446744073709551615"
     }
 }
 

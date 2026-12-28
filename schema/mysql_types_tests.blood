@@ -1,0 +1,86 @@
+namespace bf_schema
+
+/// The feature phrase `mysql` refused with, after checking the refusal is an unsupported-dialect one
+/// aimed at MySQL.
+priv fn refused_feature(t: ColumnType) -> str needs { std.test.Asserts } {
+    let outcome = (try t.mysql()).err()
+    match outcome {
+        .Some(e) => {
+            std.test.assert_eq_str("code", e.code(), "dialect.unsupported")
+            match e {
+                .Unsupported { feature: f, dialect: d } => {
+                    std.test.assert_msg(d == .Mysql, "the refusal names mysql")
+                    f.clone()
+                },
+                _ => "not an unsupported refusal"
+            }
+        },
+        .None => {
+            std.test.assert_msg(false, "expected a refusal")
+            ""
+        }
+    }
+}
+
+test "mysql 8 spells the integer family without widths" {
+    std.test.assert_eq_str("smallint", ColumnType.small_int().mysql()?, "smallint")
+    std.test.assert_eq_str("integer", ColumnType.int().mysql()?, "int")
+    std.test.assert_eq_str("bigint", ColumnType.big_int().mysql()?, "bigint")
+    std.test.assert_eq_str("real", ColumnType.real().mysql()?, "float")
+    std.test.assert_eq_str("double", ColumnType.double().mysql()?, "double")
+    std.test.assert_eq_str("boolean", ColumnType.boolean().mysql()?, "boolean")
+}
+
+test "serial kinds carry auto_increment at their own width" {
+    std.test.assert_eq_str("smallserial", ColumnType.small_serial().mysql()?, "smallint AUTO_INCREMENT")
+    std.test.assert_eq_str("serial", ColumnType.serial().mysql()?, "int AUTO_INCREMENT")
+    std.test.assert_eq_str("bigserial", ColumnType.big_serial().mysql()?, "bigint AUTO_INCREMENT")
+    std.test.assert_msg(ColumnType.serial().mysql()? != ColumnType.serial().pg_sql(), "mysql expands serial")
+}
+
+test "textual and numeric kinds keep their mysql names" {
+    std.test.assert_eq_str("char", ColumnType.char(4).mysql()?, "char(4)")
+    std.test.assert_eq_str("bare char", ColumnType.new(.Char).mysql()?, "char")
+    std.test.assert_eq_str("varchar", ColumnType.varchar(255).mysql()?, "varchar(255)")
+    std.test.assert_eq_str("text", ColumnType.text().mysql()?, "text")
+    std.test.assert_eq_str("bytea", ColumnType.bytea().mysql()?, "blob")
+    std.test.assert_eq_str("decimal", ColumnType.numeric(10, 2).mysql()?, "decimal(10,2)")
+    std.test.assert_eq_str("precision only", ColumnType { scalar: .Numeric, precision: .Some(10u64) }.mysql()?,
+        "decimal(10)")
+    std.test.assert_eq_str("bare decimal", ColumnType.new(.Numeric).mysql()?, "decimal")
+    std.test.assert_eq_str("json", ColumnType.json().mysql()?, "json")
+    std.test.assert_eq_str("jsonb lands on json", ColumnType.jsonb().mysql()?, "json")
+}
+
+test "the temporal kinds split into datetime and timestamp" {
+    std.test.assert_eq_str("date", ColumnType.date().mysql()?, "date")
+    std.test.assert_eq_str("time", ColumnType.time(3).mysql()?, "time(3)")
+    std.test.assert_eq_str("bare time", ColumnType.new(.Time).mysql()?, "time")
+    std.test.assert_eq_str("datetime", ColumnType.timestamp(6).mysql()?, "datetime(6)")
+    std.test.assert_eq_str("bare datetime", ColumnType.new(.Timestamp).mysql()?, "datetime")
+    std.test.assert_eq_str("timestamp", ColumnType.timestamp_tz(3).mysql()?, "timestamp(3)")
+    std.test.assert_eq_str("bare timestamp", ColumnType.new(.TimestampTz).mysql()?, "timestamp")
+}
+
+test "kinds mysql has no column type for are refused" {
+    std.test.assert_eq_str("uuid", refused_feature(ColumnType.uuid()), "uuid column types")
+    std.test.assert_eq_str("timetz", refused_feature(ColumnType.time_tz(3)), "time with time zone column types")
+    std.test.assert_eq_str("interval", refused_feature(ColumnType.interval(2)), "interval column types")
+    std.test.assert_eq_str("enum", refused_feature(ColumnType.enumerated("app.tier")), "named enum column types")
+    std.test.assert_eq_str("array", refused_feature(ColumnType.array_of(ColumnType.text())), "array column types")
+    std.test.assert_eq_str("array of varchar", refused_feature(ColumnType.array_of(ColumnType.varchar(8))),
+        "array column types")
+}
+
+test "parameters mysql will not take are refused" {
+    std.test.assert_eq_str("varchar needs a length", refused_feature(ColumnType.new(.Varchar)),
+        "varchar without a length")
+    std.test.assert_eq_str("length on int", refused_feature(ColumnType { scalar: .Integer, length: .Some(4u64) }),
+        "column type integer (integer takes no type parameters)")
+    std.test.assert_eq_str("zero char", refused_feature(ColumnType.char(0)),
+        "column type char(0) (char length must be greater than zero)")
+    std.test.assert_eq_str("scale above precision", refused_feature(ColumnType.numeric(2, 9)),
+        "column type numeric(2,9) (numeric scale 9 exceeds precision 2)")
+    let wide = ColumnType { scalar: .Integer, length: .Some(4u64) }
+    std.test.assert_eq_str("postgres takes the length mysql refuses", wide.pg_sql(), "integer")
+}

@@ -1,0 +1,294 @@
+namespace bf_cli
+
+priv fn glob(pattern: str, value: str) -> bool {
+    let pos: u64 = 0
+    let i: u64 = 0
+    let star: u64 = 0
+    let fallback: u64 = 0
+    while i < value.len() {
+        if pos < pattern.len() && pattern.byte(pos) == 42 {
+            star = pos + 1
+            fallback = i
+            pos += 1
+        } else if pos < pattern.len() && (pattern.byte(pos) == 63 || pattern.byte(pos) == value.byte(i)) {
+            pos += 1
+            i += 1
+        } else if star > 0 {
+            fallback += 1
+            i = fallback
+            pos = star
+        } else { return false }
+    }
+    while pos < pattern.len() && pattern.byte(pos) == 42 { pos += 1 }
+    pos == pattern.len()
+}
+
+priv fn included(name: str, includes: [str], excludes: [str]) -> bool {
+    for pattern in excludes { if glob(pattern, name) { return false } }
+    if includes.len == 0 { return true }
+    for pattern in includes { if glob(pattern, name) { return true } }
+    false
+}
+
+pub fn pull(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let url = database_url(p, args)?
+    let (source, excluded) = live_schema(p, url, args.has("with-history-table"))?
+    let kept: Vec<std.json.Value> = []
+    let filtered: Vec<str> = []
+    let includes = args.all("include")
+    let excludes = args.all("exclude")
+    for table in items(get(source, "tables")) {
+        let name = txt(table, "name")
+        if included(name, includes, excludes) { kept.push(table.clone()) }
+        else { filtered.push(move name) }
+    }
+    let model = with_fields(source, [("tables", array(kept)), ("dialect", string(p.dialect))])
+    let out = ""
+    let snapshot = ""
+    if !args.has("print") {
+        if args.has("out") { out = resolve(p.root, args.opt("out")) }
+        else {
+            let first = schema_entries(p, args)?.get(0) ?? "schema"
+            let path = resolve(p.root, first)
+            let name = leaf(path)
+            let suffix = name.find(".") ?? name.len()
+            out = if directory_exists(path) || suffix == name.len() {
+                std.path.join(path, "introspected.${p.dialect}.json")
+            } else {
+                let parent = std.path.parent(path) ?? p.root.clone()
+                std.path.join(parent, "${name[0..suffix]}.introspected.json")
+            }
+        }
+        if exists(out) && !args.has("force") {
+            fail Error { code: 3, message: "$out already exists", hint: "Pass --force to overwrite, or --print to preview." }
+        }
+        let snapshot_source = ""
+        if args.has("snapshot-out") {
+            snapshot = resolve(p.root, args.opt("snapshot-out"))
+            if snapshot == out { fail invalid("schema and snapshot output paths must differ") }
+            if exists(snapshot) && !args.has("force") { fail invalid("$snapshot already exists") }
+            snapshot_source = snapshot_text(model)?
+        }
+        write_json(out, model)?
+        if !snapshot.is_empty() { write(snapshot, snapshot_source)? }
+    }
+    let payload = object([
+        ("connection", connection(p, url, true)), ("dialect", string(p.dialect)), ("summary", schema_summary(model)),
+        ("filtered", strings(filtered)), ("excluded", strings(excluded)), ("out", nullable(out)), ("schema", model.clone()),
+    ])
+    if !snapshot.is_empty() { payload = with_fields(payload, [("snapshotOut", string(snapshot))]) }
+    if args.has("compare") {
+        if (try project_schema(p, args)) is .Ok(target) {
+            let changes = describe_changes(structural(model, target.model))
+            let steps = plan_steps(model, target.model, "")?
+            payload = with_fields(payload, [("comparison", object([
+                ("matchesProject", boolean(steps.is_empty() && changes.is_empty())), ("changes", strings(changes)),
+            ]))])
+        }
+    }
+    let human = "pulled ${kept.len()} table(s)\n"
+    for table in kept {
+        human.push("  ${object_name(table)}(${std.text.join(names(table, "columns"), ", ")})\n")
+    }
+    if !out.is_empty() { human.push("wrote $out\n") }
+    report(payload, human)
+}
+
+priv fn push_sql(p: Project, url: str, sql: str) needs { std.sys.Process } fails { Error } {
+    if p.dialect == "postgresql" {
+        let _ = run("psql", ["-X", "--no-password", "--set=ON_ERROR_STOP=1", "--dbname", url.clone(),
+            "--command", "BEGIN;\n$sql\nCOMMIT;"])?
+    } else {
+        // Use stdin so -bail stops before COMMIT when a SQLite statement fails.
+        let script = """
+            .bail on
+            PRAGMA foreign_keys=OFF;
+            PRAGMA legacy_alter_table=OFF;
+            BEGIN IMMEDIATE;
+            $sql
+            CREATE TEMP TABLE bf_push_check (ok INTEGER CONSTRAINT foreign_key_check CHECK (ok = 1));
+            INSERT INTO bf_push_check SELECT 0 FROM pragma_foreign_key_check LIMIT 1;
+            COMMIT;
+            """
+        let command = std.sys.command("sqlite3")
+        for arg in ["-batch", "-bail", "-init", "/dev/null", url.clone()] { std.sys.arg(mut command, arg) }
+        let child = std.sys.spawn_stdin(command) catch { _ => fail failure("could not run sqlite3") }
+        let sent = (try std.sys.PipeChild.write_all(mut child, std.bytes.of_str("$script\n"))).is_ok()
+        let result = std.sys.PipeChild.close(move child) catch { _ => fail failure("could not read sqlite3 result") }
+        let success: std.sys.Exit = .Code { code: 0 }
+        if result.status != success {
+            fail failure(if result.stderr.is_empty() { "SQLite transaction did not complete" } else { result.stderr.trim().clone() })
+        }
+        if !sent { fail failure("could not send the complete SQLite transaction") }
+    }
+}
+
+pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let url = database_url(p, args)?
+    let dry = args.has("dry-run")
+    let target = project_schema(p, args)?
+    let (actual, excluded) = if !dry && (p.dialect == "sqlite" || p.dialect == "d1") && !url.starts_with("file:") && url != ":memory:" && !exists(url) {
+        (empty_schema(p.dialect), Vec.new<str>())
+    } else {
+        live_schema(p, url, false)?
+    }
+    let declared = renames(p, args)?
+    let steps = plan_steps(actual, target.model, declared)?
+    let dangerous = blocked(steps)
+    let allowed = args.has("allow-destructive") || bool_or(p.doc, "allowDestructive", false)
+    let refuse: Vec<std.json.Value> = []
+    if !allowed {
+        for step in steps {
+            if bool_or(step, "destructive", false) && (declared.is_empty() || txt(step, "kind") != "rename") {
+                refuse.push(get(step, "index"))
+            }
+        }
+    }
+    let data = object([
+        ("connection", connection(p, url, dry)), ("target", string(target.source)), ("excluded", strings(excluded)),
+        ("actualTables", unsigned(items(get(actual, "tables")).len())), ("changed", boolean(!steps.is_empty())),
+        ("summary", plan_summary(steps)), ("steps", array(steps)), ("blocked", array(refuse)),
+        ("dryRun", boolean(dry)), ("executed", .Null),
+    ])
+    if args.has("fail-on-destructive") && !dangerous.is_empty() {
+        fail confirm("${dangerous.len()} destructive change(s) in the push; nothing was applied",
+            "Review bloodflow diff, then drop --fail-on-destructive to accept.", data)
+    }
+    if !refuse.is_empty() && !dry {
+        fail confirm("${refuse.len()} destructive change(s) blocked; nothing was pushed",
+            "Review bloodflow diff, then re-run with --allow-destructive.", data)
+    }
+    let human = "push ${txt(connection(p, url, dry), "target")} -> ${target.source}\n${describe_plan(steps)}"
+    if dry || steps.is_empty() { return report(data, human) }
+    let started = std.sys.Clock.now()
+    let sql = render_sql(steps, false, [])
+    push_sql(p, url, sql)?
+    let out = with_fields(data, [("executed", object([
+        ("statements", unsigned(statements(steps).len())), ("elapsedMs", unsigned((std.sys.Clock.now() - started) / 1_000_000)),
+        ("transactional", boolean(true)),
+    ]))])
+    if !args.has("no-verify") {
+        let (after, _) = live_schema(p, url, false) catch { error => {
+            let verification = object([("matches", boolean(false)), ("remainingSteps", .Null), ("changes", strings([error.message.clone()]))])
+            return push_mismatch(out, verification, args, human)
+        } }
+        let remaining = plan_steps(after, target.model, "") catch { error => {
+            let verification = object([("matches", boolean(false)), ("remainingSteps", .Null), ("changes", strings([error.message.clone()]))])
+            return push_mismatch(out, verification, args, human)
+        } }
+        let changes = describe_changes(structural(after, target.model))
+        let matches = remaining.is_empty() && changes.is_empty()
+        let verification = object([
+            ("matches", boolean(matches)), ("remainingSteps", unsigned(remaining.len())), ("changes", strings(changes)),
+        ])
+        if !matches { return push_mismatch(out, verification, args, human) }
+        out = with_fields(out, [("verification", verification)])
+    }
+    if args.has("snapshot-out") {
+        let path = resolve(p.root, args.opt("snapshot-out"))
+        write(path, snapshot_text(target.model)?)?
+        out = with_fields(out, [("snapshotOut", string(path))])
+    }
+    report(out, human)
+}
+
+priv fn push_mismatch(out: std.json.Value, verification: std.json.Value, args: Args, human: str) -> Report {
+    let committed = uint(get(out, "executed"), "statements")
+    let notice = "${human}  Post-push verification failed. $committed statement(s) were applied and committed.\n  Inspect the remaining changes with bloodflow drift.\n"
+    if args.has("snapshot-out") { notice.push("  Skipped --snapshot-out because the database still differs from the target.\n") }
+    Report {
+        code: 4,
+        human: notice,
+        data: with_fields(out, [
+            ("verification", verification.clone()),
+            ("message", string("push committed but post-push verification found drift")),
+            ("snapshotSkipped", boolean(args.has("snapshot-out"))),
+        ]),
+    }
+}
+
+priv fn scratch_command(url: str, statement: str) -> str needs { std.sys.Process } fails { Error } {
+    run("psql", ["-X", "-qAt", "--no-password", "--set=ON_ERROR_STOP=1", "--dbname", url.clone(), "--command", statement.clone()])?.trim().clone()
+}
+
+priv fn scratch_postgres_url(url: str, name: str) -> str {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let separator = if url.contains("?") { "&" } else { "?" }
+        return "$url${separator}dbname=$name"
+    }
+    "$url dbname=$name"
+}
+
+priv fn replay_postgres(p: Project, url: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let tmp = std.r#test.TempDir.with_prefix("bloodflow-replay") catch { _ => fail failure("cannot allocate a scratch database name") }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let key = checksum(tmp.path())
+    let name = "bloodflow_replay_${key[0..24]}"
+    let scratch = scratch_postgres_url(url, name)
+    let _ = scratch_command(url, "CREATE DATABASE $name TEMPLATE template0") catch {
+        error => fail Error {
+            code: 1, message: "could not create disposable PostgreSQL replay database: ${error.message}",
+            hint: "The configured PostgreSQL role needs CREATE DATABASE. Use --against snapshot or schema to compare without replay.",
+        }
+    }
+    let result = try {
+        if scratch_command(scratch, "SELECT pg_catalog.current_database()")? != name {
+            fail failure("the PostgreSQL replay connection did not select its newly created scratch database")
+        }
+        let _ = migration_run("apply", p, scratch, object([]))?
+        let (model, _) = live_schema(p, scratch, false)?
+        model
+    }
+    let _ = scratch_command(url, "DROP DATABASE $name WITH (FORCE)") catch {
+        error => fail failure("could not remove disposable PostgreSQL replay database '$name': ${error.message}")
+    }
+    result?
+}
+
+pub fn drift(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let against = args.pick("against", "snapshot")
+    let url = database_url(p, args)?
+    let (actual, excluded) = live_schema(p, url, false)?
+    let (expected, origin) = if against == "schema" {
+        (project_schema(p, args)?.model, "project schema")
+    } else if against == "replay" {
+        if migration_files(p)?.is_empty() { fail invalid("${p.directory} has no migration files") }
+        if p.dialect == "postgresql" {
+            (replay_postgres(p, url)?, "replayed migrations")
+        } else {
+            if p.dialect != "sqlite" { fail failure("replay is not supported for ${p.dialect}") }
+            let tmp = std.r#test.TempDir.with_prefix("bloodflow-drift") catch { _ => fail failure("cannot create scratch directory") }
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let scratch = std.path.join(tmp.path(), "replay.sqlite")
+            let _ = migration_run("apply", p, scratch, object([]))?
+            let (model, _) = live_schema(p, scratch, false)?
+            (model, "replayed migrations")
+        }
+    } else {
+        let latest = latest_snapshot(p)
+        if latest.is_empty() { fail failure("no snapshot in ${p.meta} to compare against") }
+        (schema_file(latest)?, latest)
+    }
+    let declared = renames(p, args)?
+    let forward = plan_steps(actual, expected, declared)?
+    let backward = plan_steps(expected, actual, "")?
+    let diff = structural(actual, expected)
+    let tables = get(diff, "tables")
+    let drifted = !forward.is_empty() || !backward.is_empty()
+    let code: u8 = if drifted && !args.has("zero-on-drift") { 4 } else { 0 }
+    let human = "drift check ${txt(connection(p, url, true), "target")} vs $origin\n"
+    if drifted { human.push("  DRIFT FOUND\n${describe_plan(forward)}") }
+    else { human.push("  no drift: database matches the expected schema\n") }
+    Report {
+        code: code, human: human,
+        data: object([
+            ("connection", connection(p, url, true)), ("against", string(against)), ("expectedOrigin", string(origin)),
+            ("drift", boolean(drifted)), ("databaseTables", unsigned(items(get(actual, "tables")).len())),
+            ("expectedTables", unsigned(items(get(expected, "tables")).len())), ("excluded", strings(excluded)),
+            ("missingInDatabase", get(tables, "added")), ("extraInDatabase", get(tables, "removed")),
+            ("repair", array(forward)), ("reverse", array(backward)), ("structural", strings(describe_changes(diff))),
+            ("summary", object([("missing", plan_summary(forward)), ("extra", plan_summary(backward))])),
+        ]),
+    }
+}

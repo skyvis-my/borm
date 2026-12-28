@@ -1,0 +1,24 @@
+namespace bf_expressions
+
+test "mysql expression rendering agrees with the driver on names and bind order" {
+    assert Dialect.from_sql(sql.Dialect.Mysql) == .Some(.Mysql)
+    assert Dialect.from_sql(sql.Dialect.Duckdb).is_none()
+    let p = in_list(column("order")?, [7i64, 9i64])
+    let built = p.render(.Mysql)?
+    assert built.sql == "`order` IN (?, ?)"
+    assert built.binds == [sql.int(7), sql.int(9)]
+    let (statement, values) = p.to_query(.Mysql)?.build(.Mysql)?
+    assert statement == built.sql && values == built.binds
+}
+
+test "mysql rejects foreign operators and uses mysql cast types" {
+    assert (try ilike(column("title")?, "x%").render(.Mysql)).is_err()
+    assert cast(column("id")?, .BigInt).render(.Mysql)?.sql == "CAST(`id` AS SIGNED)"
+    assert (try cast(column("id")?, .Uuid).render(.Mysql)).is_err()
+}
+
+test "mysql concatenation quotes each qualified segment and keeps null-safe comparisons" {
+    let e = concat([column_of("order", "name")?, bind("!")])
+    assert e.render(.Mysql)?.sql == "CONCAT(`order`.`name`, ?)"
+    assert distinct_from(column("id")?, 7i64).render(.Mysql)?.sql == "NOT (`id` <=> ?)"
+}

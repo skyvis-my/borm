@@ -1,0 +1,111 @@
+namespace bf_diff
+
+test "schema diff keeps the SQL, safety and order of the SQLite and PostgreSQL plan corpus" {
+    provide { std.sys.Host } {
+        let fixtures = std.sys.Fs.read_text("diff/fixtures/plans.jsonl")?
+        let count: u64 = 0
+        for line in fixtures.lines() {
+            if line.is_empty() {
+                continue
+            }
+            let scenario = std.json.Value.parse(line)?
+            let options = pick(scenario, ["options"])
+            let version = pick(options, ["min_sqlite_version"])
+            let min_version: Vec<u64> = if version.is_null() { [3, 35] } else { std.json.decode(version.encode())? }
+            let expand = pick(options, ["expand_contract"]).as_bool() ?? false
+            let actual = plan_with(pick(scenario, ["before"]).encode(), pick(scenario, ["after"]).encode(),
+                pick(scenario, ["renames"]).encode(), expand, min_version)?
+            let expected = pick(scenario, ["steps"])
+            if std.json.Value.parse(actual)? != expected {
+                let name = pick(scenario, ["name"]).as_str() ?? "unnamed"
+                fail invalid("plan $count ($name) expected ${expected.encode()} but received $actual")
+            }
+            count += 1
+        }
+        assert count == 189
+    }
+}
+
+test "schema diff rejects invalid documents and unsafe rename instructions" {
+    let empty = "{\"dialect\":\"sqlite\",\"tables\":[]}"
+    let seeded = "{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id integer\"]}]}"
+    let cases = [
+        ("{", empty.clone(), "{}", "valid JSON"),
+        ("{}", empty.clone(), "{}", "required key"),
+        ("{\"dialect\":\"postgresql\"}", empty.clone(), "{}", "cannot diff"),
+        ("{\"dialect\":\"nope\"}", empty.clone(), "{}", "unsupported dialect"),
+        ("{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"a.b\",\"columns\":[\"id integer\"]}]}", empty.clone(), "{}", "safe identifier"),
+        ("{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id\",\"ID\"]}]}", empty.clone(), "{}", "duplicate column"),
+        ("{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id\"],\"primaryKey\":[\"x\"]}]}", empty.clone(), "{}", "unknown column"),
+        ("{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"text\",\"autoIncrement\":true}]}]}", empty.clone(), "{}", "needs an integer"),
+        (seeded.clone(), seeded.clone(), "{\"tables\":{\"x\":\"t\"}}", "before schema"),
+        (seeded.clone(), seeded.clone(), "{\"columns\":{\"t\":{\"id\":\"nope\"}}}", "after schema"),
+        (seeded.clone(), seeded.clone(), "{\"bogus\":1}", "tables"),
+        (seeded.clone(), seeded.clone(), "[\"bad\"]", "must be an object"),
+    ]
+    for item in cases {
+        let result = try plan(item.0, item.1, item.2)
+        let .Err(error) = result else { fail invalid("accepted an invalid schema or rename specification") }
+        assert message(error).contains(item.3)
+    }
+}
+
+test "PostgreSQL temporal modifier and default precision aliases agree by dialect" {
+    assert canonical_type(.Postgres, "timestamp(3) zone") == "timestamptz(3)"
+    assert canonical_type(.Postgres, "timestamp with time zone(3)") == "timestamptz(3)"
+    assert canonical_type(.Postgres, "time(2) with time zone[]") == "timetz(2)[]"
+    assert canonical_type(.Postgres, "interval(6)[]") == "interval[]"
+    assert canonical_type(.Postgres, "varbit") == "bit varying"
+    assert canonical_type(.Postgres, "bit varying(1)") != canonical_type(.Postgres, "varbit")
+    assert type_change(.Postgres, "timestamp(6) with time zone", "timestamptz") == "equal"
+    assert type_change(.Postgres, "time(6) without time zone[]", "time[]") == "equal"
+    assert type_change(.Postgres, "timestamp(3)", "timestamp") != "equal"
+    assert canonical_type(.Postgres, "bit[]") == "bit(1)[]"
+    assert canonical_type(.SQLite, "time with time zone") == "TEXT"
+    assert canonical_type(.SQLite, "timestamp(3) zone[]") == "TEXT"
+    assert type_change(.Postgres, "date", "timestamp(3)") == "widen"
+    assert type_change(.Postgres, "date[]", "timestamp(3)[]") == "cast"
+    assert type_change(.Postgres, "timestamp(3) with time zone", "timestamp(3)") == "narrow"
+}
+
+test "qualified rename entries follow the new table name before renaming the column" {
+    let before = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"user\",\"columns\":[\"mail text\"]}]}"
+    let after = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"account\",\"columns\":[\"email text\"]}]}"
+    let renames = "[{\"from\":\"user.mail\",\"to\":\"account.email\"},{\"from\":\"user\",\"to\":\"account\"}]"
+    let steps = decode_steps(plan(before, after, renames)?)?
+    assert steps.len() == 2
+    assert steps[0].sql == "ALTER TABLE \"user\" RENAME TO \"account\""
+    assert steps[1].sql == "ALTER TABLE \"account\" RENAME COLUMN \"mail\" TO \"email\""
+    assert !steps[1].destructive
+    let invalid_target = "[{\"from\":\"user.mail\",\"to\":\"other.email\"},{\"from\":\"user\",\"to\":\"account\"}]"
+    assert (try plan(before, after, invalid_target)).is_err()
+}
+
+test "rename suggestions keep tied alternatives visible and do not auto-apply them" {
+    let before = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"user\",\"columns\":[\"id integer\",\"email text\",\"name text\"],\"primaryKey\":[\"id\"]}]}"
+    let after = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"member\",\"columns\":[\"id integer\",\"email text\",\"name text\"],\"primaryKey\":[\"id\"]},{\"name\":\"account\",\"columns\":[\"id integer\",\"email text\",\"name text\"],\"primaryKey\":[\"id\"]}]}"
+    let suggestions: Vec<Suggestion> = std.json.decode(suggest_renames(before, after, "{}")?)?
+    assert suggestions.len() == 1
+    assert suggestions[0].kind == "table"
+    assert suggestions[0].ambiguous
+    assert !suggestions[0].recommended
+    assert suggestions[0].alternatives.len() == 1
+    assert suggestions[0].alternatives[0].target != suggestions[0].target
+    assert plan(before, after, "\"auto\"")? == plan(before, after, "{}")?
+}
+
+test "summary and script rendering retain destructive counts and statement breakpoints" {
+    let before = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id serial\",\"old text\"]}]}"
+    let after = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id integer\",\"new text\"]}]}"
+    let changes = plan(before, after, "{}")?
+    let counts: PlanSummary = std.json.decode(summary(changes)?)?
+    assert counts.statements == 4
+    assert counts.destructive == 3
+    assert counts.tables_affected == ["t"]
+    assert counts.by_phase.lookup("expand") == .Some(1)
+    assert counts.by_phase.lookup("contract") == .Some(3)
+    let script = to_sql(changes, "--> statement-breakpoint")?
+    assert script.split("--> statement-breakpoint").len() == 4
+    assert script.contains("DO $$$$ BEGIN")
+    assert script.contains("END $$$$;")
+}

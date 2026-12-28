@@ -1,0 +1,216 @@
+namespace bf_gen
+
+pub struct Column {
+    name: str
+    logical: Logical
+    nullable: Option<bool> = .None
+    default_sql: Option<str> = .None
+}
+
+pub struct Table {
+    name: str
+    columns: Vec<Column>
+}
+
+pub struct Query {
+    name: str
+    sql: str
+    params: Vec<Column>
+    declarations: Vec<Column>
+}
+
+pub struct Input {
+    source: Source
+    root: std.json.Value
+}
+
+pub fn read_input(path: str, mut diags: Diagnostics) -> Option<Input> needs { std.sys.Fs } {
+    let src = Source { path: path.clone() }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            if (std.sys.Fs.exists(path) ?? true) {
+                diags.error("unreadable_file", "$path: could not read input file", src)
+            } else {
+                diags.add("error", "missing_file", "$path: no such input file", src, .None, "paths resolve from the current working directory")
+            }
+            return .None
+        }
+    }
+    src.text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => {
+            diags.add("error", "not_utf8", "$path: invalid UTF-8", src, .None, "inputs must be UTF-8")
+            return .None
+        }
+    }
+    let root = std.json.Value.parse(src.text) catch {
+        std.json.Bad { .. } => {
+            diags.error("bad_json", "$path: invalid JSON", src)
+            return .None
+        }
+    }
+    .Some(Input { source: move src, root: move root })
+}
+
+pub fn field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+pub fn string_field(value: std.json.Value, key: str) -> str {
+    field(value, key).as_str() ?? ""
+}
+
+priv fn list_field(input: Input, key: str, mut diags: Diagnostics) -> std.json.Value {
+    let root = if input.root.is_object() { field(input.root, key) } else { input.root.clone() }
+    if !root.is_array() {
+        diags.add("error", "bad_input_list", "${input.source.path}: expected a list under '$key'", input.source, .None, "each entry is an object")
+    }
+    root
+}
+
+pub fn read_tables(input: Input, mut diags: Diagnostics) -> Vec<Table> {
+    let entries = list_field(input, "tables", mut diags)
+    let result: Vec<Table> = []
+    let names: Set<str> = Set.new()
+    if entries is .List { items: items } {
+        for i in 0..items.len() {
+            let entry = items[i]
+            if !entry.is_object() {
+                diags.error("bad_table_entry", "table entry must be an object", input.source)
+                continue
+            }
+            let name = string_field(entry, "name")
+            if name.trim().is_empty() {
+                diags.error("missing_table_name", "a table entry declares no name", input.source)
+                continue
+            }
+            if !names.insert(name.clone()) {
+                diags.error("duplicate_table", "table '$name' is declared twice", input.source)
+                continue
+            }
+            let columns = descriptions(field(entry, "columns"), "table", name, input.source, mut diags)
+            result.push(Table { name: move name, columns: move columns })
+        }
+    }
+    result
+}
+
+pub fn read_queries(input: Input, mut diags: Diagnostics) -> Vec<Query> {
+    let entries = list_field(input, "queries", mut diags)
+    let out: Vec<Query> = []
+    let names: Set<str> = Set.new()
+    if entries is .List { items: items } {
+        for i in 0..items.len() {
+            let entry = items[i]
+            if !entry.is_object() {
+                diags.error("bad_query_entry", "a query entry is not an object", input.source)
+                continue
+            }
+            let name = string_field(entry, "name")
+            if name.trim().is_empty() {
+                diags.error("missing_query_name", "a query entry declares no name", input.source)
+                continue
+            }
+            if !names.insert(name.clone()) {
+                diags.error("duplicate_query", "query '$name' is declared twice", input.source)
+                continue
+            }
+            let sql = string_field(entry, "sql")
+            if sql.trim().is_empty() {
+                diags.error("missing_sql", "query '$name' declares no SQL", input.source)
+                continue
+            }
+            let params = descriptions(field(entry, "params"), "parameter", name, input.source, mut diags)
+            let decls = descriptions(field(entry, "columns"), "projection", name, input.source, mut diags)
+            out.push(Query { name: move name, sql: move sql, params: move params, declarations: move decls })
+        }
+    }
+    out
+}
+
+priv fn descriptions(raw: std.json.Value, kind: str, owner: str, src: Source, mut diags: Diagnostics) -> Vec<Column> {
+    let out: Vec<Column> = []
+    if raw.is_null() {
+        return out
+    }
+    let .List { items: entries } = raw else {
+        let code = if kind == "parameter" { "bad_param_list" } else { "bad_column_list" }
+        diags.error(code, "'$owner' has a non-list $kind list", src)
+        return out
+    }
+    let names: Set<str> = Set.new()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let code = match kind {
+            "parameter" => "bad_param",
+            "projection" => "bad_declared_column",
+            _ => "bad_column"
+        }
+        let name = ""
+        let type_text = ""
+        let nullable: Option<bool> = .None
+        let default_sql: Option<str> = .None
+        if entry.is_object() {
+            name = string_field(entry, "name")
+            type_text = string_field(entry, "type")
+            let flag = field(entry, "nullable")
+            let not_null = field(entry, "not_null")
+            let camel = field(entry, "notNull")
+            nullable = if !flag.is_null() { .Some(truthy(flag)) } else if !not_null.is_null() { .Some(!truthy(not_null)) } else if !camel.is_null() { .Some(!truthy(camel)) } else { .None }
+            let value = field(entry, "default")
+            if !value.is_null() {
+                default_sql = .Some(value.as_str() ?? value.encode())
+            }
+        } else if entry.as_str() is .Some(short) {
+            if kind == "table" {
+                let parts = words(short)
+                let end = parts.len()
+                if end > 1 && parts[end - 1] == "null" {
+                    end -= 1
+                    nullable = .Some(true)
+                }
+                if end < 2 {
+                    diags.error(code, "column '$short' in table '$owner' needs a name and a type", src)
+                    continue
+                }
+                name = parts[0].clone()
+                type_text = std.text.join(parts.slice(1, end), " ")
+            } else {
+                let at = short.find(":") ?? short.len()
+                name = short[0..at].trim()
+                if at < short.len() {
+                    type_text = short[at + 1..short.len()].trim()
+                }
+                if kind == "projection" && type_text.is_empty() {
+                    type_text = "text"
+                }
+            }
+        } else {
+            diags.error(code, "$kind of '$owner' is neither an object nor valid shorthand", src)
+            continue
+        }
+        if name.trim().is_empty() {
+            let missing = if kind == "parameter" { "missing_param_name" } else { "missing_column_name" }
+            if kind == "parameter" {
+                let slot = i + 1
+                diags.add("error", missing, "parameter $slot of query '$owner' has no name", src, .None, "slot $slot needs a name and type")
+            } else {
+                diags.error(missing, "$kind of '$owner' declares no name", src)
+            }
+            continue
+        }
+        if !names.insert(name.clone()) {
+            let duplicate = if kind == "parameter" { "duplicate_param" } else { "duplicate_column" }
+            diags.error(duplicate, "$kind '$name' is declared twice in '$owner'", src)
+            continue
+        }
+        let logical = resolve_type(type_text, "$kind $owner.$name", src, mut diags)
+        out.push(Column { name: move name, logical: move logical, nullable: nullable, default_sql: move default_sql })
+    }
+    out
+}
+
+priv fn truthy(value: std.json.Value) -> bool {
+    if value.as_bool() is .Some(b) { return b }
+    if value.as_f64() is .Some(n) && value.is_number() { return n != 0.0 }
+    !value.is_null() && value.len() > 0
+}

@@ -1,44 +1,57 @@
 # Inspect a database
 
-Use Python 3.13 with the standard library for SQLite or psycopg 3 for
-PostgreSQL. Pass an open connection. The caller controls its transaction
-and lifetime.
+The `bf_introspect` Blood package reads SQLite and PostgreSQL catalogs and
+returns the same JSON model for both. Add it as a workspace dependency and
+provide `std.sys.Process` when reading a database. The native CLI exposes
+this reader through `bloodflow pull`.
 
-```python
-import sqlite3
-import introspect
-
-with sqlite3.connect(":memory:") as db:
-    db.execute("CREATE TABLE notices (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")
-    snapshot = introspect.pull(db)
-    introspect.assert_valid(snapshot)
-    print(introspect.render(snapshot))
+```blood
+let model = bf_introspect.pull("sqlite", "/path/to/database.sqlite", "")?
+bf_introspect.assert_valid(model)?
+let ddl = bf_introspect.render(model)?
 ```
 
-For PostgreSQL, use `introspect.pull(conn, schema="public")` to scope the
-read. A nonempty catalog takes six catalog queries, independent of table
-count. Use a consistent transaction snapshot if DDL may change during a
-pull. The migration history table is excluded. The renderer expects
-referenced namespaces and custom types to exist. Treat DDL produced from
-catalog expressions as executable SQL and review it before applying.
+Use `sqlite3` 3.38 or later with JSON support for SQLite and `psql` for
+PostgreSQL. A blank schema selects SQLite's `main` database or every user
+schema in PostgreSQL. Pass a schema name to limit the read and use
+`pull_excluding` to exclude additional tables by name. Pull uses one
+read-only catalog statement and excludes the Bloodflow migration history and
+backfill progress tables by default. Pass `true` as the last argument to
+`pull_excluding` when the catalog should include Bloodflow bookkeeping.
 
-The result uses ordered column objects and primary-key column names.
-The native schema export includes named constraints and logical types.
-[The acceptance test](../acceptance/test_catalog.py) compares columns,
-defaults, nullability, primary keys, indexes and foreign keys for the
-notice fixture after rendering the logical types for each engine.
+Hosts with an existing database connection can execute the SQL from
+`sqlite_query` or `postgres_query` and read the JSON from the `model`
+column. This allows a SQLite executor to read an attached database or
+inspect uncommitted schema in its own transaction. Run the PostgreSQL query
+with `search_path` set to `pg_catalog` and standard-conforming strings
+enabled so names in catalog expressions remain qualified and literals are
+interpreted consistently.
 
-Run `make introspection` for the offline and disposable database tests,
-or `make pg-matrix` for PostgreSQL 17–19 and the generated catalog checks.
-The latter needs the Python dependencies described in the root README.
-The PostgreSQL tests rebuild tables in dedicated temporary databases and
-verify stored or virtual generated columns against the running major.
+The model contains ordered tables, columns, primary-key names, indexes,
+foreign keys and checks. It records names, types, nullability, defaults,
+generated-column metadata and sequence options when the catalog provides
+them. A null field means the catalog could not report the value. An empty
+list means the catalog could report the entries and found none.
 
-## Limits
+Use `validate` to obtain JSON issues with `level`, `path` and `message`.
+`assert_valid` fails on errors and allows warnings such as an FK target
+outside the selected schema. `render` returns a script and
+`render_statements` returns the ordered statements. SQLite replays stored
+CREATE statements, while PostgreSQL rebuilds tables from catalog columns
+and constraints. Give the renderer trusted schemas and provision referenced
+namespaces, extensions and custom types before replay.
 
-SQLite relies on stored CREATE statements for details missing from
-PRAGMA output. A host can provide `fetch=` for D1-style positional rows.
-This does not verify a deployed D1 binding. The table snapshots do not
-cover views, standalone sequences, custom type definitions, comments,
-partition boundaries or every index option. Keep the original migrations
-for objects outside this surface.
+Run `make introspection` for the offline and disposable database tests.
+Run `blood test -k bf_introspect --skip-tag postgres` for the offline and
+SQLite checks without a PostgreSQL fixture, or `make pg-matrix` for the
+PostgreSQL 17–19 matrix.
+
+## Catalog scope
+
+SQLite keeps CHECK expressions, index predicates and generated expressions in
+stored SQL. A SQLite or D1 host executor can use the same catalog query
+provided it supports the required SQLite functions and pragmas. The tests
+use a local SQLite executable. The model covers table structure and
+column-associated sequences. Views, standalone sequences, definitions of
+custom types, comments, partition boundaries, and some index options
+remain in the original migrations.

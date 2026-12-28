@@ -1,0 +1,184 @@
+namespace bf_gen
+
+pub struct Source {
+    path: str
+    text: str = ""
+    context: str = ""
+}
+
+pub struct Diagnostic {
+    severity: str
+    code: str
+    message: str
+    file: str
+    context: str
+    line: u64 = 0
+    column: u64 = 0
+    excerpt: str = ""
+    hint: str
+}
+
+pub struct Diagnostics {
+    items: Vec<Diagnostic> = []
+    errors: u64 = 0
+    warnings: u64 = 0
+    unknown_text: bool = false
+}
+
+pub fn Diagnostics.add(mut d: Diagnostics, severity: str, code: str, message: str, src: Source, offset: Option<u64>, hint: str) {
+    let item = Diagnostic {
+        severity: severity.clone(),
+        code: code.clone(),
+        message: message.clone(),
+        file: src.path.clone(),
+        context: src.context.clone(),
+        hint: hint.clone()
+    }
+    if offset is .Some(at) && at <= src.text.len() {
+        let start: u64 = 0
+        item.line = 1
+        for i in 0..at {
+            if src.text.byte(i) == 10 {
+                start = i + 1
+                item.line += 1
+            }
+        }
+        let end = src.text.find_from("\n", at) ?? src.text.len()
+        item.excerpt = src.text[start..end].clone()
+        let prefix = src.text[start..at]
+        item.column = 1
+        for c in prefix.chars() {
+            item.column += 1
+        }
+    }
+    if severity == "error" {
+        d.errors += 1
+    } else {
+        d.warnings += 1
+    }
+    d.items.push(move item)
+}
+
+pub fn Diagnostics.error(mut d: Diagnostics, code: str, message: str, src: Source) {
+    d.add("error", code, message, src, .None, "")
+}
+
+pub fn Diagnostics.render(d: Diagnostics) -> str {
+    let out = ""
+    for item in d.items {
+        out.push("${item.severity}[${item.code}]: ${item.message}\n")
+        if item.line > 0 {
+            let location = if item.context.is_empty() { item.file.clone() } else { "${item.file} (${item.context})" }
+            out.push("  --> $location:${item.line}:${item.column}\n")
+            out.push(" ${item.line} | ${item.excerpt}\n     | ")
+            for i in 1..item.column {
+                out.push(" ")
+            }
+            out.push("^\n")
+        } else if !item.file.is_empty() {
+            out.push("  --> ${item.file}\n")
+        }
+        if !item.hint.is_empty() {
+            out.push("  hint: ${item.hint}\n")
+        }
+    }
+    out
+}
+
+pub fn nearest(name: str, candidates: [str]) -> Vec<str> {
+    let target = std.text.lower(name)
+    let ranked: Vec<(u64, str)> = []
+    for candidate in candidates {
+        let choice = std.text.lower(candidate)
+        let delta = std.num.max(choice.len(), target.len()) - std.num.min(choice.len(), target.len())
+        let score = if choice == target { 0 } else if choice.starts_with(target) || target.starts_with(choice) { 1 + delta } else {
+            2 + choice.len() - shared_characters(target, choice) + delta
+        }
+        if score <= 6 {
+            ranked.push((score, candidate.clone()))
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    }
+    let out: Vec<str> = []
+    for i in 0..std.num.min(ranked.len(), 3) {
+        out.push(ranked[i].1.clone())
+    }
+    out
+}
+
+priv fn shared_characters(a: str, b: str) -> u64 {
+    let prev: Vec<u64> = Vec.filled(b.len() + 1, 0)
+    for i in 0..a.len() {
+        let row: Vec<u64> = Vec.filled(b.len() + 1, 0)
+        for j in 0..b.len() {
+            row[j + 1] = if a.byte(i) == b.byte(j) { prev[j] + 1 } else { std.num.max(row[j], prev[j + 1]) }
+        }
+        prev = move row
+    }
+    prev[b.len()]
+}
+
+// Stable codes and their remedies, displayed by the explain command.
+pub fn remedies() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    out.insert("ambiguous_column", "an unqualified column exists in more than one table in scope")
+    out.insert("anonymous_subquery", "a FROM subquery has no alias, so its columns cannot be qualified")
+    out.insert("bad_alias", "a projection alias is not usable as a Blood identifier source")
+    out.insert("bad_column", "a column entry has a field of the wrong JSON type")
+    out.insert("bad_column_list", "a table's \"columns\" is not a list")
+    out.insert("bad_column_ref", "a qualified column reference is malformed")
+    out.insert("bad_config", "the --config file is not an object with a non-empty \"groups\" list")
+    out.insert("bad_declared_column", "a declared output column is neither an object nor a \"name:type\" string")
+    out.insert("bad_group_entry", "a config group is missing a string \"name\"")
+    out.insert("bad_group_name", "a group name would not be a legal namespace segment, so it cannot become one")
+    out.insert("bad_input_list", "a tables or queries file is not a list of entry objects")
+    out.insert("bad_json", "the file is not valid JSON, or is JSON of a shape the input contract does not allow")
+    out.insert("bad_param", "a parameter entry has the wrong shape")
+    out.insert("bad_param_list", "a query's \"params\" is not a list")
+    out.insert("bad_query_entry", "a query entry is not an object")
+    out.insert("bad_table_entry", "a table entry is not an object with a name and a columns list")
+    out.insert("duplicate_column", "two columns of one table have the same name")
+    out.insert("duplicate_group", "two config entries name the same group, so they would fight over one manifest")
+    out.insert("duplicate_param", "two parameters of one query have the same name")
+    out.insert("duplicate_projection_label", "two projections share a name, so the later field gets a numeric suffix; alias the SQL to fix it")
+    out.insert("duplicate_query", "two queries in one group have the same name")
+    out.insert("duplicate_table", "two tables in one group have the same name")
+    out.insert("extra_declared_column", "a declared output column matches nothing in the SELECT list")
+    out.insert("extra_placeholder", "the SQL has more markers than the query declares parameters for")
+    out.insert("foreign_output", "the output directory holds .blood files this generator never wrote")
+    out.insert("ignored_modifier", "a type modifier (such as a varchar length) is recorded but cannot change the Blood type")
+    out.insert("mapped_unknown_type", "an unknown type was mapped to text by --on-unknown text; prefer fixing the type or adding it to the type mapping")
+    out.insert("missing_column_name", "a column entry has no \"name\"")
+    out.insert("missing_file", "the named input file does not exist; paths resolve from the working directory")
+    out.insert("missing_group", "generate was called with neither --group nor --config")
+    out.insert("missing_inputs", "the group named no --tables and no --queries, so it would generate nothing")
+    out.insert("missing_param_name", "a parameter entry has no \"name\"")
+    out.insert("missing_query_name", "a query entry has no \"name\"")
+    out.insert("missing_sql", "a query entry has no \"sql\"")
+    out.insert("missing_table_name", "a table entry has no \"name\"")
+    out.insert("missing_type", "a column or parameter has no \"type\"")
+    out.insert("mixed_placeholder_style", "one query mixes $$n and ? markers; both dialects are baked from one list")
+    out.insert("name_collision", "two inputs would generate the same public Blood name")
+    out.insert("no_select_list", "the statement has no SELECT list the tool can read")
+    out.insert("not_utf8", "inputs must be UTF-8 text")
+    out.insert("output_drift", "--check found output that does not match its inputs; nothing was written")
+    out.insert("projection_nullability_mismatch", "a declared nullability disagrees with the one derived from the schema and its joins")
+    out.insert("projection_type_mismatch", "a declared output column type disagrees with the one derived from the schema")
+    out.insert("star_without_table", "SELECT * cannot be expanded because the query has no resolvable FROM table")
+    out.insert("unknown_column", "a projected column is in no table in the query's FROM scope")
+    out.insert("unknown_output", "--print named a file this group does not render; the available names are listed")
+    out.insert("unknown_table_alias", "a qualified column names an alias that is not in the FROM scope")
+    out.insert("unlabeled_projection", "a projected expression has no name the tool can use, so it needs an alias")
+    out.insert("unreadable_file", "the file exists but could not be read")
+    out.insert("unreadable_manifest", "the incremental manifest could not be parsed, so everything is rewritten")
+    out.insert("unresolved_projection", "a projection is an expression the tool cannot type without a database, so its type must be declared")
+    out.insert("unresolved_table", "a FROM/JOIN reference names no declared table and is not a CTE or subquery the tool can see")
+    out.insert("unsupported_join", "the query uses a join form whose nullability the tool cannot derive (FULL, NATURAL, or a join without a condition it can read)")
+    out.insert("unsupported_type", "the declared SQL type has no Blood representation; the build stops rather than inventing one")
+    out.insert("unused_parameter", "a declared parameter is never referenced by a marker")
+    out.insert("write_failed", "rendering succeeded but the file could not be written")
+    out.insert("zero_slot", "a marker numbered 0 exists; slots are 1-based in both dialects")
+    out
+}

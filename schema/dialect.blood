@@ -1,108 +1,318 @@
 namespace bf_schema
 
+/// The database a schema is emitted for. Every capability question below is an exhaustive match, so a new
+/// dialect has to state a position on each one instead of inheriting PostgreSQL's.
+///
+/// `Mysql` means MySQL 8 on InnoDB with the default settings: `NO_BACKSLASH_ESCAPES` off, so a string
+/// literal honours backslash escapes and identifiers take backticks, and no older than 8.0.16, the release
+/// from which a `CHECK` constraint is enforced rather than parsed away.
 @derive(std.Eq, std.Copy, std.Ord, std.Json)
 @std.Json(rename_all: "lowercase")
 pub enum Dialect {
     Postgres,
-    Sqlite
+    Sqlite,
+    Mysql
 }
 
 pub fn Dialect.name(d: Dialect) -> str {
     match d {
         .Postgres => "postgres",
-        .Sqlite => "sqlite"
+        .Sqlite => "sqlite",
+        .Mysql => "mysql"
     }
 }
 
-/// PostgreSQL truncates identifiers to 63 bytes; SQLite (and therefore D1) has no such limit.
+/// PostgreSQL truncates identifiers to 63 bytes; SQLite (and therefore D1) has no such limit. MySQL counts
+/// 64 *characters*, so holding it to a byte count refuses some names MySQL would take and never accepts
+/// one it would truncate.
 pub fn Dialect.max_identifier_bytes(d: Dialect) -> u64 {
     match d {
         .Postgres => 63,
-        .Sqlite => std.u64.MAX
+        .Sqlite => std.u64.MAX,
+        .Mysql => 64
     }
 }
 
 /// `CREATE SCHEMA`, and dotted `schema.object` qualification.
+///
+/// MySQL has no namespace below the connection: its schema is a separate database, created by
+/// `CREATE DATABASE` and granted separately, so one creation script cannot qualify objects with it.
 pub fn Dialect.supports_schemas(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 pub fn Dialect.supports_sequences(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 /// Native `CREATE TYPE .. AS ENUM`. Without it an enum becomes `text` plus a `CHECK`.
+///
+/// MySQL has an inline `ENUM` column type but no named enum object: `ENUM('a','b')` is written into each
+/// column, and adding a value to it rewrites the table. So a `ColumnType.enumerated` column is refused on
+/// MySQL rather than inlined, and a declared `EnumType` carries a column on PostgreSQL and SQLite only.
 pub fn Dialect.supports_enum_types(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
-/// `COMMENT ON ..`. SQLite has no out-of-band comment storage.
+/// `COMMENT ON ..`. SQLite has no out-of-band comment storage. MySQL keeps a table and column comment too,
+/// but as an inline `COMMENT '...'` clause on the definition rather than a statement of its own.
 pub fn Dialect.supports_comments(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => true
+    }
 }
 
-/// `ALTER TABLE .. ADD CONSTRAINT`, used to break foreign-key cycles.
+/// `ALTER TABLE .. ADD CONSTRAINT`, used to break foreign-key cycles. MySQL has it for keys, so a cycle is
+/// representable there as well.
 pub fn Dialect.supports_add_constraint(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => true
+    }
 }
 
 pub fn Dialect.supports_materialized_views(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 /// `WITH [CASCADED|LOCAL] CHECK OPTION` on a view.
 pub fn Dialect.supports_check_option(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => true
+    }
 }
 
 /// `text[]` and friends. SQLite and D1 store lists as encoded text instead, which is a codec decision,
-/// not a column type.
+/// not a column type. MySQL has no array type at all.
 pub fn Dialect.supports_array_types(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 /// A partial index (`WHERE ..`) and an index over an expression. Both need SQLite 3.9 or newer.
 pub fn Dialect.supports_partial_indexes(d: Dialect) -> bool {
-    true
+    match d {
+        .Postgres => true,
+        .Sqlite => true,
+        .Mysql => false
+    }
 }
 
 pub fn Dialect.supports_expression_indexes(d: Dialect) -> bool {
-    true
+    match d {
+        .Postgres => true,
+        .Sqlite => true,
+        .Mysql => false
+    }
 }
 
 /// `CREATE UNLOGGED TABLE`.
 pub fn Dialect.supports_unlogged(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 /// An index access method (`USING gin`) and operator classes.
+///
+/// MySQL takes `USING {BTREE|HASH}` on the key part rather than on the index, and `HASH` is a `MEMORY`
+/// table option there; `gist`, `spgist`, `gin` and `brin` and every operator class are PostgreSQL's.
+/// Refusing the clause keeps one script valid on either server.
 pub fn Dialect.supports_index_methods(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 /// `INCLUDE (..)` covering columns, and `NULLS NOT DISTINCT`.
 pub fn Dialect.supports_index_include(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 /// `NULLS FIRST` / `NULLS LAST` inside a `CREATE INDEX` column list. SQLite accepts these in `ORDER BY`
-/// but not in an index definition.
+/// but not in an index definition, and MySQL orders nulls by datatype alone.
 pub fn Dialect.supports_index_nulls(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 pub fn Dialect.supports_generated_virtual(d: Dialect, pg_major: u64) -> bool {
-    d == .Sqlite || pg_major == 18 || pg_major == 19
+    match d {
+        .Postgres => pg_major == 18 || pg_major == 19,
+        .Sqlite => true,
+        .Mysql => true
+    }
 }
 
-/// `DEFERRABLE` on a constraint. SQLite constraints are always effectively immediate.
+/// `DEFERRABLE` on a constraint. SQLite constraints are always effectively immediate, and MySQL has no
+/// deferrable constraint at all: its checks and keys fire the moment the statement writes.
 pub fn Dialect.supports_deferrable(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
 }
 
 /// `CHECK .. NO INHERIT`, which a child table does not inherit.
 pub fn Dialect.supports_no_inherit(d: Dialect) -> bool {
-    d == .Postgres
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+        .Mysql => false
+    }
+}
+
+/// `ON DELETE SET DEFAULT` and `ON UPDATE SET DEFAULT`. PostgreSQL implements the action. InnoDB parses
+/// the clause and then refuses the key, so a MySQL script cannot carry it. SQLite has never been screened
+/// on this and keeps the behaviour it had.
+pub fn Dialect.supports_set_default(d: Dialect) -> bool {
+    match d {
+        .Postgres => true,
+        .Sqlite => true,
+        .Mysql => false
+    }
+}
+
+/// Bytes a stored table or column comment may hold. MySQL answers a longer one with
+/// `ER_TOO_LONG_TABLE_COMMENT` / `ER_TOO_LONG_FIELD_COMMENT` instead of truncating it.
+pub fn Dialect.max_comment_bytes(d: Dialect) -> u64 {
+    match d {
+        .Postgres => std.u64.MAX,
+        .Sqlite => std.u64.MAX,
+        .Mysql => 1024
+    }
+}
+
+/// Key parts one index may list. InnoDB stops at 16 columns; the others are bounded by key length, which
+/// is the type layer's business, not the count.
+pub fn Dialect.max_index_columns(d: Dialect) -> u64 {
+    match d {
+        .Postgres => std.u64.MAX,
+        .Sqlite => std.u64.MAX,
+        .Mysql => 16
+    }
+}
+
+/// Auto increment columns one table may declare. InnoDB takes one, and it has to start the table's key.
+pub fn Dialect.max_auto_increment_columns(d: Dialect) -> u64 {
+    match d {
+        .Postgres => std.u64.MAX,
+        .Sqlite => std.u64.MAX,
+        .Mysql => 1
+    }
+}
+
+/// A `TEXT`, `BLOB` or `JSON` column as a key part. MySQL needs a prefix length on one
+/// (`ER_TOO_LONG_KEY`, "used in key specification without a key length"), and a key part in this model
+/// carries no length, so such a key is refused rather than emitted and rejected.
+pub fn Dialect.supports_lob_keys(d: Dialect) -> bool {
+    match d {
+        .Postgres => true,
+        .Sqlite => true,
+        .Mysql => false
+    }
+}
+
+/// Whether a `TEXT`, `BLOB` or `JSON` column may default to a literal. From 8.0.13 MySQL takes only a
+/// parenthesised expression there, and rejects a bare literal with `ER_BLOB_FIELD_IN_TABLE_DEF`.
+pub fn Dialect.lob_default_must_be_expression(d: Dialect) -> bool {
+    match d {
+        .Postgres => false,
+        .Sqlite => false,
+        .Mysql => true
+    }
+}
+
+/// `AS VALUES ...` and `AS TABLE t` as a view body. A MySQL view body is a `SELECT`, optionally prefixed by
+/// `WITH`; neither shorthand parses.
+pub fn Dialect.supports_shorthand_view_bodies(d: Dialect) -> bool {
+    match d {
+        .Postgres => true,
+        .Sqlite => true,
+        .Mysql => false
+    }
+}
+
+/// Whether one name namespace treats `Users` and `users` as the same name. MySQL compares column, index and
+/// constraint names without regard to case, and table names too wherever `lower_case_table_names` is on, so
+/// a schema that names two objects by case alone cannot be emitted for it. PostgreSQL and SQLite are read
+/// through quoted identifiers, where case is kept.
+pub fn Dialect.compares_names_case_insensitively(d: Dialect) -> bool {
+    match d {
+        .Postgres => false,
+        .Sqlite => false,
+        .Mysql => true
+    }
+}
+
+/// Whether a backslash inside a single-quoted literal escapes. It does in MySQL unless
+/// `NO_BACKSLASH_ESCAPES` is set, and `quote_literal` doubles the quote and nothing else, so a value
+/// ending in a backslash would close nothing and one before a quote would swallow it.
+pub fn Dialect.literals_use_backslash_escapes(d: Dialect) -> bool {
+    match d {
+        .Postgres => false,
+        .Sqlite => false,
+        .Mysql => true
+    }
+}
+
+/// A raw SQL fragment this dialect reads differently from the portable screen in `raw_sql_error`. MySQL
+/// opens a line comment at `#`, where the others read an operator character, quotes an identifier with a
+/// backtick that the shared scanner does not track, and escapes a backslash in every literal. Any of the
+/// three can end the statement a fragment sits in.
+pub fn Dialect.raw_fragment_problem(d: Dialect, sql: str) -> Option<str> {
+    match d {
+        .Postgres => .None,
+        .Sqlite => .None,
+        .Mysql => {
+            if contains_byte(sql, '#') {
+                return .Some("'#' opens a comment in MySQL")
+            }
+            if contains_byte(sql, '`') {
+                return .Some("a backtick quotes an identifier in MySQL")
+            }
+            if contains_byte(sql, '\\') {
+                return .Some("a backslash escapes in MySQL string literals")
+            }
+            .None
+        }
+    }
 }
 
 pub fn Dialect.of(name: str) -> Option<Dialect> {
@@ -112,6 +322,7 @@ pub fn Dialect.of(name: str) -> Option<Dialect> {
         "pg" => .Some(.Postgres),
         "sqlite" => .Some(.Sqlite),
         "d1" => .Some(.Sqlite),
+        "mysql" => .Some(.Mysql),
         _ => .None
     }
 }
@@ -136,4 +347,15 @@ priv fn quote_qualified(name: str) -> str {
         quoted.push(quote_ident(p))
     }
     std.text.join(quoted, ".")
+}
+
+/// Whether `s` holds the byte `mark`, compared one byte at a time so a caller can name a character that
+/// would otherwise read as an escape in a string literal.
+priv fn contains_byte(s: str, mark: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == mark {
+            return true
+        }
+    }
+    false
 }

@@ -1,0 +1,164 @@
+namespace bf_cli_checks
+
+fn drift_and_pull(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    init(p)?
+    let _ = json_run(p, 0, ["generate", "--name", "core"])?
+    let _ = json_run(p, 0, ["migrate"])?
+    let _ = sqlite(p, "dev.db", "CREATE TABLE hand_edit (id integer, note text);")?
+    let drifted = json_run(p, 4, ["drift"])?
+    expect(drifted.get("drift")?.as_bool() == .Some(true), "drift did not detect the table added by hand")?
+    let ignored = json_run(p, 0, ["drift", "--against", "replay", "--zero-on-drift"])?
+    expect(ignored.get("drift")?.as_bool() == .Some(true), "zero-on-drift suppressed the finding instead of only the exit code")?
+    let compare = json_run(p, 0, ["pull", "--print", "--compare"])?
+    expect(compare.get("comparison")?.get("matchesProject")?.as_bool() == .Some(false), "pull compare missed a hand-created table")?
+    expect(compare.get("excluded")?.encode().contains("_bloodflow_migrations"), "pull did not report the excluded bookkeeping table")?
+    let complete = json_run(p, 0, ["pull", "--print", "--with-history-table"])?
+    expect(complete.get("schema")?.encode().contains("_bloodflow_migrations"), "pull omitted explicitly requested bookkeeping")?
+    expect(!exists(p, "schema/pulled.json")?, "pull preview created an artifact")?
+    let _ = json_run(p, 0, ["pull", "--include", "hand_*", "--out", "pulled.json", "--snapshot-out", "pulled-snapshot.json"])?
+    let schema = std.json.Value.parse(read(p, "pulled.json")?)?
+    let tables = schema.get("tables")?
+    expect(tables.len() == 1 && tables.at(0)?.get("name")?.as_str() == .Some("hand_edit"), "pull include filter returned the wrong tables")?
+    let _ = json_run(p, 3, ["pull", "--out", "pulled.json"])?
+    let _ = json_run(p, 0, ["pull", "--exclude", "hand_*", "--out", "pulled.json", "--force"])?
+    expect(!read(p, "pulled.json")?.contains("hand_edit"), "pull exclude filter retained the filtered table")?
+    let _ = json_run(p, 3, ["verify", "--live"])?
+    let _ = json_run(p, 0, ["verify"])?
+    let _ = sqlite(p, "dev.db", "DROP TABLE hand_edit; ALTER TABLE users ADD COLUMN hand_added TEXT")?
+    let column_drift = json_run(p, 4, ["drift", "--against", "schema"])?
+    expect(column_drift.encode().contains("hand_added"), "schema drift omitted the changed column")?
+}
+
+fn explain_and_studio(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    let _ = json_run(p, 0, ["generate", "--name", "core"])?
+    let _ = json_run(p, 0, ["migrate"])?
+    let by_tag = json_run(p, 0, ["explain", "--migration", "0000"])?
+    expect(by_tag.get("mode")?.as_str() == .Some("migration"), "explain did not resolve a numeric migration tag")?
+    let batch = json_run(p, 0, ["explain", "--sql", "SELECT * FROM users ORDER BY name; SELECT id FROM users WHERE email = 'a'"])?
+    expect(batch.get("results")?.len() == 2, "explain dropped a statement from a SQL script")?
+    expect(batch.get("results")?.at(0)?.encode().contains("SCAN"), "explain omitted the SQLite query plan")?
+    let bad = json_run(p, 1, ["explain", "--sql", "SELECT * FROM no_such_table"])?
+    expect(bad.encode().contains("no_such_table"), "failed explain lost the offending query")?
+    write(p, "query.sql", "SELECT id FROM users;")?
+    let _ = json_run(p, 0, ["explain", "--file", "query.sql"])?
+    let piped = child(p, ["explain", "--json"], .Some("SELECT id FROM users"))?
+    exit_code(piped, 0, "explain from stdin")?
+    expect(document(piped, "explain from stdin")?.get("results")?.len() == 1, "explain ignored its stdin query")?
+
+    let printed = json_run(p, 0, ["studio", "--print"])?
+    let tables = printed.get("schema")?.get("tables")?
+    expect(tables.at(0)?.get("primaryKey")?.get("columns")?.at(0)?.as_str() == .Some("id"), "Studio lost the primary key from init")?
+    let reference = tables.at(1)?.get("foreignKeys")?.at(0)?
+    expect(reference.get("table")?.as_str() == .Some("users") && reference.get("foreignColumns")?.at(0)?.as_str() == .Some("id"), "Studio lost the foreign key target from init")?
+    let query = json_run(p, 0, ["studio", "--query", "SELECT 'READ_OK' AS probe", "--explain"])?
+    expect(query.get("rows")?.at(0)?.at(0)?.as_str() == .Some("READ_OK"), "Studio did not return the database row")?
+    let write_attempt = child(p, ["studio", "--query", "DELETE FROM users", "--json"])?
+    expect(write_attempt.status != .Code { code: 0 }, "Studio allowed writes by default")?
+    let multi = child(p, ["studio", "--query", "SELECT 1; DELETE FROM users", "--json"])?
+    expect(multi.status != .Code { code: 0 }, "Studio accepted a second statement")?
+    let _ = json_run(p, 0, ["studio", "--query", "INSERT INTO users (id, email) VALUES (9, 'write@test.example')", "--allow-write"])?
+    expect(sqlite(p, "dev.db", "SELECT email FROM users WHERE id = 9")? == "write@test.example", "Studio did not apply an authorized write")?
+}
+
+fn artifacts(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    init(p)?
+    let _ = json_run(p, 0, ["export", "--format", "all", "--out", "bundle"])?
+    for name in ["schema.json", "schema.sql", "schema.snapshot.json", "schema.md", "manifest.json"] {
+        expect(exists(p, "bundle/$name")?, "export bundle omitted $name")?
+    }
+    let _ = json_run(p, 3, ["export", "--format", "all", "--out", "bundle"])?
+    let _ = json_run(p, 0, ["export", "--format", "all", "--out", "bundle", "--force"])?
+    let _ = json_run(p, 0, ["diff", "--from", "bundle/schema.json", "--to", "bundle/schema.snapshot.json"])?
+    let raw = text_run(p, 0, ["export", "--format", "json"])?
+    expect(std.json.Value.parse(raw.stdout)?.get("tables")?.len() == 2, "export text mode wrapped the raw JSON artifact")?
+    let sql = read(p, "bundle/schema.sql")?
+    let _ = sqlite(p, "from-export.db", "\n$sql")?
+    expect(sqlite(p, "from-export.db", "SELECT count(*) FROM sqlite_master WHERE name IN ('users', 'orders')")? == "2", "exported SQL could not create the project tables")?
+    let _ = json_run(p, 0, ["export", "--format", "markdown", "--title", "Project Tables", "--out", "schema-reference.md"])?
+    expect(read(p, "schema-reference.md")?.starts_with("# Project Tables"), "export ignored the Markdown title")?
+}
+
+fn benchmark_run(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    init(p)?
+    let _ = json_run(p, 0, ["generate", "--name", "benchmark_schema"])?
+    let _ = json_run(p, 0, ["benchmark", "--reps", "2", "--warmup", "1", "--out", "bench.json",
+        "--case", "schema.load", "--case", "sqlite.replay", "--case", "migrate.apply"])?
+    let bench = std.json.Value.parse(read(p, "bench.json")?)?
+    let cases = bench.get("results")?
+    expect(cases.len() == 3, "benchmark ignored the selected cases")?
+    for name in ["schema.load", "sqlite.replay", "migrate.apply"] {
+        let trial = cases.get(name)?
+        expect(trial.get("status")?.as_str() == .Some("ok"), "benchmark case failed: $name")?
+        expect(trial.get("samples")?.len() == 2, "benchmark recorded the warmup round or dropped a measured round")?
+    }
+    expect(!exists(p, "dev.db")?, "benchmark replay touched the configured database")?
+    let _ = text_run(p, 2, ["benchmark", "--reps", "1"])?
+    let _ = text_run(p, 2, ["benchmark", "--case", "absent.case"])?
+}
+
+fn studio_http(p: Project) needs { std.sys.Process }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    init(p)?
+    let _ = json_run(p, 0, ["generate", "--name", "studio_schema"])?
+    let _ = json_run(p, 0, ["migrate"])?
+    let _ = sqlite(p, "dev.db", "INSERT INTO users(id, email) VALUES ('u1', 'one@test.example'), ('u2', 'two@test.example')")?
+    let command = std.sys.command(p.binary)
+    std.sys.in_dir(mut command, p.root)
+    let root = p.root
+    command.env = .Some(["HOME=$root", "TMPDIR=$root", "BLOODFLOW_DB_URL=", "LC_ALL=C"])
+    for arg in ["studio", "--host", "127.0.0.1", "--port", "0", "--json"] { std.sys.arg(mut command, arg) }
+    let server = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move server)
+    let bytes = std.bytes.Bytes.new()
+    let addr: str = loop {
+        let read = server.read_stdout_within(mut bytes, 5000000000)?
+        expect(read > 0 && bytes.len() < 16384, "Studio terminated before reporting its loopback address")?
+        let launch = bytes.to_str()?
+        let parsed = try std.json.Value.parse(launch)
+        if parsed is .Ok(doc) { break doc.get("url")?.as_str() ?? "" }
+        continue
+    }
+    expect(addr.starts_with("http://127.0.0.1:") && addr.ends_with("/"), "Studio did not publish a loopback URL")?
+    let prefix = "http://127.0.0.1:"
+    let port = addr[prefix.len()..addr.len()-1]
+    let number = std.num.parse_u64(port) ?? 0
+    expect(number > 0 && number <= 65535, "Studio did not publish an assigned port")?
+    let health = http_get(addr, "api/health", 200)?
+    expect(health.get("readOnly")?.as_bool() == .Some(true), "Studio health did not advertise read-only operation")?
+    let table = http_get(addr, "api/table?name=users&limit=1", 200)?
+    expect(table.get("rowCount")?.as_u64() == .Some(2) && table.get("rows")?.len() == 1, "table preview did not enforce its requested row limit")?
+    let query = http_get(addr, "api/query", 200, "{\"sql\":\"SELECT 'http-probe' AS probe\"}")?
+    expect(query.get("rows")?.at(0)?.at(0)?.as_str() == .Some("http-probe"), "Studio query endpoint returned the wrong data")?
+    let _ = http_get(addr, "api/query", 400, "{\"sql\":\"SELECT 1; SELECT 2\"}")?
+    let _ = http_get(addr, "api/query", 405)?
+    let _ = http_get(addr, "api/table?name=does_not_exist", 404)?
+}
+
+fn http_get(base: str, endpoint: str, status: u64, body: str = "") -> std.json.Value
+needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad, Mismatch } {
+    let cmd = std.sys.command("curl")
+    let url = "$base$endpoint"
+    for arg in ["--silent", "--show-error", "--noproxy", "*", "--max-time", "5", "--write-out", "\n%{http_code}", url] {
+        std.sys.arg(mut cmd, arg)
+    }
+    if !body.is_empty() {
+        for arg in ["--header", "Content-Type: application/json", "--data", body.clone()] {
+            std.sys.arg(mut cmd, arg)
+        }
+    }
+    let response = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    exit_code(response, 0, "Studio request $endpoint")?
+    let suffix = "\n$status"
+    let received = response.stdout
+    expect(received.ends_with(suffix), "Studio $endpoint expected HTTP $status, received $received")?
+    let content = received[0..received.len()-suffix.len()]
+    std.json.Value.parse(content)?
+}

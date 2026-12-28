@@ -1,0 +1,185 @@
+namespace bf_d1kit
+
+@derive(Copy, Eq)
+pub enum StepStatus { Planned, Applied, Failed, Unknown }
+
+pub struct StepResult {
+    pub key: str
+    pub names: Vec<str>
+    pub statements: u64
+    pub status: StepStatus
+    pub atomic: bool
+    pub reconciled: bool = false
+    pub replayed: bool = false
+    pub verified_not_applied: bool = false
+    pub batch: BatchResult = BatchResult { outcome: .Unknown }
+    pub notes: Vec<str> = []
+}
+
+pub struct ApplyReport {
+    pub steps: Vec<StepResult>
+    pub target: str
+    pub history_table: str
+    pub dry_run: bool
+    pub stopped: bool
+    pub duration_ms: f64
+}
+
+pub fn ApplyReport.ok(report: ApplyReport) -> bool { !report.stopped }
+
+pub fn ApplyReport.names(report: ApplyReport, status: StepStatus) -> Vec<str> {
+    let names: Vec<str> = []
+    for step in report.steps {
+        if step.status == status {
+            for name in step.names { names.push(name.clone()) }
+        }
+    }
+    names
+}
+
+pub fn ApplyReport.failed(report: ApplyReport) -> Option<StepResult> {
+    for step in report.steps {
+        if step.status == .Failed || step.status == .Unknown { return .Some(step.clone()) }
+    }
+    .None
+}
+
+pub fn ApplyReport.summary(report: ApplyReport) -> str {
+    let applied = report.names(.Applied).len()
+    let planned = report.names(.Planned).len()
+    let text = "${report.target} history ${report.history_table}: $applied applied, $planned planned"
+    if report.failed() is .Some(step) { text.push(", stopped at ${step.key}: ${step.batch.error}") }
+    text
+}
+
+pub fn ApplyReport.raise_for_pending_recovery(report: ApplyReport) fails { Error } {
+    if report.failed() is .Some(step) && step.status == .Unknown {
+        fail Error.RecoveryRequired { message: "reconcile migration ${step.key} before continuing: ${step.batch.error}" }
+    }
+}
+
+@derive(Copy)
+pub struct ApplyOptions {
+    pub dry_run: bool = false
+    pub raise_on_error: bool = true
+    pub verify_after: bool = true
+    pub allow_replay_idempotent: bool = true
+}
+
+priv fn execute_step(step: PlanStep) -> BatchResult needs { Database } {
+    Database.exec(step.statements.view_of(), step.atomic) catch {
+        Error.TransactionFailed { result: result } => result.clone()
+        Error.OutcomeUnknown { result: result } => result.clone()
+        e => BatchResult { outcome: .NotApplied, statements: step.statements.len(), error: e.message() }
+    }
+}
+
+pub fn apply_step(step: PlanStep, history: MigrationHistory, options: ApplyOptions = ApplyOptions {}) -> StepResult
+    needs { Database } {
+    let result = StepResult {
+        key: step.key.clone(), names: step.names(), statements: step.statements.len(),
+        status: .Planned, atomic: step.atomic && Database.supports_atomic()
+    }
+    if options.dry_run { return result }
+    result.batch = execute_step(step)
+    if result.batch.applied() {
+        result.status = .Applied
+        return result
+    }
+    result.status = if result.batch.unknown() { .Unknown } else { .Failed }
+    if !result.atomic || result.batch.outcome == .Partial {
+        result.notes.push("statements before a failure may remain applied")
+        return result
+    }
+    let probe = reconcile(history, step.migrations.view_of()) catch {
+        e => {
+            result.notes.push("could not query migration history: ${e.message()}")
+            return result
+        }
+    }
+    let committed = probe.names(.Committed).len()
+    let inconsistent = probe.names(.Inconsistent).len()
+    if result.batch.outcome == .NotApplied {
+        result.verified_not_applied = committed == 0 && inconsistent == 0
+        if !result.verified_not_applied { result.notes.push("could not prove the transaction rolled back") }
+        return result
+    }
+    result.reconciled = true
+    if committed == step.migrations.len() {
+        for state in probe.states {
+            if !state.checksum_matches {
+                result.status = .Failed
+                result.batch.error = "recorded checksum for ${state.name} differs from the migration file"
+                return result
+            }
+        }
+        result.status = .Applied
+        result.batch.outcome = .Applied
+        result.batch.error = ""
+        result.notes.push("history proves the batch committed after the response was lost")
+        return result
+    }
+    if inconsistent > 0 || committed > 0 {
+        result.status = .Failed
+        result.batch.error = "atomicity violation for ${step.key}: objects or a subset of history rows survived"
+        return result
+    }
+    let may_replay = options.allow_replay_idempotent
+    for migration in step.migrations { if !migration.idempotent() { may_replay = false } }
+    if may_replay {
+        result.replayed = true
+        result.batch = execute_step(step)
+        result.status = if result.batch.applied() { .Applied } else if result.batch.unknown() { .Unknown } else { .Failed }
+        result.notes.push("retried the idempotent batch once after checking history")
+    } else {
+        result.notes.push("the response was lost and the migration was not eligible for replay")
+    }
+    result
+}
+
+pub fn apply_plan(plan: MigrationPlan, history: MigrationHistory, options: ApplyOptions = ApplyOptions {}) -> ApplyReport
+    needs { Database, std.sys.Clock } fails { Error } {
+    apply_plan_each(plan, history, options) { _ => () }?
+}
+
+pub fn apply_plan_each(plan: MigrationPlan, history: MigrationHistory, options: ApplyOptions,
+    on_step: |StepResult| -> () from { on_step } fails E) -> ApplyReport needs { Database, std.sys.Clock } fails { Error, E } {
+    plan.raise_if_blocked()?
+    let began = std.sys.Clock.now()
+    let steps: Vec<StepResult> = []
+    let stopped = false
+    for step in plan.steps {
+        let result = apply_step(step, history, options)
+        stopped = result.status == .Failed || result.status == .Unknown
+        on_step(result)?
+        steps.push(move result)
+        if stopped { break }
+    }
+    let report = ApplyReport {
+        steps: move steps, target: Database.label(), history_table: history.table_name.clone(),
+        dry_run: options.dry_run, stopped: stopped, duration_ms: elapsed_ms(began)
+    }
+    if stopped && options.raise_on_error {
+        report.raise_for_pending_recovery()?
+        if report.failed() is .Some(failed) {
+            fail Error.ApplyFailed { name: failed.key.clone(), result: failed.batch.clone() }
+        }
+    }
+    if options.verify_after && !options.dry_run && !stopped {
+        let names = report.names(.Applied)
+        if !names.is_empty() {
+            let recorded = history.by_name()?
+            for name in names {
+                if !recorded.contains(name) {
+                    fail Error.AtomicityViolation { message: "$name reported success but is absent from ${history.table_name}" }
+                }
+            }
+        }
+    }
+    report
+}
+
+pub fn plan_and_apply(source: MigrationSource, history: MigrationHistory, plan: PlanOptions = PlanOptions {},
+    apply: ApplyOptions = ApplyOptions {}) -> ApplyReport needs { Database, std.sys.Clock } fails { Error } {
+    apply_plan(plan_source(source, history, plan)?, history, apply)?
+}

@@ -1,0 +1,73 @@
+namespace bf_cli
+
+pub struct Report {
+    data: std.json.Value,
+    human: str,
+    code: u8 = 0,
+}
+
+pub fn report(data: std.json.Value, human: str) -> Report {
+    Report { data: data.clone(), human: human.clone() }
+}
+
+priv fn dispatch(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net } fails { Error } {
+    match args.command {
+        "init" => return init(args)?,
+        "check" => return check(args)?,
+        "studio" => return studio(args)?,
+        "benchmark" => return benchmark(args)?,
+        _ => {},
+    }
+    let p = project(args, args.command != "diff")?
+    match args.command {
+        "plan" => plan_command(p, args)?,
+        "diff" => diff_command(p, args)?,
+        "generate" => generate(p, args)?,
+        "status" => status(p, args)?,
+        "migrate" => migrate(p, args)?,
+        "baseline" => baseline(p, args)?,
+        "verify" => verify(p, args)?,
+        "pull" => pull(p, args)?,
+        "push" => push(p, args)?,
+        "drift" => drift(p, args)?,
+        "export" => export_schema(p, args)?,
+        "explain" => explain(p, args)?,
+        _ => fail usage("unknown command: ${args.command}"),
+    }
+}
+
+priv fn print_error(command: str, error: Error, json: bool, quiet: bool) -> u8 needs { std.sys.Stdio } {
+    if json && error.code != 2 {
+        let combined = with_fields(error.data, [
+            ("ok", boolean(false)), ("command", string(command)),
+            ("error", string(error.message)), ("exitCode", unsigned(error.code.to_u64())),
+        ])
+        let document = if error.hint.is_empty() { combined } else { with_fields(combined, [("hint", string(error.hint))]) }
+        let _ = output(pretty(document))
+    } else {
+        std.sys.Stdio.eprintln("error: ${error.message}")
+        if !quiet && !error.hint.is_empty() { std.sys.Stdio.eprintln("hint: ${error.hint}") }
+    }
+    error.code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let args = parse_args(argv) catch { error => return print_error("", error, false, false) }
+        if args.version { return output("bloodflow-cli $VERSION\n") }
+        if args.help { return output(help_text(args.command)) }
+        if args.command.is_empty() {
+            std.sys.Stdio.eprintln(help_text(""))
+            return 2
+        }
+        let result = dispatch(args) catch { error => return print_error(args.command, error, args.has("json"), args.has("quiet")) }
+        let status = if args.has("json") && !(args.command == "studio" && args.has("json-lines")) {
+            let payload = with_fields(result.data, [("ok", boolean(result.code == 0 || bool_or(result.data, "ok", false))), ("command", string(args.command))])
+            output(pretty(payload))
+        } else {
+            output(result.human)
+        }
+        if status == 0 { result.code } else { status }
+    }
+}

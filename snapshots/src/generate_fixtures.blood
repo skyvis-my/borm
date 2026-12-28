@@ -1,0 +1,83 @@
+namespace bf_snapshots
+
+priv const DERIVED_SQL: str = "-- derived fixture: no SQL was generated for this snapshot\n"
+
+priv fn fixture_overlay(base: std.json.Value, updates: std.json.Value) -> std.json.Value {
+    let result = base.clone()
+    for key in keys(updates) { put(mut result, key, get(updates, key)) }
+    result
+}
+
+priv fn write_fixture(root: str, relative: str, source: str) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(root, relative)
+    std.sys.Fs.make_dir_all(parent_path(path)) catch { _ => fail invalid("$path: cannot create the parent directory") }
+    std.sys.write_text(path, source) catch { _ => fail invalid("$path: cannot write fixture") }
+}
+
+priv fn write_fixture_json(root: str, relative: str, document: std.json.Value) needs { std.sys.Fs } fails { Error } {
+    write_fixture(root, relative, render(document)?)?
+}
+
+priv fn write_derived(root: str, name: str, document: std.json.Value) needs { std.sys.Fs } fails { Error } {
+    write_fixture_json(root, "drizzle/$name/snapshot.json", document)?
+    write_fixture(root, "drizzle/$name/migration.sql", DERIVED_SQL)?
+}
+
+priv fn index_delta(op: str, schema: str, name: str, updates: std.json.Value) -> std.json.Value fails { Error } {
+    let row = obj()
+    put(mut row, "entityType", s("indexes"))
+    put(mut row, "schema", s(schema))
+    put(mut row, "name", s(name))
+    let delta = obj()
+    put(mut delta, "op", s(op))
+    put(mut delta, "key", s(entity_key(row)?))
+    if !updates.is_null() { put(mut delta, "set", updates.clone()) }
+    delta
+}
+
+priv fn generate_derived(root: str, source: str) needs { std.sys.Fs } fails { Error } {
+    let original = read_document(std.path.join(source, "drizzle/v10-entities-chain/20261228093619_init/snapshot.json"))?
+    let v9 = obj()
+    put(mut v9, "type", s("base"))
+    put(mut v9, "version", s("9"))
+    copy_fields(mut v9, original, ["dialect", "id", "prevIds", "footprints"])
+    let rows: Vec<std.json.Value> = []
+    for row in array_field(original, "ddl")? {
+        let value = row.clone()
+        if field(value, "entityType") == "indexes" {
+            match field(value, "name") {
+                "orgs_slug_idx" => { put(mut value, "concurrently", b(true)) },
+                "posts_author_idx" => { put(mut value, "concurrently", b(false)) },
+                _ => {}
+            }
+        }
+        rows.push(move value)
+    }
+    put(mut v9, "ddl", arr(rows))
+    write_derived(root, "v9-entities-features/20261228110000_init", v9)?
+    let base = obj()
+    put(mut base, "type", s("base"))
+    put(mut base, "version", s("10"))
+    copy_fields(mut base, original, ["dialect", "id", "prevIds", "footprints", "ddl"])
+    write_derived(root, "v10-entities-indexdeltas/20261228110100_base", base)?
+    let diff = obj()
+    put(mut diff, "type", s("diff"))
+    put(mut diff, "version", s("10"))
+    copy_fields(mut diff, original, ["dialect"])
+    put(mut diff, "id", s("7f0b1c2d-3e4f-4a5b-9c6d-7e8f90a1b2c3"))
+    put(mut diff, "prevIds", arr([get(original, "id")]))
+    put(mut diff, "footprints", arr([]))
+    let deltas: Vec<std.json.Value> = [
+        index_delta("rename", "core", "users_name_trgm", parse("{\"name\":\"users_name_trgm_v2\"}")?)?,
+        index_delta("alter", "public", "orgs_slug_idx", parse("{\"isUnique\":false,\"method\":\"hash\"}")?)?,
+        index_delta("delete", "public", "posts_published_idx", .Null)?,
+        parse("{\"op\":\"create\",\"row\":{\"schema\":\"public\",\"table\":\"orgs\",\"name\":\"orgs_created_idx\",\"nameExplicit\":true,\"columns\":[{\"value\":\"created_at\",\"isExpression\":false,\"asc\":true,\"nullsFirst\":false,\"opclass\":null}],\"isUnique\":false,\"where\":null,\"with\":\"\",\"method\":\"btree\",\"entityType\":\"indexes\"}}")?
+    ]
+    put(mut diff, "deltas", arr(deltas))
+    write_derived(root, "v10-entities-indexdeltas/20261228110101_indexmoves", diff)?
+}
+
+pub fn generate_fixtures(output: str, source: str) needs { std.sys.Fs } fails { Error } {
+    generate_invalid(output)?
+    generate_derived(output, source)?
+}

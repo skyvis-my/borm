@@ -1,0 +1,151 @@
+namespace bf_migrate
+
+@derive(std.Json)
+priv struct Options {
+    transactional: Option<bool> = .None
+    timeout: Option<f64> = .None
+    lock_timeout: Option<f64> = .None
+    allow_drift: bool = false
+    allow_out_of_order: bool = false
+    max_passes: Option<u64> = .None
+    target: Option<str> = .None
+    action: Option<str> = .None
+    migration_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Drift {
+    kind: str
+    migration_id: str
+    detail: str
+}
+
+@derive(std.Json)
+priv struct Status {
+    dialect: str
+    database: str
+    initialized: bool
+    history_table: str
+    up_to_date: bool
+    needs_recovery: bool
+    applied: Vec<HistoryRow>
+    pending: Vec<str>
+    failed: Vec<HistoryRow>
+    interrupted: Vec<HistoryRow>
+    backfills: Vec<Progress>
+    drift: Vec<Drift>
+    out_of_order: Vec<str>
+}
+
+priv struct Plan {
+    pending: Vec<str>
+    out_of_order: Vec<str>
+    skipped: Vec<str>
+    drift: Vec<Drift>
+}
+
+priv fn order(files: [Migration], rows: [HistoryRow]) -> Plan {
+    let plan = Plan { pending: [], out_of_order: [], skipped: [], drift: [] }
+    let applied = Set.new<str>()
+    let last: u64 = 0
+    for row in rows {
+        let file = find_file(files, row.migration_id)
+        if file is .Some(i) {
+            if row.status == "applied" {
+                let _ = applied.insert(row.migration_id.clone())
+                last = std.num.max(last, files[i].sequence)
+                if row.checksum != files[i].checksum {
+                    plan.drift.push(Drift {
+                        kind: "checksum",
+                        migration_id: row.migration_id.clone(),
+                        detail: "history ${prefix(row.checksum)}... file ${prefix(files[i].checksum)}...",
+                    })
+                }
+            }
+        } else {
+            plan.drift.push(Drift { kind: "missing_file", migration_id: row.migration_id.clone(), detail: "in history, no such .sql file" })
+        }
+    }
+    for file in files {
+        if applied.contains(file.id) {
+            plan.skipped.push(file.id.clone())
+        } else {
+            plan.pending.push(file.id.clone())
+            if file.sequence < last { plan.out_of_order.push(file.id.clone()) }
+        }
+    }
+    plan
+}
+
+priv fn prefix(text: str) -> str {
+    text[0..text.floor_char_boundary(std.num.min(text.len(), 12))].clone()
+}
+
+priv fn find_file(files: [Migration], id: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn transactional(file: Migration, opts: Options) -> bool {
+    opts.transactional ?? file.directives.transactional
+}
+
+priv fn require_recovery(row: HistoryRow) -> Error {
+    .RecoveryRequired("${row.migration_id} is recorded as '${row.status}'. Inspect the database and recover with retry or mark_applied before applying again.")
+}
+
+priv fn require_consistent(files: [Migration], rows: [HistoryRow], plan: Plan, opts: Options) fails { Error } {
+    for row in rows {
+        if row.status == "applied" { continue }
+        let .Some(i) = find_file(files, row.migration_id) else { fail require_recovery(row) }
+        if !transactional(files[i], opts) && !files[i].directives.resumable && row.kind != "resumable" {
+            fail require_recovery(row)
+        }
+    }
+    if !opts.allow_drift && !plan.drift.is_empty() {
+        for drift in plan.drift {
+            if drift.kind == "checksum" { fail Error.Drift("checksum drift in ${drift.migration_id}: ${drift.detail}") }
+        }
+        let missing: Vec<str> = []
+        for drift in plan.drift { missing.push(drift.migration_id.clone()) }
+        fail Error.Drift("history references missing files: ${std.text.join(missing, ", ")}")
+    }
+    if !opts.allow_out_of_order && !plan.out_of_order.is_empty() {
+        fail Error.OutOfOrder("${plan.out_of_order[0]} sorts before an applied migration. Set allow_out_of_order to apply anyway.")
+    }
+}
+
+priv fn report_status(mut conn: Connection, files: [Migration], database: str) -> Status needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let initialized = has_table(mut conn, HISTORY_TABLE)?
+    let rows = history(mut conn)?
+    let plan = order(files, rows)
+    let applied: Vec<HistoryRow> = []
+    let failed: Vec<HistoryRow> = []
+    let interrupted: Vec<HistoryRow> = []
+    for row in rows {
+        match row.status {
+            "applied" => applied.push(row.clone()),
+            "pending" => interrupted.push(row.clone()),
+            _ => failed.push(row.clone()),
+        }
+    }
+    let needs_recovery = !failed.is_empty() || !interrupted.is_empty()
+    let up_to_date = !needs_recovery && plan.pending.is_empty() && plan.drift.is_empty()
+    Status {
+        dialect: if conn.postgres { "postgres" } else { "sqlite" },
+        database: if database.is_empty() { identity(mut conn)? } else { database.clone() },
+        initialized: initialized,
+        history_table: HISTORY_TABLE.clone(),
+        up_to_date: up_to_date,
+        needs_recovery: needs_recovery,
+        applied: applied,
+        pending: plan.pending,
+        failed: failed,
+        interrupted: interrupted,
+        backfills: progress(mut conn)?,
+        drift: plan.drift,
+        out_of_order: plan.out_of_order,
+    }
+}

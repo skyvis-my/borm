@@ -1,0 +1,171 @@
+namespace bf_analysis
+
+
+priv struct EqualWork {
+    comparisons: u64
+    violations: Vec<std.json.Value>
+    unstable: u64
+}
+
+priv fn coordinate(cell: Cell) -> std.json.Value {
+    obj([("workload", string(cell.workload)), ("round", uint(cell.round)), ("iter", uint(cell.iteration))])
+}
+
+priv fn equal_work(mut cells: Vec<Cell>, typed: Vec<str>, baseline: str) -> EqualWork {
+    let comparisons: u64 = 0
+    let unstable: u64 = 0
+    let violations: Vec<std.json.Value> = []
+    for cell in mut cells {
+        let usable: Vec<u64> = []
+        let reference: u64 = 0
+        for i in 0..cell.records.len() {
+            if !cell.records[i].ok { continue }
+            if usable.is_empty() || cell.records[i].arm == baseline { reference = i }
+            usable.push(i)
+        }
+        if usable.len() < 2 { continue }
+        let base = cell.records[reference].clone()
+        let broken = false
+        for i in usable {
+            let row = cell.records[i].clone()
+            let fields: u64 = if typed.contains(row.arm) && typed.contains(base.arm) { 5 } else { 3 }
+            for j in 0..fields {
+                comparisons += 1
+                if row.work[j].encode() != base.work[j].encode() {
+                    let issue = coordinate(cell)
+                    put(mut issue, "field", string(WORK_FIELDS[j]))
+                    put(mut issue, "arm", string(row.arm))
+                    put(mut issue, "value", row.work[j].clone())
+                    put(mut issue, "reference_arm", string(base.arm))
+                    put(mut issue, "reference", base.work[j].clone())
+                    violations.push(move issue)
+                    broken = true
+                }
+            }
+        }
+        if broken {
+            cell.unstable = true
+            unstable += 1
+        }
+    }
+    EqualWork { comparisons: comparisons, violations: move violations, unstable: unstable }
+}
+
+priv fn statement_violation(cell: Cell, row: Record, index: u64, expected: u64) -> std.json.Value {
+    let issue = coordinate(cell)
+    put(mut issue, "arm", string(row.arm))
+    put(mut issue, "field", string(WORK_FIELDS[index]))
+    put(mut issue, "value", row.work[index].clone())
+    put(mut issue, "expected", uint(expected))
+    issue
+}
+
+priv fn statement_model(cells: Vec<Cell>, specs: Map<str, std.json.Value>) -> Vec<std.json.Value> {
+    let violations: Vec<std.json.Value> = []
+    for cell in cells {
+        let .Some(spec) = specs.get_view(cell.workload) else {
+            let issue = coordinate(cell)
+            put(mut issue, "arm", .Null)
+            put(mut issue, "field", string("workload"))
+            put(mut issue, "detail", string("sample for a workload the manifest does not describe"))
+            violations.push(move issue)
+            continue
+        }
+        let statements = count(spec, "statements")
+        let tx: u64 = if flag(spec, "tx") { 2 } else { 0 }
+        let trips = if cell.workload == "d1_batch" { 1u64 } else { statements + tx }
+        for row in cell.records {
+            if !row.ok { continue }
+            if (row.work[0].as_u64() ?? std.u64.MAX) != statements {
+                violations.push(statement_violation(cell, row, 0, statements))
+            }
+            if (row.work[2].as_u64() ?? std.u64.MAX) != trips {
+                violations.push(statement_violation(cell, row, 2, trips))
+            }
+        }
+    }
+    violations
+}
+
+priv fn digits_in(text: str) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let index: u64 = 0
+    while index < text.len() {
+        let start = index
+        index += 1
+        if text.byte(start) != 36 { continue }
+        while index < text.len() && text.byte(index) >= 48 && text.byte(index) <= 57 { index += 1 }
+        if index > start + 1 {
+            result.push(std.num.parse_u64(text[start + 1..index]) ?? std.u64.MAX)
+        }
+    }
+    result
+}
+
+priv fn placeholders(workloads: Vec<std.json.Value>) -> (u64, Vec<std.json.Value>) {
+    let violations: Vec<std.json.Value> = []
+    let statements: u64 = 0
+    for workload in workloads {
+        let w = field(workload, "name")
+        let sql = items(get(workload, "sql"))
+        let total: u64 = 0
+        for i in 0..sql.len() {
+            let text = sql[i].as_str() ?? ""
+            let found = digits_in(text)
+            statements += 1
+            if text.contains("?") {
+                violations.push(obj([("workload", string(w)), ("statement", uint(i)),
+                                     ("detail", string("statement contains a '?' placeholder"))]))
+            }
+            let ordered = true
+            let numbers: Vec<std.json.Value> = []
+            for j in 0..found.len() {
+                numbers.push(uint(found[j]))
+                if found[j] != j + 1 { ordered = false }
+            }
+            if !ordered {
+                violations.push(obj([("workload", string(w)), ("statement", uint(i)),
+                                     ("found", array(move numbers)), ("detail", string("placeholders are not ordered $$1..$$n"))]))
+            }
+            total += found.len()
+        }
+        let declared = count(workload, "binds")
+        if total != declared {
+            violations.push(obj([("workload", string(w)),
+                                 ("detail", string("statements bind $total values, manifest claims binds=$declared"))]))
+        }
+        let types = get(workload, "bind_types").len()
+        if types != total {
+            violations.push(obj([("workload", string(w)),
+                                 ("detail", string("bind_types lists $types entries for $total placeholders"))]))
+        }
+    }
+    (statements, move violations)
+}
+
+priv fn coverage(cells: Vec<Cell>, measured: Vec<str>, required: Vec<str>) -> std.json.Value {
+    let present: Map<str, Set<str>> = Map.new()
+    for cell in cells {
+        let arms: Set<str> = present.remove(cell.workload) ?? Set.new()
+        for row in cell.records {
+            if row.ok { arms.insert(row.arm.clone()) }
+        }
+        if arms.len() > 0 { present.insert(cell.workload.clone(), move arms) }
+    }
+    let seen: Vec<str> = []
+    for name in present.keys_view() { seen.push(name.clone()) }
+    seen.sort()
+    let counts = object()
+    for name in seen {
+        let .Some(arms) = present.get_view(name) else { continue }
+        put(mut counts, name, uint(arms.len()))
+    }
+    let missing: Vec<std.json.Value> = []
+    for w in required {
+        let arms: Set<str> = present.lookup(w) ?? Set.new()
+        for arm in measured {
+            if !arms.contains(arm) { missing.push(obj([("workload", string(w)), ("arm", string(arm))])) }
+        }
+    }
+    obj([("workloads", strings(seen)), ("cells", move counts), ("missing", array(move missing))])
+}

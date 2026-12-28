@@ -7,14 +7,17 @@ namespace bf_expressions
 /// Fragments are fed through `sql.begin` and `QueryBuilder.push_val`, so `sql` keeps ownership of
 /// placeholder syntax for its own `Query.build` and the values stay typed end to end; nothing is
 /// re-parsed from a rendered string. PostgreSQL text therefore matches `Expr.render` byte for byte
-/// (`$1, $2`), while SQLite comes back in the driver's positional form (`?, ?`) rather than the
-/// numbered `?1, ?2` that `Expr.render` produces. Both bind in the same order to the same values.
+/// (`$1, $2`), MySQL matches it too (bare `?, ?`), while SQLite comes back in the driver's positional
+/// form (`?, ?`) rather than the numbered `?1, ?2` that `Expr.render` produces. All three bind in the
+/// same order to the same values.
 ///
-/// Dialect-gated text (`IS DISTINCT FROM` versus `IS NOT`, cast type names, `::`) is resolved for
-/// `d` at this point, because `sql.Query` has no deferred-text mechanism. The resulting `Query`
-/// therefore carries `d`-specific SQL: build or execute it for `d`, not for another dialect. A
-/// fragment that still holds an unfilled `param` hole, holds text gated to the other dialect, or
-/// carries a recorded error fails instead of producing a partial statement.
+/// Dialect-gated text (`IS DISTINCT FROM` versus `IS NOT` or `<=>`, cast type names, `::`) and
+/// identifier quoting are resolved for `d` at this point, because `sql.Query` has no deferred-text
+/// mechanism and `QueryBuilder.push_ident` would mark the statement dynamic-shape and cost it
+/// automatic prepared-statement caching. The resulting `Query` therefore carries `d`-specific SQL:
+/// build or execute it for `d`, not for another dialect. A fragment that still holds an unfilled
+/// `param` hole, holds text with no arm for `d`, or carries a recorded error fails instead of
+/// producing a partial statement.
 ///
 /// A fragment marked dynamic (`Expr.is_dynamic`) is returned with
 /// `with_prepare(PrepareMode.Never)`, since its statement shape varies with data and caching it
@@ -34,20 +37,32 @@ priv fn append_query(mut b: sql.QueryBuilder, e: Expr, d: Dialect) fails { Error
     for i in 0u64..n {
         match e.pieces[i] {
             Piece.Text(s) => b.lit(s),
+            Piece.Name(chain) => b.lit(quoted_for(chain, d)),
             Piece.Bind(v) => b.push_val(v.clone()),
             Piece.Named(name) => fail Error.UnboundParameter { name: name.clone() },
-            Piece.Alt { want, yes, no } => {
-                if want == d {
-                    b.lit(yes)
-                } else {
-                    match no {
-                        Option.None => fail Error.DialectMismatch { required: want, actual: d },
-                        Option.Some(other) => b.lit(other),
-                    }
-                }
+            Piece.Alt(s) => match d {
+                Dialect.Postgres => match s.postgres {
+                    Option.Some(t) => b.lit(t),
+                    Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+                },
+                Dialect.Sqlite => match s.sqlite {
+                    Option.Some(t) => b.lit(t),
+                    Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+                },
+                Dialect.Mysql => match s.mysql {
+                    Option.Some(t) => b.lit(t),
+                    Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+                },
             },
         }
     }
+}
+
+/// `chain` quoted for `d`, as one literal chunk for a `sql` builder.
+priv fn quoted_for(chain: str, d: Dialect) -> str {
+    let out: str = ""
+    push_quoted_ident(mut out, chain, d)
+    out
 }
 
 /// Build a `sql.Query` from the condition, as `Expr.to_query`.

@@ -1,0 +1,121 @@
+namespace compare_pg.report
+
+priv const CLIENTS: [str; 3] = ["Blood pg", "Bloodflow", "Bun + Drizzle"]
+priv const LABELS: [str; 3] = ["Key lookup", "10 rows", "Branch join"]
+priv const COLORS: [str; 3] = ["#8293a9", "#0caa8a", "#d78a33"]
+
+priv struct Summary {
+    p50: f64,
+    p95: f64,
+    p99: f64,
+    rate: f64,
+    trial_p95: Vec<f64>,
+}
+
+priv fn summarize(data: compare_pg.data.Run, arm: u64, workload: u64) -> Summary fails { compare_pg.stats.Invalid } {
+    let p50: Vec<f64> = []
+    let p95: Vec<f64> = []
+    let p99: Vec<f64> = []
+    let rate: Vec<f64> = []
+    for trial in data.trials {
+        let m = compare_pg.stats.metrics(trial.samples(arm, workload))?
+        p50.push(m.p50.to_f64())
+        p95.push(m.p95.to_f64())
+        p99.push(m.p99.to_f64())
+        rate.push(1e9 * compare_pg.stats.READS.to_f64() / m.total.to_f64())
+    }
+    Summary {
+        p50: compare_pg.stats.median(move p50) / 1000.0,
+        p95: compare_pg.stats.median(p95.clone()) / 1000.0,
+        p99: compare_pg.stats.median(move p99) / 1000.0,
+        rate: compare_pg.stats.median(move rate),
+        trial_p95: move p95,
+    }
+}
+
+priv struct Group {
+    version: str,
+    label: str,
+    values: Vec<f64>,
+}
+
+priv fn chart(groups: Vec<Group>) -> str {
+    let html = """
+<!doctype html><meta charset="utf-8"><style>
+body{font:13px system-ui; font-variant-numeric:tabular-nums;margin:14px}
+section{display:grid;grid-template-columns:128px 1fr;align-items:center;margin:9px 0}
+b{display:block;height:10px;border-radius:2px}span{display:flex;gap:6px;align-items:center;font-size:11px}
+small{display:inline-block;margin-right:18px;font-size:12px}h3{margin:0 0 6px}
+</style><h3>Prepared PostgreSQL reads · p95 in µs</h3>
+"""
+    let maximum = 0.0
+    for group in groups {
+        for value in group.values {
+            maximum = std.num.max(maximum, value)
+        }
+    }
+    for arm in 0u64..3 {
+        html.push("<small><strong style=\"color:${COLORS[arm]}\">■</strong> ${CLIENTS[arm]}</small>")
+    }
+    for group in groups {
+        html.push("<section><div>PG ${group.version}<br>${group.label}</div><div>")
+        for arm in 0u64..3 {
+            let value = group.values[arm]
+            let width = compare_pg.stats.fixed(value / maximum * 78.0, 2)
+            html.push("<span><b style=\"background:${COLORS[arm]};width:$width%\"></b>${compare_pg.stats.fixed(value, 1)}</span>")
+        }
+        html.push("</div></section>")
+    }
+    html.push("Median of 12 trials · 1,000 reads per trial · one connection · lower is faster")
+    html
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, compare_pg.stats.Invalid } {
+    provide { std.sys.Host } {
+        let report = """
+# Prepared account reads
+
+Median trial latency in microseconds. Rate is the reciprocal of mean timed latency, excluding validation. See [method](README.md).
+
+| PG | Query | Client | p50 | p95 | p99 | Rate/s |
+|---|---|---|---:|---:|---:|---:|
+"""
+        let bounds = """
+
+
+## Bloodflow p95 change relative to raw Blood pg
+
+| PG | Query | Median paired change | 95% interval | ≤1% gate |
+|---|---|---:|---:|---|
+"""
+        let groups: Vec<Group> = []
+        let rng = std.rand.seeded(compare_pg.stats.SEED)
+        for major in compare_pg.stats.MAJORS {
+            let data = std.json.decode<compare_pg.data.Run>(std.sys.Fs.read_text("${compare_pg.stats.ROOT}/$major.json")?)?
+            if data.trials.len() != compare_pg.stats.TRIALS {
+                fail .Trials
+            }
+            let version = compare_pg.stats.version(data.postgres)
+            for workload in 0u64..3 {
+                let label = LABELS[workload]
+                let summaries: Vec<Summary> = []
+                let values: Vec<f64> = []
+                for arm in 0u64..3 {
+                    let summary = summarize(data, arm, workload)?
+                    report.push("\n| $version | $label | ${CLIENTS[arm]} | ${compare_pg.stats.fixed(summary.p50, 2)} | ${compare_pg.stats.fixed(summary.p95, 2)} | ${compare_pg.stats.fixed(summary.p99, 2)} | ${compare_pg.stats.fixed(summary.rate, 0)} |")
+                    values.push(summary.p95)
+                    summaries.push(move summary)
+                }
+                let ratios: Vec<f64> = []
+                for trial in 0u64..compare_pg.stats.TRIALS {
+                    ratios.push((summaries[1].trial_p95[trial] / summaries[0].trial_p95[trial] - 1.0) * 100.0)
+                }
+                let result = compare_pg.stats.estimate(move ratios, compare_pg.stats.bootstrap(compare_pg.stats.TRIALS, mut rng), 1.0)
+                bounds.push("\n| $version | $label | ${result.row(false)}")
+                groups.push(Group { version: version.clone(), label: label.clone(), values: move values })
+            }
+        }
+        std.sys.write_text("${compare_pg.stats.ROOT}/results.md", "$report$bounds\n")?
+        std.sys.write_text("${compare_pg.stats.ROOT}/latency.html", chart(groups))?
+    }
+}

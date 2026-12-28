@@ -1,0 +1,283 @@
+namespace bf_diff
+
+@derive(Copy)
+priv struct ColumnPair {
+    source: u64,
+    target: u64,
+}
+
+priv struct ColumnMatching {
+    added: Vec<u64>,
+    dropped: Vec<u64>,
+    kept: Vec<ColumnPair>,
+}
+
+priv struct PlanOptions {
+    expand_contract: bool,
+    version: Vec<u64>,
+}
+
+priv fn match_columns(source: Table, target: Table, renames: RenameMap) -> ColumnMatching {
+    let explicit = column_translations(renames, source.name, target.name)
+    let cols = ColumnMatching { added: [], dropped: [], kept: [] }
+    let used: Set<u64> = Set.new()
+    for i in 0..target.columns.len() {
+        let after = target.columns[i].name.clone()
+        let key = std.text.lower(after)
+        let source_index: Option<u64> = .None
+        if !explicit.contains(key) {
+            source_index = column_at(source, after)
+        }
+        for before in explicit.keys_view() {
+            if same_name(explicit.lookup(before) ?? "", after) {
+                source_index = column_at(source, before)
+            }
+        }
+        if source_index is .Some(j) {
+            used.insert(j)
+            cols.kept.push(ColumnPair { source: j, target: i })
+        } else {
+            cols.added.push(i)
+        }
+    }
+    cols.kept.sort_by { a, b => std.text.lower(target.columns[a.target].name).cmp(std.text.lower(target.columns[b.target].name)) }
+    for i in 0..source.columns.len() {
+        if !used.contains(i) {
+            cols.dropped.push(i)
+        }
+    }
+    cols
+}
+
+priv fn needs_backfill(column: Column) -> bool {
+    !column.nullable && column.default_sql.is_empty()
+}
+
+priv fn add_column(mut changes: Vec<Change>, dialect: Dialect, table: Table, column: Column) {
+    let auto = is_auto(dialect, column)
+    let unenforced = needs_backfill(column)
+    let definition = column.clone()
+    if dialect == .Postgres && auto {
+        definition.declared = canonical_type(dialect, column.declared)
+        definition.auto_increment = false
+    }
+    if unenforced {
+        definition.nullable = true
+    }
+    let label = "${table.name}.${column.name}"
+    let reason = "column $label is new, so no existing row is rewritten"
+    if unenforced {
+        reason.push("; it is added as NULL because it has no default, so backfill the existing rows before the NOT NULL statement that follows or that statement fails")
+    }
+    step(mut changes, "expand", "add_column", table.name,
+        "${alter_table(dialect, table)} ADD COLUMN ${column_sql(dialect, table, definition, false)}", false, reason)
+    if dialect == .Postgres {
+        if unenforced {
+            step(mut changes, "contract", "set_not_null", table.name, "${alter_column(dialect, table, column.name)} SET NOT NULL", false,
+                "$label must be NOT NULL; this fails while any row still holds NULL, so backfill first")
+        }
+        if auto {
+            for sql in create_identity_sql(table, column) {
+                step(mut changes, "post", "create_identity", table.name, sql, false,
+                    "give $label a sequence so future inserts receive an id")
+            }
+        }
+    }
+}
+
+priv fn drop_column(mut changes: Vec<Change>, dialect: Dialect, table: Table, column: Column, hint: str) {
+    let reason = "column ${table.name}.${column.name} is gone from the schema and every value stored in it is deleted"
+    if !hint.is_empty() {
+        reason.push(" $hint")
+    }
+    step(mut changes, "contract", "drop_column", table.name,
+        "${alter_table(dialect, table)} DROP COLUMN ${quote(dialect, column.name)}", true, reason)
+}
+
+priv fn stage_column(mut changes: Vec<Change>, table: Table, after: Column) {
+    let shadow = truncate_name("${after.name}__expansion_tmp")
+    let staged = after.clone()
+    staged.name = shadow.clone()
+    staged.declared = canonical_type(.Postgres, after.declared)
+    staged.nullable = true
+    staged.default_sql = ""
+    staged.auto_increment = false
+    let alter = alter_table(.Postgres, table)
+    let table_name = qualify(.Postgres, table, table.name)
+    let old_name = quote(.Postgres, after.name)
+    let new_name = quote(.Postgres, shadow)
+    let column = alter_column(.Postgres, table, after.name)
+    step(mut changes, "expand", "add_column", table.name,
+        "$alter ADD COLUMN ${column_sql(.Postgres, table, staged, false)}", false,
+        "expand: '$shadow' will hold ${after.name} retyped to '${after.declared}' without touching the live column")
+    step(mut changes, "backfill", "backfill", table.name,
+        "UPDATE $table_name SET $new_name = CAST($old_name AS ${staged.declared})", false,
+        "backfill: copy ${after.name} into '$shadow' through the cast, so rows that cannot convert fail here while the original column is still intact")
+    step(mut changes, "contract", "drop_column", table.name, "$alter DROP COLUMN $old_name", true,
+        "contract: drop ${after.name} once its retyped copy exists in '$shadow'")
+    step(mut changes, "contract", "rename_column", table.name, "$alter RENAME COLUMN $new_name TO $old_name", false,
+        "contract: '$shadow' takes over the name '${after.name}'")
+    if !after.default_sql.is_empty() {
+        step(mut changes, "contract", "set_default", table.name, "$column SET DEFAULT ${after.default_sql}", false,
+            "restore the default on the retyped ${after.name}")
+    }
+    if !after.nullable {
+        step(mut changes, "contract", "set_not_null", table.name, "$column SET NOT NULL", false,
+            "restore NOT NULL on the retyped ${after.name}; rows that backfilled as NULL make this fail")
+    }
+}
+
+priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, before: Column, after: Column, staged_changes: bool) {
+    let label = "${table.name}.${after.name}"
+    if !same_name(before.name, after.name) {
+        let reason = if dialect == .SQLite {
+            "$label was renamed from '${before.name}'; renaming keeps the stored values instead of dropping and re-adding the column"
+        } else {
+            "$label was renamed from '${before.name}'; renaming is metadata only and keeps every value that ALTER COLUMN TYPE would have to recast"
+        }
+        step(mut changes, "expand", "rename_column", table.name,
+            "${alter_table(dialect, table)} RENAME COLUMN ${quote(dialect, before.name)} TO ${quote(dialect, after.name)}", false, reason)
+    }
+    if dialect == .SQLite {
+        return
+    }
+
+    let change = type_change(dialect, before.declared, after.declared)
+    let column = alter_column(dialect, table, after.name)
+    let shadow = truncate_name("${after.name}__expansion_tmp")
+    let stage = change != "equal" && staged_changes && column_at(table, shadow).is_none() && !same_name(after.name, shadow)
+    if stage {
+        stage_column(mut changes, table, after)
+    } else {
+        if change != "equal" {
+            let detail = match change {
+                "widen" => "widening keeps every stored value",
+                "narrow" => "narrowing truncates or rejects values that no longer fit",
+                _ => "the target type is not a safe superset, so every value goes through the cast and may change meaning or fail",
+            }
+            let target = canonical_type(dialect, after.declared)
+            step(mut changes, "contract", "alter_column_type", table.name,
+                "$column SET DATA TYPE $target USING ${quote(dialect, after.name)}::$target", change != "widen",
+                "$label changes type '${before.declared}' -> '${after.declared}': $detail")
+        }
+
+        if default_key(before) != default_key(after) {
+            if after.default_sql.is_empty() {
+                step(mut changes, "contract", "drop_default", table.name, "$column DROP DEFAULT", false,
+                    "$label loses its default; future inserts store NULL unless the column is also NOT NULL, existing rows are untouched")
+            } else {
+                step(mut changes, "expand", "set_default", table.name, "$column SET DEFAULT ${after.default_sql}", false,
+                    "$label gains or changes a default, which only affects future inserts")
+            }
+        }
+        if before.nullable != after.nullable {
+            if after.nullable {
+                step(mut changes, "expand", "drop_not_null", table.name, "$column DROP NOT NULL", false,
+                    "$label becomes nullable; relaxing a constraint never rewrites stored rows")
+            } else {
+                step(mut changes, "contract", "set_not_null", table.name, "$column SET NOT NULL", false,
+                    "$label becomes NOT NULL; PostgreSQL scans the table and the statement fails while any row still holds NULL, so backfill first")
+            }
+        }
+    }
+
+    let gaining = is_auto(dialect, after)
+    if is_auto(dialect, before) != gaining {
+        let statements = if gaining { create_identity_sql(table, after) } else { drop_identity_sql(table, after) }
+        let kind = if gaining { "create_identity" } else { "drop_identity" }
+        let why = if gaining {
+            "becomes auto incrementing, so a sequence is created and advanced past the current rows"
+        } else {
+            "stops auto incrementing; the sequence is dropped and future inserts must supply a value"
+        }
+        for sql in statements {
+            step(mut changes, "contract", kind, table.name, sql, !gaining, "$label $why")
+        }
+    }
+}
+
+priv fn supports(version: Vec<u64>, minor: u64) -> bool {
+    let major = version.get_cloned(0) ?? 0
+    let current = version.get_cloned(1) ?? 0
+    major > 3 || (major == 3 && current >= minor)
+}
+
+priv fn sqlite_rebuild_reasons(source: Table, target: Table, cols: ColumnMatching, primary_changed: bool,
+                              foreign_added: [ForeignKey], foreign_dropped: [ForeignKey], version: Vec<u64>) -> Vec<str> {
+    let reasons: Vec<str> = []
+    for pair in cols.kept {
+        let before = source.columns[pair.source].clone()
+        let after = target.columns[pair.target].clone()
+        let label = "${target.name}.${after.name}"
+        if !same_name(before.name, after.name) && !supports(version, 25) {
+            reasons.push("$label is renamed from '${before.name}' but RENAME COLUMN needs SQLite 3.25, so the rename has to go through a rebuild")
+        }
+        let src_type = canonical_type(.SQLite, before.declared)
+        let dst_type = canonical_type(.SQLite, after.declared)
+        if src_type != dst_type {
+            reasons.push("$label changes declared type '${before.declared}' -> '${after.declared}' (affinity $src_type -> $dst_type), which SQLite cannot alter in place")
+        }
+        let rowid = is_single_key(source, before) && is_single_key(target, after) &&
+            std.text.upper(before.declared.trim()) == "INTEGER" && std.text.upper(after.declared.trim()) == "INTEGER"
+        if before.nullable != after.nullable && !rowid {
+            let note = if after.nullable { "" } else { "; any row still holding NULL makes the rebuild fail, so backfill first" }
+            reasons.push("$label changes NOT NULL, which SQLite cannot alter in place$note")
+        }
+        if default_key(before) != default_key(after) {
+            reasons.push("$label changes its DEFAULT, which SQLite cannot alter in place")
+        }
+        if is_auto(.SQLite, before) != is_auto(.SQLite, after) {
+            reasons.push("$label changes AUTOINCREMENT, which SQLite only accepts in CREATE TABLE")
+        }
+    }
+
+    let backfill: Vec<str> = []
+    for i in cols.added {
+        let column = target.columns[i].clone()
+        if is_auto(.SQLite, column) {
+            reasons.push("${target.name}.${column.name} is a new AUTOINCREMENT column, which SQLite only accepts in CREATE TABLE")
+        }
+        if needs_backfill(column) {
+            backfill.push(column.name.clone())
+        }
+    }
+    if primary_changed {
+        reasons.push("primary key on ${target.name} changes from (${std.text.join(source.primary.columns, ", ")}) to (${std.text.join(target.primary.columns, ", ")}), which SQLite cannot alter in place")
+    }
+    if !foreign_added.is_empty() || !foreign_dropped.is_empty() {
+        let notes: Vec<str> = []
+        if !foreign_added.is_empty() {
+            let added: Vec<str> = []
+            for fk in foreign_added {
+                added.push(fk.columns[0].clone())
+            }
+            notes.push("added ${std.text.join(added, ", ")}")
+        }
+        if !foreign_dropped.is_empty() {
+            let removed: Vec<str> = []
+            for fk in foreign_dropped {
+                removed.push(fk.columns[0].clone())
+            }
+            notes.push("removed ${std.text.join(removed, ", ")}")
+        }
+        let detail = "['${std.text.join(notes, "', '")}']"
+        reasons.push("foreign keys on ${target.name} are $detail and SQLite stores them in the table definition")
+    }
+    for i in cols.dropped {
+        let name = std.text.lower(source.columns[i].name)
+        let blocked = lower_names(target.primary.columns).contains(name)
+        for index in target.indexes {
+            blocked = blocked || lower_names(index.columns).contains(name)
+        }
+        for fk in target.foreign {
+            blocked = blocked || lower_names(fk.columns).contains(name)
+        }
+        if blocked || !supports(version, 35) {
+            reasons.push("${target.name}.${source.columns[i].name} cannot be dropped with ALTER TABLE because a key, index or constraint still depends on it")
+        }
+    }
+    if !backfill.is_empty() {
+        reasons.push("${std.text.join(backfill, ", ")} is NOT NULL with no default, so it needs a rebuild that enforces the constraint after a backfill")
+    }
+    reasons
+}

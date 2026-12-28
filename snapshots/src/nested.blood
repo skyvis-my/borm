@@ -1,0 +1,256 @@
+namespace bf_snapshots
+
+priv fn split_name(key: str) -> (str, str) {
+    let parts = key.split(".")
+    if parts.len() < 2 { return ("", key.clone()) }
+    let schema = std.text.join(parts.slice(0, parts.len() - 1), ".")
+    (schema, parts[parts.len() - 1].clone())
+}
+
+priv fn nested_index(raw: std.json.Value, known: Set<str>, marker: std.json.Value) -> std.json.Value fails { Error } {
+    object_required(raw, "index")?
+    require_text(raw, "name", "index")?
+    let parts: Vec<std.json.Value> = []
+    for item in array_field(raw, "columns")? {
+        let part = obj()
+        if item.is_str() {
+            let name = string(item)
+            put(mut part, "expression", s(name))
+            let flags = get(get(marker, "columns"), name)
+            put(mut part, "isExpression", b(truth(get(flags, "isExpression")) || !known.contains(name)))
+        } else if item.is_object() {
+            require_text(item, "expression", "index column")?
+            copy_fields(mut part, item, ["expression"])
+            put(mut part, "isExpression", b(truth(get(item, "isExpression"))))
+            put(mut part, "ascending", b(!has(item, "asc") || truth(get(item, "asc"))))
+            let nulls = get(item, "nulls")
+            put(mut part, "nullsFirst", b(nulls.is_str() && string(nulls) != "last"))
+            put(mut part, "opclass", fallback(get(item, "opclass"), get(item, "opClass")))
+        } else {
+            fail invalid("index columns must be strings or objects")
+        }
+        parts.push(move part)
+    }
+    let out = index_options(raw, arr(parts))
+    put(mut out, "method", fallback(get(raw, "method"), get(raw, "using")))
+    put(mut out, "with", sorted_object(get(raw, "with"), true))
+    out
+}
+
+priv fn index_options(raw: std.json.Value, columns: std.json.Value) -> std.json.Value {
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    put(mut out, "columns", columns.clone())
+    put(mut out, "unique", b(truth(get(raw, "isUnique"))))
+    add_true(mut out, raw, "concurrently")
+    let predicate = get(raw, "where")
+    if truth(predicate) { put(mut out, "where", move predicate) }
+    out
+}
+
+priv fn join_columns(columns: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for column in list(columns) { names.push(string(column)) }
+    std.text.join(names, "_")
+}
+
+priv fn strings_from_values(value: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in list(value) { result.push(string(item)) }
+    result
+}
+
+/// Recognize the naming conventions emitted by the supported Kit versions.
+pub fn is_derived_name(name: str, table: str, columns: Vec<str>, kind: str, referenced: Option<(str, Vec<str>)>) -> bool {
+    if name == "" { return false }
+    let joined = std.text.join(columns, "_")
+    match kind {
+        "pk" => name == "${table}_pkey" || name == "${table}_pk" || name == "${table}_primary_key" ||
+            name == "${table}_${joined}_pk" || name == "${table}_${joined}_pkey",
+        "unique" => name == "${table}_${joined}_key" || name == "${table}_${joined}_unique" || name == "${table}_${joined}_index",
+        "index" => name == "${table}_${joined}_idx" || name == "${table}_${joined}_index",
+        "fk" => {
+            let .Some(target) = referenced else { return false }
+            let (target_table, target_columns) = target
+            let suffix = std.text.join(target_columns, "_")
+            let stem = "${table}_${joined}_${target_table}_$suffix"
+            name == "${stem}_fk" || name == "${stem}_fkey"
+        },
+        _ => false
+    }
+}
+
+priv fn nested_pk(raw: std.json.Value, table: str, marked: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let composite: Vec<std.json.Value> = []
+    for item in row_values(get(raw, "compositePrimaryKeys")) {
+        if item.is_object() { composite.push(item.clone()) }
+    }
+    if composite.len() > 1 { fail diagnostic("duplicate_entity", "table '$table' declares multiple composite primary keys") }
+    if composite.len() == 1 {
+        let item = composite[0]
+        let columns = string_values(get(item, "columns"))
+        let name = field(item, "name")
+        if name == "" { name = "${table}_${join_columns(columns)}_pk" }
+        return pk(name, columns, !is_derived_name(name, table, strings_from_values(columns), "pk", .None))
+    }
+    if marked.len() > 1 { fail diagnostic("duplicate_entity", "table '$table' marks multiple columns as primary key") }
+    if marked.len() == 1 { return pk("${table}_pkey", arr(marked), false) }
+    .Null
+}
+
+priv fn nested_table(key: str, raw: std.json.Value, dialect: str, internal: std.json.Value) -> std.json.Value fails { Error } {
+    if !raw.is_object() { fail invalid("table '$key' must be an object") }
+    let (prefix, suffix) = split_name(key)
+    let name = field(raw, "name")
+    if name == "" { name = suffix.clone() }
+    let out = obj()
+    put(mut out, "name", s(name))
+    if dialect == "postgresql" {
+        let schema = fallback(get(raw, "schema"), s(prefix))
+        if string(schema) != "" { put(mut out, "schema", move schema) }
+    }
+    let raw_columns = get(raw, "columns")
+    if !raw_columns.is_object() { fail invalid("table '$key' must declare a columns map") }
+    let columns: Vec<std.json.Value> = []
+    let marked: Vec<std.json.Value> = []
+    let known: Set<str> = Set.new()
+    for item in row_values(raw_columns) {
+        let column = drizzle_column(item, get(get(internal, "columns"), field(item, "name")), false)?
+        let col_name = field(column, "name")
+        if truth(get(item, "primaryKey")) { marked.push(s(col_name)) }
+        known.insert(move col_name)
+        columns.push(move column)
+    }
+    put(mut out, "columns", arr(columns))
+    put(mut out, "primaryKey", nested_pk(raw, name, marked)?)
+    let indexes: Vec<std.json.Value> = []
+    for item in row_values(get(raw, "indexes")) {
+        indexes.push(nested_index(item, known, get(get(internal, "indexes"), field(item, "name")))?)
+    }
+    put(mut out, "indexes", arr(indexes))
+    let fks: Vec<std.json.Value> = []
+    for item in row_values(get(raw, "foreignKeys")) { fks.push(drizzle_fk(item, name, dialect, false)?) }
+    put(mut out, "foreignKeys", arr(fks))
+    let uniques: Vec<std.json.Value> = []
+    for item in row_values(get(raw, "uniqueConstraints")) {
+        if !item.is_object() { continue }
+        let unique = obj()
+        let cols = string_values(get(item, "columns"))
+        let label = fallback(get(item, "name"), s("${name}_${join_columns(cols)}_unique"))
+        put(mut unique, "name", move label)
+        put(mut unique, "columns", move cols)
+        copy_present(mut unique, item, ["nullsNotDistinct"])
+        uniques.push(move unique)
+    }
+    put(mut out, "uniqueConstraints", arr(uniques))
+    let checks: Vec<std.json.Value> = []
+    for item in row_values(first(get(raw, "checkConstraints"), get(raw, "checkConstraint"))) {
+        if item.is_object() { checks.push(item.clone()) }
+    }
+    put(mut out, "checkConstraints", arr(checks))
+    let rls = get(raw, "isRLSEnabled")
+    put(mut out, "isRLSEnabled", if rls.is_bool() { rls.clone() } else { b(dialect == "postgresql" && truth(get(raw, "policies"))) })
+    out
+}
+
+priv fn nested_rename_parts(raw: std.json.Value, arity: u64) -> std.json.Value fails { Error } {
+    let key = string(raw)
+    if key.trim() == "" { fail invalid("rename key ${raw.encode()} must be a quoted path") }
+    let parts: Vec<std.json.Value> = []
+    for part in key.split("\".") {
+        let name = part.trim().replace("\"", "")
+        if name != "" { parts.push(s(name)) }
+    }
+    if parts.len() + 1 == arity {
+        let complete: Vec<std.json.Value> = [s("public")]
+        for part in parts { complete.push(part.clone()) }
+        return arr(complete)
+    }
+    if parts.len() != arity { fail invalid("rename key '$key' has ${parts.len()} parts, expected $arity") }
+    arr(parts)
+}
+
+priv fn nested_renames(raw: std.json.Value) -> std.json.Value fails { Error } {
+    let renames: Vec<std.json.Value> = []
+    for kind in ["schema", "table", "column"] {
+        let entries = get(get(raw, "_meta"), "${kind}s")
+        let arity = rename_arity(kind)
+        for before in keys(entries) {
+            renames.push(rename(kind, nested_rename_parts(s(before), arity)?, nested_rename_parts(get(entries, before), arity)?))
+        }
+    }
+    arr(renames)
+}
+
+priv fn nested_schema(raw: std.json.Value, dialect: str) -> std.json.Value fails { Error } {
+    let out = obj()
+    put(mut out, "dialect", s(dialect))
+    if get(raw, "id").is_str() { copy_fields(mut out, raw, ["id"]) }
+    let parent = get(raw, "prevId")
+    if parent.is_str() && truth(parent) { put(mut out, "prevIds", arr([parent.clone()])) }
+    let raw_tables = get(raw, "tables")
+    if !raw_tables.is_object() { fail invalid("nested snapshots key tables by name") }
+    let tables: Vec<std.json.Value> = []
+    let policies: Vec<std.json.Value> = []
+    let internal = get(get(raw, "internal"), "tables")
+    for key in keys(raw_tables) {
+        let table = get(raw_tables, key)
+        let marker = fallback(get(internal, key), get(internal, "public.$key"))
+        tables.push(nested_table(key, table, dialect, marker)?)
+        for item in row_values(get(table, "policies")) {
+            if item.is_object() { policies.push(drizzle_policy(item, get(table, "name"))) }
+        }
+    }
+    for item in row_values(get(raw, "policies")) {
+        if item.is_object() { policies.push(drizzle_policy(item, .Null)) }
+    }
+    put(mut out, "tables", arr(tables))
+    put(mut out, "policies", arr(policies))
+    let declarations: Vec<std.json.Value> = []
+    for schema in row_values(get(raw, "schemas")) {
+        let declared = if schema.is_object() { get(schema, "name") } else { schema.clone() }
+        if declared.is_str() && truth(declared) { declarations.push(move declared) }
+    }
+    put(mut out, "schemas", arr(declarations))
+    let enums: Vec<std.json.Value> = []
+    let raw_enums = get(raw, "enums")
+    for key in keys(raw_enums) {
+        let item = get(raw_enums, key)
+        if !item.is_object() { continue }
+        let (prefix, suffix) = split_name(key)
+        let value = obj()
+        put(mut value, "name", fallback(get(item, "name"), s(suffix)))
+        if dialect == "postgresql" {
+            let schema = get(item, "schema")
+            if schema.is_str() {
+                put(mut value, "schema", move schema)
+            } else if prefix != "" {
+                put(mut value, "schema", s(prefix))
+            }
+        }
+        let values = get(item, "values")
+        if values.is_object() {
+            let names: Vec<std.json.Value> = []
+            for name in keys(values) { names.push(s(name)) }
+            put(mut value, "values", arr(names))
+        } else {
+            put(mut value, "values", string_values(values))
+        }
+        enums.push(move value)
+    }
+    put(mut out, "enums", arr(enums))
+    for kind in ["views", "sequences", "roles"] {
+        let items: Vec<std.json.Value> = []
+        for item in row_values(get(raw, kind)) {
+            if !item.is_object() { continue }
+            items.push(match kind {
+                "views" => drizzle_view(item, dialect, false)?,
+                "sequences" => drizzle_sequence(item, dialect, false),
+                _ => drizzle_role(item)
+            })
+        }
+        put(mut out, kind, arr(items))
+    }
+    put(mut out, "renames", nested_renames(raw)?)
+    canonical_schema(out)?
+}

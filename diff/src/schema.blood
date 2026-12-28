@@ -1,0 +1,691 @@
+namespace bf_diff
+
+
+pub enum Error {
+    Invalid { detail: str }
+}
+
+pub fn message(error: Error) -> str {
+    match error {
+        .Invalid { detail } => detail.clone()
+    }
+}
+
+priv fn invalid(detail: str) -> Error {
+    .Invalid { detail: detail.clone() }
+}
+
+@derive(Copy, std.Eq)
+priv enum Dialect {
+    SQLite,
+    Postgres,
+}
+
+priv fn dialect_name(dialect: Dialect) -> str {
+    if dialect == .SQLite { "sqlite" } else { "postgresql" }
+}
+
+priv struct Column {
+    name: str,
+    declared: str,
+    nullable: bool,
+    default_sql: str,
+    auto_increment: bool,
+}
+
+priv struct Index {
+    name: str,
+    columns: Vec<str>,
+    unique: bool,
+    predicate: str,
+}
+
+priv struct PrimaryKey {
+    name: str,
+    columns: Vec<str>,
+}
+
+priv struct ForeignKey {
+    name: str,
+    columns: Vec<str>,
+    ref_table: str,
+    ref_columns: Vec<str>,
+    on_delete: str,
+    on_update: str,
+}
+
+priv struct Table {
+    name: str,
+    schema_name: str,
+    columns: Vec<Column>,
+    primary: PrimaryKey,
+    indexes: Vec<Index>,
+    foreign: Vec<ForeignKey>,
+}
+
+priv struct Schema {
+    dialect: Dialect,
+    tables: Vec<Table>,
+}
+
+priv fn read_json(data: str, where: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(data) catch {
+        std.json.Bad { .. } => fail invalid("$where is not valid JSON")
+    }
+}
+
+priv fn pick(value: std.json.Value, keys: [str]) -> std.json.Value {
+    for key in keys {
+        if value.get_view(key) is .Some(item) {
+            return item.to_owned()
+        }
+    }
+    .Null
+}
+
+priv fn first_value(value: std.json.Value, keys: [str]) -> std.json.Value {
+    for key in keys {
+        if value.get_view(key) is .Some(item) {
+            if !item.is_null() {
+                return item.to_owned()
+            }
+        }
+    }
+    .Null
+}
+
+priv fn table_at(schema: Schema, name: str) -> Option<u64> {
+    let key = std.text.lower(name)
+    for i in 0..schema.tables.len() {
+        if std.text.lower(schema.tables[i].name) == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn column_at(table: Table, name: str) -> Option<u64> {
+    let key = std.text.lower(name)
+    for i in 0..table.columns.len() {
+        if std.text.lower(table.columns[i].name) == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lower_names(names: [str]) -> Vec<str> {
+    let result: Vec<str> = []
+    for name in names {
+        result.push(std.text.lower(name))
+    }
+    result
+}
+
+priv fn same_name(a: str, b: str) -> bool {
+    std.text.lower(a) == std.text.lower(b)
+}
+
+priv fn squash(s: str) -> str {
+    std.text.join(std.text.split_whitespace(s), " ")
+}
+
+priv fn identifier(value: std.json.Value, where: str) -> str fails { Error } {
+    let name = (value.as_str() ?? "").trim()
+    if name.is_empty() {
+        fail invalid("$where must be a non-empty string, got ${value.encode()}")
+    }
+    for ch in name.chars() {
+        if ch < 32 || ch == 127 || std.text.is_whitespace(ch) || ch == 34 || ch == 39 || ch == 96 ||
+           ch == 91 || ch == 93 || ch == 59 || ch == 92 || ch == 46 {
+            fail invalid("$where '$name' is not a safe identifier (quotes, whitespace, dots and control characters are not allowed)")
+        }
+    }
+    name
+}
+
+priv fn optional_name(value: std.json.Value, where: str) -> str fails { Error } {
+    if value.is_null() || value.as_str() == .Some("") {
+        return ""
+    }
+    identifier(value, where)?
+}
+
+priv fn read_bool(value: std.json.Value, where: str, fallback: bool) -> bool fails { Error } {
+    if value.is_null() {
+        return fallback
+    }
+    if value.as_bool() is .Some(flag) {
+        return flag
+    }
+    let text = std.text.lower((value.as_str() ?? value.encode()).trim())
+    if has_text(["true", "t", "yes", "y", "1"], text) {
+        return true
+    }
+    if has_text(["false", "f", "no", "n", "0"], text) {
+        return false
+    }
+    if value.as_f64() is .Some(number) {
+        if number == 1.0 || number == 0.0 {
+            return number == 1.0
+        }
+    }
+    fail invalid("$where must be a boolean, got ${value.encode()}")
+}
+
+priv fn nullable_string(value: std.json.Value, where: str) -> str fails { Error } {
+    if value.is_null() {
+        return ""
+    }
+    let .Some(text) = value.as_str() else {
+        fail invalid("$where must be a string")
+    }
+    text
+}
+
+priv fn sql_string(value: str) -> str {
+    "'${value.replace("'", "''")}'"
+}
+
+priv fn array_part(value: std.json.Value) -> str {
+    if value.as_str() is .Some(text) {
+        return text
+    }
+    if value.as_bool() is .Some(flag) {
+        return if flag { "True" } else { "False" }
+    }
+    if value.is_null() {
+        return "None"
+    }
+    value.encode()
+}
+
+priv fn sorted_json(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            let by_key: Map<str, u64> = Map.new()
+            let names: Vec<str> = []
+            for i in 0..keys.len() {
+                if !by_key.contains(keys.get(i)) {
+                    names.push(keys.get(i).clone())
+                }
+                by_key.insert(keys.get(i).clone(), i)
+            }
+            names.sort()
+            let members: Vec<str> = []
+            for name in names {
+                let i = by_key.lookup(name) ?? 0
+                members.push("${std.json.encode(name)}:${sorted_json(values.get(i))}")
+            }
+            "{${std.text.join(members, ",")}}"
+        },
+        .List { items } => {
+            let members: Vec<str> = []
+            for i in 0..items.len() {
+                let item = items.get(i)
+                members.push(sorted_json(item))
+            }
+            "[${std.text.join(members, ",")}]"
+        },
+        _ => value.encode(),
+    }
+}
+
+priv fn literal_sql(dialect: Dialect, value: std.json.Value) -> str {
+    match value {
+        .Null => "NULL",
+        .Bool { value: flag } => {
+            if dialect == .Postgres {
+                if flag { "TRUE" } else { "FALSE" }
+            } else {
+                if flag { "1" } else { "0" }
+            }
+        },
+        .Number { .. } => value.encode(),
+        .Str { value: text } => sql_string(text),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let item = items.get(i)
+                parts.push(if dialect == .Postgres { literal_sql(dialect, item) } else { array_part(item) })
+            }
+            if dialect == .Postgres { "ARRAY[${std.text.join(parts, ",")}]" } else { sql_string("{${std.text.join(parts, ",")}}") }
+        },
+        .Object { .. } => sql_string(sorted_json(value)),
+    }
+}
+
+priv fn default_value(dialect: Dialect, value: std.json.Value, where: str) -> str fails { Error } {
+    if value.is_null() {
+        return ""
+    }
+    if value.is_object() {
+        if value.get_view("expr") is .Some(expr) {
+            let text = (expr.as_str() ?? "").trim()
+            if text.is_empty() {
+                fail invalid("$where.\"expr\" must be non-empty SQL text")
+            }
+            return text
+        }
+        for key in ["literal", "value"] {
+            if value.get_view(key) is .Some(item) {
+                return literal_sql(dialect, item)
+            }
+        }
+        fail invalid("$where must be an object with \"expr\" or \"literal\"")
+    }
+    if value.as_str() is .Some(expr) {
+        let text = expr.trim()
+        if text.is_empty() {
+            fail invalid("$where is an empty expression; use {'literal': ''} for an empty string")
+        }
+        return text
+    }
+    literal_sql(dialect, value)
+}
+
+priv fn default_key(column: Column) -> str {
+    let text = std.text.upper(column.default_sql)
+    if has_text(["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", "TRUE", "FALSE", "NULL"], text) {
+        return text
+    }
+    column.default_sql.clone()
+}
+
+priv fn column_refs(value: std.json.Value, where: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    match value {
+        .Null => {},
+        .Str { .. } => out.push(identifier(value, "$where column")?),
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i).clone()
+                let path = "$where[$i]"
+                if item.is_object() {
+                    let name = first_value(item, ["name", "path", "column", "expression"])
+                    if name.is_null() {
+                        fail invalid("$path has no column name")
+                    }
+                    out.push(identifier(name, path)?)
+                } else {
+                    out.push(identifier(item, path)?)
+                }
+            }
+        },
+        _ => fail invalid("$where must be a list of column names"),
+    }
+    out
+}
+
+priv fn object_field(value: std.json.Value, key: str, fallback: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) {
+        return found.to_owned()
+    }
+    .Str { value: fallback.clone() }
+}
+
+priv struct Named {
+    key: str,
+    value: std.json.Value,
+}
+
+priv fn named(value: std.json.Value, where: str) -> Vec<Named> fails { Error } {
+    let out: Vec<Named> = []
+    match value {
+        .Null => {},
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.push(Named { key: keys.get(i).clone(), value: values.get(i).clone() })
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                out.push(Named { key: "", value: item.clone() })
+            }
+        },
+        _ => fail invalid("$where must be a list or object"),
+    }
+    out
+}
+
+priv fn read_column(raw: std.json.Value, where: str, dialect: Dialect) -> Column fails { Error } {
+    if raw.as_str() is .Some(text) {
+        let parts = std.text.split_whitespace(text)
+        if parts.is_empty() {
+            fail invalid("$where is empty")
+        }
+        let declared = if parts.len() > 1 { std.text.join(parts.slice(1, parts.len()), " ") } else { "text" }
+        type_parts(declared)?
+        return Column {
+            name: identifier(.Str { value: parts[0].clone() }, "$where.\"name\"")?,
+            declared: declared,
+            nullable: true,
+            default_sql: "",
+            auto_increment: false,
+        }
+    }
+    if !raw.is_object() {
+        fail invalid("$where must be an object")
+    }
+    let name = identifier(pick(raw, ["name"]), "$where.\"name\"")?
+    let declared = squash(nullable_string(pick(raw, ["type", "dataType", "data_type"]), "$where.\"type\"")?)
+    if declared.is_empty() {
+        fail invalid("$where.\"type\" is required")
+    }
+    type_parts(declared)?
+    let nullable = if raw.get_view("nullable") is .Some(flag) {
+        read_bool(flag, "$where.\"nullable\"", true)?
+    } else {
+        !read_bool(pick(raw, ["notNull", "not_null"]), "$where.\"notNull\"", false)?
+    }
+    Column {
+        name: name,
+        declared: declared,
+        nullable: nullable,
+        default_sql: default_value(dialect, pick(raw, ["default", "defaultValue"]), "$where.\"default\"")?,
+        auto_increment: read_bool(pick(raw, ["autoIncrement", "auto_increment", "identity"]), "$where.\"autoIncrement\"", false)?,
+    }
+}
+
+priv fn read_primary(value: std.json.Value, where: str) -> PrimaryKey fails { Error } {
+    if value.is_object() {
+        let columns = column_refs(pick(value, ["columns", "column"]), "$where.\"columns\"")?
+        let name = if columns.is_empty() { "" } else { optional_name(pick(value, ["name"]), "$where.\"name\"")? }
+        return PrimaryKey { name: name, columns: columns }
+    }
+    PrimaryKey { name: "", columns: column_refs(value, where)? }
+}
+
+priv fn truncate_name(name: str) -> str {
+    if name.len() <= 63 {
+        return name.clone()
+    }
+    let hash = std.crypto.sha1(name)
+    let suffix = std.enc.hex_str(hash)
+    "${name[0..name.floor_char_boundary(54)]}_${suffix[0..8]}"
+}
+
+priv fn index_signature(index: Index) -> str {
+    "${std.json.encode(lower_names(index.columns))}|${index.unique}|${std.text.lower(index.predicate.trim())}"
+}
+
+priv fn foreign_signature(key: ForeignKey) -> str {
+    let delete = if key.on_delete.is_empty() { "NO ACTION" } else { key.on_delete.clone() }
+    let update = if key.on_update.is_empty() { "NO ACTION" } else { key.on_update.clone() }
+    let parts: Vec<str> = [std.text.lower(key.ref_table), delete, update]
+    "${std.json.encode(lower_names(key.columns))}|${std.json.encode(parts)}|${std.json.encode(lower_names(key.ref_columns))}"
+}
+
+priv fn referential_action(value: std.json.Value, where: str) -> str fails { Error } {
+    if value.is_null() {
+        return ""
+    }
+    let text = squash(std.text.lower(nullable_string(value, where)?).replace("_", " "))
+    match text {
+        "noaction" | "no action" => "NO ACTION",
+        "restrict" => "RESTRICT",
+        "cascade" => "CASCADE",
+        "setnull" | "set null" => "SET NULL",
+        "setdefault" | "set default" => "SET DEFAULT",
+        _ => fail invalid("$where '$text' is not a valid referential action"),
+    }
+}
+
+priv fn read_indexes(raw: std.json.Value, table: str, where: str) -> Vec<Index> fails { Error } {
+    let out: Vec<Index> = []
+    let signatures: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    let entries = named(raw, where)?
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let item = entry.value.clone()
+        let path = "$where[$i]"
+        if pick(item, ["origin"]).as_str() == .Some("primary") && pick(item, ["primary"]).as_bool() == .Some(true) {
+            continue
+        }
+        if !item.is_object() && !item.is_array() {
+            fail invalid("$where entries must be objects")
+        }
+        let columns = column_refs(if item.is_array() { item.clone() } else { pick(item, ["columns", "cols"]) }, path)?
+        if columns.is_empty() {
+            fail invalid("$path.\"columns\" must list at least one column")
+        }
+        let unique = read_bool(pick(item, ["unique", "isUnique"]), "$path.\"unique\"", false)?
+        let explicit = optional_name(object_field(item, "name", entry.key), "$path.\"name\"")?
+        let kind = if unique { "unique" } else { "index" }
+        let name = if explicit.is_empty() { truncate_name("${table}_${std.text.join(lower_names(columns), "_")}_$kind") } else { explicit }
+        let index = Index {
+            name: name.clone(),
+            columns: columns,
+            unique: unique,
+            predicate: nullable_string(pick(item, ["where", "predicate"]), "$path.\"where\"")?,
+        }
+        if !signatures.insert(index_signature(index)) {
+            continue
+        }
+        if !names.insert(std.text.lower(name)) {
+            fail invalid("$path.\"name\" '$name' is duplicated on table '$table'")
+        }
+        out.push(index)
+    }
+    out
+}
+
+priv fn read_foreign(raw: std.json.Value, where: str) -> Vec<ForeignKey> fails { Error } {
+    let out: Vec<ForeignKey> = []
+    let signatures: Set<str> = Set.new()
+    let entries = named(raw, where)?
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let item = entry.value.clone()
+        let path = "$where[$i]"
+        let columns = column_refs(pick(item, ["columns", "column"]), path)?
+        if columns.is_empty() {
+            fail invalid("$path.\"columns\" must list at least one column")
+        }
+        let ref_value = first_value(item, ["references", "reference", "foreignKey", "refTable"])
+        let ref_table = if ref_value.is_object() {
+            pick(ref_value, ["table", "foreignTable", "name"])
+        } else if ref_value.is_str() {
+            ref_value.clone()
+        } else {
+            pick(item, ["referenceTable", "referencedTable", "table"])
+        }
+        if ref_table.is_null() {
+            fail invalid("$path does not say which table it references")
+        }
+        let refs = if ref_value.is_object() {
+            pick(ref_value, ["columns", "foreignColumns"])
+        } else if ref_value.is_str() {
+            std.json.Value.Null
+        } else {
+            pick(item, ["referenceColumns", "referencedColumns", "foreignColumns"])
+        }
+        let fk = ForeignKey {
+            name: optional_name(object_field(item, "name", entry.key), "$path.\"name\"")?,
+            columns: columns,
+            ref_table: identifier(ref_table, "$path.\"references.table\"")?,
+            ref_columns: column_refs(refs, "$path.\"references\"")?,
+            on_delete: referential_action(pick(item, ["onDelete", "on_delete", "delete"]), "$path.\"onDelete\"")?,
+            on_update: referential_action(pick(item, ["onUpdate", "on_update", "update"]), "$path.\"onUpdate\"")?,
+        }
+        if signatures.insert(foreign_signature(fk)) {
+            out.push(fk)
+        }
+    }
+    out
+}
+
+priv fn add_unique(mut indexes: Vec<Index>, table: str, columns: Vec<str>, explicit: str) {
+    let name = if explicit.is_empty() { "${table}_${std.text.join(lower_names(columns), "_")}_unique" } else { explicit.clone() }
+    for index in indexes {
+        if same_name(name, index.name) {
+            return
+        }
+    }
+    indexes.push(Index { name: name, columns: columns.clone(), unique: true, predicate: "" })
+}
+
+priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_name: str) -> Table fails { Error } {
+    if !raw.is_object() {
+        fail invalid("$where must be an object")
+    }
+    let actual = if mapped_name.is_empty() { pick(raw, ["name", "tableName"]) } else { std.json.Value.Str { value: mapped_name.clone() } }
+    let name = identifier(actual, "$where.\"name\"")?
+    let schema_name = optional_name(pick(raw, ["schema", "namespace"]), "$where.\"schema\"")?
+    let columns: Vec<Column> = []
+    let flagged: Vec<str> = []
+    let unique_columns: Vec<str> = []
+    let by_name: Set<str> = Set.new()
+    let columns_raw = pick(raw, ["columns"])
+    if columns_raw is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i).clone()
+            let column = read_column(item, "$where.\"columns\"[$i]", dialect)?
+            let key = std.text.lower(column.name)
+            if !by_name.insert(key.clone()) {
+                fail invalid("table '$name' has duplicate column '$key'")
+            }
+            if read_bool(pick(item, ["primaryKey"]), "column '$key'.\"primaryKey\"", false)? {
+                flagged.push(column.name.clone())
+            }
+            if read_bool(pick(item, ["unique"]), "column '$key'.\"unique\"", false)? {
+                unique_columns.push(column.name.clone())
+            }
+            columns.push(column)
+        }
+    }
+    if columns.is_empty() {
+        fail invalid("table '$name' must declare at least one column")
+    }
+    let primary = read_primary(pick(raw, ["primaryKey", "primary_key"]), "$where.\"primaryKey\"")?
+    if primary.columns.is_empty() {
+        primary.columns = flagged
+    }
+    for column in primary.columns {
+        if !by_name.contains(std.text.lower(column)) {
+            fail invalid("table '$name' primary key references unknown column '$column'")
+        }
+    }
+    let raw_indexes = pick(raw, ["indexes"])
+    if dialect == .Postgres && !primary.columns.is_empty() && primary.name.is_empty() {
+        for index in named(raw_indexes, "$where.\"indexes\"")? {
+            let item = index.value.clone()
+            let constraint = pick(item, ["constraint"])
+            if pick(item, ["origin"]).as_str() == .Some("primary") && read_bool(pick(item, ["primary"]), "$where.\"primary\"", false)? && !constraint.is_null() {
+                primary.name = identifier(constraint, "primary key constraint")?
+                break
+            }
+        }
+    }
+    let indexes = read_indexes(raw_indexes, name, "$where.\"indexes\"")?
+    for column in unique_columns {
+        add_unique(mut indexes, name, [column.clone()], "")
+    }
+    for entry in named(pick(raw, ["uniqueConstraints", "unique"]), "$where.\"uniqueConstraints\"")? {
+        let item = entry.value.clone()
+        let cols = column_refs(if item.is_array() { item.clone() } else { pick(item, ["columns", "column"]) }, "uniqueConstraint")?
+        if !cols.is_empty() {
+            let explicit = optional_name(object_field(item, "name", entry.key), "uniqueConstraint.\"name\"")?
+            add_unique(mut indexes, name, cols, explicit)
+        }
+    }
+    for index in indexes {
+        for column in index.columns {
+            if !by_name.contains(std.text.lower(column)) {
+                fail invalid("index '${index.name}' on table '$name' references unknown column '$column'")
+            }
+        }
+    }
+    let foreign = read_foreign(pick(raw, ["foreignKeys", "foreign_key"]), "$where.\"foreignKeys\"")?
+    for fk in foreign {
+        for column in fk.columns {
+            if !by_name.contains(std.text.lower(column)) {
+                fail invalid("foreign key on table '$name' references unknown column '$column'")
+            }
+        }
+    }
+    for column in columns {
+        if !column.auto_increment {
+            continue
+        }
+        if !integer_family(dialect, column.declared) {
+            fail invalid("table '$name': autoIncrement on '${column.name}' needs an integer type, got '${column.declared}'")
+        }
+        if dialect == .SQLite {
+            if primary.columns.len() != 1 || !same_name(primary.columns[0], column.name) {
+                fail invalid("table '$name': SQLite AUTOINCREMENT requires an INTEGER PRIMARY KEY column")
+            }
+            if column.nullable {
+                fail invalid("table '$name': AUTOINCREMENT column '${column.name}' must be NOT NULL")
+            }
+        }
+    }
+    Table {
+        name: name,
+        schema_name: if dialect == .Postgres { schema_name } else { "" },
+        columns: columns,
+        primary: primary,
+        indexes: indexes,
+        foreign: foreign,
+    }
+}
+
+priv fn parse_schema(document: str) -> Schema fails { Error } {
+    let value = read_json(document, "schema")?
+    if !value.is_object() {
+        fail invalid("schema must be an object")
+    }
+    let raw_dialect = pick(value, ["dialect"])
+    if raw_dialect.is_null() {
+        fail invalid("schema is missing required key \"dialect\"")
+    }
+    let dialect_text = nullable_string(raw_dialect, "schema \"dialect\"")?
+    let dialect: Dialect = match std.text.lower(dialect_text.trim()) {
+        "sqlite" | "d1" | "libsql" | "bun-sqlite" | "better-sqlite3" | "turso" => .SQLite,
+        "postgres" | "pg" | "postgresql" | "neon" | "supabase" => .Postgres,
+        _ => fail invalid("unsupported dialect '$dialect_text'; expected one of: better-sqlite3, bun-sqlite, d1, libsql, neon, pg, postgres, postgresql, sqlite, supabase, turso"),
+    }
+    let schema = Schema { dialect: dialect, tables: [] }
+    let table_names: Set<str> = Set.new()
+    let entries = named(pick(value, ["tables"]), "\"tables\"")?
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let table = read_table(entry.value, "tables[$i]", dialect, entry.key)?
+        let key = std.text.lower(table.name)
+        if !table_names.insert(key.clone()) {
+            fail invalid("duplicate table '$key' in schema")
+        }
+        schema.tables.push(table)
+    }
+    for i in 0..schema.tables.len() {
+        for j in 0..schema.tables[i].foreign.len() {
+            let fk = schema.tables[i].foreign[j].clone()
+            if table_at(schema, fk.ref_table) is .Some(target) {
+                let table = schema.tables[target].clone()
+                let columns = if fk.ref_columns.is_empty() { table.primary.columns.clone() } else { fk.ref_columns.clone() }
+                let label = "'${schema.tables[i].name}'.'${fk.columns[0]}'"
+                if columns.is_empty() {
+                    fail invalid("foreign key on $label targets '${fk.ref_table}' with no columns and that table has no primary key")
+                }
+                for column in columns {
+                    if column_at(table, column).is_none() {
+                        fail invalid("foreign key from $label targets unknown column '${fk.ref_table}'.'$column'")
+                    }
+                }
+                schema.tables[i].foreign[j].ref_columns = columns
+            }
+        }
+    }
+    schema
+}
+
+priv fn has_text(values: [str], needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}

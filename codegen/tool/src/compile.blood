@@ -1,0 +1,431 @@
+namespace bf_gen
+
+pub struct Reference {
+    alias: str
+    table: str
+}
+
+pub struct Scope {
+    refs: Vec<Reference> = []
+    nullable: Set<str> = Set.new()
+}
+
+pub struct Projection {
+    label: str
+    logical: Logical
+    nullable: bool
+    origin: str = ""
+}
+
+pub struct CompiledQuery {
+    source: str
+    query: Query
+    projections: Vec<Projection>
+    postgres: str
+    sqlite: str
+    markers: Vec<Marker>
+    scope: Scope
+}
+
+pub fn compile_query(query: Query, tables: [Table], path: str, mut diags: Diagnostics) -> Option<CompiledQuery> {
+    let src = Source { path: path.clone(), text: query.sql.clone(), context: "query '${query.name}'" }
+    let scanned = scan(query.sql)
+    if !check_slots(query, scanned.markers, src, mut diags) {
+        return .None
+    }
+    let scope = read_scope(scanned.tokens, tables, src, mut diags)
+    let .Some(projections) = read_projections(query, scanned.tokens, scope, tables, src, mut diags) else { return .None }
+    .Some(CompiledQuery {
+        source: path.clone(),
+        query: query.clone(),
+        projections: move projections,
+        postgres: bake(query.sql, scanned.markers, "$"),
+        sqlite: bake(query.sql, scanned.markers, "?"),
+        markers: move scanned.markers,
+        scope: move scope
+    })
+}
+
+priv fn check_slots(query: Query, markers: [Marker], src: Source, mut diags: Diagnostics) -> bool {
+    let used: Set<u64> = Set.new()
+    let errors = diags.errors
+    for marker in markers {
+        if marker.dollar != markers[0].dollar {
+            diags.add("error", "mixed_placeholder_style", "query '${query.name}' mixes $$n and ?n parameter markers", src, .Some(marker.start), "pick one style; the tool bakes both $$n for PostgreSQL and ?n for SQLite")
+            return false
+        }
+    }
+    let hint = parameter_hint(query.params)
+    for marker in markers {
+        if !used.insert(marker.slot) { continue }
+        if marker.slot == 0 {
+            diags.add("error", "zero_slot", "query '${query.name}' uses parameter slot 0", src, .Some(marker.start), "parameter slots are numbered from 1")
+        } else if marker.slot > query.params.len() {
+            diags.add("error", "extra_placeholder", "query '${query.name}' references parameter slot ${marker.slot} but declares ${query.params.len()}", src, .Some(marker.start), hint)
+        }
+    }
+    for i in 0..query.params.len() {
+        if !used.contains(i + 1) {
+            diags.add("error", "unused_parameter", "query '${query.name}' declares parameter '${query.params[i].name}' at slot ${i + 1} but its SQL never references it", src, .None, hint)
+        }
+    }
+    diags.errors == errors
+}
+
+priv fn parameter_hint(params: [Column]) -> str {
+    if params.len == 0 { return r#"declare it: "params": [{"name": "...", "type": "..."}]"# }
+    let parts: Vec<str> = []
+    for i in 0..params.len { parts.push("$$${i + 1} ${params[i].name}") }
+    "declared parameters: ${std.text.join(parts, ", ")}"
+}
+
+priv fn find_word(tokens: [Token], wanted: str, start: u64) -> u64 {
+    for i in start..tokens.len {
+        if tokens[i].depth == 0 && tokens[i].word == wanted { return i }
+    }
+    tokens.len
+}
+
+priv fn from_stop(word: str) -> bool {
+    contains_word(["where", "group", "order", "having", "limit", "offset", "union", "intersect", "except", "window", "for", "returning"], word)
+}
+
+priv fn join_word(word: str) -> bool {
+    contains_word(["join", "inner", "left", "right", "full", "cross", "outer", "natural"], word)
+}
+
+priv fn alias_token(t: Token) -> bool {
+    t.identifier && !from_stop(t.word) && !join_word(t.word) && !contains_word(["select", "from", "as", "on", "using"], t.word)
+}
+
+priv fn skip_group(tokens: [Token], start: u64) -> u64 {
+    for i in start + 1..tokens.len {
+        if tokens[i].depth <= tokens[start].depth {
+            return if tokens[i].text == ")" { i + 1 } else { i }
+        }
+    }
+    tokens.len
+}
+
+priv fn table_named(tables: [Table], name: str) -> Option<u64> {
+    for i in 0..tables.len {
+        if tables[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_scope(tokens: [Token], tables: [Table], src: Source, mut diags: Diagnostics) -> Scope {
+    let out = Scope {}
+    let selected = find_word(tokens, "select", 0)
+    let from = find_word(tokens, "from", selected)
+    if from == tokens.len { return out }
+    let ctes: Set<str> = Set.new()
+    if selected > 0 && tokens[0].word == "with" {
+        for i in 1..selected {
+            if tokens[i].depth == 0 && tokens[i].identifier && tokens[i + 1].word == "as" {
+                ctes.insert(unquote(tokens[i].text))
+            }
+        }
+    }
+    let i = from + 1
+    let join = ""
+    while i < tokens.len {
+        let tok = tokens[i]
+        if tok.depth > 0 {
+            i += 1
+            continue
+        }
+        if from_stop(tok.word) || tok.text == ";" { break }
+        if tok.word == "on" || tok.word == "using" {
+            i += 1
+            while i < tokens.len {
+                let next = tokens[i]
+                if next.depth == 0 && (join_word(next.word) || from_stop(next.word) || next.text == ",") { break }
+                i += 1
+            }
+            continue
+        }
+        if join_word(tok.word) {
+            if tok.word == "full" || tok.word == "natural" {
+                let kind = std.text.upper(tok.word)
+                diags.add("error", "unsupported_join", "${src.context} uses a $kind JOIN, which the compiler cannot assign nullability to", src, .Some(tok.start), "rewrite with LEFT JOIN, or declare each column's nullability under columns")
+                return out
+            }
+            if tok.word == "left" || tok.word == "right" { join = tok.word.clone() }
+            i += 1
+            continue
+        }
+        if tok.text == "," {
+            join = ""
+            i += 1
+            continue
+        }
+        let table = ""
+        let alias = ""
+        let derived = tok.text == "("
+        if tok.identifier {
+            let last = i
+            i += 1
+            while i + 1 < tokens.len && tokens[i].text == "." && tokens[i + 1].identifier {
+                last = i + 1
+                i += 2
+            }
+            alias = unquote(tokens[last].text)
+            table = alias.clone()
+            if i < tokens.len && tokens[i].text == "(" { derived = true }
+        } else if !derived {
+            i += 1
+            continue
+        }
+        if derived {
+            i = skip_group(tokens, i)
+            table = ""
+            alias = ""
+        }
+        if i < tokens.len && tokens[i].word == "as" { i += 1 }
+        if i < tokens.len && alias_token(tokens[i]) {
+            alias = unquote(tokens[i].text)
+            i += 1
+        }
+        if derived && alias.is_empty() {
+            diags.add("warning", "anonymous_subquery", "${src.context} reads an unaliased subquery", src, .Some(tok.start), "give it an alias; its columns cannot be resolved without one")
+            continue
+        }
+        if !table.is_empty() && table_named(tables, table).is_none() {
+            if !ctes.contains(table) {
+                let names: Vec<str> = []
+                for t in tables { names.push(t.name.clone()) }
+                names.sort()
+                let hint = if names.is_empty() { "no tables were declared" } else { "declared tables: ${std.text.join(names, ", ")}" }
+                diags.add("warning", "unresolved_table", "${src.context} reads '$table', which is not a declared table", src, .Some(tok.start), hint)
+            }
+            table = ""
+        }
+        if join == "left" {
+            out.nullable.insert(alias.clone())
+        } else if join == "right" {
+            for ref in out.refs { out.nullable.insert(ref.alias.clone()) }
+        }
+        out.refs.push(Reference { alias: move alias, table: move table })
+        join = ""
+    }
+    out
+}
+
+priv fn aliases(scope: Scope) -> str {
+    let parts: Vec<str> = []
+    for ref in scope.refs {
+        let name = if ref.table.is_empty() { "unresolved" } else { ref.table.clone() }
+        parts.push("${ref.alias} -> $name")
+    }
+    if parts.is_empty() { "(none)" } else { std.text.join(parts, ", ") }
+}
+
+priv fn plain_path(tokens: [Token]) -> Vec<str> {
+    let out: Vec<str> = []
+    if tokens.len == 0 || tokens.len > 5 || tokens.len % 2 == 0 { return out }
+    for i in 0..tokens.len {
+        if i % 2 == 0 {
+            if !tokens[i].identifier { return [] }
+            out.push(unquote(tokens[i].text))
+        } else if tokens[i].text != "." {
+            return []
+        }
+    }
+    out
+}
+
+priv fn read_projections(query: Query, tokens: [Token], scope: Scope, tables: [Table], src: Source, mut diags: Diagnostics) -> Option<Vec<Projection>> {
+    let out: Vec<Projection> = []
+    let consumed: Set<str> = Set.new()
+    let head = find_word(tokens, "select", 0)
+    if head >= tokens.len || head + 1 == tokens.len {
+        diags.add("error", "no_select_list", "${src.context} has no top-level SELECT list to compile", src, .None, "only SELECT queries are generated")
+        return .None
+    }
+    let start = head + 1
+    if tokens[start].word == "distinct" || tokens[start].word == "all" { start += 1 }
+    let i = start
+    while i <= tokens.len {
+        let end = i == tokens.len || (tokens[i].depth == 0 && (tokens[i].word == "from" || tokens[i].word == "into" || tokens[i].text == ";"))
+        if end || (tokens[i].depth == 0 && tokens[i].text == ",") {
+            if start == i {
+                diags.error("no_select_list", "${src.context} has an empty SELECT item", src)
+                return .None
+            }
+            let items = tokens[start..i]
+            if !read_projection(items, query, scope, tables, src, mut diags, mut out, mut consumed) { return .None }
+            start = i + 1
+        }
+        if end { break }
+        i += 1
+    }
+    let leftovers: Vec<str> = []
+    for column in query.declarations {
+        if !consumed.contains(column.name) { leftovers.push(column.name.clone()) }
+    }
+    if !leftovers.is_empty() {
+        diags.add("error", "extra_declared_column", "${src.context} declares ${leftovers.len()} column(s) its SELECT list does not produce: ${std.text.join(leftovers, ", ")}", src, .None, "the list projects ${out.len()} column(s)")
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Table], src: Source, mut diags: Diagnostics, mut out: Vec<Projection>, mut consumed: Set<str>) -> bool {
+    let count = tokens.len
+    let offset: Option<u64> = .Some(tokens[0].start)
+    if (count == 1 && tokens[0].text == "*") || (count == 3 && tokens[0].identifier && tokens[1].text == "." && tokens[2].text == "*") {
+        let qualifier = if count == 1 { "" } else { unquote(tokens[0].text) }
+        return expand_star(qualifier, query, scope, tables, src, offset, mut diags, mut out, mut consumed)
+    }
+    let label = ""
+    let end = count
+    for i in 0..count {
+        if tokens[i].depth == 0 && tokens[i].word == "as" {
+            if i + 2 != count || !tokens[i + 1].identifier {
+                diags.add("error", "bad_alias", "${src.context} has an unusable alias after AS", src, offset, "give the projection one identifier")
+                return false
+            }
+            label = unquote(tokens[i + 1].text)
+            end = i
+            break
+        }
+    }
+    let path = plain_path(tokens[0..end])
+    if end > 5 && tokens[0].identifier && tokens[1].text == "." && path.is_empty() {
+        let dotted = true
+        for i in 0..end {
+            dotted = dotted && if i % 2 == 0 { tokens[i].identifier } else { tokens[i].text == "." }
+        }
+        if dotted {
+            diags.add("error", "bad_column_ref", "${src.context} projects a column reference with too many qualifiers", src, offset, "use the table alias and column name")
+            return false
+        }
+    }
+    if label.is_empty() {
+        if !path.is_empty() {
+            label = path[path.len() - 1].clone()
+        } else if count >= 2 && tokens[count - 1].identifier {
+            label = unquote(tokens[count - 1].text)
+            path = plain_path(tokens[0..count - 1])
+        } else {
+            let text = tokens[0].text
+            diags.add("error", "unlabeled_projection", "${src.context} projects '$text' with no name to bind it to", src, offset, "add an alias: coalesce(bio, '') AS bio")
+            return false
+        }
+    }
+    if !path.is_empty() {
+        let qualifier = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
+        let column_name = path[path.len() - 1]
+        let unresolved = false
+        for ref in scope.refs {
+            if !qualifier.is_empty() && qualifier == ref.alias && ref.table.is_empty() { unresolved = true }
+        }
+        if !unresolved {
+            let .Some(proj) = resolve_column(label, qualifier, column_name, scope, tables, src, offset, mut diags) else { return false }
+            if !validate_projection(proj, query, src, mut consumed, mut diags) { return false }
+            out.push(move proj)
+            return true
+        }
+    }
+    for column in query.declarations {
+        if column.name == label {
+            consumed.insert(label.clone())
+            out.push(Projection { label: move label, logical: column.logical.clone(), nullable: column.nullable ?? false })
+            return true
+        }
+    }
+    diags.add("error", "unresolved_projection", "${src.context} projects '$label' from an expression, so its type cannot be derived from the schema", src, offset, "declare its name and type under columns")
+    false
+}
+
+priv fn expand_star(qualifier: str, query: Query, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics, mut out: Vec<Projection>, mut consumed: Set<str>) -> bool {
+    let matching = false
+    let expanded = false
+    for ref in scope.refs {
+        if qualifier.is_empty() || ref.alias == qualifier {
+            matching = true
+            if table_named(tables, ref.table) is .Some(at) {
+                expanded = true
+                for column in tables[at].columns {
+                    let proj = project(column.name, column, ref, scope)
+                    if !validate_projection(proj, query, src, mut consumed, mut diags) { return false }
+                    out.push(move proj)
+                }
+            }
+        }
+    }
+    if !qualifier.is_empty() && !matching {
+        diags.add("error", "unknown_table_alias", "${src.context} projects $qualifier.*, which is not in its FROM clause", src, offset, "aliases in scope: ${aliases(scope)}")
+        return false
+    }
+    if !expanded {
+        diags.add("error", "star_without_table", "${src.context} projects a star without a declared table", src, offset, "list the columns explicitly")
+        return false
+    }
+    true
+}
+
+priv fn project(label: str, col: Column, ref: Reference, scope: Scope) -> Projection {
+    Projection {
+        label: label.clone(),
+        logical: col.logical.clone(),
+        nullable: (col.nullable ?? false) || scope.nullable.contains(ref.alias),
+        origin: "${ref.table}.${col.name}"
+    }
+}
+
+priv fn resolve_column(label: str, alias: str, name: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Option<Projection> {
+    let matches: Vec<Projection> = []
+    let holders: Vec<str> = []
+    let known: Set<str> = Set.new()
+    for ref in scope.refs {
+        if table_named(tables, ref.table) is .Some(at) {
+            for col in tables[at].columns {
+                known.insert(col.name.clone())
+                if (alias.is_empty() || ref.alias == alias) && col.name == name {
+                    matches.push(project(label, col, ref, scope))
+                    holders.push(ref.alias.clone())
+                }
+            }
+        }
+    }
+    if matches.is_empty() {
+        let close = nearest(name, known.items_view())
+        let hint = if close.is_empty() {
+            if alias.is_empty() { "no declared column matches that name" } else { "aliases in scope: ${aliases(scope)}" }
+        } else {
+            let suggestions: Vec<str> = []
+            for candidate in close {
+                suggestions.push(if alias.is_empty() { "`$candidate`" } else { "`$alias.$candidate`" })
+            }
+            "did you mean ${std.text.join(suggestions, ", ")}?"
+        }
+        let qualified = if alias.is_empty() { "'$name'" } else { "'$name' of '$alias'" }
+        diags.add("error", "unknown_column", "${src.context} projects column $qualified, which its FROM clause does not declare", src, offset, hint)
+        return .None
+    }
+    if matches.len() > 1 && alias.is_empty() {
+        diags.add("error", "ambiguous_column", "${src.context} projects '$name', which ${std.text.join(holders, " and ")} both declare", src, offset, "qualify it: ${holders[0]}.$name")
+        return .None
+    }
+    .Some(matches[0].clone())
+}
+
+priv fn validate_projection(proj: Projection, query: Query, src: Source, mut consumed: Set<str>, mut diags: Diagnostics) -> bool {
+    for col in query.declarations {
+        if col.name != proj.label { continue }
+        consumed.insert(col.name.clone())
+        let valid = true
+        if col.nullable is .Some(declared) && declared != proj.nullable {
+            diags.add("error", "projection_nullability_mismatch", "${src.context} declares column '${proj.label}' with nullability that disagrees with the schema", src, .None, "${proj.origin} is nullable in the schema, or arrives through a JOIN that can miss a row")
+            valid = false
+        }
+        if !agrees(proj.logical, col.logical) {
+            diags.add("error", "projection_type_mismatch", "${src.context} declares column '${proj.label}' as ${col.logical.variant} but the schema derives ${proj.logical.variant} from ${proj.origin}", src, .None, "the emitted field would decode real rows into the wrong type")
+            valid = false
+        }
+        return valid
+    }
+    true
+}

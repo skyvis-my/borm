@@ -25,7 +25,7 @@ pub enum ListOp {
 /// stays checkable on its own, which is what its tests and the feature matrix need.
 @derive(Eq, Show)
 pub enum Predicate {
-    /// `"col" = $n` and friends.
+    /// `"col" = $n` and friends. A `.Null` operand is refused at build, since it matches no row.
     Cmp(Op, str, Value)
     /// `"col" IN ($1, $2)`.
     List(ListOp, str, Vec<Value>)
@@ -38,6 +38,8 @@ pub enum Predicate {
     Raw(str)
 }
 
+/// `"col" <op> $n`. A `.Null` operand never matches a row, so it is refused at build with
+/// `BuildError.NullCompare`; a null test is `is_null` or `is_not_null`.
 pub fn Predicate.cmp(op: Op, column: str, move v: Value) -> Predicate {
     .Cmp(op, column.clone(), v)
 }
@@ -90,6 +92,18 @@ pub fn ListOp.text(o: ListOp) -> str {
     }
 }
 
+/// Ordering has no equivalent null test. Require a real comparison bound.
+priv fn Op.null_test(o: Op) -> str {
+    match o {
+        .Eq => "is_null",
+        .Ne => "is_not_null",
+        .Lt => "a non-null value",
+        .Le => "a non-null value",
+        .Gt => "a non-null value",
+        .Ge => "a non-null value",
+    }
+}
+
 /// How many binds this predicate contributes, before it is rendered.
 pub fn Predicate.bind_count(p: Predicate) -> u64 {
     match p {
@@ -114,6 +128,7 @@ priv fn fold_binds(ps: [Predicate]) -> u64 {
 priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Predicate, t: Table) fails { BuildError } {
     match p {
         .Cmp(op, column, v) => {
+            if v is .Null { fail .NullCompare { column: column.clone(), op, instead: op.null_test() } }
             check_value(t, column, v)?
             sql.push(d.quote(column)?)
             sql.push(" ")

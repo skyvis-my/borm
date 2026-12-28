@@ -107,7 +107,7 @@ pub fn is_null<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NULL") }
 /// `a IS NOT NULL`
 pub fn is_not_null<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NOT NULL") }
 
-/// `a IS TRUE` (PostgreSQL and SQLite 3.23+)
+/// `a IS TRUE` (PostgreSQL, SQLite 3.23+, and MySQL 8, which all spell it the same way)
 pub fn is_true<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS TRUE") }
 
 /// `a IS FALSE`
@@ -119,8 +119,8 @@ pub fn is_not_true<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NOT TRUE") }
 /// `a IS NOT FALSE`
 pub fn is_not_false<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NOT FALSE") }
 
-/// `a IS UNKNOWN` on PostgreSQL. SQLite has no `IS UNKNOWN`, so rendering this for
-/// `Dialect.Sqlite` fails with `Error.DialectMismatch`.
+/// `a IS UNKNOWN` on PostgreSQL and MySQL (both spell it the same way). SQLite has no `IS UNKNOWN`, so
+/// rendering this for `Dialect.Sqlite` fails with `Error.DialectMismatch`.
 pub fn is_unknown<A: ToExpr>(a: A) -> Pred {
     let left: Expr = a.to_expr()
     let out: Expr = empty()
@@ -129,19 +129,22 @@ pub fn is_unknown<A: ToExpr>(a: A) -> Pred {
         return Pred { e: out }
     }
     push_expr(mut out, left)
-    push_only(mut out, Dialect.Postgres, " IS UNKNOWN")
+    push_spell(mut out, spell_no_sqlite(" IS UNKNOWN", " IS UNKNOWN"))
     Pred { e: out }
 }
 
 /// `a LIKE b`, binding the pattern as a value. A `%` or `_` supplied by an end user still acts as
-/// a wildcard: escape it before calling if the pattern is untrusted input.
+/// a wildcard: escape it before calling if the pattern is untrusted input. MySQL compares `LIKE`
+/// case-insensitively under its default collation, unlike PostgreSQL and SQLite, so pass a
+/// case-sensitive collation or compare with `=` when case matters.
 pub fn like<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred { bin_pred(a, " LIKE ", pat) }
 
 /// `a NOT LIKE b`
 pub fn not_like<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred { bin_pred(a, " NOT LIKE ", pat) }
 
-/// `a ILIKE b` (case-insensitive). PostgreSQL only; SQLite has no `ILIKE`, so rendering for
-/// `Dialect.Sqlite` fails. Emulate it with `lower(a) LIKE lower(b)`.
+/// `a ILIKE b` (case-insensitive). PostgreSQL only: neither SQLite nor MySQL has `ILIKE`, so rendering
+/// for either fails with `Error.DialectMismatch`. Emulate it with `lower(a) LIKE lower(b)`, which is
+/// already the MySQL default.
 pub fn ilike<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred {
     let left: Expr = a.to_expr()
     let right: Expr = pat.to_expr()
@@ -156,7 +159,8 @@ pub fn ilike<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred {
     Pred { e: out }
 }
 
-/// `a GLOB b`. SQLite only; PostgreSQL has no `GLOB`, so rendering for `Dialect.Postgres` fails.
+/// `a GLOB b`. SQLite only: PostgreSQL and MySQL have no `GLOB`, so rendering for either fails with
+/// `Error.DialectMismatch`.
 pub fn glob<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred {
     let left: Expr = a.to_expr()
     let right: Expr = pat.to_expr()
@@ -174,17 +178,16 @@ pub fn glob<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred {
 /// `a IN (x, y, ...)`.
 ///
 /// Empty `xs` emits `1 = 0` rather than invalid `IN ()`, so an empty allow-list selects nothing
-/// instead of failing at execution. Any element that encodes to `NULL` follows standard
-/// three-valued logic. The list length is data-derived, so the fragment is marked dynamic.
+/// instead of failing at execution. An operand that emits nothing or carries a recorded error still
+/// fails: the constant never hides a broken left side. Any element that encodes to `NULL` follows
+/// standard three-valued logic. The list length is data-derived, so the fragment is marked dynamic.
 pub fn in_list<A: ToExpr, T: ToExpr>(a: A, xs: [T]) -> Pred {
     let left: Expr = a.to_expr()
     if left.is_empty() {
         return Pred { e: mark_empty(left) }
     }
     if xs.len() == 0u64 {
-        let out: Expr = empty()
-        push_text(mut out, "1 = 0")
-        return Pred { e: out }
+        return Pred { e: const_with_operand_error(left, "1 = 0") }
     }
     let out: Expr = empty()
     push_expr(mut out, left)
@@ -200,16 +203,15 @@ pub fn in_list<A: ToExpr, T: ToExpr>(a: A, xs: [T]) -> Pred {
 }
 
 /// `a NOT IN (x, y, ...)`. Empty `xs` emits `1 = 1` so an empty deny-list selects everything
-/// instead of inverting the test through `NOT IN ()`.
+/// instead of inverting the test through `NOT IN ()`. As with `in_list`, a broken operand keeps its
+/// own failure instead of becoming that constant.
 pub fn not_in_list<A: ToExpr, T: ToExpr>(a: A, xs: [T]) -> Pred {
     let left: Expr = a.to_expr()
     if left.is_empty() {
         return Pred { e: mark_empty(left) }
     }
     if xs.len() == 0u64 {
-        let out: Expr = empty()
-        push_text(mut out, "1 = 1")
-        return Pred { e: out }
+        return Pred { e: const_with_operand_error(left, "1 = 1") }
     }
     let out: Expr = empty()
     push_expr(mut out, left)
@@ -230,6 +232,16 @@ priv fn mark_empty(e: Expr) -> Expr {
     push_expr(mut out, e)
     mark(mut out, Error.EmptyList)
     out
+}
+
+/// The literal constant `s` emitted for an empty `IN`/`NOT IN` list, or `e`'s own first error when
+/// the operand is already broken. Dropping the operand's text is what keeps the fragment valid SQL,
+/// so it must not also drop the reason that operand was unusable.
+priv fn const_with_operand_error(e: Expr, s: str) -> Expr {
+    if e.err is Option.Some(err) {
+        return failed(err)
+    }
+    text(s)
 }
 
 /// `a IN (<sub>)` where `sub` is a parenthesized expression or a subquery built elsewhere.

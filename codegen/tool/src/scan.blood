@@ -1,0 +1,221 @@
+namespace bf_gen
+
+pub fn alpha(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+pub fn digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+pub fn ident_start(c: u8) -> bool {
+    alpha(c) || c == 95
+}
+
+pub fn ident_byte(c: u8) -> bool {
+    ident_start(c) || digit(c)
+}
+
+pub fn whitespace(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+pub struct Token {
+    text: str
+    word: str = ""
+    start: u64
+    depth: u64
+    identifier: bool = false
+}
+
+@derive(Copy)
+pub struct Marker {
+    start: u64
+    end: u64
+    dollar: bool
+    slot: u64
+}
+
+pub struct Scan {
+    tokens: Vec<Token> = []
+    markers: Vec<Marker> = []
+}
+
+priv fn delimited(sql: str, at: u64, quote: u8) -> u64 {
+    let i = at + 1
+    while i < sql.len() {
+        if sql.byte(i) == quote {
+            if i + 1 >= sql.len() || sql.byte(i + 1) != quote {
+                return i + 1
+            }
+            i += 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn block_comment(sql: str, at: u64) -> u64 {
+    let level: u64 = 1
+    let i = at + 2
+    while i + 1 < sql.len() {
+        let first = sql.byte(i)
+        let second = sql.byte(i + 1)
+        if first == 47 && second == 42 {
+            level += 1
+            i += 2
+        } else if first == 42 && second == 47 {
+            level -= 1
+            i += 2
+            if level == 0 {
+                return i
+            }
+        } else {
+            i += 1
+        }
+    }
+    sql.len()
+}
+
+priv fn dollar_quote(sql: str, start: u64) -> Option<u64> {
+    let i = start + 1
+    if i >= sql.len() {
+        return .None
+    }
+    if sql.byte(i) != 36 {
+        if !ident_start(sql.byte(i)) {
+            return .None
+        }
+        while i < sql.len() && ident_byte(sql.byte(i)) {
+            i += 1
+        }
+        if i == sql.len() || sql.byte(i) != 36 {
+            return .None
+        }
+    }
+    let delimiter = sql[start..i + 1]
+    let close = sql.find_from(delimiter, i + 1) catch { NotFound { .. } => return .Some(sql.len()) }
+    .Some(close + delimiter.len())
+}
+
+pub fn scan(sql: str) -> Scan {
+    let result = Scan {}
+    let i: u64 = 0
+    let depth: u64 = 0
+    let highest: u64 = 0
+    while i < sql.len() {
+        let start = i
+        let c = sql.byte(i)
+        if whitespace(c) {
+            i += 1
+            continue
+        }
+        if c == 45 && i + 1 < sql.len() && sql.byte(i + 1) == 45 {
+            i = sql.find_from("\n", i) ?? sql.len()
+            continue
+        }
+        if c == 47 && i + 1 < sql.len() && sql.byte(i + 1) == 42 {
+            i = block_comment(sql, i)
+            continue
+        }
+        if c == 39 || c == 34 || c == 96 {
+            i = delimited(sql, i, c)
+            result.tokens.push(Token { text: sql[start..i].clone(), start: start, depth: depth, identifier: c != 39 })
+            continue
+        }
+        if c == 36 {
+            if dollar_quote(sql, i) is .Some(end) {
+                i = end
+                result.tokens.push(Token { text: sql[start..i].clone(), start: start, depth: depth })
+                continue
+            }
+        }
+        if c == 63 || c == 36 {
+            i += 1
+            while i < sql.len() && digit(sql.byte(i)) {
+                i += 1
+            }
+            if i > start + 1 || c == 63 {
+                let slot = if i == start + 1 {
+                    if highest == std.u64.MAX { highest } else { highest + 1 }
+                } else {
+                    std.num.parse_u64(sql[start + 1..i]) ?? std.u64.MAX
+                }
+                highest = std.num.max(slot, highest)
+                result.markers.push(Marker { start: start, end: i, dollar: c == 36, slot: slot })
+            }
+            result.tokens.push(Token { text: sql[start..i].clone(), start: start, depth: depth })
+            continue
+        }
+        if ident_start(c) || c >= 128 || digit(c) {
+            let numeric = digit(c)
+            i += 1
+            while i < sql.len() {
+                let b = sql.byte(i)
+                if !ident_byte(b) && b < 128 && !(numeric && b == 46) && !(!numeric && b == 36) {
+                    break
+                }
+                i += 1
+            }
+            let text = sql[start..i].clone()
+            let word = std.text.lower(text)
+            result.tokens.push(Token { text: move text, word: move word, start: start, depth: depth, identifier: !numeric })
+            continue
+        }
+        if c == 41 && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+        result.tokens.push(Token { text: sql[start..i].clone(), start: start, depth: depth })
+        if c == 40 {
+            depth += 1
+        }
+    }
+    result
+}
+
+pub fn bake(sql: str, markers: [Marker], lead: str) -> str {
+    rewrite_markers(sql, markers, lead, true)
+}
+
+pub fn bake_mysql(sql: str, markers: [Marker]) -> str {
+    rewrite_markers(sql, markers, "?", false)
+}
+
+priv fn rewrite_markers(sql: str, markers: [Marker], lead: str, numbered: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    for marker in markers {
+        out.push(sql[at..marker.start])
+        out.push(lead)
+        if numbered { std.text.push_u64(mut out, marker.slot) }
+        at = marker.end
+    }
+    out.push(sql[at..sql.len()])
+    out
+}
+
+pub fn unquote(name: str) -> str {
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        return name[1..name.len() - 1].clone().replace("\"\"", "\"")
+    }
+    if name.len() >= 2 && name.starts_with("`") && name.ends_with("`") {
+        return name[1..name.len() - 1].clone().replace("``", "`")
+    }
+    name.clone()
+}
+
+pub fn contains_word(items: [str], word: str) -> bool {
+    for candidate in items {
+        if candidate == word { return true }
+    }
+    false
+}
+
+pub fn decimal_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if !digit(text.byte(i)) { return false }
+    }
+    true
+}

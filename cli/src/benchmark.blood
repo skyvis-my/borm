@@ -1,0 +1,224 @@
+namespace bf_cli
+
+priv struct BenchCase {
+    name: str,
+    samples: Vec<f64> = [],
+    skipped: str = "",
+    error: str = "",
+}
+
+priv fn percentile(sorted: [f64], fraction: f64) -> f64 {
+    let position = fraction * (sorted.len - 1).to_f64()
+    let lower = position.floor().to_u64()
+    let upper = std.num.min(lower + 1, sorted.len - 1)
+    let weight = position - lower.to_f64()
+    sorted[lower] * (1.0 - weight) + sorted[upper] * weight
+}
+
+priv fn decimal(value: f64) -> std.json.Value {
+    std.json.Value.from_f64(value)
+}
+
+priv fn describe_case(case: BenchCase) -> std.json.Value {
+    if !case.skipped.is_empty() { return object([("status", string("skipped")), ("reason", string(case.skipped))]) }
+    if !case.error.is_empty() { return object([("status", string("error")), ("error", string(case.error))]) }
+    let sorted = case.samples.clone()
+    sorted.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let count = sorted.len()
+    let n = count.to_f64()
+    let total: f64 = 0.0
+    let values: Vec<std.json.Value> = []
+    for reading in case.samples {
+        total += reading
+        values.push(decimal(reading))
+    }
+    let mean = total / n
+    let squared_deviation: f64 = 0.0
+    for sample in sorted {
+        let deviation = sample - mean
+        squared_deviation += deviation * deviation
+    }
+    let half_width = 1.96 * (squared_deviation / (n - 1.0)).sqrt() / n.sqrt()
+    let median = percentile(sorted, 0.5)
+    let lower = std.num.max(0.0, median - half_width)
+    object([
+        ("status", string("ok")), ("samples", array(values)), ("n", unsigned(count)),
+        ("minMs", decimal(sorted[0])), ("maxMs", decimal(sorted[count - 1])), ("meanMs", decimal(mean)),
+        ("medianMs", decimal(median)), ("p95Ms", decimal(percentile(sorted, 0.95))),
+        ("ci95", array([decimal(lower), decimal(median + half_width)])),
+        ("inconclusive", boolean(median > 0.0 && half_width / median > 0.20)),
+    ])
+}
+
+priv fn compare_case(record: std.json.Value, baseline: std.json.Value, limit: f64) -> std.json.Value {
+    let status = txt(record, "status")
+    if status != "ok" {
+        return object([("verdict", string(status)), ("detail", string(txt_or(record, "reason", txt(record, "error"))))])
+    }
+    let measured = get(record, "medianMs").as_f64() ?? 0.0
+    let previous = get(baseline, "medianMs").as_f64() ?? 0.0
+    if previous <= 0.0 || !previous.is_finite() {
+        return object([("verdict", string("new")), ("detail", string("no baseline median for this case")), ("medianMs", decimal(measured))])
+    }
+    let bounds = get(record, "ci95")
+    let low = (bounds.at(0) ?? .Null).as_f64() ?? 0.0
+    let high = (bounds.at(1) ?? .Null).as_f64() ?? measured
+    let overlap = low <= previous && previous <= high
+    let ratio = measured / previous
+    let verdict = if ratio <= limit { "ok" } else if overlap { "inconclusive" } else { "regression" }
+    object([
+        ("verdict", string(verdict)), ("baselineMedianMs", decimal(previous)), ("medianMs", decimal(measured)),
+        ("ratio", decimal(ratio)), ("threshold", decimal(limit)), ("overlapsBaselineCi", boolean(overlap)),
+    ])
+}
+
+priv fn trial_count(args: Args, name: str, fallback: str) -> u64 fails { Error } {
+    std.num.parse_u64(args.pick(name, fallback)) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail usage("--$name expects a nonnegative integer")
+    }
+}
+
+/// Replay each file against a new SQLite database.
+priv fn bench_replay(p: Project) needs { std.sys.Fs } fails { Error } {
+    let conn = bf_sqlite.Conn.open_memory() catch { e => fail failure(std.text.show(e)) }
+    defer bf_sqlite.Conn.close(move conn)
+    for file in migration_files(p)? {
+        let _ = bf_sqlite.Conn.script(mut conn, file.sql) catch {
+            e => {
+                let name = file.name
+                let detail = std.text.show(e)
+                fail failure("$name: $detail")
+            }
+        }
+    }
+}
+
+priv fn bench_trial(name: str, p: Project, args: Args, target: std.json.Value, base: std.json.Value)
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    match name {
+        "schema.load" => { let _ = project_schema(p, args)? },
+        "schema.fingerprint" => { let _ = bf_snapshots.digest(snapshot_text(target)?) },
+        "migrations.read" => { let _ = migration_files(p)? },
+        "metadata.integrity" => { let _ = integrity(p, migration_files(p)?)? },
+        "diff.plan" => { let _ = plan_steps(base, target, "")? },
+        "sqlite.replay" => bench_replay(p)?,
+        "migrate.apply" => {
+            let _ = bf_migrate.run("apply", "sqlite", ":memory:", p.directory, "{}") catch {
+                error => fail failure(bf_migrate.message(error))
+            }
+        },
+        "studio.serialize" => { let _ = pretty(object([("schema", target.clone()), ("summary", schema_summary(target))])) },
+        other => fail usage("unknown benchmark case: $other"),
+    }
+}
+
+pub fn benchmark(args: Args) -> Report
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let reps = trial_count(args, "reps", "9")?
+    let warmup = trial_count(args, "warmup", "1")?
+    if reps < 2 { fail usage("--reps must be at least 2") }
+    if warmup > std.u64.MAX - reps { fail usage("--reps and --warmup together are too large") }
+    let max_regression = std.num.parse_f64(args.pick("max-regression", "0.25")) catch {
+        std.Malformed { .. } => fail usage("--max-regression expects a nonnegative number")
+    }
+    if !max_regression.is_finite() || max_regression < 0.0 { fail usage("--max-regression expects a nonnegative number") }
+    let p = project(args, true)?
+    let target = project_schema(p, args)?.model
+    let base = (base_schema(p, args) ?? SchemaSource { model: empty_schema(p.dialect), source: "empty schema" }).model
+    let has_sql = !list(p.directory, ".sql").is_empty()
+    let names: Vec<str> = ["schema.load", "schema.fingerprint", "migrations.read", "metadata.integrity",
+        "diff.plan", "sqlite.replay", "migrate.apply", "studio.serialize"]
+    let chosen = args.all("case")
+    for name in chosen {
+        if !names.contains(name) { fail usage("unknown benchmark case: $name") }
+    }
+    let cases: Vec<BenchCase> = []
+    for name in names {
+        if chosen.is_empty() || chosen.contains(name) {
+            let skipped = if name == "sqlite.replay" || name == "migrate.apply" {
+                if p.dialect != "sqlite" { "dialect is not sqlite" }
+                else if !has_sql { "no migration files" }
+                else { "" }
+            } else { "" }
+            cases.push(BenchCase { name: name.clone(), skipped })
+        }
+    }
+
+    let baseline_path = args.opt("baseline")
+    let loaded: std.json.Value = if baseline_path.is_empty() { .Null } else { read_json(resolve(p.root, baseline_path))? }
+    let baseline = loaded.get("results") ?? loaded
+    if !baseline_path.is_empty() && !baseline.is_object() { fail usage("$baseline_path: expected an object of case results") }
+
+    for round in 0..warmup + reps {
+        for case in mut cases {
+            if case.skipped.is_empty() && case.error.is_empty() {
+                let started = std.sys.Clock.now()
+                bench_trial(case.name, p, args, target, base) catch {
+                    Error { message, .. } => { case.error = message }
+                }
+                if round >= warmup && case.error.is_empty() {
+                    let elapsed = (std.sys.Clock.now() - started).to_f64() / 1000000.0
+                    case.samples.push(elapsed)
+                }
+            }
+        }
+    }
+
+    let outcomes = std.json.object()
+    let comparisons = std.json.object()
+    let regression = false
+    let human = "benchmark Bloodflow (reps=$reps, warmup=$warmup)\n"
+    for case in cases {
+        let record = describe_case(case)
+        outcomes.push(case.name, record)
+        let status = txt(record, "status")
+        let detail = txt_or(record, "reason", txt(record, "error"))
+        let median = get(record, "medianMs").as_f64() ?? 0.0
+        let p95 = get(record, "p95Ms").as_f64() ?? 0.0
+        let row = if status == "ok" { "median $median ms, p95 $p95 ms" } else { "$status: $detail" }
+        let verdict = ""
+        if !baseline_path.is_empty() {
+            let comparison = compare_case(record, get(baseline, case.name), 1.0 + max_regression)
+            verdict = txt(comparison, "verdict")
+            if verdict == "regression" { regression = true }
+            comparisons.push(case.name, comparison)
+        }
+        let suffix = if verdict.is_empty() { "" } else { " ($verdict)" }
+        let name = case.name
+        human.push("  $name: $row$suffix\n")
+    }
+    let data = object([
+        ("ok", boolean(!regression)), ("command", string("benchmark")),
+        ("environment", object([("runtime", string("Blood")), ("reps", unsigned(reps)), ("warmup", unsigned(warmup)),
+            ("interleaved", boolean(true)), ("dialect", string(p.dialect))])),
+        ("results", outcomes.finish()), ("baseline", nullable(baseline_path)), ("comparison", comparisons.finish()),
+        ("scope", string("Bloodflow CLI")),
+    ])
+    let out = args.opt("out")
+    if !out.is_empty() {
+        let path = resolve(p.root, out)
+        data = with_fields(data, [("out", string(path))])
+        write_json(path, data)?
+        human.push("  wrote $path\n")
+    }
+    Report { data, human, code: if regression { 3 } else { 0 } }
+}
+
+test "CLI benchmark reports original samples and interpolates the median and p95" {
+    let record = describe_case(BenchCase { name: "probe", samples: [6.0, 2.0, 4.0, 0.0] })
+    assert get(record, "samples").at(0)?.as_f64() == .Some(6.0)
+    assert get(record, "n").as_u64() == .Some(4)
+    assert get(record, "medianMs").as_f64() == .Some(3.0)
+    let p95 = get(record, "p95Ms").as_f64() ?? 0.0
+    assert (p95 - 5.7).abs() < 0.000001
+}
+
+test "CLI benchmark gates a slowdown outside the confidence interval" {
+    let baseline = object([("medianMs", decimal(1.0))])
+    let stable = describe_case(BenchCase { name: "probe", samples: [2.0, 2.0, 2.0] })
+    assert txt(compare_case(stable, baseline, 1.25), "verdict") == "regression"
+    let noisy = describe_case(BenchCase { name: "probe", samples: [0.1, 2.0, 3.9] })
+    assert txt(compare_case(noisy, baseline, 1.25), "verdict") == "inconclusive"
+}

@@ -1,0 +1,88 @@
+namespace flow_checks
+
+/// Exercise generated SQL against the system SQLite engine independently of the Blood adapter.
+priv fn sqlite(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sqlite3")
+    for arg in ["-batch", "-bail", "-init", "/dev/null", ":memory:", ".parameter init"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.Process.run(cmd)?.stdout.trim().clone()
+}
+
+@derive(std.Json)
+priv struct Column { name: str }
+@derive(std.Json)
+priv struct Key { columns: Vec<str> }
+@derive(std.Json)
+priv struct Table { columns: Vec<Column>, primaryKey: Key }
+@derive(std.Json)
+priv struct Model { tables: Vec<Table> }
+
+priv fn compound(stmt: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero } {
+    let model = std.json.decode<Model>(std.sys.Fs.read_text("build/notices.json")?)?
+    assert model.tables.len() == 1
+    assert model.tables[0].primaryKey.columns == ["id"]
+    let names: Vec<str> = []
+    for col in model.tables[0].columns { names.push(col.name.clone()) }
+    let columns = sqlite([".read build/notices.sqlite.sql", "SELECT name FROM pragma_table_info('notices') ORDER BY cid"])?
+    assert columns == std.text.join(names, "\n")
+    let result = sqlite([
+        ".read build/notices.sqlite.sql",
+        "INSERT INTO notices(id,title) VALUES (1,'a'),(2,'b'),(3,'c')",
+        "SELECT count(*) FROM notices WHERE priority=0 AND created_at IS NOT NULL",
+        ".parameter set ?1 1", ".parameter set ?2 2", "SELECT * FROM ($stmt) ORDER BY 1"
+    ])?
+    assert result == "3\n1\n2"
+}
+
+priv fn expressions(stmt: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    assert stmt.contains("?1") && stmt.contains("?5") && !stmt.contains("O'Brien")
+    let result = sqlite([
+        ".read build/notices.sqlite.sql",
+        "INSERT INTO notices(id,title) VALUES (40,'O''Brien ✓'),(42,'O''Brien ✓'),(43,'other')",
+        ".parameter set ?1 \"O'Brien ✓\"", ".parameter set ?2 42", ".parameter set ?3 41",
+        ".parameter set ?4 42", ".parameter set ?5 41", ".nullvalue NULL", stmt.clone(),
+        ".parameter set ?1 other", "SELECT count(*) FROM ($stmt)"
+    ])?
+    assert result == "42|O'Brien ✓|NULL\n0"
+}
+
+priv fn ranked(stmt: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let result = sqlite([
+        ".read examples/catalog/relations.sql", ".parameter set ?1 1",
+        ".parameter set ?2 2", ".parameter set ?3 3", stmt.clone()
+    ])?
+    let first: Vec<str> = []
+    let second: Vec<str> = []
+    for row in result.lines() {
+        if row.ends_with("|1") { first.push(row.clone()) }
+        else { second.push(row.clone()) }
+    }
+    assert first == ["13|1", "12|1"]
+    assert second == ["23|2", "22|2"]
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, std.sys.Nonzero, NotFound } {
+    provide { std.sys.Host } {
+        let mode = std.os.args().get(0)?
+        if mode == "oracle" {
+            oracle()?
+            return
+        }
+        let stmt = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
+        match mode {
+            "catalog" => {
+                let row = std.json.decode<std.json.Value>(stmt)?
+                assert row.len() == 3
+                assert row.get("id")?.encode() == "42"
+                assert row.get("title")?.as_str() == .Some("Welcome")
+                assert row.get("detail")?.is_null()
+            },
+            "expressions" => expressions(stmt)?,
+            "ranked" => ranked(stmt)?,
+            "compound" => compound(stmt)?,
+            _ => fail NotFound {},
+        }
+    }
+}

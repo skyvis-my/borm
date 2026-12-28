@@ -15,22 +15,31 @@ pub enum Error {
     /// A construct that requires at least one element (alias list, `IN` list, `COALESCE`
     /// argument list, function argument list) received none.
     EmptyList,
-    /// Raw SQL text that could not be lexed: an unterminated string literal, quoted identifier, or
-    /// block comment, or a line comment that runs to the end of the fragment (which would otherwise
-    /// swallow whatever is spliced after it). `at` is the 0-based byte offset of the opening token.
+    /// Raw SQL text that could not be lexed: an unterminated string literal, quoted identifier (`'`,
+    /// `"`, or a MySQL backtick), or block comment, or a line comment that runs to the end of the
+    /// fragment (which would otherwise swallow whatever is spliced after it). `at` is the 0-based byte
+    /// offset of the opening token.
     Unterminated { at: u64 },
     /// Raw SQL text contains a `;` outside a quoted literal or comment. Multi-statement text is
     /// refused so interpolated fragments cannot stack statements. `at` is the 0-based byte offset.
     StatementSeparator { at: u64 },
+    /// Raw SQL text contains a comment token whose meaning differs between the dialects this package
+    /// renders for: `#` starts a MySQL line comment but is an operator byte on PostgreSQL and SQLite,
+    /// and `/*! ... */` is executed as SQL by MySQL rather than treated as a comment. One scan cannot
+    /// serve three lexers, so the fragment records this instead of emitting the text. `at` is the
+    /// 0-based byte offset of the `#` or the `/`.
+    DialectComment { at: u64 },
     /// Raw SQL text contains a driver placeholder (`?`, `?12`, `$3`) or a `$` (PostgreSQL positional
     /// parameters and dollar-quoted strings), which would desync the ordered bind numbering produced
-    /// by `Expr.render`. Use `:name`, `param`, or the `bf_expressions"..."` interpolator. `at` is the
-    /// 0-based byte offset.
+    /// by `Expr.render`. `?` is refused even when rendering for MySQL, whose placeholders this package
+    /// emits itself; a hand-written one would consume a bind twice or shift the whole list. Use
+    /// `:name`, `param`, or the `bf_expressions"..."` interpolator. `at` is the 0-based byte offset.
     ForeignPlaceholder { at: u64 },
     /// Raw SQL text contains a backslash. PostgreSQL and SQLite treat `\` as an ordinary character
     /// inside a standard string literal, but a server with `standard_conforming_strings = off` does
-    /// not, so raw text refuses it rather than depending on a session setting. Pass such text as a
-    /// bind instead. `at` is the 0-based byte offset.
+    /// not, and MySQL treats it as an escape that can move where a literal ends, so raw text refuses it
+    /// rather than depending on a session setting. Pass such text as a bind instead. `at` is the 0-based
+    /// byte offset.
     Backslash { at: u64 },
     /// Raw SQL text contains a `:name` token with an empty name, a name that is not a valid
     /// identifier, or a bare `:`. `at` is the 0-based byte offset of the `:`.
@@ -47,7 +56,10 @@ pub enum Error {
     UnboundParameter { name: str },
     /// `Expr.fill` was given a name that no open `param` hole uses.
     UnknownParameter { name: str },
-    /// Text is valid on one dialect only (`required`) and was rendered for another (`actual`).
+    /// A construct was rendered for a dialect it has no spelling on: `required` is the dialect it was
+    /// written for, `actual` the one asked to render it. This is how MySQL-only, PostgreSQL-only, and
+    /// SQLite-only constructs (`ILIKE`, `GLOB`, `::`, `NULLS FIRST`, a cast type with no MySQL name)
+    /// refuse to emit invalid SQL rather than silently dropping the clause.
     DialectMismatch { required: Dialect, actual: Dialect },
     /// More ordered binds than the target dialect's parameter limit allows.
     TooManyBinds { count: u64, max: u64 },

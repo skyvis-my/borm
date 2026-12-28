@@ -1,0 +1,148 @@
+namespace bf_d1kit
+
+pub struct Request {
+    pub method: str
+    pub url: str
+    pub headers: Map<str, str>
+    pub body: Option<str> = .None
+    pub timeout_ms: u64 = 30_000
+    pub safe: bool = false
+}
+
+pub fn Request.redacted_headers(request: Request) -> Map<str, str> {
+    let headers = Map.new<str, str>()
+    for key in request.headers.keys_view() {
+        let lower = std.text.lower(key)
+        let hidden = lower == "authorization" || lower == "cookie" || lower == "x-auth-key" || lower == "x-auth-email"
+        headers.insert(key.clone(), if hidden { "[redacted]" } else { request.headers.lookup(key) ?? "" })
+    }
+    headers
+}
+
+pub struct Response {
+    pub status: u64
+    pub headers: Map<str, str> = Map.new()
+    pub body: str = ""
+}
+
+pub fn Response.header(response: Response, name: str) -> Option<str> {
+    let lower = std.text.lower(name)
+    for key in response.headers.keys_view() {
+        if std.text.lower(key) == lower { return response.headers.lookup(key) }
+    }
+    .None
+}
+
+pub fn Response.ok(response: Response) -> bool { response.status >= 200 && response.status < 300 }
+
+pub service HttpTransport {
+    fn send(request: Request) -> Response fails { Error }
+}
+
+priv fn config_arg(mut config: str, key: str, value: str) {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    config.push("$key = \"$escaped\"\n")
+}
+
+priv fn parse_http(text: str) -> Response fails { Error } {
+    let at: u64 = 0
+    while at < text.len() {
+        let boundary = text.find_from("\r\n\r\n", at) catch {
+            NotFound => fail Error.Indeterminate { message: "incomplete HTTP headers" }
+        }
+        let head = text[at..boundary].clone()
+        let lines = head.split("\r\n")
+        let first = lines[0].split(" ")
+        if first.len() < 2 || !first[0].starts_with("HTTP/") {
+            fail Error.Indeterminate { message: "invalid HTTP status line" }
+        }
+        let status = std.num.parse_u64(first[1]) ?? 0
+        at = boundary + 4
+        if status >= 100 && status < 200 { continue }
+        if status < 200 || status > 599 {
+            fail Error.Indeterminate { message: "invalid HTTP status" }
+        }
+        let headers = Map.new<str, str>()
+        for i in 1..lines.len() {
+            let line = lines[i]
+            if (try line.find(":")) is .Ok(colon) {
+                headers.insert(std.text.lower(line[0..colon]), line[(colon + 1)..line.len()].trim())
+            }
+        }
+        return Response { status: status, headers: move headers, body: text[at..text.len()].clone() }
+    }
+    fail Error.Indeterminate { message: "no final HTTP response" }
+}
+
+priv fn send_curl(request: Request, allow_http: bool) -> Response needs { std.sys.Process } fails { Error } {
+    let lower_url = std.text.lower(request.url)
+    if !lower_url.starts_with("https://") && !(allow_http && lower_url.starts_with("http://")) {
+        fail Error.Configuration { message: "the D1 transport requires HTTPS" }
+    }
+    let config = ""
+    config_arg(mut config, "url", request.url)
+    config_arg(mut config, "request", request.method)
+    config_arg(mut config, "max-time", "${request.timeout_ms.to_f64() / 1000.0}")
+    for key in request.headers.keys_view() {
+        let value = request.headers.lookup(key) ?? ""
+        if key.contains("\r") || key.contains("\n") || value.contains("\r") || value.contains("\n") {
+            fail Error.Configuration { message: "invalid HTTP header" }
+        }
+        config_arg(mut config, "header", "$key: $value")
+    }
+    if request.body is .Some(body) {
+        if body.starts_with("@") { fail Error.Configuration { message: "curl transport requires an inline request body" } }
+        config_arg(mut config, "data-binary", body)
+    }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["--disable", "--config", "-", "--silent", "--show-error", "--include", "--suppress-connect-headers", "--globoff", "--proto", if allow_http { "=https,http" } else { "=https" }]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError => fail Error.Transport { message: "could not start curl" }
+    }
+    child.write_all(std.bytes.of_str(config)) catch {
+        std.sys.IoError => {
+            std.sys.IoChild.abort(move child)
+            fail Error.Indeterminate { message: "could not send the request to curl" }
+        }
+    }
+    let response = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError => fail Error.Indeterminate { message: "could not read the curl response" }
+    }
+    if !(response.status is .Code { code: 0 }) {
+        fail Error.Indeterminate { message: "curl did not return a complete HTTP response" }
+    }
+    parse_http(response.stdout)?
+}
+
+/// Native HTTPS transport. curl reads request details via its stdin config.
+pub layer HttpTransport.Curl: HttpTransport needs { std.sys.Process } {
+    fn send(request: Request) -> Response fails { Error } { send_curl(request, false)? }
+}
+
+/// Explicit plaintext opt-in for trusted local stand-ins.
+pub layer HttpTransport.CurlWithHttp: HttpTransport needs { std.sys.Process } {
+    fn send(request: Request) -> Response fails { Error } { send_curl(request, true)? }
+}
+
+pub fn encode_query(params: [(str, str)]) -> str {
+    let out = ""
+    for i in 0..params.len() {
+        if i > 0 { out.push("&") }
+        percent_encode(mut out, params[i].0)
+        out.push("=")
+        percent_encode(mut out, params[i].1)
+    }
+    out
+}
+
+priv fn percent_encode(mut out: str, value: str) {
+    for b in std.bytes.of_str(value) {
+        if identifier_byte(b) || b == '-' || b == '.' || b == '~' {
+            let single: [u8; 1] = [b]
+            out.push(std.text.from_utf8_slice(single) ?? "")
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+    }
+}

@@ -1,0 +1,299 @@
+namespace bf_snapshots
+
+priv fn fields_for_entity(kind: str) -> Vec<str> {
+    match kind {
+        "schemas" | "roles" => ["name"],
+        "tables" | "indexes" | "views" | "enums" | "sequences" | "procedures" => ["schema", "name"],
+        "columns" | "pks" | "fks" | "uniques" | "checks" | "defaults" | "policies" => ["schema", "table", "name"],
+        "privileges" => ["schema", "table", "grantor", "grantee", "type"],
+        _ => []
+    }
+}
+
+pub fn entity_key(row: std.json.Value) -> str fails { Error } {
+    object_required(row, "every ddl entry")?
+    let kind = field(row, "entityType")
+    let identity = fields_for_entity(kind)
+    if identity.is_empty() { fail invalid("unknown entity type '$kind' [ddl]") }
+    let value: Vec<std.json.Value> = []
+    for part in identity { value.push(get(row, part)) }
+    "$kind\u{0}${arr(value).encode()}"
+}
+
+pub fn split_entity_key(key: str) -> (str, Vec<std.json.Value>) fails { Error } {
+    let split = key.find("\u{0}") catch { _ => fail invalid("entity key has no type separator") }
+    let value = parse(key[split + 1..key.len()]) catch { _ => fail invalid("entity key has an unreadable identity") }
+    if !value.is_array() { fail invalid("entity key identity must be an array") }
+    (key[0..split].clone(), list(value))
+}
+
+pub fn snapshot_rows(source: str) -> Vec<std.json.Value> fails { Error } {
+    let data = parse(source)?
+    if !get(data, "ddl").is_array() { fail invalid("expected a base snapshot with a ddl array") }
+    let rows = list(get(data, "ddl"))
+    for row in rows { entity_key(row)? }
+    rows
+}
+
+pub fn merge_states(states: Vec<Vec<std.json.Value>>) -> Vec<std.json.Value> fails { Error } {
+    let by_key: Map<str, std.json.Value> = Map.new()
+    for rows in states {
+        for row in rows {
+            let key = entity_key(row)?
+            if by_key.get_view(key) is .Some(existing) {
+                if canonical_json(existing) != canonical_json(row) {
+                    fail diagnostic("duplicate_entity", "merged parents disagree on ${s(key).encode()}")
+                }
+            } else {
+                by_key.insert(move key, row.clone())
+            }
+        }
+    }
+    map_rows(by_key)
+}
+
+priv fn map_rows(rows: Map<str, std.json.Value>) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    for key in rows.keys_view() {
+        if rows.get_view(key) is .Some(row) { result.push(row.to_owned()) }
+    }
+    result
+}
+
+pub fn apply_deltas(rows: Vec<std.json.Value>, deltas: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Error } {
+    let state: Map<str, std.json.Value> = Map.new()
+    for row in rows { state.insert(entity_key(row)?, row.clone()) }
+    for delta in deltas {
+        if !delta.is_object() { fail invalid("a delta must be an object") }
+        let op = field(delta, "op")
+        if op == "create" {
+            let row = get(delta, "row")
+            let key = entity_key(row) catch { _ => fail invalid("a create delta needs a row with a known entityType") }
+            if state.contains(key) { fail diagnostic("duplicate_entity", "delta creates ${s(key).encode()}, which already exists") }
+            state.insert(move key, move row)
+        } else if op == "alter" || op == "rename" || op == "delete" {
+            let key = field(delta, "key")
+            let .Some(row) = state.shift_remove(key) else {
+                fail invalid("delta ${op}s ${s(key).encode()}, which the parent state does not declare")
+            }
+            if op == "delete" { continue }
+            let updates = get(delta, "set")
+            if !updates.is_object() { fail invalid("an $op delta needs a set object") }
+            for name in keys(updates) {
+                if name != "entityType" { put(mut row, name, get(updates, name)) }
+            }
+            state.insert(entity_key(row)?, move row)
+        } else {
+            fail invalid("unknown delta operation '$op'")
+        }
+    }
+    map_rows(state)
+}
+
+priv fn entity_rows(data: std.json.Value, version: i64, parent: Option<Vec<std.json.Value>>) -> Vec<std.json.Value> fails { Error } {
+    let kind = get(data, "type")
+    if !kind.is_null() && kind != s("base") && kind != s("diff") {
+        fail invalid("unknown snapshot type ${kind.encode()}")
+    }
+    if kind == s("diff") {
+        let .Some(rows) = parent else { fail diagnostic("delta_requires_parent", "this is a diff snapshot; load its folder or provide the materialized parent rows") }
+        return apply_deltas(rows, array_field(data, "deltas")?)?
+    }
+    if !get(data, "ddl").is_array() {
+        if get(data, "tables").is_object() {
+            fail diagnostic("unsupported_version", "version $version is only read in the 1.x entity layout, but this document uses the 0.x nested tables map")
+        }
+        fail invalid("a base snapshot must carry a ddl array")
+    }
+    list(get(data, "ddl"))
+}
+
+priv fn entity_index(raw: std.json.Value) -> std.json.Value fails { Error } {
+    let parts: Vec<std.json.Value> = []
+    for item in array_field(raw, "columns")? {
+        if item.is_str() {
+            parts.push(item.clone())
+        } else if item.is_object() {
+            let part = obj()
+            put(mut part, "expression", s(stringify(first(get(item, "value"), s("")))))
+            put(mut part, "isExpression", b(truth(get(item, "isExpression"))))
+            put(mut part, "ascending", b(!truth(get(item, "descending"))))
+            put(mut part, "nullsFirst", b(truth(get(item, "nullsFirst"))))
+            let opclass = get(item, "opclass")
+            put(mut part, "opclass", if opclass.is_object() { get(opclass, "name") } else { opclass.clone() })
+            parts.push(move part)
+        } else {
+            fail invalid("index columns must be strings or objects")
+        }
+    }
+    let out = index_options(raw, arr(parts))
+    copy_present(mut out, raw, ["method"])
+    let options = get(raw, "with")
+    if options.is_str() {
+        let parsed = obj()
+        for part in string(options).split(",") {
+            let at = part.find("=") catch { std.NotFound { .. } => continue }
+            put(mut parsed, part[0..at].trim(), s(part[at + 1..part.len()].trim()))
+        }
+        options = move parsed
+    }
+    put(mut out, "with", sorted_object(options, true))
+    out
+}
+
+priv fn table_bucket(kind: str) -> bool {
+    match kind {
+        "tables" | "columns" | "pks" | "fks" | "indexes" | "uniques" | "checks" | "policies" => true,
+        _ => false
+    }
+}
+
+priv fn table_identity(row: std.json.Value, kind: str) -> str {
+    let key = if kind == "tables" { "name" } else { "table" }
+    arr([get(row, "schema"), get(row, key)]).encode()
+}
+
+priv fn entity_table(identity: std.json.Value, rows: Vec<std.json.Value>, dialect: str) -> std.json.Value fails { Error } {
+    let name = string(identity.at(1) ?? .Null)
+    let out = obj()
+    put(mut out, "name", s(name))
+    if dialect == "postgresql" { put(mut out, "schema", identity.at(0) ?? .Null) }
+    let columns: Vec<std.json.Value> = []
+    let indexes: Vec<std.json.Value> = []
+    let fks: Vec<std.json.Value> = []
+    let uniques: Vec<std.json.Value> = []
+    let checks: Vec<std.json.Value> = []
+    let primary: std.json.Value = .Null
+    let table: std.json.Value = .Null
+    let has_policies = false
+    for row in rows {
+        match field(row, "entityType") {
+            "tables" => { if table.is_null() { table = row.clone() } },
+            "columns" => { columns.push(drizzle_column(row, .Null, true)?) },
+            "pks" => {
+                let size = get(row, "columns").len()
+                let previous = get(primary, "columns").len()
+                if primary.is_null() || size > previous || (size == previous && field(row, "name") > field(primary, "name")) {
+                    primary = row.clone()
+                }
+            },
+            "indexes" => { indexes.push(entity_index(row)?) },
+            "fks" => { fks.push(drizzle_fk(row, name, dialect, true)?) },
+            "uniques" => {
+                let value = obj()
+                copy_fields(mut value, row, ["name"])
+                put(mut value, "columns", string_values(get(row, "columns")))
+                let nnd = get(row, "nullsNotDistinct")
+                if nnd.is_bool() { put(mut value, "nullsNotDistinct", move nnd) }
+                uniques.push(move value)
+            },
+            "checks" => { checks.push(row.clone()) },
+            "policies" => { has_policies = true },
+            _ => {}
+        }
+    }
+    if !primary.is_null() {
+        let explicit = truth(get(primary, "nameExplicit"))
+        let label = if explicit { field(primary, "name") } else { "${name}_pkey" }
+        put(mut out, "primaryKey", pk(label, string_values(get(primary, "columns")), explicit))
+    }
+    let rls = first(get(table, "isRlsEnabled"), get(table, "rlsEnabled"))
+    put(mut out, "isRLSEnabled", if rls.is_bool() { rls.clone() } else { b(has_policies) })
+    put(mut out, "columns", arr(columns))
+    put(mut out, "indexes", arr(indexes))
+    put(mut out, "foreignKeys", arr(fks))
+    put(mut out, "uniqueConstraints", arr(uniques))
+    put(mut out, "checkConstraints", arr(checks))
+    out
+}
+
+priv fn entity_renames(raw: std.json.Value) -> std.json.Value fails { Error } {
+    let renames: Vec<std.json.Value> = []
+    for item in list(get(raw, "renames")) {
+        if !item.is_str() { fail invalid("a 1.x rename must be a string") }
+        let pair = string(item).split("->")
+        if pair.len() != 2 { fail invalid("a 1.x rename is written 'from->to' with one arrow") }
+        let left = pair[0].split(".")
+        let right = pair[1].split(".")
+        if left.len() != right.len() { fail invalid("rename ${item.encode()} changes the number of qualified parts") }
+        let kind = match left.len() {
+            1 => "schema",
+            2 => "table",
+            3 => "column",
+            _ => fail invalid("rename ${item.encode()} has ${left.len()} parts, expected a schema, table or column")
+        }
+        let before: Vec<std.json.Value> = []
+        let after: Vec<std.json.Value> = []
+        for i in 0..left.len() {
+            before.push(s(left[i].trim()))
+            after.push(s(right[i].trim()))
+        }
+        renames.push(rename(kind, arr(before), arr(after)))
+    }
+    arr(renames)
+}
+
+priv fn entity_schema(data: std.json.Value, dialect: str, version: i64, parent: Option<Vec<std.json.Value>>) -> std.json.Value fails { Error } {
+    let rows = entity_rows(data, version, parent)?
+    entity_schema_from_rows(data, dialect, rows)?
+}
+
+priv fn entity_schema_from_rows(data: std.json.Value, dialect: str, rows: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let table_rows: Map<str, Vec<std.json.Value>> = Map.new()
+    let other_rows: Map<str, Vec<std.json.Value>> = Map.new()
+    for row in rows {
+        object_required(row, "every ddl entry")?
+        let kind = field(row, "entityType")
+        if fields_for_entity(kind).is_empty() { fail invalid("unknown entity type '$kind' [ddl]") }
+        if table_bucket(kind) {
+            table_rows.push_entry(table_identity(row, kind), row.clone())
+        } else {
+            other_rows.push_entry(move kind, row.clone())
+        }
+    }
+    let out = obj()
+    put(mut out, "dialect", s(dialect))
+    if get(data, "id").is_str() { copy_fields(mut out, data, ["id"]) }
+    let parent = get(data, "prevIds")
+    let parents: Vec<std.json.Value> = []
+    if parent.is_str() {
+        parents.push(parent.clone())
+    } else {
+        for item in list(parent) { if item.is_str() { parents.push(item.clone()) } }
+    }
+    put(mut out, "prevIds", arr(parents))
+    let tables: Vec<std.json.Value> = []
+    for key in table_rows.keys_view() {
+        let bucket = table_rows.get(key) ?? []
+        tables.push(entity_table(parse(key)?, bucket, dialect)?)
+    }
+    put(mut out, "tables", arr(tables))
+    let schemas: Set<str> = Set.new()
+    let schema_items: Vec<std.json.Value> = []
+    for row in other_rows.get("schemas") ?? [] {
+        let value = field(row, "name")
+        if value != "" && schemas.insert(value.clone()) { schema_items.push(s(value)) }
+    }
+    put(mut out, "schemas", arr(schema_items))
+    for kind in ["enums", "views", "sequences", "roles", "policies"] {
+        let items: Vec<std.json.Value> = []
+        for row in other_rows.get(kind) ?? [] {
+            let item = match kind {
+                "views" => drizzle_view(row, dialect, true)?,
+                "sequences" => drizzle_sequence(row, dialect, true),
+                "roles" => drizzle_role(row),
+                "policies" => drizzle_policy(row, get(row, "table")),
+                _ => {
+                    let value = obj()
+                    copy_fields(mut value, row, ["name", "schema"])
+                    put(mut value, "values", string_values(get(row, "values")))
+                    value
+                }
+            }
+            items.push(move item)
+        }
+        put(mut out, kind, arr(items))
+    }
+    put(mut out, "renames", entity_renames(data)?)
+    canonical_schema(out)?
+}

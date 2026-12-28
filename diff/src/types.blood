@@ -1,0 +1,261 @@
+namespace bf_diff
+
+priv struct ParsedType {
+    base: str,
+    params: Vec<str>,
+    array: bool,
+}
+
+priv fn type_parts(declared: str) -> ParsedType fails { Error } {
+    let text = std.text.lower(squash(declared))
+    let array = text.ends_with("[]") || text.ends_with("[ ]")
+    let end = if text.ends_with("[ ]") { text.len() - 3 } else if array { text.len() - 2 } else { text.len() }
+    let name = text[0..end].trim()
+    let start = name.find("(") ?? name.len()
+    let base = name[0..start].trim()
+    let params: Vec<str> = []
+    if start < name.len() {
+        let finish = name.find(")") ?? name.len()
+        if finish <= start || finish == name.len() {
+            fail invalid("cannot parse column type '$declared'")
+        }
+        let parameters = name[start + 1..finish].clone()
+        for item in parameters.split(",") {
+            let part = item.trim()
+            if !part.is_empty() {
+                params.push(part)
+            }
+        }
+        let suffix = name[finish + 1..name.len()].trim()
+        if !suffix.is_empty() {
+            if (base != "timestamp" && base != "time") || (suffix != "with time zone" && suffix != "without time zone" && suffix != "zone") {
+                fail invalid("cannot parse column type '$declared'")
+            }
+            base.push(" $suffix")
+        }
+    }
+    if base.is_empty() {
+        fail invalid("cannot parse column type '$declared'")
+    }
+    for i in 0..base.len() {
+        let byte = base.byte(i)
+        let valid = byte == 95 || std.text.is_ascii_lower(byte) || (i > 0 && (byte == 32 || (byte >= 48 && byte <= 57)))
+        if !valid {
+            fail invalid("cannot parse column type '$declared'")
+        }
+    }
+    ParsedType { base: temporal_alias(base), params: params, array: array && !text.ends_with("[ ]") }
+}
+
+priv fn known_type(declared: str) -> ParsedType {
+    type_parts(declared) catch {
+        Error.Invalid { .. } => ParsedType { base: declared.clone(), params: [], array: false }
+    }
+}
+
+priv fn render_type(parsed: ParsedType) -> str {
+    let result = parsed.base.clone()
+    if !parsed.params.is_empty() {
+        result.push("(${std.text.join(parsed.params, ",")})")
+    }
+    if parsed.array {
+        result.push("[]")
+    }
+    result
+}
+
+priv fn pg_alias(base: str) -> str {
+    match base {
+        "int" | "int4" | "serial" | "serial4" => "integer",
+        "int8" | "bigserial" | "serial8" => "bigint",
+        "int2" | "smallserial" => "smallint",
+        "bool" => "boolean",
+        "character varying" => "varchar",
+        "character" | "bpchar" => "char",
+        "varbit" => "bit varying",
+        "decimal" => "numeric",
+        "float8" | "float" => "double precision",
+        "float4" => "real",
+        _ => base.clone(),
+    }
+}
+
+priv fn sqlite_type(base: str) -> str {
+    match base {
+        "integer" | "int" | "bigint" | "smallint" | "tinyint" | "mediumint" | "serial" | "bigserial" | "smallserial" | "boolean" | "bool" => "INTEGER",
+        "real" | "float" | "double" | "double precision" | "float4" | "float8" => "REAL",
+        "numeric" | "decimal" | "interval" | "money" => "NUMERIC",
+        "text" | "clob" | "character varying" | "char" | "timestamp" | "timestamptz" | "timetz" | "date" | "time" | "datetime" | "uuid" | "json" | "jsonb" | "inet" | "xml" => "TEXT",
+        "bytea" | "blob" => "BLOB",
+        _ => "",
+    }
+}
+
+priv fn sqlite_affinity(declared: str) -> str {
+    let text = std.text.upper(declared)
+    if text.contains("INT") {
+        return "INTEGER"
+    }
+    if text.contains("CHAR") || text.contains("CLOB") || text.contains("TEXT") {
+        return "TEXT"
+    }
+    if text.contains("BLOB") || text.trim().is_empty() {
+        return "BLOB"
+    }
+    if text.contains("REAL") || text.contains("FLOA") || text.contains("DOUB") {
+        return "REAL"
+    }
+    "NUMERIC"
+}
+
+priv fn canonical_type(dialect: Dialect, declared: str) -> str {
+    let parsed = known_type(declared)
+    if dialect == .SQLite {
+        let mapped = sqlite_type(parsed.base)
+        return if mapped.is_empty() { sqlite_affinity(parsed.base) } else { mapped }
+    }
+    parsed.base = pg_alias(parsed.base)
+    if parsed.base == "varchar" && parsed.params.is_empty() {
+        parsed.base = "text"
+    }
+    if (parsed.base == "char" || parsed.base == "bit") && parsed.params.is_empty() {
+        parsed.params.push("1")
+    }
+    if parsed.params.len() == 1 && parsed.params[0] == "6" &&
+        has_text(["timestamp", "timestamptz", "time", "timetz", "interval"], parsed.base) {
+        parsed.params = []
+    }
+    if parsed.base == "numeric" {
+        if parsed.params.len() == 1 {
+            parsed.params.push("0")
+        }
+        if parsed.params.len() > 2 {
+            parsed.params = parsed.params.slice(0, 2)
+        }
+    }
+    render_type(parsed)
+}
+
+priv fn integer_rank(known: str) -> i64 {
+    match known {
+        "smallint" => 0,
+        "integer" => 1,
+        "bigint" => 2,
+        _ => -1,
+    }
+}
+
+priv fn integer_family(dialect: Dialect, declared: str) -> bool {
+    let canonical = std.text.lower(canonical_type(dialect, declared))
+    integer_rank(canonical[0..canonical.find("(") ?? canonical.len()]) >= 0
+}
+
+priv fn is_auto(dialect: Dialect, column: Column) -> bool {
+    if column.auto_increment {
+        return true
+    }
+    dialect == .Postgres && has_text(["serial", "serial4", "serial2", "serial8", "bigserial", "smallserial"], known_type(column.declared).base)
+}
+
+priv fn emit_type(dialect: Dialect, column: Column) -> str {
+    let parsed = known_type(column.declared)
+    if dialect == .SQLite {
+        let mapped = sqlite_type(parsed.base)
+        return if mapped.is_empty() { render_type(parsed) } else { mapped }
+    }
+    parsed.base = pg_alias(parsed.base)
+    if is_auto(dialect, column) && !parsed.array && column.default_sql.is_empty() {
+        match parsed.base {
+            "smallint" => return "smallserial",
+            "integer" => return "serial",
+            "bigint" => return "bigserial",
+            _ => {},
+        }
+    }
+    if parsed.array {
+        return render_type(parsed)
+    }
+    canonical_type(dialect, column.declared)
+}
+
+priv fn parse_dimension(text: str, fallback: i64) -> i64 {
+    std.num.parse_i64(text) catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn dimension(parsed: ParsedType, i: u64, fallback: i64) -> i64 {
+    if parsed.params.get_view(i) is .Some(value) {
+        return parse_dimension(value, fallback)
+    }
+    fallback
+}
+
+priv fn type_change(dialect: Dialect, source: str, target: str) -> str {
+    let src = canonical_type(dialect, source)
+    let dst = canonical_type(dialect, target)
+    if src == dst {
+        return "equal"
+    }
+    if dialect == .SQLite {
+        return "cast"
+    }
+    let sr = integer_rank(src)
+    let dr = integer_rank(dst)
+    if sr >= 0 && dr >= 0 {
+        return if sr < dr { "widen" } else { "narrow" }
+    }
+    if sr >= 0 && has_text(["real", "double precision", "numeric"], dst) {
+        return "widen"
+    }
+    if dr >= 0 && has_text(["real", "double precision", "numeric", "text"], src) {
+        return "narrow"
+    }
+    if src.starts_with("varchar(") && dst.starts_with("varchar(") {
+        return if dimension(known_type(src), 0, 1073741824) <= dimension(known_type(dst), 0, 1073741824) { "widen" } else { "narrow" }
+    }
+    if (src.starts_with("varchar(") || src.starts_with("char(")) && dst == "text" {
+        return "widen"
+    }
+    if src == "text" && (dst.starts_with("varchar(") || dst.starts_with("char(")) {
+        return "narrow"
+    }
+    if src.starts_with("numeric") && dst.starts_with("numeric") {
+        let a = known_type(src)
+        let b = known_type(dst)
+        let a_scale = if a.params.is_empty() { 1073741824 } else { 0 }
+        let b_scale = if b.params.is_empty() { 1073741824 } else { 0 }
+        return if dimension(b, 0, 1073741824) >= dimension(a, 0, 1073741824) &&
+            dimension(b, 1, b_scale) >= dimension(a, 1, a_scale) { "widen" } else { "narrow" }
+    }
+    let src_family = type_family(src)
+    let dst_family = type_family(dst)
+    if src_family == "date" && has_text(["timestamp", "timestamptz"], dst_family) {
+        return "widen"
+    }
+    if src_family == "timestamptz" && has_text(["timestamp", "date"], dst_family) {
+        return "narrow"
+    }
+    if has_text(["real", "double precision"], src) && has_text(["real", "double precision"], dst) {
+        return if src == "real" { "widen" } else { "narrow" }
+    }
+    "cast"
+}
+
+priv fn temporal_alias(base: str) -> str {
+    match base {
+        "timestamp without time zone" => "timestamp",
+        "timestamp with time zone" | "timestamp zone" => "timestamptz",
+        "time without time zone" => "time",
+        "time with time zone" | "time zone" => "timetz",
+        _ => base.clone(),
+    }
+}
+
+priv fn type_family(canonical: str) -> str {
+    if canonical.ends_with("[]") {
+        return ""
+    }
+    canonical[0..canonical.find("(") ?? canonical.len()].clone()
+}

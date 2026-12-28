@@ -22,24 +22,27 @@ pub struct Query {
 }
 ```
 
-- PostgreSQL gets `$1, $2, …`, SQLite gets `?1, ?2, …`. Numbering comes from `binds.len()` at
-  append time, so text and binds cannot drift apart.
+- PostgreSQL gets `$1, $2, …`, SQLite gets `?1, ?2, …`, MySQL 8 gets a bare `?` per bind. Numbering
+  comes from `binds.len()` at append time, so text and binds cannot drift apart. MySQL has no number
+  to repeat, so a value used twice is bound twice and `binds` order is the whole contract there.
 - `Query.prepared()` splits the reusable half off: `Prepared { sql, params }`. `sql` is a function
   of statement *shape* only — column list, row count, clauses — never of the values. Two inserts of
   different rows produce equal text with a different bind vector; that is asserted, not assumed.
-- Identifiers are always quoted (`"a"` with `"` doubled inside), so reserved words and mixed case
-  need no caller-side care.
+- Identifiers are always quoted — `"a"` with `"` doubled inside on PostgreSQL and SQLite, `` `a` ``
+  with the backtick doubled on MySQL, where a `"` is left alone because it is a string introducer,
+  not a name delimiter — so reserved words and mixed case need no caller-side care.
 - Binds are capped per dialect: `params_limit(.Postgres) == 65_535` (int16 parameter count),
-  `params_limit(.Sqlite) == 32_766` (`SQLITE_MAX_VARIABLE_NUMBER` default). Exceeding a limit is
-  `BuildError.BindLimit`, never a silently truncated statement. `build_upto`/`chunks_upto` take an
-  explicit ceiling for drivers with a lower one.
+  `params_limit(.Sqlite) == 32_766` (`SQLITE_MAX_VARIABLE_NUMBER` default), and
+  `params_limit(.Mysql) == 65_535` (int16 parameter count of the prepared-statement protocol).
+  Exceeding a limit is `BuildError.BindLimit`, never a silently truncated statement.
+  `build_upto`/`chunks_upto` take an explicit ceiling for drivers with a lower one.
 
 ## API
 
 | File | Surface |
 |---|---|
 | `value.blood` | `Kind`, `Value` (`Null`…`Json`), `Value.kind`, `Kind.accepts` |
-| `dialect.blood` | `Dialect`, `Feature`, `placeholder`, `params_limit`, `supports`, `quote` |
+| `dialect.blood` | `Dialect`, `Feature`, `placeholder`, `quote_char`, `params_limit`, `supports`, `default_values`, `quote` |
 | `table.blood` | `Column`, `Table`, `lookup`, `qualified_name`, `qualified`, `kind_of` |
 | `predicate.blood` | `Op`, `ListOp`, `Predicate`, `cmp`/`list`/`is_null`/`is_not_null`/`and`/`or`/`not`/`raw`, `bind_count` |
 | `assign.blood` | `Assigned`, `Assignment.set`/`excluded`/`raw`, `Change`, `Change.keep`/`clear`/`to` |
@@ -47,7 +50,7 @@ pub struct Query {
 | `update.blood` | `Update`, `set`, `patch`, `filter`, `build`, `build_upto` |
 | `delete.blood` | `Delete`, `filter`, `build`, `build_upto` |
 | `query.blood` | `Query`, `Prepared`, `Returning` |
-| `error.blood` | `BuildError` (18 variants) |
+| `error.blood` | `BuildError` (19 variants) |
 
 ## Feature matrix
 
@@ -76,13 +79,25 @@ with no declared columns, which exercises the unchecked path.
 | Patch with nothing to change | refused (`NoAssignments`) | refused | `update_tests.blood` |
 | Delete with and without a `WHERE` | yes | yes | `delete_tests.blood` |
 | `= <> < <= > >=`, `IN`/`NOT IN`, `IS [NOT] NULL` | yes | yes | `predicate_tests.blood` |
+| A comparison against `NULL`, refused with an operator-specific suggestion | refused (`NullCompare`) | refused | `predicate_tests.blood` |
 | `AND`/`OR`/`NOT` groups, parenthesised | yes | yes | `predicate_tests.blood` |
 | Raw SQL fragment | yes, no placeholders | yes, no placeholders | `predicate_tests.blood`, `insert_tests.blood` |
 
+MySQL 8 (`mysql_tests.blood`) renders the plain path — single, bulk and chunked inserts, updates,
+deletes, explicit nulls, an unchecked table — in backticks with one bare `?` per bind, and produces the
+same `binds` as the other two dialects for one statement shape. What MySQL cannot spell is refused as
+`Unsupported`, never re-spelled: `RETURNING`, `ON CONFLICT` in every shape (`ON DUPLICATE KEY UPDATE`
+takes no arbiter and `VALUES(col)` is not `excluded.col`), `ON CONSTRAINT`, and `INSERT OR …`. An
+all-defaults row there is an empty column list with an empty value tuple, since MySQL has no
+`DEFAULT VALUES` keyword. Raw fragments still fail on a `?`
+(`RawPlaceholder`), which matters more under an anonymous marker: a `?` inside a quoted name is part of
+the name to the server, so counting marks over finished text is not a bind check.
+
 Negative fixtures cover, per file: unknown column, empty column name, duplicate column, column list
 vs row shape, wrong value kind (both kinds named in the error), null into a required column, a
-required column left uncovered, empty membership list, empty group, bind ceiling, a row that cannot
-fit any chunk, and a placeholder smuggled into raw SQL.
+required column left uncovered, empty membership list, empty group, a comparison against null
+(`NullCompare` suggests `is_null`, `is_not_null` or a non-null bound, while an assignment may still bind null), bind
+ceiling, a row that cannot fit any chunk, and a placeholder smuggled into raw SQL.
 
 Type checking is *not* the compiler's here: `Value` is a closed sum, so the shape of a bind is known
 before rendering, and `Kind.accepts` is what rejects a `Text` into an `Int` column. Widening is
@@ -91,7 +106,14 @@ deliberately narrow — `Int` to `Float`/`Decimal`, `Text` to `Json`, nothing el
 ## Execution and limits
 
 Run `make catalog` from the root to exercise a generated PostgreSQL insert,
-typed returning projection and pooled read. The optional adapter in
+typed returning projection and pooled read. Run `make mysql-native` to create
+a table, insert two rows, update one inside a transaction, read and delete
+them on a live MySQL 8 server through `bf_mysql`, with every statement
+rendered here for `.Mysql`; the fixture names a column `select` and binds a
+string containing `?` and a backslash, so quoting and the anonymous marker are
+actually exercised. MySQL has no `RETURNING`, so a write reports `changes` and
+`insert_id` instead of rows, and the driver binds null, boolean, integer, real,
+text and bytes (`UnsupportedValue` beyond those). The optional adapter in
 `adapters/sql` converts dynamic binds into native SQL values. Decimal and
 JSON binds use text and may require explicit casts. The adapter allocates a
 new parameter vector and does not establish the static performance target.

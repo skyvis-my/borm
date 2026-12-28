@@ -1,0 +1,263 @@
+namespace bf_gen
+
+test "scanner protects data and assigns bare markers after numbered slots" {
+    let sql = r#"SELECT ?2, '?' AS string_value, "$3" AS "quoted", $$?4$$ AS body, /* ?5 /* ?6 */ */ ?, ?1 -- ?7
+FROM t"#
+    let scanned = scan(sql)
+    assert scanned.markers.len() == 3
+    assert scanned.markers[0].slot == 2
+    assert scanned.markers[1].slot == 3
+    assert scanned.markers[2].slot == 1
+    assert bake(sql, scanned.markers, "$") == r#"SELECT $2, '?' AS string_value, "$3" AS "quoted", $$?4$$ AS body, /* ?5 /* ?6 */ */ $3, $1 -- ?7
+FROM t"#
+    assert scanned.tokens[0].word == "select"
+}
+
+test "type aliases and modifiers resolve to the declared Blood shapes" {
+    let src = Source { path: "fixture" }
+    let diags = Diagnostics {}
+    let decimal = resolve_type(" NUMERIC(10, 2) ", "total", src, mut diags)
+    assert decimal.expression() == "bloodflow_codegen.LogicalType.Decimal { precision: 10, scale: 2 }"
+    assert decimal.type_name(true) == "Option<str>"
+    let int = resolve_type("serial", "id", src, mut diags)
+    let big = resolve_type("bigint", "id", src, mut diags)
+    assert int.scalar()
+    assert agrees(int, big)
+    let bytes = resolve_type("bytea", "picture", src, mut diags)
+    assert bytes.type_name(false) == "Vec<u8>"
+    assert !bytes.scalar()
+    assert diags.errors == 0
+    let fallback = Diagnostics { unknown_text: true }
+    let unknown = resolve_type("inet", "address", src, mut fallback)
+    assert unknown.variant == "Other"
+    assert fallback.warnings == 1
+    let array = resolve_type("text[]", "tags", src, mut fallback)
+    assert array.variant == "Other"
+    assert fallback.items[1].code == "unsupported_type"
+}
+
+priv fn sample_tables(mut diags: Diagnostics) -> Vec<Table> fails { std.json.Bad } {
+    let tables = r#"{"tables":[{"name":"people","columns":["id integer","name text null"]},{"name":"dogs","columns":["owner bigint","tag bytea"]}]}"#
+    let input = Input { source: Source { path: "tables" }, root: std.json.Value.parse(tables)? }
+    read_tables(input, mut diags)
+}
+
+test "compile and emit a new schema with outer joins, aliases, stars, parameters and declared expressions" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let raw = r#"{"queries":[{"name":"match pets","sql":"SELECT p.*, d.tag, count(d.owner) AS total FROM people p LEFT JOIN dogs d ON d.owner = p.id WHERE p.id = ?","params":["person:bigint"],"columns":["total:bigint"]}]}"#
+    let input = Input { source: Source { path: "queries" }, root: std.json.Value.parse(raw)? }
+    let queries = read_queries(input, mut diags)
+    let .Some(compiled) = compile_query(queries[0], tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert diags.errors == 0
+    assert compiled.projections.len() == 4
+    assert !compiled.projections[0].nullable
+    assert compiled.projections[1].nullable
+    assert compiled.projections[2].nullable
+    assert !compiled.projections[3].nullable
+    assert compiled.postgres.ends_with(r"p.id = $1")
+    assert compiled.sqlite.ends_with("p.id = ?1")
+    let text = emit_query("pets", compiled, "queries", mut diags)
+    assert text.contains("pub struct MatchPetsRow")
+    assert text.contains("pub tag: Option<Vec<u8>>")
+    assert text.contains(r#"row.opt_bytes_at(2, "tag")?"#)
+    assert text.contains("out.push_i64(person)")
+    assert text.contains("slot: 3, logical: bloodflow_codegen.LogicalType.BigInt")
+}
+
+test "projection diagnostics give a SQL position and nearest declared name" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let query = Query { name: "typo", sql: "SELECT\n  naem FROM people", params: [], declarations: [] }
+    assert compile_query(query, tables, "queries", mut diags).is_none()
+    let item = diags.items[0]
+    assert item.code == "unknown_column"
+    assert item.line == 2
+    assert item.column == 3
+    assert item.context == "query 'typo'"
+    assert item.hint.contains("name")
+    assert diags.render().contains("     |   ^")
+}
+
+test "refused queries retain distinct causes" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let cases = [
+        ("SELECT id FROM people WHERE id = $0", "zero_slot"),
+        ("SELECT id FROM people WHERE id = $1 AND id = ?", "mixed_placeholder_style"),
+        ("SELECT id FROM people WHERE id = ?4", "extra_placeholder"),
+        ("SELECT p.id FROM people p FULL JOIN dogs d ON p.id = d.owner", "unsupported_join"),
+        ("SELECT missing.* FROM people", "unknown_table_alias"),
+        ("SELECT count(id) FROM people", "unlabeled_projection"),
+        ("SELECT count(id) AS total FROM people", "unresolved_projection"),
+        ("SELECT id FROM people p JOIN people q ON p.id = q.id", "ambiguous_column")
+    ]
+    for pair in cases {
+        let errors = Diagnostics {}
+        let query = Query { name: "invalid", sql: pair.0.clone(), params: [], declarations: [] }
+        let _result = compile_query(query, tables, "queries", mut errors)
+        assert errors.errors > 0
+        assert errors.items[0].code == pair.1
+    }
+}
+
+test "incremental plans compare bytes, protect foreign files and prune owned outputs" {
+    provide { std.sys.MemFs } {
+        let dir = "/generated"
+        let diags = Diagnostics {}
+        let inputs: Map<str, str> = Map.new()
+        inputs.insert("queries", digest("inputs"))
+        let files: Map<str, str> = Map.new()
+        files.insert("a.blood", "alpha")
+        files.insert("b.blood", "beta")
+        let preview = apply(dir, files, inputs, true, true, mut diags)
+        assert preview.write.len() == 2
+        assert !(std.sys.Fs.exists(dir)?)
+        let first = apply(dir, files, inputs, false, true, mut diags)
+        assert first.stale_manifest
+        assert std.sys.Fs.read_text("/generated/b.blood")? == "beta"
+        let unchanged = apply(dir, files, inputs, false, true, mut diags)
+        assert !unchanged.changed()
+        assert unchanged.unchanged.len() == 2
+
+        std.sys.write_text("/generated/foreign.blood", "handwritten")?
+        files.remove("b.blood")
+        files.insert("a.blood", "updated")
+        let changed = apply(dir, files, inputs, true, true, mut diags)
+        assert changed.write[0] == "a.blood"
+        assert changed.prune[0] == "b.blood"
+        assert changed.foreign[0] == "foreign.blood"
+        assert std.sys.Fs.read_text("/generated/a.blood")? == "alpha"
+        let updated = apply(dir, files, inputs, false, true, mut diags)
+        assert updated.changed()
+        assert !(std.sys.Fs.exists("/generated/b.blood")?)
+        assert std.sys.Fs.read_text("/generated/foreign.blood")? == "handwritten"
+        assert std.sys.Fs.read_text("/generated/a.blood")? == "updated"
+        assert diags.errors == 0
+    }
+}
+
+test "manifest output is reproducible and keeps byte counts and SHA-256" {
+    let inputs: Map<str, str> = Map.new()
+    let files: Map<str, str> = Map.new()
+    files.insert("z.blood", "abc")
+    files.insert("a.blood", "é")
+    let manifest = manifest_text(inputs, files)
+    let body = std.json.Value.parse(manifest)?
+    assert field(body, "contract").as_u64() == .Some(contract_version)
+    let outputs = field(body, "files")
+    assert field(field(outputs, "a.blood"), "bytes").as_u64() == .Some(2)
+    assert string_field(field(outputs, "z.blood"), "sha256") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert manifest.find("a.blood")? < manifest.find("z.blood")?
+}
+
+test "explain suggests close codes and omits distant names" {
+    let all = remedies()
+    let close = nearest("unknown_coumn", all.keys_view())
+    assert close[0] == "unknown_column"
+    assert all.contains(close[0])
+    assert nearest("zzzzzzzzzzzzzzzz", all.keys_view()).is_empty()
+}
+
+test "CLI keeps successful config groups after diagnostics in another group" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/good.json", r#"[{"name":"answer","sql":"SELECT 42 AS value","columns":["value:integer"]}]"#)?
+        std.sys.write_text("/config.json", r#"{"groups":[{"name":"bad","queries":"/missing.json","out":"/bad"},{"name":"good","queries":["/good.json"],"out":"/good"}]}"#)?
+        assert run(["--quiet", "generate", "--config", "/config.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("error[missing_file]")
+        assert !(std.sys.Fs.exists("/bad")?)
+        assert std.sys.Fs.exists("/good/q_answer.blood")?
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "CLI check and print leave the output tree untouched" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/queries", r#"[{"name":"answer","sql":"SELECT 42 AS value","columns":["value:integer"]}]"#)?
+        let args: Vec<str> = ["generate", "--group", "demo", "--queries", "/queries", "--out", "/out"]
+        let preview = args.clone()
+        preview.push("--check")
+        preview.push("--json")
+        assert run(preview) == 2
+        let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert field(report, "ok").as_bool() == .Some(true)
+        assert field(field(report, "groups").at(0)?, "drift").as_bool() == .Some(true)
+        assert !(std.sys.Fs.exists("/out")?)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let single = args.clone()
+        single.push("--print")
+        single.push("answer")
+        assert run(single) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("pub struct AnswerRow")
+        assert !(std.sys.Fs.exists("/out")?)
+        assert run(args) == 0
+        assert run(preview) == 0
+    }
+}
+
+test "derived-table and CTE columns accept explicit shapes while right joins loosen the prior scope" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let sql = "WITH names AS (SELECT name FROM people) SELECT p.id, n.name, a.owner FROM people p RIGHT JOIN dogs d ON d.owner = p.id JOIN names n ON n.name = p.name JOIN (SELECT owner FROM dogs) a ON a.owner = d.owner"
+    let name = Logical { variant: "Text", blood: "str" }
+    let owner = Logical { variant: "BigInt", blood: "i64" }
+    let query = Query {
+        name: "shape",
+        sql: move sql,
+        params: [],
+        declarations: [
+            Column { name: "name", logical: move name },
+            Column { name: "owner", logical: move owner, nullable: .Some(true) }
+        ]
+    }
+    let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert diags.items.is_empty()
+    assert compiled.projections[0].nullable
+    assert !compiled.projections[1].nullable
+    assert compiled.projections[2].nullable
+}
+
+test "a corrupt manifest and a no-prune run never delete foreign files" {
+    provide { std.sys.MemFs } {
+        let diags = Diagnostics {}
+        let inputs: Map<str, str> = Map.new()
+        let files: Map<str, str> = Map.new()
+        files.insert("one.blood", "one")
+        files.insert("lost.blood", "lost")
+        let _generated = apply("/out", files, inputs, false, true, mut diags)
+        files.remove("lost.blood")
+        let retained = apply("/out", files, inputs, false, false, mut diags)
+        assert retained.prune.len() == 1
+        assert std.sys.Fs.exists("/out/lost.blood")?
+        std.sys.write_text("/out/manifest.json", "corrupt")?
+        let repaired = apply("/out", files, inputs, false, true, mut diags)
+        assert repaired.unreadable
+        assert repaired.write.is_empty()
+        assert repaired.foreign[0] == "lost.blood"
+        assert std.sys.Fs.exists("/out/lost.blood")?
+        assert !(apply("/out", files, inputs, true, true, mut diags)).changed()
+    }
+}
+
+test "MySQL CLI output uses anonymous markers and binds repeated owned values in SQL order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let raw = r#"[{"name":"repeat","sql":"SELECT $2 AS first, $1 AS second, $2 AS third, '$1?' AS literal","params":["number:integer",{"name":"text","type":"text","nullable":true}],"columns":["first:text","second:integer","third:text","literal:text"]}]"#
+        std.sys.write_text("/queries", raw)?
+        let args = ["generate", "--group", "demo", "--queries", "/queries", "--out", "/out", "--mysql"]
+        assert run(args) == 0
+        let mysql = std.sys.Fs.read_text("/out/mysql.blood")?
+        assert mysql.contains(r"SELECT ? AS first, ? AS second, ? AS third, '$1?' AS literal")
+        assert mysql.contains("number: i64, move text: Option<str>")
+        assert mysql.contains("out.push_opt_text(text.clone())\n    out.push_i64(number)\n    out.push_opt_text(move text)")
+        let standard = std.sys.Fs.read_text("/out/q_repeat.blood")?
+        assert standard.contains(r"SELECT $2 AS first, $1 AS second, $2 AS third, '$1?' AS literal")
+        assert standard.contains("SELECT ?2 AS first, ?1 AS second, ?2 AS third")
+    }
+}

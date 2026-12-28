@@ -1,0 +1,55 @@
+namespace bf_snapshots
+
+pub struct PrimaryKeyConflict {
+    pub table: str,
+    pub keys: Vec<str>
+}
+
+/// Upstream metadata for a materialized migration. Canonical JSON excludes these fields.
+pub struct Provenance {
+    pub kind: str,
+    pub dialect: Option<str>,
+    pub upstream_version: str,
+    pub snapshot_type: Option<str>,
+    pub path: Option<str>,
+    pub skipped: Map<str, u64>,
+    pub primary_key_conflicts: Vec<PrimaryKeyConflict>
+}
+
+priv fn provenance(raw: std.json.Value, rows: Option<Vec<std.json.Value>>, path: Option<str>) -> Provenance {
+    let skipped: Map<str, u64> = Map.new()
+    let constraints: Map<str, Vec<str>> = Map.new()
+    let conflicts: Vec<PrimaryKeyConflict> = []
+    if rows is .Some(items) {
+        for row in items {
+            let kind = field(row, "entityType")
+            match kind {
+                "privileges" | "procedures" | "defaults" => {
+                    skipped.insert(kind.clone(), (skipped.get(kind) ?? 0) + 1)
+                },
+                "pks" => {
+                    let table = qualified(field(row, "schema"), field(row, "table"))
+                    constraints.push_entry(move table, field(row, "name"))
+                },
+                _ => {}
+            }
+        }
+        for table in constraints.keys_view() {
+            let names = constraints.get(table) ?? []
+            if names.len() > 1 {
+                names.sort()
+                conflicts.push(PrimaryKeyConflict { table: table.clone(), keys: move names })
+            }
+        }
+    }
+    let kind = if rows.is_some() { "drizzle-entities" } else if field(raw, "format") == "bloodflow.snapshot" { "bloodflow" } else { "drizzle-nested" }
+    Provenance {
+        kind: move kind,
+        dialect: get(raw, "dialect").as_str(),
+        upstream_version: stringify(get(raw, "version")),
+        snapshot_type: if rows.is_some() { .Some(stringify(fallback(get(raw, "type"), s("base")))) } else { .None },
+        path: path.clone(),
+        skipped: move skipped,
+        primary_key_conflicts: move conflicts
+    }
+}

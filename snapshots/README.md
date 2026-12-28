@@ -1,51 +1,39 @@
-# snapshots
+# Snapshots
 
-Deterministic schema snapshots, and import of Drizzle Kit's own snapshot files. Plan scope 12.
+`bf_snapshots` reads native Bloodflow snapshots and Drizzle Kit migration histories.
+It produces canonical JSON using the Blood standard library. Its file APIs require
+`std.sys.Fs`.
 
-Python standard library only. No network, no database, no third-party package — the tests run
-with `python3 -m unittest` and read nothing outside this directory.
-
-```python
-import snapshots
-
-schema = snapshots.load("snapshots/fixtures/drizzle/pg-v7-features/meta/0000_snapshot.json")
-print(snapshots.dumps(schema))          # canonical JSON text
-print(snapshots.digest(schema))         # sha256 of those bytes
-
-series = snapshots.load_migrations("snapshots/fixtures/drizzle/pg-v7-chain")
-for entry in series:
-    print(entry.tag, entry.sql_path)
+```blood
+let canonical = bf_snapshots.load("snapshots/fixtures/drizzle/pg-v7-features")?
+let checksum = bf_snapshots.digest(canonical)
+let history = bf_snapshots.load_migrations("snapshots/fixtures/drizzle/pg-v7-chain")?
+for entry in history.entries {
+    let migration_sql = bf_snapshots.sql(entry)?
+}
 ```
 
 ## Public API
 
-| Call | Meaning |
+| Call | Result |
 | --- | --- |
-| `load(path)` | One snapshot document, a `_journal.json`, or a migration folder (its latest state). |
-| `loads(text)` | Canonical JSON text. Drizzle formats are rejected here — use `load` for files. |
-| `dumps(schema)` / `dumps_bytes` / `dump(schema, path)` | Canonical serialization. `indent=2` by default, `indent=0` for compact bytes. |
-| `load_migrations(path)` | The whole series as a `MigrationSeries` (entries, warnings, dialect). |
-| `to_dict` / `from_dict` / `format_of` / `digest` | The pieces the above are built from. |
-| `from_drizzle`, `entity_key`, `split_entity_key`, `apply_deltas`, `merge_states`, `snapshot_rows` | Drizzle-side primitives, exported because scope 13 (diff) needs them. |
+| `load(path)` | Canonical JSON for a snapshot, a journal, or the latest state of a migration folder. |
+| `loads(text)` | Parse and canonicalize a native snapshot or a Drizzle base document. |
+| `loads_with_parent(text, rows)` | Replay a Drizzle diff against materialized parent entity rows. |
+| `dump(text, path)` | Validate the input and write two-space-indented canonical JSON with a final newline. |
+| `load_migrations(path)` | Migration entries in replay order, their SQL paths and provenance, and series warnings. |
+| `latest(series)` / `sql(entry)` | The latest canonical snapshot or the SQL for an entry when present. |
+| `format_of(text)` / `digest(canonical)` | Document layout or SHA-256 of the canonical bytes. |
+| `entity_key` / `split_entity_key` / `apply_deltas` / `merge_states` / `snapshot_rows` | Helpers for Drizzle entity rows. |
 
-Every failure is a `SnapshotError` subclass with a stable `code`, and any error reached through
-`load()` names the file it came from:
-
-```
-snapshots/fixtures/invalid/fk-arity-mismatch.json: table 'posts': foreign key 'posts_ab_fk'
-    maps 2 column(s) onto 1 [foreignKey] at 'referencedColumns'
-```
-
-`[foreignKey] at 'referencedColumns'` names the section and field the importer blamed; both are
-`None` when the document has nothing specific to point at.
-
-Codes: `malformed_snapshot`, `unsupported_version`, `unsupported_dialect`, `duplicate_entity`,
-`invalid_reference`, `chain_error`, `delta_requires_parent`, `format_conflict`.
+`Error.code` identifies the failure and `message(error)` includes the source path when known.
+The codes are `malformed_snapshot`, `unsupported_version`, `unsupported_dialect`,
+`duplicate_entity`, `invalid_reference`, `chain_error`, `delta_requires_parent`, and
+`format_conflict`.
 
 ## Canonical format
 
-`format` is `"bloodflow.snapshot"`, `formatVersion` is `1`. Output order is fixed and is *not*
-`sort_keys`: sections come first-to-last as below, keys within each object in the listed order.
+`format` is `"bloodflow.snapshot"`, `formatVersion` is `1`. The writer emits sections and fields in the order below.
 Fields below `+` are optional and are omitted when unset — except `nullable` and `default`, which
 are always written for a column, `null` included, so a missing default cannot be confused with an
 unparsed document.
@@ -69,27 +57,16 @@ schemas, enums, tables, views, sequences, roles, policies, renames
 | — `checkConstraints` | `name, value` | by `name` |
 | `views` | `name, schema, definition, materialized, isExisting, columns, with, using, tablespace, withNoData` | `(schema, name)` |
 | `sequences` | `name, schema` + `startWith, incrementBy, minValue, maxValue, cacheSize, cycle` when set | `(schema, name)` |
-| `roles` | `name, createDb, createRole, inherit, superuser, canLogin, replication, bypassRls, connLimit, password, validUntil` | by `name` |
+| `roles` | `name, superuser, createDb, createRole, inherit, canLogin, replication, bypassRls, connLimit, password, validUntil` | by `name` |
 | `policies` | `name, schema, table, as, for, roles, using, withCheck` | `(schema, name)` |
 | `renames` | `kind, from, to` | `(kind, from, to)` |
 
-Determinism rules:
-
-* Two `Schema` objects agree exactly when `digest()` agrees; the digest is sha256 over the
-  canonical bytes, so a reordering of a sorted section cannot change it and a changed column
-  cannot escape it.
-* Values are kept verbatim from the source document (`"7"` stays a string unless the column type
-  is numeric; `1e1` stays `1e1`). Normalizing literals is scope 13's job, not the format's.
-* `Schema.provenance` records where a schema was read from and is never serialized.
-* Dictionary-valued sub-objects (`identity`, `with`, `tablespace`) are emitted with sorted keys,
-  because upstream writes them in whatever order the database returned.
-
-`Column` has no primary-key flag: a column is part of the key iff `Table.primaryKey.columns`
-says so. Import sets both spellings in a document to the same list or raises.
+Unordered entity collections sort by identity. Freeform objects, including those in defaults,
+identity options, and `with` options, sort their keys recursively. Arrays keep their declaration
+order. The digest covers the canonical bytes. A migration entry records source metadata in
+`provenance`, outside its canonical schema JSON.
 
 ## Reading Drizzle Kit
-
-Two file layouts, two document layouts.
 
 | | 0.x | 1.x |
 | --- | --- | --- |
@@ -100,9 +77,8 @@ Two file layouts, two document layouts.
 | `version` | `1`–`7` postgresql, `3`–`6` sqlite, `1`–`5` mysql | SQLite `7`, PostgreSQL `8`, `9`, `10` |
 | Postgres spelled | `"pg"` (older) or `"postgresql"` | `"postgres"` |
 
-`load()` distinguishes them by structure, not by extension or file name. A document that carries a
-`format` field this version cannot read raises `FormatConflictError` — it claims to be canonical
-without being one — and a document matching no shape at all raises `MalformedSnapshotError`.
+`load` identifies the layout from the document structure. It reports `format_conflict` for
+unrecognized format declarations and `malformed_snapshot` for unrecognized document structures.
 
 ### Entity identity
 
@@ -118,21 +94,15 @@ procedures(schema,name)  roles(name)  policies(schema,table,name)
 privileges(schema,table,grantor,grantee,type)
 ```
 
-`indexes` has **no table** in its identity — that is upstream's choice, and the reason two tables
-cannot share an index name. The importer recovers the owning table from the index's columns.
-
-`privileges`, `procedures` and `defaults` have no canonical section yet. Rows of those types are
-counted into `provenance["skipped"]` instead of being silently dropped.
+Index identity is the schema and index name. The `table` field assigns an index to its table.
+Migration provenance counts `privileges`, `procedures`, and `defaults` rows in `skipped`.
 
 ### Deltas
 
 `apply_deltas` replays `create` / `alter` / `delete` / `rename` onto a row list keyed by identity.
-An `alter` or `rename` re-keys the row, which moves it to the end of its kind — so a created
-column can end up after a later-altered one. That ordering is part of the canonical output
-(`test_entities.Deltas.test_an_altered_row_moves_to_the_end_of_its_kind`).
-
-`merge_states` combines several parents for a squashed migration and raises `DuplicateEntityError`
-when the parents disagree on a row.
+An `alter` or `rename` moves the row to the end of the replay order. This can change column
+declaration order. `merge_states` combines the parents of a squashed migration and reports
+`duplicate_entity` when parents disagree on a row.
 
 ### Chain rules
 
@@ -146,11 +116,9 @@ when the parents disagree on a row.
 * warns (and still loads) when timestamps do not increase, when a journal `idx` does not match its
   position, and when a snapshot merges more than one parent;
 * materializes a diff against the states it has already read, so every entry yields a complete
-  schema. A diff read on its own raises `DeltaRequiresParentError` unless you pass `state=`.
+  schema. Use `loads_with_parent` to materialize an individual diff from supplied parent rows.
 
 ## Inference
-
-Things the importer decides rather than copies, each pinned by a fixture:
 
 | Rule | Evidence |
 | --- | --- |
@@ -161,7 +129,7 @@ Things the importer decides rather than copies, each pinned by a fixture:
 | A numeric column type turns a string default into a number (`"7"` → `7`); other types keep the literal. | `v10-entities-chain` (`logins`, `score`) |
 | `enum` columns resolve to the enum's `schema` and unqualified type name; a schema-qualified type keeps `typeSchema`. | `v10-entities-chain` (`role`, `state`) |
 | Renames are reported from 0.x `_meta` maps or 1.x `"a.b->c.d"` strings. A rename string with anything but one arrow, or mismatched arity, is malformed. | `pg-v6-rename`, `v8-entities-chain` |
-| `turso` and `d1` normalize to `sqlite`; `pg`/`postgres` to `postgresql`; anything else is `UnsupportedDialectError`. | `sqlite-v6`, `pg-v7-*` |
+| `turso` and `d1` normalize to `sqlite`; `pg`/`postgres` to `postgresql`; an unrecognized value reports `unsupported_dialect`. | `sqlite-v6`, `pg-v7-*` |
 
 ## Compatibility matrix
 
@@ -196,24 +164,16 @@ Versions were read from the files in `fixtures/`; "real" means Drizzle Kit wrote
   `fixtures/README.md`.
 * `footprints` (rc.6) are read and ignored; they describe how a state was reached.
 * There is no MySQL or D1 *export* path — this package imports upstream files and emits canonical
-  JSON, it does not write Drizzle snapshots.
-* Cross-generation canonical digests differ. `test_parity.py` enumerates every difference for the
-  families where two generations describe one database; nothing is normalized away.
+  JSON.
+* Cross-generation canonical digests can differ when Kit emits different schema metadata.
 
 ## Tests
 
 ```sh
-python3 -m unittest discover -s snapshots/tests -t .      # 176 tests
+blood test -k bf_snapshots
 ```
 
-| File | Covers |
-| --- | --- |
-| `test_canonical.py` | section order, key order, sorting, digest stability, native fixtures |
-| `test_nested.py` | 0.x nested documents, per-dialect spellings, inference rules |
-| `test_entities.py` | 1.x rows, identity keys, delta replay, parent merges |
-| `test_migrations.py` | journal vs folder layout, entry metadata, chain errors, squash chains |
-| `test_negatives.py` | the 43 invalid fixtures (32 documents, 11 folders), one assertion per failure mode |
-| `test_parity.py` | the named difference between generations of the same database |
-
-Fixtures are described in `fixtures/README.md`; `fixtures/make_fixtures.py` and
-`fixtures/make_derived.py` regenerate the synthetic ones from the repository root.
+Tests verify byte-for-byte native serialization, the canonical digest of each migration in
+the compatibility fixture matrix, journal metadata and chain links, delta replay, and diagnostics
+for invalid fixtures. [Fixture documentation](fixtures/README.md) lists the source layouts and
+the regeneration command.

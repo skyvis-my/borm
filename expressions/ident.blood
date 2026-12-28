@@ -1,19 +1,27 @@
-/// Validated SQL identifiers, qualified name chains, and dialect-stable quoting
+/// Validated SQL identifiers, qualified name chains, and dialect-aware quoting
 /// (`namespace bf_expressions`).
 namespace bf_expressions
 
-/// A validated SQL identifier, or a dotted chain of validated identifiers, stored pre-quoted.
+/// A validated SQL identifier, or a dotted chain of validated identifiers, kept unquoted so the
+/// render dialect chooses the delimiter.
 ///
-/// Quoting is eager because both supported dialects quote with the same byte: PostgreSQL and
-/// SQLite/D1 both use `"name"` (`Dialect.quote`), and `sql.validate_ident` restricts names to
-/// `^[A-Za-z_][A-Za-z0-9_]*$` with at most `sql.MAX_IDENT_LEN` (128) bytes, so a quoted name can
-/// never contain a quote, backslash, semicolon, comment marker, or non-ASCII byte.
-/// `ident_quotes_agree` in the tests pins the quoting assumption.
+/// Quoting is deferred because the dialects do not agree: PostgreSQL and SQLite/D1 use `"name"` and
+/// MySQL 8 uses `` `name` `` (`Dialect.quote`, read from `sql.DialectCaps.quote_byte`). `Ident.expr`
+/// therefore emits a `Piece.Name` rather than text, and `Expr.render` / `Expr.to_query` write it with
+/// the target dialect's byte. `rendered` and `view` still report the ANSI double-quoted spelling the
+/// PostgreSQL and SQLite paths emit; `rendered_on` reports the one a given dialect gets.
+///
+/// `sql.validate_ident` restricts each segment to `^[A-Za-z_][A-Za-z0-9_]*$` with at most
+/// `sql.MAX_IDENT_LEN` (128) bytes, so a quoted name can never contain a quote, backtick, backslash,
+/// semicolon, comment marker, or non-ASCII byte, and `.` unambiguously separates segments.
 ///
 /// An `Ident` is the only way to get a name into SQL text: values always go through `bind`, so no
 /// caller-controlled string is ever pasted as an identifier.
 @derive(Eq, Show)
 pub struct Ident {
+    /// `.`-separated validated segments, as `push_quoted_ident` reads them.
+    priv chain: str,
+    /// The ANSI (PostgreSQL and SQLite) quoted spelling.
     priv quoted: str,
 }
 
@@ -26,7 +34,7 @@ priv fn check_ident(name: str) fails { Error } {
     }
 }
 
-/// Wrap `name` in the double quote both supported dialects use.
+/// Wrap `name` in the double quote PostgreSQL and SQLite use.
 priv fn quote_one(name: str) -> str {
     let out: str = "\""
     std.text.push(mut out, name)
@@ -37,7 +45,7 @@ priv fn quote_one(name: str) -> str {
 /// A single validated identifier, quoted.
 pub fn Ident.of(name: str) -> Ident fails { Error } {
     check_ident(name)?
-    Ident { quoted: quote_one(name) }
+    Ident { chain: name.clone(), quoted: quote_one(name) }
 }
 
 /// A dotted chain of validated identifiers such as `public.users.id`, each segment quoted.
@@ -45,26 +53,41 @@ pub fn Ident.of(name: str) -> Ident fails { Error } {
 pub fn Ident.qualified(parts: [view str]) -> Ident fails { Error } {
     let n: u64 = parts.len()
     if n == 0u64 { fail Error.EmptyList }
-    let out: str = ""
+    let chain: str = ""
+    let quoted: str = ""
     for i in 0u64..n {
         check_ident(parts[i])?
         if i > 0u64 {
             let dot: u8 = '.'
-            std.text.push_byte(mut out, dot)
+            std.text.push_byte(mut chain, dot)
+            std.text.push_byte(mut quoted, dot)
         }
-        std.text.push(mut out, quote_one(parts[i]))
+        std.text.push(mut chain, parts[i])
+        std.text.push(mut quoted, quote_one(parts[i]))
     }
-    Ident { quoted: out }
+    Ident { chain, quoted }
 }
 
-/// The quoted SQL text for this identifier.
+/// The quoted SQL text for this identifier in the ANSI spelling PostgreSQL and SQLite render.
 pub fn Ident.rendered(i: Ident) -> str { i.quoted.clone() }
 
-/// The quoted SQL text, borrowed from `i`.
+/// The quoted SQL text `i` renders to on `d`.
+pub fn Ident.rendered_on(i: Ident, d: Dialect) -> str {
+    let out: str = ""
+    push_quoted_ident(mut out, i.chain, d)
+    out
+}
+
+/// The ANSI quoted SQL text, borrowed from `i`.
 pub fn Ident.view(i: Ident) -> view str from { i } { i.quoted }
 
-/// Use this identifier as a value expression (a column or table reference).
-pub fn Ident.expr(i: Ident) -> Expr { text(i.quoted) }
+/// Use this identifier as a value expression (a column or table reference), quoted for the render
+/// dialect.
+pub fn Ident.expr(i: Ident) -> Expr {
+    let out: Expr = empty()
+    push_name(mut out, i.chain)
+    out
+}
 
 /// True when `name` is accepted as an identifier.
 pub fn is_identifier(name: str) -> bool {

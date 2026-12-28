@@ -1,0 +1,395 @@
+namespace bf_migrate
+
+priv fn write_file(dir: str, name: str, sql: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), sql)?
+}
+
+priv fn cleanup_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    std.r#test.TempDir.close(move dir) catch { e => std.sys.Stdio.eprintln("migration test cleanup: ${std.text.show(e)}") }
+}
+
+priv fn test_sql(url: str, sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sqlite3")
+    for arg in ["-batch", "-init", "/dev/null", url.clone(), sql.clone()] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.Process.run(cmd)?.stdout.trim()
+}
+
+test "lexer keeps quoted semicolons and normalizes only outside values" {
+    let sql = "CREATE FUNCTION f() RETURNS void AS $$body$$\n-- bloodflow: unexpected\nBEGIN PERFORM 'a;'; END;\n$$body$$ LANGUAGE plpgsql;\n/* a /* b */ */\nSELECT 'a  \nb';"
+    let mask = code_mask(sql, "test.sql")?
+    let split = statements(sql, mask)
+    assert split.len() == 2
+    assert split[0].line == 1
+    assert split[1].line == 6
+    assert read_directives(sql, mask, "test.sql")?.transactional
+    let changed = sql.replace("a  \n", "a\n")
+    assert checksum(sql, mask) != checksum(changed, code_mask(changed, "test.sql")?)
+    let tail = "$sql \n\n"
+    assert checksum(sql, mask) == checksum(tail, code_mask(tail, "test.sql")?)
+    assert checksum("SELECT 1;\n", code_mask("SELECT 1;\n", "test.sql")?) == "b4e0497804e46e0a0b0b8c31975b062152d551bac49c3c2e80932567b4085dcd"
+}
+
+test "lexical failures and directive conflicts point to source" {
+    let bad = try code_mask("SELECT 'x", "test.sql")
+    assert bad is .Err(Error.Source(_))
+    let sql = "-- bloodflow: concurrent_index\n-- bloodflow: transactional=true\nSELECT 1;"
+    let parsed = try read_directives(sql, code_mask(sql, "test.sql")?, "test.sql")
+    assert parsed is .Err(Error.Source(_))
+    assert sql_for("SELECT ':cursor', :cursor, i::text", "test.sql", true, "a", .Some("O'Neil"))? == "SELECT ':cursor', 'O''Neil', i::text"
+    let unknown = try sql_for("SELECT :unexpected", "test.sql", false, "a", .Some(""))
+    assert unknown is .Err(Error.Database(_))
+}
+
+test "sqlite applies in order baselines and reports drift" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-order")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "2_records.sql", "CREATE TABLE events (id integer);\n")?
+        write_file(path, "10_insert.sql", "INSERT INTO events VALUES (1);\n")?
+        let before = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert !before.initialized
+        assert before.pending == ["2_records", "10_insert"]
+        assert !std.sys.Fs.exists(url)?
+        let first = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert first.batch == 1
+        assert first.applied.len() == 2
+        assert first.applied[0].migration_id == "2_records"
+        assert first.applied[1].migration_id == "10_insert"
+        let replay = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert replay.applied.is_empty()
+        assert replay.skipped == ["2_records", "10_insert"]
+        assert test_sql(url, "SELECT count(*) FROM events")? == "1"
+        write_file(path, "10_insert.sql", "INSERT INTO events VALUES (1); -- revised\n")?
+        let drift = try run("apply", "sqlite", url, path, "{}")
+        assert drift is .Err(Error.Drift(_))
+        let accepted = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"rechecksum\"}")?)?
+        assert accepted == ["10_insert"]
+        write_file(path, "3_older.sql", "SELECT 1;\n")?
+        let older = try run("apply", "sqlite", url, path, "{}")
+        assert older is .Err(Error.OutOfOrder(_))
+        let adopted = std.json.decode<BaselineResult>(run("baseline", "sqlite", url, path, "{\"target\":\"3_older\"}")?)?
+        assert adopted.baselined == ["3_older"]
+        assert adopted.already == ["2_records"]
+        assert adopted.pending.is_empty()
+        let after = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert after.up_to_date
+        assert after.applied[0].started_at.ends_with("+00:00")
+        assert after.applied[0].started_at.len() == 29
+    }
+}
+
+test "sqlite failed atomic migration rolls back and retries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-atomic")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_atomic.sql", "-- setup\nCREATE TABLE kept (value text);\nINSERT INTO kept VALUES ('a;b');\nSELECT * FROM missing;")?
+        let result = try run("apply", "sqlite", url, path, "{}")
+        let .Err(Error.Failure(reason)) = result else {
+            assert false
+            return
+        }
+        assert reason.contains("statement 3 (line 4)")
+        assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='kept'")? == "0"
+        let broken = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert broken.failed.len() == 1
+        assert broken.needs_recovery
+        assert broken.interrupted.is_empty()
+        write_file(path, "1_atomic.sql", "CREATE TABLE kept (value text); INSERT INTO kept VALUES ('a;b');")?
+        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert applied.applied.len() == 1
+        assert test_sql(url, "SELECT value FROM kept")? == "a;b"
+        assert test_sql(url, "SELECT attempts FROM _bloodflow_migrations")? == "2"
+    }
+}
+
+test "sqlite nontransactional recovery preserves partial effects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-recover")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_partial.sql", "-- bloodflow: non_transactional\nCREATE TABLE partial_effect (n int);\nSELECT * FROM missing;")?
+        let broken = try run("apply", "sqlite", url, path, "{}")
+        assert broken is .Err(Error.Failure(_))
+        assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='partial_effect'")? == "1"
+        let blocked = try run("apply", "sqlite", url, path, "{}")
+        assert blocked is .Err(Error.RecoveryRequired(_))
+        let resolved = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"mark_applied\",\"migration_id\":\"1_partial\"}")?)?
+        assert resolved == ["1_partial"]
+        let after = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert after.up_to_date
+        assert after.applied[0].kind == "versioned"
+    }
+}
+
+test "sqlite backfill commits cursor and changes together" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-backfill")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
+        write_file(path, "2_fill.sql", """
+            -- bloodflow: resumable
+            -- bloodflow: cursor=0
+            UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
+            UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
+            WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
+            """)?
+        let partial = try run("apply", "sqlite", url, path, "{\"max_passes\":1}")
+        assert partial is .Err(Error.BackfillNotConverged(_))
+        let mid = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert mid.backfills[0].cursor == "1"
+        assert mid.backfills[0].passes == 1
+        assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
+        let resume = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert resume.applied[0].resumed
+        assert resume.applied[0].passes == .Some(3)
+        assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
+        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert status.backfills.is_empty()
+        assert status.up_to_date
+    }
+}
+
+test "sqlite timeout rolls back the unit and records the error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-timeout")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_timeout.sql", """
+            -- bloodflow: timeout=100ms
+            CREATE TABLE interrupted (n int);
+            WITH RECURSIVE slow(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM slow WHERE x < 100000000)
+            INSERT INTO interrupted SELECT x FROM slow;
+            """)?
+        let result = try run("apply", "sqlite", url, path, "{\"timeout\":20}")
+        assert result is .Err(Error.StatementTimeout(_))
+        assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='interrupted'")? == "0"
+        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert status.failed.len() == 1
+    }
+}
+
+test "sqlite rebuild preserves children and rolls back a failed foreign key check" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-rebuild")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "0_setup.sql", """
+            -- bloodflow: non_transactional
+            PRAGMA foreign_keys = ON;
+            PRAGMA legacy_alter_table = ON;
+            CREATE TABLE parent(id INTEGER PRIMARY KEY);
+            CREATE TABLE child(pid INTEGER REFERENCES parent ON DELETE CASCADE);
+            INSERT INTO parent VALUES (1);
+            INSERT INTO child VALUES (1);
+            """)?
+        let swap = """
+            PRAGMA foreign_keys = OFF;
+            PRAGMA legacy_alter_table = OFF;
+            CREATE TABLE replacement(id INTEGER PRIMARY KEY);
+            INSERT INTO replacement SELECT id FROM parent;
+            DROP TABLE parent;
+            ALTER TABLE replacement RENAME TO parent;
+            PRAGMA foreign_key_check;
+            PRAGMA foreign_keys = ON;
+            """
+        write_file(path, "1_swap.sql", swap)?
+        write_file(path, "2_invalid.sql", swap.replace("SELECT id FROM", "SELECT id + 1 FROM"))?
+        let result = try run("apply", "sqlite", url, path, "{}")
+        let .Err(Error.Failure(reason)) = result else {
+            assert false
+            return
+        }
+        assert reason.contains("foreign key check failed")
+        assert test_sql(url, "SELECT pid FROM child")? == "1"
+        assert test_sql(url, "SELECT id FROM parent")? == "1"
+        assert test_sql(url, "SELECT status FROM _bloodflow_migrations WHERE migration_id='2_invalid'")? == "failed"
+    }
+}
+
+test "sqlite advisory guard times out without letting a second run change history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-lock")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_setup.sql", "CREATE TABLE example (id int);")?
+        let guard = open("$url.bloodflow.lock", false, false)?
+        defer { close(move guard) }
+        configure(mut guard, 100)?
+        begin(mut guard)?
+        let outcome = try run("apply", "sqlite", url, path, "{\"lock_timeout\":0.05}")
+        assert outcome is .Err(Error.LockTimeout(_))
+        assert !std.sys.Fs.exists(url)?
+        exec(mut guard, "COMMIT")?
+        let result = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert result.applied.len() == 1
+    }
+}
+
+test "postgres rolls back timeouts and recovers an invalid concurrent index" {
+    provide { std.sys.Host } {
+        let configured = std.sys.Env.var("BF_PG_MIGRATE_TEST_URL")
+        let selected = if configured.is_some() { configured } else { std.sys.Env.var("BLOODFLOW_TEST_URL") }
+        let .Some(url) = selected else {
+            fail Error.Usage("set BF_PG_MIGRATE_TEST_URL to run against a disposable PostgreSQL database")
+        }
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-pg")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let conn = open(url, true, false)?
+        defer { close(move conn) }
+        let label = "bf_mig_${std.sys.Process.pid()}"
+        let scoped = if url.contains("?") { "$url&options=-csearch_path%3D$label" } else { "$url?options=-csearch_path%3D$label" }
+        exec(mut conn, "CREATE SCHEMA $label")?
+        defer {
+            exec(mut conn, "DROP SCHEMA $label CASCADE") catch { e => std.sys.Stdio.eprintln("migration test cleanup: ${message(e)}") }
+        }
+        write_file(path, "1_setup.sql", """
+            CREATE TABLE marks(id integer);
+            INSERT INTO marks VALUES (1), (1);
+            """)?
+        advisory_lock(mut conn, 100)?
+        let locked = try run("apply", "postgres", scoped, path, "{\"lock_timeout\":0.05}")
+        assert locked is .Err(Error.LockTimeout(_))
+        assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label'")? == "0"
+        exec(mut conn, "SELECT pg_advisory_unlock(6619810462113878974)")?
+        write_file(path, "2_timeout.sql", """
+            -- bloodflow: timeout=150ms
+            CREATE TABLE rolled_back(id integer);
+            SELECT pg_sleep(1);
+            """)?
+        let timed = try run("apply", "postgres", scoped, path, "{}")
+        assert timed is .Err(Error.StatementTimeout(_))
+        assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label' AND table_name = 'rolled_back'")? == "0"
+        write_file(path, "2_timeout.sql", "CREATE TABLE rolled_back(id integer);")?
+        write_file(path, "3_idx.sql", """
+            -- bloodflow: concurrent_index
+            CREATE UNIQUE INDEX CONCURRENTLY one_mark ON marks(id);
+            """)?
+        let broken = try run("apply", "postgres", scoped, path, "{}")
+        assert broken is .Err(Error.Failure(_))
+        let blocked = try run("apply", "postgres", scoped, path, "{}")
+        assert blocked is .Err(Error.RecoveryRequired(_))
+        assert query(mut conn, "SELECT indisvalid FROM pg_index WHERE indexrelid = '$label.one_mark'::regclass")? == "f"
+        let recovered = std.json.decode<Vec<str>>(run("recover", "postgres", scoped, path, "{\"action\":\"retry\"}")?)?
+        assert recovered == ["3_idx"]
+        assert query(mut conn, "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = '$label' AND indexname = 'one_mark'")? == "0"
+        exec(mut conn, "DELETE FROM $label.marks")?
+        let applied = std.json.decode<ApplyResult>(run("apply", "postgres", scoped, path, "{}")?)?
+        assert applied.applied.len() == 1
+        assert query(mut conn, "SELECT indisvalid FROM pg_index WHERE indexrelid = '$label.one_mark'::regclass")? == "t"
+        write_file(path, "4_fill.sql", """
+            -- bloodflow: resumable
+            -- bloodflow: cursor=0
+            INSERT INTO marks SELECT :cursor::integer + 1 WHERE :cursor::integer < 3;
+            UPDATE _bloodflow_backfill_progress SET cursor = (:cursor::integer + 1)::text
+            WHERE migration_id = :migration_id AND :cursor::integer < 3;
+            """)?
+        let fill = std.json.decode<ApplyResult>(run("apply", "postgres", scoped, path, "{}")?)?
+        assert fill.applied[0].passes == .Some(4)
+        assert query(mut conn, "SELECT COUNT(*) FROM $label.marks")? == "3"
+        let status = std.json.decode<Status>(run("status", "postgres", scoped, path, "{}")?)?
+        assert status.up_to_date
+    }
+}
+
+test "sqlite finish failure rolls back completion and cursor deletion together" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-finish")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_setup.sql", "CREATE TABLE items (id int, visits int); INSERT INTO items VALUES (1,0);")?
+        let _ = run("apply", "sqlite", url, path, "{}")?
+        let _ = test_sql(url, """
+            CREATE TRIGGER fail_finish BEFORE DELETE ON _bloodflow_backfill_progress
+            BEGIN SELECT RAISE(ABORT, 'finish refused'); END;
+            """)?
+        write_file(path, "2_fill.sql", """
+            -- bloodflow: resumable
+            -- bloodflow: cursor=0
+            UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
+            UPDATE _bloodflow_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id;
+            """)?
+        let failed = try run("apply", "sqlite", url, path, "{}")
+        assert failed is .Err(_)
+        let blocked = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert blocked.failed[0].migration_id == "2_fill"
+        assert blocked.backfills[0].cursor == "1"
+        assert test_sql(url, "SELECT visits FROM items")? == "1"
+        let _ = test_sql(url, "DROP TRIGGER fail_finish")?
+        let result = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert result.applied[0].resumed
+        assert test_sql(url, "SELECT visits FROM items")? == "1"
+        assert test_sql(url, "SELECT count(*) FROM _bloodflow_backfill_progress")? == "0"
+    }
+}
+
+test "sqlite discovery rejects ambiguous and malformed migrations before writing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-discovery")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, ".1_ignored.sql", "this is not SQL")?
+        write_file(path, "01_init.sql", "SELECT 1;")?
+        write_file(path, "1_duplicate.sql", "SELECT 2;")?
+        let ambiguous = try run("apply", "sqlite", url, path, "{}")
+        let .Err(Error.Source(duplicate)) = ambiguous else {
+            assert false
+            return
+        }
+        assert duplicate.contains("share sequence 1")
+        assert !std.sys.Fs.exists(url)?
+        std.sys.Fs.remove(dir.join("1_duplicate.sql")?)?
+        write_file(path, "wrong.sql", "SELECT 2;")?
+        let malformed = try run("apply", "sqlite", url, path, "{}")
+        assert malformed is .Err(Error.Source(_))
+        assert !std.sys.Fs.exists(url)?
+        std.sys.Fs.remove(dir.join("wrong.sql")?)?
+        let source = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert source.pending == ["01_init"]
+    }
+}
+
+test "sqlite recovery retry and missing-file drift use the recorded ledger" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-retry")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_setup.sql", "CREATE TABLE source (id int);")?
+        write_file(path, "2_partial.sql", "-- bloodflow: non_transactional\nCREATE TABLE partial (id int); SELECT * FROM absent;")?
+        let failed = try run("apply", "sqlite", url, path, "{}")
+        assert failed is .Err(Error.Failure(_))
+        let refused = try run("baseline", "sqlite", url, path, "{}")
+        assert refused is .Err(Error.RecoveryRequired(_))
+        let target = "{\"action\":\"retry\",\"migration_id\":\"2_partial\"}"
+        let retried = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, target)?)?
+        assert retried == ["2_partial"]
+        let repeated = try run("recover", "sqlite", url, path, target)
+        assert repeated is .Err(Error.Usage(_))
+        write_file(path, "2_partial.sql", "-- bloodflow: non_transactional\nCREATE TABLE IF NOT EXISTS partial (id int); INSERT INTO partial VALUES (1);")?
+        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert applied.applied[0].migration_id == "2_partial"
+        std.sys.Fs.remove(dir.join("1_setup.sql")?)?
+        let missing = try run("apply", "sqlite", url, path, "{}")
+        assert missing is .Err(Error.Drift(_))
+        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert status.drift[0].kind == "missing_file"
+        let allowed = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{\"allow_drift\":true}")?)?
+        assert allowed.applied.is_empty()
+        assert test_sql(url, "SELECT count(*) FROM partial")? == "1"
+    }
+}

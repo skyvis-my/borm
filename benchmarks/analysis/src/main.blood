@@ -1,0 +1,143 @@
+namespace bf_analysis
+
+priv fn parse_options(argv: Vec<str>) -> Options fails { AnalysisError } {
+    let opts = Options {}
+    let analysis_options: Vec<str> = ["--baseline", "--level", "--draws", "--min-cells", "--json", "--compare"]
+    let i: u64 = 0
+    if argv.len() > 0 && argv[0] == "selftest" { opts.selftest = true; i = 1 }
+    while i < argv.len() {
+        let arg = argv[i]
+        if arg == "--help" || arg == "-h" { opts.help = true; return opts }
+        if arg == "--quiet" && !opts.selftest { opts.quiet = true; i += 1; continue }
+        let equals = arg.find("=") ?? arg.len()
+        let name = arg[0..equals]
+        if name != "--dir" && name != "--gates" {
+            if opts.selftest || !analysis_options.contains(name) {
+                fail AnalysisError { detail: "unrecognized argument: $arg" }
+            }
+        }
+        let value = if equals < arg.len() {
+            arg[equals + 1..arg.len()].clone()
+        } else {
+            i += 1
+            if i >= argv.len() || argv[i].starts_with("--") {
+                fail AnalysisError { detail: "expected a value for $name" }
+            }
+            argv[i].clone()
+        }
+        match name {
+            "--dir" => { opts.directory = value.clone() },
+            "--gates" => { opts.gates = value.clone() },
+            "--baseline" => { opts.baseline = value.clone() },
+            "--json" => { opts.json = value.clone() },
+            "--compare" => { opts.compare = value.clone() },
+            "--level" => {
+                opts.level = .Some(std.num.parse_f64(value) catch { _ => fail AnalysisError { detail: "invalid confidence level '$value'" } })
+            },
+            "--draws" => {
+                opts.draws = .Some(cli_count(name, value)?)
+            },
+            "--min-cells" => {
+                opts.min_cells = .Some(cli_count(name, value)?)
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn cli_count(name: str, value: str) -> u64 fails { AnalysisError } {
+    std.num.parse_u64(value) catch { _ => fail AnalysisError { detail: "$name requires a nonnegative integer, got '$value'" } }
+}
+
+priv fn usage(selftest: bool) -> str {
+    if selftest { return "Usage: analysis selftest [--dir DIRECTORY] [--gates FILE]\nTest the performance-contract gates and analyze real records when present.\n" }
+    """
+Usage: analysis [options]
+Evaluate Bloodflow benchmark records against the gates.
+
+  --dir DIRECTORY     Directory with samples.jsonl and manifest.json (default: out)
+  --gates FILE        Gate configuration (default: benchmarks/analysis/gates.json)
+  --baseline ARM      Override the baseline arm
+  --level LEVEL       Confidence level
+  --draws N           Bootstrap draws
+  --min-cells N       Minimum paired cells per block
+  --json FILE         Write the full report
+  --compare FILE      Check for regressions against a previous JSON report
+  --quiet             Print only the verdict line
+  -h, --help          Show this help
+
+Exit status: 0 pass, 1 fail, 2 inconclusive, 3 could not analyze.
+"""
+}
+
+priv fn default_gates() -> str needs { std.sys.Fs } {
+    let root = "benchmarks/analysis/gates.json"
+    let parent = "analysis/gates.json"
+    if std.sys.Fs.exists(root) ?? false { root }
+    else if std.sys.Fs.exists(parent) ?? false { parent }
+    else if std.sys.Fs.exists("gates.json") ?? false { "gates.json" }
+    else { root }
+}
+
+priv fn write_report(path: str, report: std.json.Value) needs { std.sys.Fs } fails { AnalysisError } {
+    let parent = std.path.parent(path) ?? "."
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { _ => fail AnalysisError { detail: "cannot create $parent" } }
+    }
+    let text = std.json.format_pretty(report.encode()) catch { _ => fail AnalysisError { detail: "cannot encode report" } }
+    std.sys.write_text(path, "$text\n") catch { _ => fail AnalysisError { detail: "cannot write $path" } }
+}
+
+priv fn run_analysis(opts: Options, gates: std.json.Value) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { AnalysisError } {
+    let input = load_records(opts.directory)?
+    let report = analyze(move input.records, input.manifest, gates, opts)?
+    if !opts.compare.is_empty() {
+        let prior = parse(read(opts.compare)?, opts.compare)?
+        let delta = compare(report, prior, gates)
+        if field(delta, "verdict") == "FAIL" { put(mut report, "verdict", string("FAIL")) }
+        put(mut report, "comparison", move delta)
+    }
+    if !opts.json.is_empty() { write_report(opts.json, report)? }
+    let output = if opts.quiet { quiet_line(report) } else { render(report) }
+    stdout("$output\n")?
+    exit_code(field(report, "verdict"))
+}
+
+priv fn exit_code(verdict: str) -> u8 {
+    match verdict {
+        "PASS" => 0u8,
+        "GAP" => 0u8,
+        "INCONCLUSIVE" => 2u8,
+        _ => 1u8,
+    }
+}
+
+priv fn stdout(text: str) needs { std.sys.Stdio } fails { AnalysisError } {
+    std.sys.Stdio.write_out(text) catch { _ => fail AnalysisError { detail: "cannot write to stdout" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let parsed = try parse_options(std.os.args())
+        let opts = match move parsed {
+            .Ok(x) => x,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("analyze: ${e.detail}")
+                return 2u8
+            },
+        }
+        try {
+            if opts.help { stdout(usage(opts.selftest))?; return 0u8 }
+            let gates_path = if opts.gates.is_empty() { default_gates() } else { opts.gates.clone() }
+            let gates = load_gates(gates_path)?
+            if opts.selftest { selftest(opts.directory, gates)? } else { run_analysis(opts, gates)? }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("analyze: error: ${e.detail}")
+                3u8
+            },
+        }
+    }
+}

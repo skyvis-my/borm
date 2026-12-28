@@ -44,41 +44,67 @@ pub fn neg<A: ToExpr>(a: A) -> Expr {
     out
 }
 
-/// `a || b` string concatenation, folded over more than two operands. PostgreSQL and SQLite both
-/// spell it `||`; `CONCAT` is newer on PostgreSQL, so `||` is the portable choice.
-/// Returns an empty fragment for no operands and `Error.EmptyList` if any operand is empty.
+/// `a || b` string concatenation, folded over more than two operands, or `CONCAT(a, b)` on MySQL,
+/// where `||` is logical OR unless `PIPES_AS_CONCAT` is set. All three forms propagate `NULL`.
+/// Returns an empty fragment for no
+/// operands, the single operand unwrapped for one, and `Error.EmptyList` if any operand is empty.
 pub fn concat(parts: [Expr]) -> Expr {
     let n: u64 = parts.len()
     if n == 0u64 { return empty() }
     let out: Expr = empty()
+    if parts[0].is_empty() {
+        mark(mut out, Error.EmptyList)
+        return out
+    }
+    if n == 1u64 {
+        push_expr(mut out, parts[0])
+        return out
+    }
+    push_spell(mut out, spell_mysql("CONCAT("))
     for i in 0u64..n {
         if parts[i].is_empty() {
             mark(mut out, Error.EmptyList)
             return out
         }
-        if i > 0u64 { push_text(mut out, " || ") }
+        if i > 0u64 { push_spell(mut out, spell(" || ", " || ", Option.Some(", "))) }
         push_expr(mut out, parts[i])
     }
+    push_spell(mut out, spell_mysql(")"))
     out
 }
 
-/// `a IS DISTINCT FROM b` on PostgreSQL, `a IS NOT b` on SQLite. Both forms treat `NULL` as a
-/// comparable value, which is what a null-safe keyset or change check needs.
+/// `a IS DISTINCT FROM b` on PostgreSQL, `a IS NOT b` on SQLite, `NOT (a <=> b)` on MySQL. All three
+/// forms treat `NULL` as a comparable value, which is what a keyset or change check needs.
 pub fn distinct_from<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred {
-    dialect_bin(a, Dialect.Postgres, " IS DISTINCT FROM ", Option.Some(" IS NOT "), b)
+    dialect_bin(
+        a,
+        spell_mysql("NOT ("),
+        spell(" IS DISTINCT FROM ", " IS NOT ", Option.Some(" <=> ")),
+        spell_mysql(")"),
+        b,
+    )
 }
 
-/// `a IS NOT DISTINCT FROM b` on PostgreSQL, `a IS b` on SQLite.
+/// `a IS NOT DISTINCT FROM b` on PostgreSQL, `a IS b` on SQLite, `(a <=> b)` on MySQL. MySQL is
+/// parenthesized because `<=>` binds like `=` there, while `IS [NOT] DISTINCT FROM` binds looser than
+/// any comparison.
 pub fn not_distinct_from<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred {
-    dialect_bin(a, Dialect.Postgres, " IS NOT DISTINCT FROM ", Option.Some(" IS "), b)
+    dialect_bin(
+        a,
+        spell_mysql("("),
+        spell(" IS NOT DISTINCT FROM ", " IS ", Option.Some(" <=> ")),
+        spell_mysql(")"),
+        b,
+    )
 }
 
-/// Comparison whose operator spelling differs per dialect.
+/// Comparison written as `pre left op right post`, each of the three text parts spelled per dialect so
+/// a dialect that needs a wrapper rather than an operator (MySQL's `NOT (a <=> b)`) gets one.
 priv fn dialect_bin<A: ToExpr, B: ToExpr>(
     a: A,
-    want: Dialect,
-    yes: str,
-    move no: Option<str>,
+    pre: Spell,
+    op: Spell,
+    post: Spell,
     b: B,
 ) -> Pred {
     let left: Expr = a.to_expr()
@@ -88,8 +114,10 @@ priv fn dialect_bin<A: ToExpr, B: ToExpr>(
         mark(mut out, Error.EmptyList)
         return Pred { e: out }
     }
+    push_spell(mut out, pre)
     push_expr(mut out, left)
-    push_alt(mut out, want, yes, no)
+    push_spell(mut out, op)
     push_expr(mut out, right)
+    push_spell(mut out, post)
     Pred { e: out }
 }

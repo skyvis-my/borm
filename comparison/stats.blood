@@ -1,0 +1,138 @@
+namespace compare_pg.stats
+
+pub const MAJORS: [str; 3] = ["17", "18", "19"]
+pub const WORKLOADS: [str; 3] = ["point", "range", "join"]
+pub const ROOT: str = "build/comparison"
+pub const READS: u64 = 1000
+pub const TRIALS: u64 = 12
+pub const BLOCKS: u64 = 200
+pub const SEED: u64 = 271828
+priv const RESAMPLES: u64 = 10000
+
+@derive(Copy)
+pub enum Invalid {
+    Samples,
+    Trials,
+    Blocks,
+    RunnerOutput,
+}
+
+@derive(Copy)
+pub struct Metrics {
+    p50: u64,
+    p95: u64,
+    p99: u64,
+    total: u64,
+}
+
+pub fn metrics(move samples: Vec<u64>) -> Metrics fails { Invalid } {
+    if samples.len() != READS {
+        fail .Samples
+    }
+    samples.sort()
+    if samples[0] == 0 {
+        fail .Samples
+    }
+    let total: u64 = 0
+    for sample in samples {
+        total += sample
+    }
+    Metrics { p50: samples[499], p95: samples[949], p99: samples[989], total: total }
+}
+
+pub fn median(move samples: Vec<f64>) -> f64 {
+    samples.sort()
+    std.perf.stats.median_sorted(samples)
+}
+
+@derive(Copy, std.Eq)
+pub enum Gate {
+    Pass,
+    Fail,
+    Inconclusive,
+}
+
+pub fn Gate.label(gate: Gate) -> str {
+    match gate {
+        .Pass => "pass",
+        .Fail => "fail",
+        .Inconclusive => "inconclusive",
+    }
+}
+
+@derive(Copy)
+pub struct Estimate {
+    change: f64,
+    low: f64,
+    high: f64,
+    gate: Gate,
+}
+
+@derive(Copy)
+pub struct Ranks {
+    lower: u64,
+    upper: u64,
+}
+
+/// Resampling sorted values is equivalent to resampling their ranks.
+/// The same rank pairs can evaluate each metric from one paired run.
+pub fn bootstrap(count: u64, mut rng: std.rand.Rng) -> Vec<Ranks> requires count >= 2 {
+    let pairs = Vec.with_capacity<Ranks>(RESAMPLES)
+    let counts = Vec.filled(count, 0u64)
+    let middle = count / 2
+    for _ in 0u64..RESAMPLES {
+        for rank in 0u64..count {
+            counts[rank] = 0
+        }
+        for _ in 0u64..count {
+            let rank = rng.below(count)
+            counts[rank] += 1
+        }
+        let seen: u64 = 0
+        let lower: u64 = 0
+        for rank in 0u64..count {
+            seen += counts[rank]
+            if seen < middle {
+                lower = rank + 1
+            }
+            if seen > middle {
+                pairs.push(Ranks { lower: lower, upper: rank })
+                break
+            }
+        }
+    }
+    pairs
+}
+
+pub fn estimate(move changes: Vec<f64>, ranks: Vec<Ranks>, limit: f64) -> Estimate {
+    changes.sort()
+    let samples = Vec.with_capacity<f64>(RESAMPLES)
+    for pair in ranks {
+        samples.push((changes[pair.lower] + changes[pair.upper]) / 2.0)
+    }
+    samples.sort()
+    let low = samples[249]
+    let high = samples[9749]
+    let gate: Gate = if high <= limit { .Pass } else if low > limit { .Fail } else { .Inconclusive }
+    Estimate { change: std.perf.stats.median_sorted(changes), low: low, high: high, gate: gate }
+}
+
+pub fn fixed(value: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, decimals)
+}
+
+priv fn signed(value: f64) -> str {
+    let formatted = fixed(value, 2)
+    if formatted.starts_with("-") { formatted } else { "+$formatted" }
+}
+
+pub fn Estimate.row(result: Estimate, reverse: bool) -> str {
+    let change = if reverse { -result.change } else { result.change }
+    let low = if reverse { -result.high } else { result.low }
+    let high = if reverse { -result.low } else { result.high }
+    "${signed(change)}% | ${signed(low)}% to ${signed(high)}% | ${result.gate.label()} |"
+}
+
+pub fn version(raw: str) -> str {
+    raw.split(" ")[0].clone()
+}

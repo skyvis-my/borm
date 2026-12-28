@@ -1,0 +1,263 @@
+namespace bf_cli
+
+priv const STUDIO_HEADER_LIMIT: u64 = 16384
+priv const STUDIO_BODY_LIMIT: u64 = 1000000
+priv const STUDIO_IO_TIMEOUT_NS: u64 = 3000000000
+
+priv struct HttpRequestHead {
+    method: str,
+    target: str,
+    length: u64,
+    expect_continue: bool,
+}
+
+priv struct HttpRequest {
+    method: str,
+    target: str,
+    body: str,
+}
+
+priv struct HttpRequestError {
+    status: u64,
+    message: str,
+}
+
+priv fn bad_request(message: str) -> HttpRequestError {
+    HttpRequestError { status: 400, message: message.clone() }
+}
+
+priv fn parse_studio_head(head: str) -> HttpRequestHead fails { HttpRequestError } {
+    let lines = head.split("\r\n")
+    let request = lines[0].split(" ")
+    if request.len() != 3 || request[0].is_empty() || !request[1].starts_with("/") ||
+       (request[2] != "HTTP/1.0" && request[2] != "HTTP/1.1") {
+        fail bad_request("invalid HTTP request line")
+    }
+    let length: Option<u64> = .None
+    let expect_continue = false
+    for i in 1..lines.len() {
+        let pair = std.text.split_once(lines[i], ":") catch { _ => fail bad_request("invalid HTTP header") }
+        let name = std.text.ascii_lower_str(pair.before.trim())
+        let value = pair.after.trim()
+        if name == "content-length" {
+            if length.is_some() { fail bad_request("repeated Content-Length") }
+            let bytes = std.num.parse_u64(value) catch { _ => fail bad_request("invalid Content-Length") }
+            if bytes > STUDIO_BODY_LIMIT {
+                fail HttpRequestError { status: 413, message: "request body too large" }
+            }
+            length = .Some(bytes)
+        }
+        if name == "transfer-encoding" { fail bad_request("Transfer-Encoding is unsupported") }
+        if name == "expect" {
+            if std.text.ascii_lower_str(value) != "100-continue" {
+                fail HttpRequestError { status: 417, message: "unsupported HTTP expectation" }
+            }
+            expect_continue = true
+        }
+    }
+    HttpRequestHead {
+        method: request[0].clone(),
+        target: request[1].clone(),
+        length: length ?? 0,
+        expect_continue: expect_continue,
+    }
+}
+
+priv fn receive_studio(fd: std.os.Fd, mut bytes: std.bytes.Bytes, limit: u64, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpRequestError } {
+    while std.sys.Clock.now() < deadline {
+        let count = std.sys.Net.recv_upto(fd, mut bytes, limit) catch {
+            err => {
+                if err.kind != .WouldBlock { fail err }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+        }
+        return count
+    }
+    fail HttpRequestError { status: 408, message: "request timed out" }
+}
+
+priv fn send_studio_bytes(fd: std.os.Fd, bytes: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + STUDIO_IO_TIMEOUT_NS
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        if std.sys.Clock.now() >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "Studio response" }
+        }
+        let count = std.sys.Net.send_from(fd, bytes, offset) catch {
+            err => {
+                if err.kind != .WouldBlock { fail err }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+        }
+        if count == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "Studio response" } }
+        offset += count
+    }
+}
+
+priv fn receive_studio_request(fd: std.os.Fd) -> Option<HttpRequest>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpRequestError } {
+    let data = std.bytes.Bytes.with_capacity(4096)
+    let deadline = std.sys.Clock.now() + STUDIO_IO_TIMEOUT_NS
+    let delimiter = std.bytes.of_str("\r\n\r\n")
+    let from: u64 = 0
+    let end = loop {
+        let n = data.len()
+        let found = std.bytes.find(data.view_of(), from, n, delimiter)
+        if found < n { break found }
+        if n == STUDIO_HEADER_LIMIT {
+            fail HttpRequestError { status: 431, message: "request headers too large" }
+        }
+        from = if n >= 3 { n - 3 } else { 0 }
+        if receive_studio(fd, mut data, STUDIO_HEADER_LIMIT - n, deadline)? == 0 {
+            if n == 0 { return .None }
+            fail bad_request("incomplete HTTP headers")
+        }
+    }
+    let head = std.text.from_utf8_slice(data.view_of()[0..end]) catch { _ => fail bad_request("invalid HTTP header encoding") }
+    let request = parse_studio_head(head)?
+    let body_start = end + 4
+    let body_end = body_start + request.length
+    if request.expect_continue && data.len() < body_end {
+        let message = std.bytes.Bytes.new()
+        message.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        send_studio_bytes(fd, message)?
+    }
+    while data.len() < body_end {
+        let remaining = body_end - data.len()
+        if receive_studio(fd, mut data, remaining, deadline)? == 0 {
+            fail bad_request("incomplete request body")
+        }
+    }
+    let body = std.text.from_utf8_slice(data.view_of()[body_start..body_end]) catch { _ => fail bad_request("invalid UTF-8 request body") }
+    .Some(HttpRequest { method: request.method.clone(), target: request.target.clone(), body: move body })
+}
+
+priv fn studio_status(status: u64) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+
+        503 => "Service Unavailable",
+        _ => "Studio Response",
+    }
+}
+
+priv fn studio_response(fd: std.os.Fd, status: u64, mime: str, body: str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 $status ${studio_status(status)}\r\n")
+    response.push_str("Server: bloodflow-studio/0.1\r\n")
+    response.push_str("Content-Type: $mime\r\nContent-Length: ${body.len()}\r\n")
+    response.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n")
+    if status == 405 { response.push_str("Allow: POST\r\n") }
+    response.push_str("Connection: close\r\n\r\n")
+    response.push_str(body)
+    send_studio_bytes(fd, response)?
+}
+
+priv fn studio_json_error(fd: std.os.Fd, status: u64, message: str)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let value = object([("ok", boolean(false)), ("error", string(message))])
+    studio_response(fd, status, "application/json", value.encode())?
+}
+
+priv fn is_studio_page(target: str) -> bool {
+    let end = target.find("?") ?? target.len()
+    while end > 1 && target.byte(end - 1) == '/' { end -= 1 }
+    let path = target[0..end]
+    path == "/" || path == "/index.html"
+}
+
+priv fn studio_connection(s: Studio, move fd: std.os.Fd)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let request = receive_studio_request(fd) catch {
+        HttpRequestError { status, message } => return studio_json_error(fd, status, message)?,
+        _ => ?,
+    }
+    let .Some(req) = request else { return }
+    if req.method == "GET" && is_studio_page(req.target) {
+        studio_response(fd, 200, "text/html; charset=utf-8", STUDIO_PAGE)?
+        return
+    }
+    if req.method != "GET" && req.method != "POST" {
+        studio_json_error(fd, 501, "only GET and POST are supported")?
+        return
+    }
+    let (status, payload) = endpoint(s, req.method, req.target, req.body) catch {
+        error => {
+            let status = if error.code == 2 || error.code == 3 { 400u64 } else { 500u64 }
+            return studio_json_error(fd, status, error.message)?
+        },
+    }
+    studio_response(fd, status, "application/json", payload.encode())?
+}
+
+pub fn serve_studio(s: Studio, host: str, port: u64, json: bool)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if port > 65535 { fail usage("Studio port must be between 0 and 65535") }
+    let addr = if host == "localhost" {
+        std.sys.SocketAddr.localhost(port.to_u16())
+    } else {
+        std.sys.SocketAddr.parse_ip(host, port.to_u16()) catch {
+            _ => fail usage("invalid Studio bind address: $host (use localhost or an IP address)")
+        }
+    }
+    let ipv4_loopback = std.sys.SocketAddr.localhost(port.to_u16())
+    let ipv6_loopback = std.sys.SocketAddr.localhost_v6(port.to_u16())
+    if addr.ip() != ipv4_loopback.ip() && addr.ip() != ipv6_loopback.ip() {
+        std.sys.Stdio.eprintln("binding $host:$port is not loopback; the Studio executes SQL on this machine")
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        err => fail Error {
+            code: 1,
+            message: "cannot bind $host:$port (${err.kind.message()})",
+            hint: "Pick another port: `bloodflow studio --port 0`.",
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        err => fail failure("cannot read the Studio listener port: ${err.kind.message()}")
+    }
+    let url_host = match host {
+        "localhost" => "localhost:$actual_port",
+        "0.0.0.0" => "127.0.0.1:$actual_port",
+        "::" => "[::1]:$actual_port",
+        _ => addr.with_port(actual_port).text(),
+    }
+    let url = "http://$url_host/"
+    let state = health(s)
+    let tables = uint(state, "tables")
+    let display = if json {
+        pretty(object([("ok", boolean(true)), ("command", string("studio")), ("url", string(url)),
+            ("health", state.clone()), ("tables", unsigned(tables))]))
+    } else {
+        let mode = if bool_or(state, "readOnly", true) { "read-only" } else { "writes allowed" }
+        "studio at $url\n  $tables table(s), $mode\n  Ctrl-C to stop\n"
+    }
+    if output(display) != 0 { fail failure("cannot report the Studio listener address") }
+    while true {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            err => fail failure("Studio accept failed: ${err.kind.message()}")
+        }
+        try {
+            studio_connection(s, move fd)?
+        } catch {
+            // A client reset or write timeout only ends its request.
+            std.sys.IoError { .. } => continue,
+        }
+    }
+}

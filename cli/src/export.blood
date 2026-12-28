@@ -1,0 +1,163 @@
+namespace bf_cli
+
+priv fn markdown(model: std.json.Value, title: str) -> str {
+    let counts = schema_summary(model)
+    let out = "# $title\n\nDialect `${txt(model, "dialect")}` - ${uint(counts, "tables")} table(s), ${uint(counts, "columns")} column(s).\n\n"
+    for table in items(get(model, "tables")) {
+        out.push("## ${object_name(table)}\n\n| column | type | null | default | keys |\n| --- | --- | --- | --- | --- |\n")
+        let pk = get(table, "primaryKey")
+        let primary = if pk is .List { .. } { texts(pk) } else { texts(get(pk, "columns")) }
+        let foreign = Set.new<str>()
+        for key in items(get(table, "foreignKeys")) {
+            for name in texts(get(key, "columns")) { let _ = foreign.insert(name.clone()) }
+        }
+        for column in items(get(table, "columns")) {
+            let name = txt(column, "name")
+            let declared = txt(column, "type")
+            let nullable = if bool_or(column, "nullable", true) { "yes" } else { "no" }
+            let default = get(column, "default")
+            let rendered = if default is .Null { "-" } else { "`${std.json.encode(default)}`" }
+            let labels: Vec<str> = []
+            if primary.contains(name) { labels.push("PK") }
+            if foreign.contains(name) { labels.push("FK") }
+            let flags = if labels.is_empty() { "-" } else { std.text.join(labels, ", ") }
+            out.push("| `$name` | `$declared` | $nullable | $rendered | $flags |\n")
+        }
+        for index in items(get(table, "indexes")) {
+            out.push("- index `${txt(index, "name")}`\n")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn export_artifact(model: std.json.Value, format: str, title: str) -> (str, str) fails { Error } {
+    let dialect = txt(model, "dialect")
+    match format {
+        "json" => ("schema.json", pretty(model)),
+        "snapshot" => ("schema.snapshot.json", snapshot_text(model)?),
+        "sql" => {
+            let steps = plan_steps(empty_schema(dialect), model, "")?
+            ("schema.sql", render_sql(steps, true, ["bloodflow schema export", "dialect: $dialect"]))
+        },
+        "markdown" => ("schema.md", markdown(model, title)),
+        _ => fail usage("unknown export format '$format'"),
+    }
+}
+
+pub fn export_schema(p: Project, args: Args) -> Report needs { std.sys.Fs } fails { Error } {
+    let model = project_schema(p, args)?.model.clone()
+    let summary = schema_summary(model)
+    let title = args.pick("title", txt_or(p.doc, "projectName", "Bloodflow schema"))
+    let format = args.pick("format", "json")
+    let force = args.has("force")
+    if format != "all" {
+        let (name, content) = export_artifact(model, format, title)?
+        let path = if args.has("out") { resolve(p.root, args.opt("out")) } else { "" }
+        if !path.is_empty() {
+            if exists(path) && !force { fail invalid("$path already exists; pass --force to overwrite") }
+            write(path, content)?
+        }
+        let data = object([
+            ("format", string(format)), ("dialect", string(p.dialect)), ("summary", summary),
+            ("out", nullable(path)), ("bytes", unsigned(content.len())),
+        ])
+        if path.is_empty() {
+            return report(with_fields(data, [("text", string(content))]), content)
+        }
+        return report(data, "exported $name -> $path\n")
+    }
+    if !args.has("out") { fail usage("--format all needs --out DIR") }
+    let directory = resolve(p.root, args.opt("out"))
+    let entries = std.sys.Fs.list(directory) ?? []
+    if !entries.is_empty() && !force { fail invalid("$directory is not empty; pass --force to overwrite") }
+    let files: Vec<str> = []
+    let written: Vec<str> = []
+    for kind in ["json", "snapshot", "sql", "markdown"] {
+        let (name, content) = export_artifact(model, kind, title)?
+        files.push(name.clone())
+        let path = std.path.join(directory, name)
+        write(path, content)?
+        written.push(move path)
+    }
+    let manifest = std.path.join(directory, "manifest.json")
+    write_json(manifest, object([
+        ("version", unsigned(1)), ("generator", string("bloodflow-cli $VERSION")),
+        ("dialect", string(p.dialect)), ("summary", summary.clone()), ("files", strings(files)),
+    ]))?
+    written.push(move manifest)
+    report(object([
+        ("format", string(format)), ("directory", string(directory)), ("summary", summary), ("written", strings(written)),
+    ]), "exported ${written.len()} files to $directory\n")
+}
+
+priv fn explain_stdin() -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let .Some(info) = std.sys.Stdio.stdin_stat() else { return "" }
+    if info.mode & 61440 == 8192 { return "" }
+    let bytes = std.sys.Stdio.read_all_bytes(16777216) catch { _ => fail failure("could not read SQL from stdin") }
+    bytes.to_str() catch { _ => fail invalid("stdin must be UTF-8") }
+}
+
+pub fn explain(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if args.has("sql") && args.has("file") { fail usage("--sql and --file cannot be combined") }
+    let sql = if args.has("file") { read(resolve(p.root, args.opt("file")))? }
+        else if args.has("sql") { args.opt("sql") }
+        else if args.has("migration") { "" }
+        else { explain_stdin()? }
+    if !sql.is_empty() || args.has("file") || args.has("sql") {
+        let url = database_url(p, args)?
+        let (parts, _) = sql_parts_for(sql, p.dialect == "postgresql")
+        if parts.is_empty() { fail usage("no statement to explain") }
+        let studio = Studio { project: p.clone(), schema: empty_schema(p.dialect), url: url.clone(), readonly: true, limit: 250 }
+        let entries: Vec<std.json.Value> = []
+        let failed = false
+        let human = ""
+        for part in parts {
+            let (plan, error) = match try studio_explain(studio, part) {
+                .Ok(value) => (value.clone(), std.json.Value.Null),
+                .Err(err) => {
+                    failed = true
+                    (std.json.Value.Null, string(err.message))
+                },
+            }
+            entries.push(object([("sql", string(part)), ("plan", plan.clone()), ("error", error.clone()), ("notes", array([]))]))
+            human.push("$part\n")
+            for row in items(get(plan, "rows")) { human.push("  ${std.json.encode(row)}\n") }
+            if !(error is .Null) { human.push("  error: ${text(error)}\n") }
+        }
+        return Report {
+            code: if failed { 1 } else { 0 }, human: human,
+            data: object([("mode", string("query")), ("connection", connection(p, url, true)), ("results", array(entries))]),
+        }
+    }
+    if args.has("migration") {
+        let files = migration_files(p)?
+        let index = select_migration(files, args.opt("migration"))?
+        let file = files[index]
+        let (parts, _) = sql_parts_for(file.sql, p.dialect == "postgresql")
+        let steps: Vec<std.json.Value> = []
+        for part in parts {
+            let (kind, detail) = risk(part)
+            steps.push(object([
+                ("index", unsigned(steps.len())), ("sql", string(part)), ("kind", string(statement_kind(part))),
+                ("destructive", boolean(!kind.is_empty())), ("reason", string(detail)), ("table", string("")), ("risks", array([])),
+            ]))
+        }
+        let entry: std.json.Value = .Null
+        for row in items(get(journal(p)?, "entries")) {
+            if txt(row, "tag") == file.stem { entry = row.clone() }
+        }
+        return report(object([
+            ("mode", string("migration")), ("file", string(file.path)), ("checksum", string(file.checksum)),
+            ("bytes", unsigned(file.sql.len())), ("journal", entry), ("applied", .Null),
+            ("summary", plan_summary(steps)), ("steps", array(steps)),
+        ]), "explain ${file.path}\n${describe_plan(steps)}")
+    }
+    let target = project_schema(p, args)?
+    let base = base_schema(p, args)?
+    let steps = plan_steps(base.model, target.model, renames(p, args)?)?
+    report(object([
+        ("mode", string("plan")), ("from", string(base.source)), ("to", string(target.source)),
+        ("changed", boolean(!steps.is_empty())), ("summary", plan_summary(steps)), ("steps", array(steps)),
+    ]), "explain ${base.source} -> ${target.source}\n${describe_plan(steps)}")
+}

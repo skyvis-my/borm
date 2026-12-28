@@ -17,8 +17,8 @@ const KW = {
     union all except intersect begin commit rollback transaction with as cast coalesce::`),
   shell: words(`if then else elif fi for while until do done case esac function in export local
     unset readonly return break continue shift set eval exec trap source echo printf cd exit read`),
-  cmds: words(`git curl wget npm npx pnpm yarn bun node deno make cmake docker cargo go python
-    python3 pip jq yq sed awk grep rg find ls cat cp mv rm mkdir touch chmod tar zip unzip gh
+  cmds: words(`git curl wget npm npx pnpm yarn bun node deno make cmake docker cargo go
+    jq yq sed awk grep rg find ls cat cp mv rm mkdir touch chmod tar zip unzip gh
     sqlite3 wrangler vf vercel ssh scp rsync sudo brew open bf blood qoder qodercli`),
 };
 

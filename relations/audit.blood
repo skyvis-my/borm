@@ -45,15 +45,20 @@ pub fn Audit.check(move a: Audit) -> Audit fails { RelationsError } {
 /// Round trips for a plan, given the rows each level returned. `issued` may be empty to audit a
 /// plan before anything runs, which reports the cost a batched plan should have.
 pub fn Plan.audit(p: Plan, rows: Vec<u64>, issued: Vec<u64>) -> Audit {
+    audit_levels(p, rows, issued, [])
+}
+
+priv fn audit_levels(p: Plan, rows: Vec<u64>, issued: Vec<u64>, budgets: [u64]) -> Audit {
     let offenders: Vec<NplusOne> = []
     let expected: u64 = 0
     for s in p.stages.view_of() {
         let parents = rows.get_cloned(s.parent) ?? 0
         let budget = if parents == 0 && !s.is_root() { 0 } else { 1 }
+        if s.index < budgets.len() && budgets[s.index] > 0 { budget = budgets[s.index] }
         expected += budget
         let got = issued.get_cloned(s.index) ?? 0
         if got > budget {
-            offenders.push(NplusOne { path: s.path.clone(), reason: if s.per_parent() && got == parents { .NotBatched } else { .RepeatedLevel }, parents, queries: got })
+            offenders.push(NplusOne { path: s.path.clone(), reason: if budget == 1 && s.per_parent() && got == parents { .NotBatched } else { .RepeatedLevel }, parents, queries: got })
         }
     }
     let executed: u64 = 0
@@ -74,27 +79,32 @@ pub fn Plan.audit_shape(p: Plan) -> Audit {
     p.audit(rows, issued)
 }
 
-/// A statement with every numbered placeholder folded to `_`, and a run of placeholders folded to
-/// one. Two reads of the same level then compare equal whatever keys they bound, which is what
-/// makes a repeated level visible in a log of statements.
+/// A statement with every placeholder folded to `_`, and a run of placeholders folded to one. Two
+/// reads of the same level then compare equal whatever keys they bound, which is what makes a
+/// repeated level visible in a log of statements.
 pub fn Query.shape_of(q: Query) -> str {
     let body = std.bytes.Bytes.new()
-    let mark: u8 = if q.dialect is .Postgres { '$' } else { '?' }
+    let quote = q.dialect.quote_byte()
     let last_was_mark = false
-    let i = 0
+    let i: u64 = 0
     loop (i = i) {
         if i >= q.sql.len() { break }
         let c = q.sql.byte(i)
+        if c == quote {
+            let end = skip_quoted(quote, q.sql, i)
+            body.push_str(q.sql[i..end])
+            last_was_mark = false
+            continue(end)
+        }
         if c == ',' {
             let j = skip_spaces(q.sql, i + 1)
-            if j < q.sql.len() && q.sql.byte(j) == mark && digit_run_at(q.sql, j + 1).is_some() {
-                continue(j)
-            }
+            if placeholder_span(q.dialect, q.sql, j) > 0 { continue(j) }
         }
-        if c == mark && digit_run_at(q.sql, i + 1) is .Some(width) {
+        let span = placeholder_span(q.dialect, q.sql, i)
+        if span > 0 {
             if !last_was_mark { body.push_byte('_') }
             last_was_mark = true
-            continue(i + 1 + width)
+            continue(i + span)
         }
         body.push_byte(c)
         last_was_mark = false
@@ -134,16 +144,5 @@ priv fn skip_spaces(s: str, from: u64) -> u64 {
         if i >= s.len() { break i }
         if s.byte(i) == ' ' || s.byte(i) == '\n' { continue(i + 1) }
         break i
-    }
-}
-
-priv fn digit_run_at(s: str, from: u64) -> Option<u64> {
-    let i = from
-    loop (i = i) {
-        if i >= s.len() { break if i == from { .None } else { .Some(i - from) } }
-        if s.byte(i) < '0' || s.byte(i) > '9' {
-            break if i == from { .None } else { .Some(i - from) }
-        }
-        continue(i + 1)
     }
 }

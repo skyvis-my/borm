@@ -1,0 +1,200 @@
+namespace bf_gen
+
+@derive(Eq)
+pub struct Logical {
+    variant: str
+    blood: str
+    metadata: str = ""
+}
+
+pub fn Logical.expression(t: Logical) -> str {
+    "bloodflow_codegen.LogicalType.${t.variant}${t.metadata}"
+}
+
+pub fn Logical.type_name(t: Logical, nullable: bool) -> str {
+    if nullable { "Option<${t.blood}>" } else { t.blood.clone() }
+}
+
+pub fn Logical.scalar(t: Logical) -> bool {
+    t.blood == "i64" || t.blood == "bool" || t.blood == "f64"
+}
+
+pub fn Logical.method(t: Logical) -> str {
+    match t.blood {
+        "str" => "text",
+        "Vec<u8>" => "bytes",
+        _ => t.blood.clone()
+    }
+}
+
+pub fn agrees(derived: Logical, declared: Logical) -> bool {
+    derived == declared || (
+        derived.blood == declared.blood && (derived.blood == "i64" || derived.blood == "f64")
+    )
+}
+
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if whitespace(text.byte(i)) {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()].clone())
+    }
+    out
+}
+
+pub fn resolve_type(raw: str, location: str, src: Source, mut diags: Diagnostics) -> Logical {
+    let quoted = blood_string(raw)
+    let other = Logical { variant: "Other", blood: "str", metadata: " { name: $quoted }" }
+    let base = std.text.lower(raw.trim())
+    if base.is_empty() {
+        diags.add("error", "missing_type", "$location declares no type", src, .None, r#"give it a "type" such as "int8", "text" or "timestamptz""#)
+        return other
+    }
+    if base.ends_with("]") {
+        diags.add("error", "unsupported_type", "$location declares array type '$raw'", src, .None, "arrays need a list codec in scope 8 (codecs)")
+        return other
+    }
+    let precision = "0"
+    let scale = "0"
+    let sized = false
+    if base.ends_with(")") {
+        if (try base.find("(")).ok() is .Some(at) {
+            let parts = base[at + 1..base.len() - 1].clone().split(",")
+            if parts.len() <= 2 && !parts.is_empty() && decimal_digits(parts[0].clone().trim()) {
+                if parts.len() == 1 || decimal_digits(parts[1].clone().trim()) {
+                    precision = parts[0].clone().trim()
+                    if parts.len() == 2 {
+                        scale = parts[1].clone().trim()
+                    }
+                    sized = true
+                    base = base[0..at].clone().trim()
+                }
+            }
+        }
+    }
+    base = std.text.join(words(base), " ")
+    let shape = type_shape(base)
+    if shape.variant == "Decimal" {
+        shape.metadata = " { precision: $precision, scale: $scale }"
+    } else if shape.variant == "" {
+        if diags.unknown_text {
+            diags.add("warning", "mapped_unknown_type", "$location declares unknown type '$raw'; mapped to text by --on-unknown text", src, .None, unsupported_hint(base, "add a mapping when a codec exists"))
+        } else {
+            diags.add("error", "unsupported_type", "$location declares unsupported type '$raw'", src, .None, unsupported_hint(base, "supported: smallint, integer, bigint, boolean, real, double precision, text, varchar, bytea, date, timestamp, timestamptz, numeric, uuid, json"))
+        }
+        return other
+    } else if sized && !contains_word(["character", "char", "varchar", "bpchar", "character varying", "nchar", "nvarchar"], base) {
+        diags.add("warning", "ignored_modifier", "$location declares type '$raw'; the size modifier has no effect on ${shape.variant}", src, .None, "the emitted Blood type is the same with or without it")
+    }
+    shape
+}
+
+priv fn type_shape(name: str) -> Logical {
+    let variant = match name {
+        "smallint" => "SmallInt",
+        "int2" => "SmallInt",
+        "smallserial" => "SmallInt",
+        "tinyint" => "SmallInt",
+        "integer" => "Integer",
+        "int" => "Integer",
+        "int4" => "Integer",
+        "serial" => "Integer",
+        "mediumint" => "Integer",
+        "midint" => "Integer",
+        "bigint" => "BigInt",
+        "int8" => "BigInt",
+        "bigserial" => "BigInt",
+        "oid" => "BigInt",
+        "rowidentifier" => "BigInt",
+        "boolean" => "Boolean",
+        "bool" => "Boolean",
+        "real" => "Real",
+        "float4" => "Real",
+        "single" => "Real",
+        "double precision" => "DoublePrecision",
+        "float8" => "DoublePrecision",
+        "float" => "DoublePrecision",
+        "double" => "DoublePrecision",
+        "text" => "Text",
+        "varchar" => "Text",
+        "character varying" => "Text",
+        "character" => "Text",
+        "char" => "Text",
+        "bpchar" => "Text",
+        "citext" => "Text",
+        "name" => "Text",
+        "clob" => "Text",
+        "nchar" => "Text",
+        "nvarchar" => "Text",
+        "native character" => "Text",
+        "varying character" => "Text",
+        "string" => "Text",
+        "enum" => "Text",
+        "domain.text" => "Text",
+        "bytea" => "Blob",
+        "blob" => "Blob",
+        "binary" => "Blob",
+        "varbinary" => "Blob",
+        "binary_large_object" => "Blob",
+        "varbinary_large_object" => "Blob",
+        "image" => "Blob",
+        "date" => "Date",
+        "timestamp" => "Timestamp",
+        "timestamp without time zone" => "Timestamp",
+        "datetime" => "Timestamp",
+        "smalldatetime" => "Timestamp",
+        "timestamptz" => "TimestampWithZone",
+        "timestamp with time zone" => "TimestampWithZone",
+        "datetime with time zone" => "TimestampWithZone",
+        "timestampz" => "TimestampWithZone",
+        "uuid" => "Uuid",
+        "guid" => "Uuid",
+        "uniqueidentifier" => "Uuid",
+        "json" => "Json",
+        "jsonb" => "Json",
+        "jsonpath" => "Json",
+        "numeric" => "Decimal",
+        "decimal" => "Decimal",
+        "dec" => "Decimal",
+        _ => ""
+    }
+    let blood = match variant {
+        "SmallInt" => "i64",
+        "Integer" => "i64",
+        "BigInt" => "i64",
+        "Boolean" => "bool",
+        "Real" => "f64",
+        "DoublePrecision" => "f64",
+        "Blob" => "Vec<u8>",
+        _ => "str"
+    }
+    Logical { variant: move variant, blood: move blood }
+}
+
+priv fn unsupported_hint(name: str, fallback: str) -> str {
+    match name {
+        "interval" => "intervals have no Blood type yet; scope 8 (codecs) will own them",
+        "time" => "times of day have no Blood type yet; scope 8 (codecs) will own them",
+        "timetz" => "times of day with a zone have no Blood type yet; scope 8 will own them",
+        "inet" => "network addresses map to text; add a codec to narrow them",
+        "cidr" => "network ranges map to text; add a codec to narrow them",
+        "macaddr" => "MAC addresses map to text; add a codec to narrow them",
+        "xml" => "XML maps to text until an XML codec exists",
+        "bit" => "bit strings map to text; a bitmap codec belongs to scope 8",
+        "varbit" => "bit strings map to text; a bitmap codec belongs to scope 8",
+        "hstore" => "hstore maps to text until a map codec exists",
+        "tsvector" => "text search vectors map to text",
+        "tsquery" => "text search queries map to text",
+        "money" => "money needs an exact decimal codec in scope 8",
+        "null" => "a column typed NULL carries no values",
+        _ => fallback.clone()
+    }
+}

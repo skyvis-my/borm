@@ -1,0 +1,85 @@
+namespace bf_mutations
+
+test "mysql quotes with a backtick and doubles one inside" {
+    assert (Dialect.Mysql.quote("createdAt")?) == "`createdAt`"
+    assert (Dialect.Mysql.quote("a`b")?) == "`a``b`"
+    assert (Dialect.Mysql.quote("orders")?) == "`orders`"
+}
+
+test "bulk rows bind row-major exactly as the tuples are written" {
+    let q = bulk().build(.Mysql)?
+    assert q.sql == "INSERT INTO `app`.`users` (`id`, `email`) VALUES (?, ?), (?, ?)"
+    assert q.binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Int(2), Value.Text("bob@example.com")]
+    assert q.sql.split("?").len() - 1 == q.binds.len()
+}
+
+test "several assignments, a membership list and a comparison keep one order" {
+    let q = Update {
+        table: users()
+        sets: [Assignment.set("email", Value.Text("x@y.z")), Assignment.set("nick", Value.Null)]
+        filters: [Predicate.list(.In, "id", [Value.Int(1), Value.Int(2)]), Predicate.cmp(.Gt, "score", Value.Float(1.0))]
+    }.build(.Mysql)?
+    assert q.sql == "UPDATE `app`.`users` SET `email` = ?, `nick` = ? WHERE `id` IN (?, ?) AND `score` > ?"
+    assert q.binds == [Value.Text("x@y.z"), Value.Null, Value.Int(1), Value.Int(2), Value.Float(1.0)]
+    assert q.sql.split("?").len() - 1 == q.binds.len()
+}
+
+test "a delete binds only its filters and a bare delete binds nothing" {
+    let q = Delete { table: users(), filters: [Predicate.cmp(.Lt, "score", Value.Float(0.5)), Predicate.is_null("nick")] }.build(.Mysql)?
+    assert q.sql == "DELETE FROM `app`.`users` WHERE `score` < ? AND `nick` IS NULL"
+    assert q.binds == [Value.Float(0.5)]
+    let all = Delete { table: users() }.build(.Mysql)?
+    assert all.sql == "DELETE FROM `app`.`users`"
+    assert all.binds.len() == 0
+    assert all.sql.split("?").len() - 1 == 0
+}
+
+test "mysql refuses returning rather than dropping the clause" {
+    let i = try Insert { returning: .All, ..single() }.build(.Mysql)
+    assert i.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })
+    let u = try Update { returning: .Only(["id"]), ..named() }.build(.Mysql)
+    assert u.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })
+    let d = try Delete { table: users(), returning: .All }.build(.Mysql)
+    assert d.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })
+    assert single().build(.Mysql)?.sql.contains("RETURNING") == false
+}
+
+test "mysql refuses an on conflict clause in every shape it is given" {
+    let bare = try Insert { conflict: .Some(.DoNothing(.Any)), ..single() }.build(.Mysql)
+    assert bare.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict })
+    let targeted = try Insert { conflict: .Some(.DoNothing(.Columns(["email"]))), ..single() }.build(.Mysql)
+    assert targeted.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict })
+    let up = try Insert {
+        conflict: .Some(.DoUpdate { target: .Columns(["email"]), sets: [Assignment.set("nick", Value.Text("n"))], check: .None })
+        ..single()
+    }.build(.Mysql)
+    assert up.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict })
+}
+
+test "mysql has no insert-or shorthand for ignore or replace" {
+    let ignorable = Insert { table: anonymous(), cols: ["a"], rows: [[Value.Int(1)]], mode: .Ignore }
+    assert (try ignorable.build(.Mysql)).err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .InsertOr })
+    let replace = Insert { table: anonymous(), cols: ["a"], rows: [[Value.Int(1)]], mode: .Replace }
+    assert (try replace.build(.Mysql)).err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .InsertOr })
+    assert (try ignorable.build(.Sqlite)).is_ok()
+}
+
+test "an all-default mysql row is an empty tuple and still refuses an upsert on it" {
+    let q = Insert { table: anonymous() }.build(.Mysql)?
+    assert q.sql == "INSERT INTO `audit` () VALUES ()"
+    assert q.binds.len() == 0
+    assert Insert { table: anonymous() }.build(.Postgres)?.sql == "INSERT INTO \"audit\" DEFAULT VALUES"
+    let up = try Insert { table: anonymous(), conflict: .Some(.DoNothing(.Any)) }.build(.Mysql)
+    assert up.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .DefaultConflict })
+}
+
+test "the bind ceiling and the chunks both count anonymous marks" {
+    let got = try many_rows(3).build_upto(.Mysql, 5)
+    assert got.err() == .Some(BuildError.BindLimit { binds: 6, limit: 5 })
+    let parts = bulk().chunks_upto(.Mysql, 3)?
+    assert parts.len() == 2
+    assert parts[0].sql == "INSERT INTO `app`.`users` (`id`, `email`) VALUES (?, ?)"
+    assert parts[0].sql == parts[1].sql
+    assert parts[1].binds == [Value.Int(2), Value.Text("bob@example.com")]
+    assert parts[1].sql.split("?").len() - 1 == parts[1].binds.len()
+}

@@ -134,51 +134,64 @@ pub fn upper<A: ToExpr>(a: A) -> Expr { call("UPPER", [a.to_expr()]) }
 /// `TRIM(e)`
 pub fn trim<A: ToExpr>(a: A) -> Expr { call("TRIM", [a.to_expr()]) }
 
-/// `LENGTH(e)` — characters for `TEXT` on both dialects, so this is not a byte count. Use
-/// `OCTET_LENGTH` through `func` when a byte length is required.
-pub fn length<A: ToExpr>(a: A) -> Expr { call("LENGTH", [a.to_expr()]) }
+/// `LENGTH(e)` — characters, not bytes, on every dialect: MySQL spells the character count
+/// `CHAR_LENGTH` because its `LENGTH` returns bytes, so use `OCTET_LENGTH` through `func` when a byte
+/// length is required.
+pub fn length<A: ToExpr>(a: A) -> Expr {
+    let inner: Expr = a.to_expr()
+    let out: Expr = empty()
+    push_spell(mut out, spell("LENGTH", "LENGTH", Option.Some("CHAR_LENGTH")))
+    push_expr(mut out, call("", [inner]))
+    out
+}
 
 /// `REPLACE(s, from, to)`
 pub fn replace<A: ToExpr, B: ToExpr, C: ToExpr>(s: A, from: B, to: C) -> Expr {
     call("REPLACE", [s.to_expr(), from.to_expr(), to.to_expr()])
 }
 
-/// `SUBSTR(s, from, count)` — 1-based, as on both dialects.
+/// `SUBSTR(s, from, count)` — 1-based, as on all three dialects.
 pub fn substr<A: ToExpr, B: ToExpr, C: ToExpr>(s: A, from: B, count: C) -> Expr {
     call("SUBSTR", [s.to_expr(), from.to_expr(), count.to_expr()])
 }
 
 /// SQLite's unary MAX/MIN are aggregates. Preserve the scalar value for one argument.
-priv fn extremum(parts: [Expr], pg: str, lite: str) -> Expr fails { Error } {
+priv fn extremum(parts: [Expr], pg: str, lite: str, move mysql: Option<str>) -> Expr fails { Error } {
     if parts.len() == 0u64 { fail Error.EmptyList }
     let out: Expr = empty()
     if parts.len() > 1u64 {
-        push_alt(mut out, Dialect.Postgres, pg, Option.Some(lite.clone()))
+        push_spell(mut out, spell(pg, lite, mysql))
     }
     push_expr(mut out, call("", parts))
     out
 }
 
-/// PostgreSQL GREATEST or SQLite scalar MAX. SQLite propagates a NULL argument.
+/// PostgreSQL or MySQL `GREATEST`, SQLite scalar `MAX`. SQLite and MySQL propagate a `NULL` argument,
+/// PostgreSQL ignores `NULL` arguments unless every argument is `NULL`.
 pub fn greatest(parts: [Expr]) -> Expr fails { Error } {
-    extremum(parts, "GREATEST", "MAX")?
+    extremum(parts, "GREATEST", "MAX", Option.Some("GREATEST"))?
 }
 
-/// PostgreSQL LEAST or SQLite scalar MIN. SQLite propagates a NULL argument.
+/// PostgreSQL or MySQL `LEAST`, SQLite scalar `MIN`. SQLite and MySQL propagate a `NULL` argument,
+/// PostgreSQL ignores `NULL` arguments unless every argument is `NULL`.
 pub fn least(parts: [Expr]) -> Expr fails { Error } {
-    extremum(parts, "LEAST", "MIN")?
+    extremum(parts, "LEAST", "MIN", Option.Some("LEAST"))?
 }
 
-/// Transaction start time on PostgreSQL (`now()`), current UTC time on SQLite
-/// (`datetime('now')`), chosen at render time. Note the different clocks: PostgreSQL reports the
-/// transaction, SQLite the statement.
+/// Transaction start time on PostgreSQL (`now()`), current UTC time on SQLite (`datetime('now')`),
+/// and statement time on MySQL (`NOW()`), chosen at render time. Note the different clocks: PostgreSQL
+/// reports the transaction, SQLite and MySQL the statement. MySQL has no scalar `MAX`/`MIN` with two
+/// arguments either, which is why `greatest` and `least` keep the PostgreSQL spelling there and
+/// propagate a `NULL` argument the way SQLite does, unlike PostgreSQL, which ignores `NULL` arguments
+/// unless all of them are `NULL`.
 pub fn now() -> Expr {
     let out: Expr = empty()
-    push_alt(mut out, Dialect.Postgres, "now()", Option.Some("datetime('now')"))
+    push_spell(mut out, spell("now()", "datetime('now')", Option.Some("NOW()")))
     out
 }
 
-/// A portable cast target, rendered with the type name the dialect uses.
+/// A cast target, rendered with the type name the dialect uses. A target a dialect has no name for
+/// (`Cast.name_for` returning `Option.None`) fails at render rather than casting to something else.
 @derive(Copy, Eq, Show)
 pub enum Cast {
     Text,
@@ -241,16 +254,51 @@ priv fn sqlite_type_name(c: Cast) -> str {
     }
 }
 
-/// The type name `cast` writes for `d`.
-pub fn Cast.name_for(c: Cast, d: Dialect) -> str {
-    match d {
-        Dialect.Postgres => pg_type_name(c),
-        Dialect.Sqlite => sqlite_type_name(c),
+/// The MySQL 8 type name for `c`, or `Option.None` where the server has no such cast target.
+///
+/// MySQL casts to a small fixed type list: every integer width becomes `SIGNED`, `CHAR` stands for
+/// text, `BINARY` for bytes, and `DATETIME` (not `TIMESTAMP`) for an instant. There is no boolean,
+/// UUID, or JSONB target, so those three have no arm and rendering them for `Dialect.Mysql` fails
+/// instead of writing a cast the server rejects. `FLOAT` and `DOUBLE` as cast targets need MySQL
+/// 8.0.17 or newer.
+priv fn mysql_type_name(c: Cast) -> Option<str> {
+    match c {
+        Cast.Text => Option.Some("CHAR"),
+        Cast.SmallInt => Option.Some("SIGNED"),
+        Cast.Int => Option.Some("SIGNED"),
+        Cast.BigInt => Option.Some("SIGNED"),
+        Cast.Numeric => Option.Some("DECIMAL"),
+        Cast.Real => Option.Some("FLOAT"),
+        Cast.Double => Option.Some("DOUBLE"),
+        Cast.Bool => Option.None,
+        Cast.Bytes => Option.Some("BINARY"),
+        Cast.Date => Option.Some("DATE"),
+        Cast.Time => Option.Some("TIME"),
+        Cast.Timestamp => Option.Some("DATETIME"),
+        Cast.Uuid => Option.None,
+        Cast.Json => Option.Some("JSON"),
+        Cast.Jsonb => Option.None,
     }
 }
 
+/// The type name `c` writes for `d`, or `Option.None` when `d` cannot cast to `c`.
+pub fn Cast.try_name_for(c: Cast, d: Dialect) -> Option<str> {
+    match d {
+        Dialect.Postgres => Option.Some(pg_type_name(c)),
+        Dialect.Sqlite => Option.Some(sqlite_type_name(c)),
+        Dialect.Mysql => mysql_type_name(c),
+    }
+}
+
+/// Returns an empty string for a cast target unavailable on this dialect.
+/// Use try_name_for to distinguish unsupported targets before rendering.
+pub fn Cast.name_for(c: Cast, d: Dialect) -> str {
+    c.try_name_for(d) ?? ""
+}
+
 /// `CAST(e AS <type>)`, with the type name chosen for the render dialect. Records
-/// `Error.EmptyList` when `e` emits nothing.
+/// `Error.EmptyList` when `e` emits nothing, and fails with `Error.DialectMismatch` on a dialect that
+/// has no name for `target` (MySQL has none for `Cast.Bool`, `Cast.Uuid`, or `Cast.Jsonb`).
 pub fn cast<A: ToExpr>(a: A, target: Cast) -> Expr {
     let inner: Expr = a.to_expr()
     let out: Expr = empty()
@@ -261,7 +309,7 @@ pub fn cast<A: ToExpr>(a: A, target: Cast) -> Expr {
     push_text(mut out, "CAST(")
     push_expr(mut out, inner)
     push_text(mut out, " AS ")
-    push_alt(mut out, Dialect.Postgres, pg_type_name(target), Option.Some(sqlite_type_name(target)))
+    push_spell(mut out, spell(pg_type_name(target), sqlite_type_name(target), mysql_type_name(target)))
     push_text(mut out, ")")
     out
 }

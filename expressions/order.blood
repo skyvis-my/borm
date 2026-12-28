@@ -34,9 +34,15 @@ pub fn Nulls.keyword(n: Nulls) -> str {
 /// One `ORDER BY` item, always written with an explicit `NULLS` clause.
 ///
 /// The dialects disagree by default: PostgreSQL sorts `ASC NULLS LAST` and `DESC NULLS FIRST`,
-/// while SQLite sorts `ASC NULLS FIRST` and `DESC NULLS LAST`. Emitting the clause keeps one
-/// fragment ordering the same on both, which a keyset cursor depends on. `NULLS FIRST` and
-/// `NULLS LAST` need SQLite 3.30 or newer (Cloudflare D1 bundles a later version).
+/// while SQLite and MySQL sort `ASC NULLS FIRST` and `DESC NULLS LAST` (`sql` reports this as
+/// `nulls_first_on_asc`). Emitting the clause keeps one fragment ordering the same on the two that
+/// accept it, which a keyset cursor depends on. `NULLS FIRST` and `NULLS LAST` need SQLite 3.30 or
+/// newer (Cloudflare D1 bundles a later version).
+///
+/// MySQL 8 has no `NULLS` clause at all, so an item built here fails with `Error.DialectMismatch` when
+/// rendered for `Dialect.Mysql` rather than dropping the clause and silently changing where `NULL`
+/// rows land. MySQL needs its own item (`ORDER BY x IS NULL, x ASC`), which this package does not
+/// build; compose one with the interpolator and the `expr` package's column fragments if required.
 @derive(Eq, Show)
 pub struct Order {
     priv e: Expr,
@@ -54,7 +60,7 @@ pub fn order<A: ToExpr>(a: A, dir: Dir, nulls: Nulls) -> Order {
     push_text(mut out, " ")
     push_text(mut out, dir.keyword())
     push_text(mut out, " ")
-    push_text(mut out, nulls.keyword())
+    push_spell(mut out, spell_no_mysql(nulls.keyword()))
     Order { e: out }
 }
 

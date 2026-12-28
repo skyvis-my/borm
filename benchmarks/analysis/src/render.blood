@@ -1,0 +1,191 @@
+namespace bf_analysis
+
+priv fn padded(value: str, width: u64, left: bool = true) -> str {
+    if value.len() >= width { return value.clone() }
+    let out = if left { value.clone() } else { "" }
+    for _ in value.len()..width { out.push(" ") }
+    if !left { out.push(value) }
+    out
+}
+
+priv fn fixed(value: f64, width: u64) -> str {
+    padded(decimal(value, 2, false), width, false)
+}
+
+priv fn clipped(values: Vec<std.json.Value>, cap: u64) -> Vec<std.json.Value> {
+    values.slice(0, std.num.min(cap, values.len()))
+}
+
+priv fn limit_label(limits: std.json.Value, key: str) -> str {
+    let limit = get(limits, key)
+    if limit.is_null() { "off" } else { shown(limit) }
+}
+
+priv fn render_integrity(mut lines: Vec<str>, integ: std.json.Value) {
+    let equal = get(integ, "equal_work")
+    let markers = get(integ, "placeholders")
+    let render_checks = get(integ, "harness_render_checks")
+    lines.push("integrity: ${field(integ, "verdict")} — ${count(equal, "comparisons")} equal-work comparisons (${count(equal, "violation_count")} mismatch(es)), ${count(markers, "statements")} statement(s) checked for $$1 ordering (${count(markers, "violation_count")} violation(s)), ${count(render_checks, "checks")} harness render check(s))")
+    for f in names(get(integ, "failures")) { lines.push("  INTEGRITY FAIL: $f") }
+    for v in clipped(items(get(equal, "violations")), 8) {
+        lines.push("  ${field(v, "workload")} r${count(v, "round")}/i${count(v, "iter")} ${field(v, "field")}: ${field(v, "arm")}=${shown(get(v, "value"))} != ${field(v, "reference_arm")}=${shown(get(v, "reference"))}")
+    }
+    for v in clipped(items(get(get(integ, "statement_model"), "violations")), 8) {
+        let got = v.get("value") ?? get(v, "detail")
+        let expected = v.get("expected") ?? string("plan")
+        lines.push("  ${field(v, "workload")} r${count(v, "round")}/i${count(v, "iter")} ${field(v, "arm")} ${field(v, "field")}: ${shown(got)} != ${shown(expected)}")
+    }
+    for v in clipped(items(get(markers, "violations")), 8) {
+        lines.push("  placeholder: ${field(v, "workload")}[${shown(v.get("statement") ?? string("-"))}] ${field(v, "detail")}")
+    }
+    for v in clipped(items(get(get(integ, "coverage"), "missing")), 8) {
+        lines.push("  coverage: ${field(v, "arm")} produced no successful cell for ${field(v, "workload")}")
+    }
+}
+
+priv fn render_row(block: std.json.Value) -> str {
+    let over = get(block, "overhead_pct")
+    let ci = get(get(block, "intervals"), "p95_bootstrap")
+    let throughput = number(get(block, "throughput"), "ratio") * 100.0
+    let workload = field(block, "workload")
+    let label = if workload == "__all_workloads__" { "ALL" } else { workload.clone() }
+    let low = number(ci, "ci_lo")
+    let ci_text = if low.is_finite() {
+        "${decimal((low - 1.0) * 100.0, 2, true)}..${decimal((number(ci, "ci_hi") - 1.0) * 100.0, 2, true)}"
+    } else { "-" }
+    let verdict = if flag(block, "gated") { field(block, "verdict") } else { "context" }
+    let n = count(get(block, "cells"), "paired")
+    let text = "${padded(field(block, "arm"), 17)} ${padded(label, 16)} ${padded("$n", 5, false)} ${fixed(number(over, "p50"), 7)} ${fixed(number(over, "p95"), 7)} ${fixed(number(over, "p99"), 7)} ${fixed(throughput, 7)} ${padded(ci_text, 16, false)}  $verdict"
+    let notes = names(get(block, "breaches"))
+    if notes.is_empty() { notes = names(get(block, "reasons")) }
+    if !notes.is_empty() {
+        text.push(" | ${std.text.join(notes.slice(0, std.num.min(2, notes.len())), "; ")}")
+    }
+    let dark = names(get(get(block, "resolvability"), "unresolvable"))
+    if !dark.is_empty() { text.push(" | noise floor past the limit at ${std.text.join(dark, "/")}") }
+    text
+}
+
+priv fn workload_order(a: std.json.Value, b: std.json.Value) -> Ordering {
+    let ka = "${field(a, "workload")}/${field(a, "arm")}"
+    let kb = "${field(b, "workload")}/${field(b, "arm")}"
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+priv fn render_noise(mut lines: Vec<str>, blocks: Vec<std.json.Value>, gates: std.json.Value) {
+    let warnings: Vec<str> = []
+    let details: Vec<str> = []
+    for block in blocks {
+        for note in names(get(block, "ci_notes")) {
+            if warnings.len() < 12 { warnings.push(note.clone()) }
+        }
+        if details.len() >= 12 { continue }
+        let resolution = get(block, "resolvability")
+        let dark = names(get(resolution, "unresolvable"))
+        if dark.is_empty() { continue }
+        let parts: Vec<str> = []
+        let separated: Vec<str> = []
+        for q in dark {
+            let values = get(get(resolution, "quantiles"), q)
+            let floor = decimal(number(values, "floor_pct"), 2, true)
+            parts.push("$q floor $floor% (limit ${shown(get(values, "limit_pct"))}%)")
+            if flag(get(resolution, "separated_tails"), q) { separated.push(q.clone()) }
+        }
+        let detail = "  ${padded(field(block, "arm"), 17)} ${padded(field(block, "workload"), 16)} ${std.text.join(parts, ", ")}"
+        if !separated.is_empty() {
+            detail.push("; the arm's interval lies wholly above the floor's at ${std.text.join(separated, "/")}")
+        }
+        details.push(move detail)
+    }
+    if !details.is_empty() {
+        lines.push("")
+        lines.push("noise floor: ${field(gates, "floor")} issues the same statements as ${field(gates, "baseline")} and decodes nothing, so its own overhead is the measurement's noise. On the blocks below it is past the limit, which makes those quantiles unanswerable at this resolution: neither passed nor failed, and no claim is made from them.")
+        for detail in details { lines.push(detail.clone()) }
+    }
+    if !warnings.is_empty() {
+        lines.push("")
+        lines.push("precision warnings (a passing point estimate whose interval crosses the limit):")
+        for note in warnings { lines.push("  $note") }
+    }
+}
+
+priv fn render_gaps(mut lines: Vec<str>, gaps: std.json.Value) {
+    let arms = names(get(gaps, "unmeasured_arms"))
+    if arms.is_empty() { return }
+    lines.push("")
+    lines.push("gaps (recorded as gaps, never as timings):")
+    let records = items(get(gaps, "records"))
+    for arm in arms {
+        let n: u64 = 0
+        let why = "not linked into this build"
+        for gap in records {
+            if field(gap, "arm") != arm { continue }
+            if n == 0 { why = field(gap, "why") }
+            n += 1
+        }
+        lines.push("  $arm: $n workload(s) — $why")
+    }
+}
+
+priv fn render_comparison(mut lines: Vec<str>, delta: std.json.Value) {
+    if delta.is_null() { return }
+    lines.push("")
+    lines.push("regression check against the reference report: ${field(delta, "verdict")}")
+    for d in items(get(delta, "identity_drift")) {
+        lines.push("  environment changed: ${field(d, "field")} ${shown(get(d, "previous"))} -> ${shown(get(d, "current"))}")
+    }
+    for c in items(get(delta, "changes")) {
+        let flags = names(get(c, "flags"))
+        if !flags.is_empty() {
+            lines.push("  ${field(c, "arm")} [${field(c, "workload")}]: ${std.text.join(flags, "; ")}")
+        }
+    }
+    for m in names(get(delta, "missing")) { lines.push("  reference block no longer present: $m") }
+}
+
+priv fn render(report: std.json.Value) -> str {
+    let id = get(report, "identity")
+    let cells = get(report, "cells")
+    let gates = get(report, "gates")
+    let limits = get(gates, "limits")
+    let lines: Vec<str> = [
+        "Bloodflow performance contract — ${field(report, "verdict")}",
+        "  build ${shown(get(id, "git_sha"))} | blood ${shown(get(id, "blood"))} | pg ${shown(get(id, "postgres"))} | host ${shown(get(id, "host"))}",
+        "  matrix rounds=${shown(get(id, "rounds"))} iterations=${shown(get(id, "iterations"))} warmup=${shown(get(id, "warmup"))} seed=${shown(get(id, "seed"))} pool_max_size=${shown(get(id, "pool_max_size"))} | ${count(cells, "records")} records, ${count(cells, "groups")} cells",
+        "  gates vs ${field(gates, "baseline")}: p50 <= ${limit_label(limits, "p50_overhead_pct_max")}%, p95 <= ${limit_label(limits, "p95_overhead_pct_max")}%, p99 <= ${limit_label(limits, "p99_overhead_pct_max")}%, throughput >= ${limit_label(limits, "throughput_ratio_min")}",
+        "",
+    ]
+    render_integrity(mut lines, get(report, "integrity"))
+    let header = "arm               workload             n    p50%    p95%    p99%    thr%       p95 95% CI  verdict"
+    let aggregate = items(get(report, "aggregate"))
+    let by_workload = items(get(report, "by_workload"))
+    by_workload.sort_by(workload_order)
+    lines.push("")
+    lines.push("paired overhead, all workloads pooled")
+    lines.push(header.clone())
+    for block in aggregate { lines.push(render_row(block)) }
+    lines.push("")
+    lines.push("paired overhead, per workload")
+    lines.push(move header)
+    for block in by_workload { lines.push(render_row(block)) }
+    let all = aggregate.clone()
+    for block in items(get(report, "by_workload")) { all.push(block.clone()) }
+    render_noise(mut lines, all, gates)
+    render_gaps(mut lines, get(report, "gaps"))
+    let memory = items(get(report, "memory"))
+    if !memory.is_empty() {
+        lines.push("")
+        lines.push("arm               workload         allocs p50  base p50   ratio  copies  heap Δ p50")
+        for row in memory {
+            lines.push("${padded(field(row, "arm"), 17)} ${padded(field(row, "workload"), 16)} ${fixed(number(row, "arm_allocs_p50"), 10)} ${fixed(number(row, "base_allocs_p50"), 9)} ${fixed(number(row, "allocs_ratio_p50"), 7)} ${fixed(number(row, "copies_ratio_p50"), 7)} ${fixed(number(row, "heap_delta_p50_bytes"), 11)}")
+        }
+    }
+    render_comparison(mut lines, get(report, "comparison"))
+    std.text.join(lines, "\n")
+}
+
+priv fn quiet_line(report: std.json.Value) -> str {
+    let cells = get(report, "cells")
+    let gaps = get(get(report, "gaps"), "unmeasured_arms")
+    "${field(report, "verdict")}: ${count(cells, "groups")} cells, ${count(cells, "unstable")} unstable, ${gaps.len()} unmeasured arm(s)"
+}

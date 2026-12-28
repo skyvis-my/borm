@@ -21,21 +21,30 @@ priv fn check_table(db: Db, at: u64, dialect: Dialect, mut out: Vec<Error>) {
     if t.unlogged && !dialect.supports_unlogged() {
         out.push(.Unsupported { feature: "unlogged tables", dialect: dialect })
     }
+    check_comment("$qualified", t.comment, dialect, mut out)
     if t.columns.is_empty() {
         out.push(.EmptyList { what: "table '$qualified' columns" })
     }
     let seen: Vec<str> = []
+    let auto: u64 = 0
     for c in t.columns {
         let col_problem = name_problem("column", c.name, dialect)
         if col_problem is .Some(e) {
             out.push(e)
         }
-        if seen.contains(c.name) {
+        if name_seen(seen, c.name, dialect) {
             out.push(.DuplicateName { kind: "column", name: c.name.clone() })
         }
         seen.push(c.name.clone())
+        if auto_generates(c) {
+            auto += 1
+        }
+        check_comment("$qualified.${c.name}", c.comment, dialect, mut out)
         check_column_type(db, t, c, dialect, mut out)
         check_column_value(t, c, dialect, mut out)
+    }
+    if auto > dialect.max_auto_increment_columns() {
+        out.push(.Unsupported { feature: "more than one auto increment column in a table", dialect: dialect })
     }
     check_primary_key(t, dialect, mut out)
     for u in t.unique_constraints {
@@ -55,7 +64,7 @@ priv fn check_table(db: Db, at: u64, dialect: Dialect, mut out: Vec<Error>) {
                 out.push(e)
             }
         }
-        let sql_problem = raw_sql_error(c.expression)
+        let sql_problem = raw_sql_screen(c.expression, dialect)
         if sql_problem is .Some(reason) {
             out.push(.InvalidSql {
                 context: "check constraint on '$qualified'",
@@ -73,13 +82,15 @@ priv fn check_column_type(db: Db, t: Table, c: Column, dialect: Dialect, mut out
     let qualified = t.qualified_name()
     let param = c.type.param_error()
     if param is .Some(reason) {
-        out.push(.InvalidType { table: qualified.clone(), column: c.name.clone(), reason: reason })
+        out.push(.InvalidType { table: qualified.clone(), column: c.name.clone(), reason: reason.clone() })
+    } else if dialect == .Mysql && !c.type.is_array {
+        check_mysql_column_type(qualified, c, mut out)
     }
     if c.type.is_array && !dialect.supports_array_types() {
         out.push(.InvalidType {
             table: qualified.clone(),
             column: c.name.clone(),
-            reason: "array column types have no SQLite equivalent"
+            reason: "array column types have no ${Dialect.name(dialect)} equivalent"
         })
     }
     if c.type.scalar == .Enum {
@@ -99,11 +110,66 @@ priv fn check_column_type(db: Db, t: Table, c: Column, dialect: Dialect, mut out
     }
 }
 
+/// MySQL's own screen on a column type whose parameters are already sound: the bounds that belong to MySQL
+/// alone, and the kinds it has no column type for. `ColumnType.mysql` is the authority on the second, so
+/// validation asks it rather than keeping a list that could drift from the emitter.
+priv fn check_mysql_column_type(qualified: str, c: Column, mut out: Vec<Error>) {
+    let bounds = mysql_param_problem(c.type)
+    if bounds is .Some(reason) {
+        out.push(.InvalidType { table: qualified.clone(), column: c.name.clone(), reason: reason })
+    }
+    let outcome = (try c.type.mysql()).err()
+    if outcome is .Some(e) {
+        out.push(e)
+    }
+}
+
+/// The type parameters MySQL bounds but PostgreSQL and SQLite leave alone. `char` and `decimal` are counted
+/// in characters and digits, and fractional seconds stop at microseconds.
+priv fn mysql_param_problem(t: ColumnType) -> Option<str> {
+    match t.scalar {
+        .Numeric => {
+            if t.precision is .Some(p) && p > 65 {
+                return .Some("mysql decimal precision is 65 at most, not $p")
+            }
+            if t.scale is .Some(s) && s > 30 {
+                return .Some("mysql decimal scale is 30 at most, not $s")
+            }
+        },
+        .Char => {
+            if t.length is .Some(l) && l > 255 {
+                return .Some("mysql char is 255 characters at most, not $l")
+            }
+        },
+        .Varchar => {
+            if t.length is .Some(l) && l > 16383 {
+                return .Some("mysql varchar is 16383 characters at most under the default utf8mb4, not $l")
+            }
+        },
+        .Time | .Timestamp | .TimestampTz => {
+            if t.precision is .Some(p) && p > 6 {
+                return .Some("mysql fractional-second precision is 6 at most, not $p")
+            }
+        },
+        _ => {}
+    }
+    .None
+}
+
 priv fn check_column_value(t: Table, c: Column, dialect: Dialect, mut out: Vec<Error>) {
     let qualified = t.qualified_name()
     if c.default_value is .Some(d) {
         let problem = d.problem()
         if problem is .Some(reason) {
+            out.push(.InvalidDefault {
+                table: qualified.clone(),
+                column: c.name.clone(),
+                value: d.token(),
+                reason: reason
+            })
+        }
+        let shape = default_shape_problem(d, c.type, dialect)
+        if shape is .Some(reason) {
             out.push(.InvalidDefault {
                 table: qualified.clone(),
                 column: c.name.clone(),
@@ -131,7 +197,7 @@ priv fn check_column_value(t: Table, c: Column, dialect: Dialect, mut out: Vec<E
         })
     }
     if c.generated is .Some(g) {
-        let sql_problem = raw_sql_error(g.expression)
+        let sql_problem = raw_sql_screen(g.expression, dialect)
         if sql_problem is .Some(reason) {
             out.push(.InvalidSql {
                 context: "generated column '$qualified.${c.name}'",
@@ -142,6 +208,26 @@ priv fn check_column_value(t: Table, c: Column, dialect: Dialect, mut out: Vec<E
     }
     if c.auto_increment is .Some(_) {
         check_auto_increment(t, c, dialect, mut out)
+    }
+    if dialect == .Mysql && auto_generates(c) && !starts_the_key(t, c.name) {
+        out.push(.InvalidDefault {
+            table: qualified,
+            column: c.name.clone(),
+            value: "auto increment",
+            reason: "MySQL needs the auto increment column to be the first primary key column"
+        })
+    }
+}
+
+/// Whether this column ends up with `AUTO_INCREMENT` in MySQL: an explicit auto increment, or one of the
+/// serial kinds, which `ColumnType.mysql` expands to it.
+priv fn auto_generates(c: Column) -> bool {
+    if c.auto_increment.is_some() {
+        return true
+    }
+    match c.type.scalar {
+        .SmallSerial | .Serial | .BigSerial => true,
+        _ => false
     }
 }
 
@@ -185,6 +271,19 @@ priv fn check_auto_increment(t: Table, c: Column, dialect: Dialect, mut out: Vec
     }
 }
 
+/// Whether `name` opens the table's primary key. InnoDB lets an auto increment column sit only first in a
+/// key, and a primary key is the one index this model guarantees, so anything else is refused.
+priv fn starts_the_key(t: Table, name: str) -> bool {
+    let pk = match t.primary_key {
+        .Some(p) => p,
+        .None => return false
+    }
+    match pk.columns.get_view(0) {
+        .Some(first) => first == name,
+        .None => false
+    }
+}
+
 priv fn check_primary_key(t: Table, dialect: Dialect, mut out: Vec<Error>) {
     if t.primary_key is .None {
         return
@@ -212,8 +311,8 @@ priv fn check_primary_key(t: Table, dialect: Dialect, mut out: Vec<Error>) {
     }
 }
 
-/// Report columns that no longer exist, and names listed twice. `label` names the constraint in the
-/// `EmptyList` case.
+/// Report columns that no longer exist, names listed twice, and key parts the dialect cannot index.
+/// `label` names the constraint in the `EmptyList` case.
 priv fn check_named_columns(t: Table, names: Vec<str>, dialect: Dialect, label: str, mut out: Vec<Error>) {
     let qualified = t.qualified_name()
     let seen: Vec<str> = []
@@ -221,10 +320,130 @@ priv fn check_named_columns(t: Table, names: Vec<str>, dialect: Dialect, label: 
         if !t.has_column(name) {
             out.push(.UnknownColumn { table: qualified.clone(), column: name.clone() })
         }
-        if seen.contains(name) {
+        let key_part = key_part_problem(t, name, dialect)
+        if key_part is .Some(reason) {
+            out.push(.InvalidType { table: qualified.clone(), column: name.clone(), reason: reason })
+        }
+        if name_seen(seen, name, dialect) {
             out.push(.DuplicateName { kind: "$label column", name: name.clone() })
         }
         seen.push(name.clone())
+    }
+}
+
+/// Why `name` cannot be one key part of a `label`-ed key on this dialect. MySQL reads `text`, `bytea`,
+/// `json` and `jsonb` as its `TEXT`, `BLOB` and `JSON` types, none of which enter a key without a prefix
+/// length, and a key part here carries no length to give it.
+priv fn key_part_problem(t: Table, name: str, dialect: Dialect) -> Option<str> {
+    if dialect.supports_lob_keys() {
+        return .None
+    }
+    if t.column_index(name) is .Some(i) {
+        if is_lob_type(t.columns[i].type) {
+            return .Some("MySQL needs a key prefix length on a text, blob or json column")
+        }
+    }
+    .None
+}
+
+/// The column kinds that reach MySQL as a variable-length LOB, and are therefore neither key parts nor
+/// holders of a literal default there.
+priv fn is_lob_type(t: ColumnType) -> bool {
+    match t.scalar {
+        .Text | .Bytea | .Json | .Jsonb => true,
+        _ => false
+    }
+}
+
+/// Whether a default is writable for this column on this dialect, once `DefaultValue.problem` has passed.
+/// The shared screen covers whether a fragment is one expression at all; this covers what the dialect
+/// reads a character as, and what a column of this kind may hold.
+priv fn default_shape_problem(d: DefaultValue, t: ColumnType, dialect: Dialect) -> Option<str> {
+    match d {
+        .String { value: v } => {
+            if dialect.literals_use_backslash_escapes() && contains_byte(v, '\\') {
+                return .Some("MySQL reads a backslash in a string literal as an escape")
+            }
+        },
+        .Raw { sql: s } => {
+            let marker = dialect.raw_fragment_problem(s)
+            if marker is .Some(reason) {
+                return .Some(reason)
+            }
+        },
+        _ => {}
+    }
+    if !dialect.lob_default_must_be_expression() || !is_lob_type(t) {
+        return .None
+    }
+    match d {
+        .Null => .None,
+        .Raw { sql: s } => {
+            let head = s.trim()
+            if head.is_empty() {
+                return .Some("a default expression is empty")
+            }
+            if head.byte(0) != '(' {
+                return .Some("MySQL needs a parenthesised expression as the default on a text, blob or json column")
+            }
+            .None
+        },
+        _ => .Some("MySQL takes no literal default on a text, blob or json column")
+    }
+}
+
+/// `name` already among `names`, compared the way this dialect compares identifiers.
+priv fn name_seen(names: Vec<str>, name: str, dialect: Dialect) -> bool {
+    if dialect.compares_names_case_insensitively() {
+        ci_contains(names, name)
+    } else {
+        names.contains(name)
+    }
+}
+
+priv fn ci_contains(names: Vec<str>, name: str) -> bool {
+    for n in names {
+        if ci_equal(n, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// ASCII case-folding, byte by byte, which is where MySQL and the others already agree on every name this
+/// package accepts: `name_problem` refuses control characters and leaves any other text to be quoted.
+priv fn ci_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// A stored comment, screened against what the dialect keeps. The limit is the dialect's own; MySQL also
+/// reads a backslash inside one as an escape, which the shared literal quoting does not handle.
+priv fn check_comment(owner: str, text: str, dialect: Dialect, mut out: Vec<Error>) {
+    if text.is_empty() {
+        return
+    }
+    let limit = dialect.max_comment_bytes()
+    if text.len() > limit {
+        out.push(.InvalidValue {
+            kind: "comment",
+            name: owner.clone(),
+            reason: "${Dialect.name(dialect)} keeps a comment of $limit bytes at most, and this one is ${text.len()}"
+        })
+    }
+    if dialect.literals_use_backslash_escapes() && contains_byte(text, '\\') {
+        out.push(.InvalidValue {
+            kind: "comment",
+            name: owner.clone(),
+            reason: "MySQL reads a backslash in a comment as an escape"
+        })
     }
 }
 
@@ -254,6 +473,11 @@ priv fn check_foreign_key(db: Db, t: Table, f: ForeignKey, dialect: Dialect, mut
     if f.deferrable.is_some() && !dialect.supports_deferrable() {
         out.push(.Unsupported { feature: "deferrable constraints", dialect: dialect })
     }
+    if !dialect.supports_set_default() {
+        if f.on_delete == .SetDefault || f.on_update == .SetDefault {
+            out.push(.Unsupported { feature: "SET DEFAULT referential actions", dialect: dialect })
+        }
+    }
     check_named_columns(t, f.columns, dialect, "foreign key", mut out)
     let target = match Db.table_index(db, f.ref_schema, f.ref_table) {
         .Some(i) => db.tables[i],
@@ -266,6 +490,10 @@ priv fn check_foreign_key(db: Db, t: Table, f: ForeignKey, dialect: Dialect, mut
         if !target.has_column(name) {
             out.push(.UnknownColumn { table: target.qualified_name(), column: name.clone() })
         }
+        let key_part = key_part_problem(target, name, dialect)
+        if key_part is .Some(reason) {
+            out.push(.InvalidType { table: target.qualified_name(), column: name.clone(), reason: reason })
+        }
     }
     if f.columns.len() == f.ref_columns.len() {
         for i in 0..f.columns.len() {
@@ -274,7 +502,7 @@ priv fn check_foreign_key(db: Db, t: Table, f: ForeignKey, dialect: Dialect, mut
             if from.is_some() && to.is_some() {
                 let a = t.columns[from ?? 0].type
                 let b = target.columns[to ?? 0].type
-                if a.token() != b.token() {
+                if a.token() != b.token() && !(dialect == .Mysql && mysql_key_type(a) == mysql_key_type(b)) {
                     out.push(.InvalidType {
                         table: qualified.clone(),
                         column: f.columns[i].clone(),
@@ -344,12 +572,20 @@ priv fn check_indexes(t: Table, dialect: Dialect, mut out: Vec<Error>) {
         if name_err is .Some(e) {
             out.push(e)
         }
-        if seen.contains(i.name) {
+        if name_seen(seen, i.name, dialect) {
             out.push(.DuplicateName { kind: "index", name: i.name.clone() })
         }
         seen.push(i.name.clone())
         if i.columns.is_empty() {
             out.push(.EmptyList { what: "index '${i.name}' columns" })
+        }
+        let widest = dialect.max_index_columns()
+        if i.columns.len() > widest {
+            out.push(.InvalidValue {
+                kind: "index",
+                name: i.name.clone(),
+                reason: "it lists ${i.columns.len()} columns, ${Dialect.name(dialect)} takes $widest at most"
+            })
         }
         for c in i.columns {
             let problem = index_column_error(c)
@@ -362,6 +598,13 @@ priv fn check_indexes(t: Table, dialect: Dialect, mut out: Vec<Error>) {
             }
             if !c.column.is_empty() && !t.has_column(c.column) {
                 out.push(.UnknownColumn { table: qualified.clone(), column: c.column.clone() })
+            }
+            if c.is_expression() && !dialect.supports_expression_indexes() {
+                out.push(.Unsupported { feature: "indexes over an expression", dialect: dialect })
+            }
+            let key_part = key_part_problem(t, c.column, dialect)
+            if key_part is .Some(reason) {
+                out.push(.InvalidType { table: qualified.clone(), column: c.column.clone(), reason: reason })
             }
             if !c.opclass.is_empty() && !dialect.supports_index_methods() {
                 out.push(.Unsupported { feature: "index operator classes", dialect: dialect })
@@ -384,7 +627,10 @@ priv fn check_indexes(t: Table, dialect: Dialect, mut out: Vec<Error>) {
             })
         }
         if !i.predicate.is_empty() {
-            let pred_problem = raw_sql_error(i.predicate)
+            if !dialect.supports_partial_indexes() {
+                out.push(.Unsupported { feature: "partial indexes", dialect: dialect })
+            }
+            let pred_problem = raw_sql_screen(i.predicate, dialect)
             if pred_problem is .Some(reason) {
                 out.push(.InvalidSql {
                     context: "index '${i.name}' predicate",
@@ -401,8 +647,8 @@ priv fn check_indexes(t: Table, dialect: Dialect, mut out: Vec<Error>) {
     }
 }
 
-/// Names that share a PostgreSQL namespace: tables, views and sequences are relations, while constraints
-/// and indexes each have their own namespace. Checked in declaration order, so the list is reproducible.
+/// Names that share a namespace. Tables, views and sequences are relations, while constraints and indexes
+/// each have their own. Checked in declaration order, so the list is reproducible.
 priv fn check_names(db: Db, dialect: Dialect, mut out: Vec<Error>) {
     let relations: Vec<str> = []
     check_relations(db, dialect, mut relations, mut out)
@@ -468,13 +714,23 @@ priv fn note_name(
         out.push(e)
     }
     let key = if scope.is_empty() { name.clone() } else { "$scope.$name" }
-    if seen.contains(key) {
+    if name_seen(seen, key, dialect) {
         out.push(.DuplicateName { kind: kind.clone(), name: name.clone() })
     }
     seen.push(key)
 }
 
-priv fn view_body_error(query: str) -> Option<str> {
+/// A developer-authored SQL fragment, screened for the portable hazards and then for the ones only this
+/// dialect reads.
+priv fn raw_sql_screen(sql: str, dialect: Dialect) -> Option<str> {
+    let shared = raw_sql_error(sql)
+    if shared is .Some(reason) {
+        return .Some(reason)
+    }
+    dialect.raw_fragment_problem(sql)
+}
+
+priv fn view_body_error(query: str, dialect: Dialect) -> Option<str> {
     let at = skip_spaces(query, 0)
     if at >= query.len() {
         return .Some("view body is empty")
@@ -482,8 +738,13 @@ priv fn view_body_error(query: str) -> Option<str> {
     if query.byte(at) == '(' {
         return .None
     }
-    if whole_word(query, at, "select") || whole_word(query, at, "with") || whole_word(query, at, "values")
-        || whole_word(query, at, "table") {
+    if whole_word(query, at, "select") || whole_word(query, at, "with") {
+        return .None
+    }
+    if !dialect.supports_shorthand_view_bodies() {
+        return .Some("a ${Dialect.name(dialect)} view body must start with SELECT or WITH")
+    }
+    if whole_word(query, at, "values") || whole_word(query, at, "table") {
         return .None
     }
     .Some("a view body must start with SELECT, WITH, VALUES or TABLE")
@@ -545,4 +806,14 @@ priv fn skip_spaces(s: str, from: u64) -> u64 {
         continue(i + 1)
     }
     n
+}
+
+/// AUTO_INCREMENT changes how a value is assigned, not its stored integer width.
+priv fn mysql_key_type(t: ColumnType) -> str {
+    match t.scalar {
+        .SmallSerial => ColumnType.small_int().token(),
+        .Serial => ColumnType.int().token(),
+        .BigSerial => ColumnType.big_int().token(),
+        _ => t.token()
+    }
 }

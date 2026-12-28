@@ -1,0 +1,196 @@
+namespace bf_cli_checks
+
+fn migration_safety(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    write(p, "migrations/0000_fixture.sql", """
+        CREATE TABLE units (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO units VALUES (1, 'first; value'), (2, 'survives');
+        -- A quote, semicolon, and DROP inside a comment are not a destructive statement.
+    """)?
+    let pending = json_run(p, 4, ["status", "--exit-code"])?
+    expect(pending.get("counts")?.get("pending")?.as_u64() == .Some(1), "a missing database should report the migration pending")?
+    expect(!exists(p, "dev.db")?, "status created a project database")?
+
+    let _ = json_run(p, 0, ["migrate"])?
+    expect(sqlite(p, "dev.db", "SELECT name FROM units WHERE id = 1")? == "first; value", "migration SQL split a quoted value at its semicolon")?
+    write(p, "migrations/0001_drop.sql", "DROP TABLE units;")?
+    let dry = json_run(p, 0, ["migrate", "--dry-run"])?
+    expect(dry.encode().contains("0001_drop.sql"), "migration dry run omitted the risky file")?
+    let denied = json_run(p, 5, ["migrate"])?
+    expect(denied.encode().contains("0001_drop.sql"), "safety refusal omitted the risky file")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM units")? == "2", "destructive migration ran before confirmation")?
+    let _ = json_run(p, 0, ["migrate", "--allow-destructive"])?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name = 'units'")? == "0", "authorized destructive migration did not run")?
+    let _ = json_run(p, 0, ["migrate"])?
+
+    write(p, "migrations/0002_broken.sql", "CREATE TABLE transient (id INTEGER);\n--> statement-breakpoint\nINSERT INTO nonexistent VALUES (1);")?
+    let bad = json_run(p, 1, ["migrate"])?
+    expect(bad.encode().contains("nonexistent"), "apply failure omitted the underlying database error")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name = 'transient'")? == "0", "failed migration did not roll back its first statement")?
+    let after = json_run(p, 4, ["status", "--exit-code"])?
+    expect(after.get("counts")?.get("pending")?.as_u64() == .Some(1), "a failed migration was recorded as applied")?
+    write(p, "migrations/0002_broken.sql", "CREATE TABLE recovered (id INTEGER);")?
+    let _ = json_run(p, 0, ["migrate"])?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name = 'recovered'")? == "1", "repair could not be reapplied")?
+}
+
+fn baseline_safety(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    let _ = sqlite(p, "dev.db", "CREATE TABLE existing (id INTEGER); INSERT INTO existing VALUES (7)")?
+    write(p, "migrations/0000_legacy.sql", "CREATE TABLE existing (id INTEGER);")?
+    write(p, "migrations/0001_next.sql", "CREATE TABLE next_step (id INTEGER);")?
+    let _ = json_run(p, 0, ["baseline", "--to", "0000_legacy", "--dry-run"])?
+    let _ = json_run(p, 5, ["baseline", "--to", "0000_legacy"])?
+    let before = json_run(p, 0, ["status"])?
+    expect(before.get("counts")?.get("applied")?.as_u64() == .Some(0), "baseline wrote history before confirmation")?
+    let _ = json_run(p, 0, ["baseline", "--to", "0000_legacy", "--yes"])?
+    let after = json_run(p, 0, ["status"])?
+    expect(after.get("counts")?.get("pending")?.as_u64() == .Some(1), "baseline did not stop at the named migration")?
+    expect(sqlite(p, "dev.db", "SELECT id FROM existing")? == "7", "baseline ran migration SQL against existing data")?
+    let _ = json_run(p, 5, ["baseline", "--yes"])?
+    let _ = json_run(p, 0, ["migrate"])?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name = 'next_step'")? == "1", "migrate did not honor the baseline")?
+}
+
+const ACCOUNT: str = """
+    {"dialect":"sqlite","tables":[{"name":"accounts","columns":[{"name":"id","type":"integer","nullable":false}],"primaryKey":["id"]}]}
+"""
+const RENAMED: str = """
+    {"dialect":"sqlite","tables":[{"name":"members","columns":[{"name":"id","type":"integer","nullable":false}],"primaryKey":["id"]}]}
+"""
+const EMPTY: str = """
+    {"dialect":"sqlite","tables":[]}
+"""
+
+fn push_safety(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    write(p, "schema/0001_core.json", ACCOUNT)?
+    let _ = json_run(p, 0, ["push", "--snapshot-out", "pushed.json"])?
+    expect(exists(p, "pushed.json")?, "push did not write its requested snapshot")?
+    let _ = sqlite(p, "dev.db", "INSERT INTO accounts VALUES (123)")?
+    write(p, "before.json", ACCOUNT)?
+    write(p, "schema/0001_core.json", RENAMED)?
+    let plain = json_run(p, 3, ["diff", "before.json", "schema/0001_core.json", "--fail-on-change"])?
+    expect(plain.encode().contains("accounts") && plain.encode().contains("members"), "diff omitted both sides of the rename")?
+    let _ = json_run(p, 0, ["push", "--rename", "accounts:members", "--dry-run"])?
+    expect(sqlite(p, "dev.db", "SELECT id FROM accounts")? == "123", "push dry run changed the live table")?
+    let _ = json_run(p, 0, ["push", "--rename", "accounts:members"])?
+    expect(sqlite(p, "dev.db", "SELECT id FROM members")? == "123", "a declared table rename lost data")?
+
+    write(p, "schema/0001_core.json", EMPTY)?
+    let _ = json_run(p, 5, ["push"])?
+    let _ = json_run(p, 5, ["push", "--allow-destructive", "--fail-on-destructive"])?
+    let _ = json_run(p, 0, ["push", "--dry-run"])?
+    expect(sqlite(p, "dev.db", "SELECT id FROM members")? == "123", "a refused or previewed push deleted the table")?
+    let _ = json_run(p, 0, ["push", "--allow-destructive", "--no-verify"])?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name = 'members'")? == "0", "authorized push did not apply the requested removal")?
+
+    // Adding a reference must validate rows already in the table, even when
+    // the caller opts out of the separate post-commit schema comparison.
+    let _ = sqlite(p, "dev.db", """
+        CREATE TABLE parent (id INTEGER PRIMARY KEY);
+        CREATE TABLE child (pid INTEGER);
+        INSERT INTO child VALUES (99);
+        """)?
+    write(p, "schema/0001_core.json", """
+        {"dialect":"sqlite","tables":[
+            {"name":"parent","columns":[{"name":"id","type":"integer","nullable":false}],"primaryKey":["id"]},
+            {"name":"child","columns":[{"name":"pid","type":"integer","nullable":true}],
+             "foreignKeys":[{"name":"child_fk","columns":["pid"],"references":{"table":"parent","columns":["id"]}}]}
+        ]}
+        """)?
+    let rejected = json_run(p, 1, ["push", "--allow-destructive", "--no-verify"])?
+    expect(rejected.encode().contains("foreign_key_check"), "push ignored an orphaned child")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM pragma_foreign_key_list('child')")? == "0", "push committed the invalid constraint")?
+    expect(sqlite(p, "dev.db", "SELECT pid FROM child")? == "99", "failed rebuild lost a child row")?
+}
+
+fn push_verification(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound } {
+    init(p)?
+    write(p, "schema/0001_core.json", ACCOUNT)?
+    let sentinel = "{\"sentinel\":\"original snapshot\"}\n"
+    write(p, "preserved.json", sentinel)?
+    // The shim delegates to SQLite and introduces a competing catalog change
+    // after the requested table becomes visible. This makes verification fail
+    // deterministically after commit without relying on scheduler timing.
+    let shim = """
+        #!/bin/sh
+        set -eu
+        real=/usr/bin/sqlite3
+        "$$real" "$$@"
+        db="$$HOME/dev.db"
+        if [ -f "$$db" ] && [ ! -f "$$HOME/drift-injected" ]; then
+            visible=$$("$$real" -batch -init /dev/null -readonly "$$db" "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='accounts'")
+            if [ "$$visible" = 1 ]; then
+                "$$real" -batch -init /dev/null "$$db" "CREATE TABLE extra_after_commit (id INTEGER)"
+                touch "$$HOME/drift-injected"
+            fi
+        fi
+    """
+    let injected = sqlite_shim(p, shim)?
+    let report = json_run(injected, 4, ["push", "--snapshot-out", "preserved.json"])?
+    expect(report.get("ok")?.as_bool() == .Some(false), "post-push drift reported success")?
+    expect(report.get("verification")?.get("matches")?.as_bool() == .Some(false), "post-push drift omitted the verification mismatch")?
+    expect(report.get("snapshotSkipped")?.as_bool() == .Some(true), "post-push drift failed to report that it skipped the snapshot")?
+    expect(read(p, "preserved.json")? == sentinel, "post-push drift overwrote a previous snapshot")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name IN ('accounts', 'extra_after_commit')")? == "2", "post-push mismatch did not preserve the committed change")?
+}
+
+fn sqlite_shim(p: Project, script: str) -> Project needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Mismatch } {
+    let bin = std.path.join(p.root, "bin")
+    std.sys.Fs.make_dir_all(bin)?
+    write(p, "bin/sqlite3", script)?
+    let chmod = std.sys.command("chmod")
+    std.sys.arg(mut chmod, "755")
+    std.sys.arg(mut chmod, std.path.join(bin, "sqlite3"))
+    let result = std.sys.Process.run(chmod) catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    exit_code(result, 0, "make the SQLite test shim executable")?
+    Project { binary: p.binary.clone(), root: p.root.clone(), sqlite_shim: "PATH=$bin:/usr/bin:/bin" }
+}
+
+fn cascade_rebuild(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    let _ = sqlite(p, "dev.db", """
+        CREATE TABLE parent (id INTEGER PRIMARY KEY NOT NULL, name TEXT);
+        CREATE TABLE child (id INTEGER PRIMARY KEY NOT NULL, parent_id INTEGER NOT NULL,
+            FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE);
+        INSERT INTO parent VALUES (1, 'ada'), (2, NULL);
+        INSERT INTO child VALUES (10, 1), (11, 2);
+    """)?
+    let schema = """
+        {"dialect":"sqlite","tables":[
+            {"name":"parent","columns":[{"name":"id","type":"integer","nullable":false},
+                {"name":"name","type":"text","nullable":false}],"primaryKey":["id"]},
+            {"name":"child","columns":[{"name":"id","type":"integer","nullable":false},
+                {"name":"parent_id","type":"integer","nullable":false}],"primaryKey":["id"],
+                "foreignKeys":[{"name":"fk_child_parent","columns":["parent_id"],
+                    "references":{"table":"parent","columns":["id"]},"onDelete":"cascade"}]}
+        ]}
+    """
+    write(p, "schema/0001_core.json", schema)?
+    let constrained = sqlite_shim(p, """
+        #!/bin/sh
+        for arg in "$$@"; do
+            if [ "$$arg" = "-readonly" ]; then exec /usr/bin/sqlite3 "$$@"; fi
+        done
+        { printf '%s\\n' 'PRAGMA foreign_keys = ON;'; cat; } | /usr/bin/sqlite3 "$$@"
+    """)?
+    let failed = child(constrained, ["push", "--allow-destructive", "--json"])?
+    exit_code(failed, 1, "rebuild with a violated NOT NULL constraint")?
+    expect(failed.stdout.contains("NOT NULL") || failed.stderr.contains("NOT NULL"), "failed rebuild omitted the violated constraint")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE type='table'")? == "2", "failed rebuild left a replacement table behind")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM child")? == "2", "failed rebuild damaged dependent rows")?
+    expect(sqlite(p, "dev.db", "SELECT name IS NULL FROM parent WHERE id=2")? == "1", "failed rebuild discarded the row that violated the new constraint")?
+    let _ = sqlite(p, "dev.db", "UPDATE parent SET name='linus' WHERE id=2")?
+    let _ = json_run(constrained, 0, ["push", "--allow-destructive"])?
+    expect(sqlite(p, "dev.db", "SELECT id, parent_id FROM child ORDER BY id")? == "10|1\n11|2", "rebuild dropped child rows through an ON DELETE CASCADE")?
+    expect(sqlite(p, "dev.db", "PRAGMA foreign_key_check")? == "", "rebuild left foreign key violations")?
+}

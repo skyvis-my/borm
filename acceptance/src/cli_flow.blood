@@ -1,0 +1,64 @@
+namespace bf_acceptance
+
+priv struct Checkout {
+    program: str
+    project: str
+    url: str
+    scratch: str
+}
+
+priv fn cli(checkout: Checkout, args: Vec<str>) -> std.json.Value
+    needs { std.sys.Process } fails { Error, std.sys.IoError, std.json.Bad } {
+    let command = std.sys.command("env")
+    command.cwd = checkout.project.clone()
+    let url = checkout.url
+    for arg in ["BLOODFLOW_DB_URL=$url", checkout.program.clone(), "--json"] {
+        std.sys.arg(mut command, arg)
+    }
+    for arg in args { std.sys.arg(mut command, arg) }
+    let output = command_output(command, "bloodflow ${args[0]}", checkout.url, checkout.scratch)?
+    parse(output)?
+}
+
+priv fn cli_flow(dialect: str, url: str, directory: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { Error, std.sys.IoError, std.json.Bad, NotFound } {
+    let root = command_output(std.sys.command("pwd"), "locate checkout", "", "")?
+    let scratch = if dialect == "sqlite" { "" } else { postgres_url("BF_CLI_REPLAY")? }
+    expect(scratch != url, "CLI verification requires a separate replay database")?
+    let checkout = Checkout {
+        program: std.path.join(root, "build/bloodflow"),
+        project: directory.clone(),
+        url: if dialect == "sqlite" { "dev.db" } else { url.clone() },
+        scratch: scratch.clone()
+    }
+    let cli_dialect = if dialect == "sqlite" { "sqlite" } else { "postgresql" }
+    let _ = cli(checkout, ["init", "--dialect", cli_dialect])?
+    let _ = cli(checkout, ["check"])?
+    let _ = cli(checkout, ["plan"])?
+    expect(boolean(cli(checkout, ["generate"])?, "changed")?, "first generation must write a migration")?
+    expect(values(cli(checkout, ["migrate"])?, "remaining")?.is_empty(), "migration left pending files")?
+    let _ = cli(checkout, ["status"])?
+    let _ = cli(checkout, ["migrate"])?
+    expect(!boolean(cli(checkout, ["generate"])?, "changed")?, "second generation changed a migration")?
+    expect(!boolean(cli(checkout, ["drift"])?, "drift")?, "newly migrated project drifted")?
+    if dialect == "sqlite" {
+        let _ = cli(checkout, ["verify"])?
+    } else {
+        let _ = cli(checkout, ["verify", "--scratch-url", scratch])?
+    }
+    let _ = cli(checkout, ["studio", "--print"])?
+    let _ = cli(checkout, ["studio", "--query", "SELECT 1 AS probe"])?
+    let migrations = std.sys.Fs.list(std.path.join(directory, "migrations"))?
+    let count: u64 = 0
+    for entry in migrations {
+        if entry.kind == .File && entry.name.ends_with(".sql") { count += 1 }
+    }
+    expect(count == 1, "CLI project should have one SQL migration, found $count")?
+    // Only the scratch replay should see a pending file absent from the snapshot.
+    std.sys.write_text(std.path.join(directory, "migrations/0001_pending.sql"), "CREATE TABLE replay_only (id INTEGER PRIMARY KEY);\n")?
+    let replay = cli(checkout, ["drift", "--against", "replay", "--zero-on-drift"])?
+    expect(boolean(replay, "drift")? && values(replay, "missingInDatabase")?.len() == 1,
+        "replay failed to detect the pending table")?
+    expect(!boolean(cli(checkout, ["drift"])?, "drift")?, "replay changed the live database")?
+}

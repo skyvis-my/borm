@@ -1,0 +1,95 @@
+namespace bf_acceptance
+
+priv enum Error {
+    Assertion { detail: str }
+}
+
+priv fn expect(ok: bool, detail: str) fails { Error } {
+    if !ok { fail .Assertion { detail: detail.clone() } }
+}
+
+/// Refuse application URLs and require the disposable cluster created by tools/with-postgres.
+priv fn postgres_url(variable: str) -> str needs { std.sys.Env } fails { Error } {
+    let host = std.sys.Env.var("PGHOST") ?? ""
+    let data = std.sys.Env.var("PGDATA") ?? ""
+    let port = std.sys.Env.var("PGPORT") ?? ""
+    let url = std.sys.Env.var(variable) ?? ""
+    let parts = url.split("@")
+    expect(host.starts_with("/tmp/bloodflow-pg.") && data == "$host/data",
+        "use tools/with-postgres --tcp for PostgreSQL acceptance")?
+    expect(!port.is_empty() && parts.len() == 2 && parts[0].starts_with("postgres://bloodflow:"),
+        "$variable must refer to the disposable PostgreSQL cluster")?
+    let endpoint = parts[1].split("?")
+    let server = "127.0.0.1:$port/"
+    expect(endpoint.len() == 2 && endpoint[1] == "sslmode=disable" && endpoint[0].starts_with(server),
+        "$variable must use the disposable PostgreSQL cluster's TCP port")?
+    let database = endpoint[0][server.len()..endpoint[0].len()]
+    expect(!database.is_empty() && !database.contains("/"), "$variable must name one database")?
+    url
+}
+
+priv struct Fixture {
+    dialect: str
+    url: str
+    directory: str
+}
+
+priv fn run_fixture(suite: str, dialect: str, postgres: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let tmp = std.r#test.TempDir.with_prefix("bf-acceptance")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let directory = std.r#test.TempDir.path(tmp)
+    let url = if dialect == "sqlite" { std.path.join(directory, "acceptance.db") } else { postgres.clone() }
+    let fixture = Fixture { dialect: dialect.clone(), url: url.clone(), directory: directory.clone() }
+    match suite {
+        "catalog" => catalog(dialect, url)?,
+        "roundtrip" => roundtrip(fixture)?,
+        "migrations" => migrations(fixture)?,
+        "cli_flow" => cli_flow(dialect, url, directory)?,
+        _ => fail .Assertion { detail: "unknown acceptance suite $suite" }
+    }
+    std.sys.Stdio.write_out("$suite ($dialect) passed\n")?
+}
+
+priv fn run(suite: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let postgres = postgres_url("BLOODFLOW_TEST_URL")?
+    run_fixture(suite, "sqlite", postgres)?
+    run_fixture(suite, "postgres", postgres)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("Usage: acceptance catalog|roundtrip|migrations|cli_flow")
+            return 2
+        }
+        let suite = args[0]
+        run(suite) catch {
+            Error.Assertion { detail } => {
+                std.sys.Stdio.eprintln("$suite: $detail")
+                return 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("$suite: I/O failed at $path")
+                return 1
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("$suite: malformed text at byte $at")
+                return 1
+            }
+            std.json.Bad { at, field, expected, .. } => {
+                let key = field ?? "(root)"
+                std.sys.Stdio.eprintln("$suite: expected $expected in $key at byte $at")
+                return 1
+            }
+            NotFound {} => {
+                std.sys.Stdio.eprintln("$suite: expected field not found")
+                return 1
+            }
+        }
+        0
+    }
+}

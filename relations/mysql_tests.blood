@@ -1,0 +1,80 @@
+namespace bf_relations
+
+// MySQL relation loading: a third server reached through the same plan. What differs is the text
+// only — a bare `?` for each bind in read order instead of a numbered marker, and backticks
+// instead of double quotes — while the composite-key predicate, the bind order, the statement
+// shaping and the load counts stay what PostgreSQL and SQLite already produce.
+
+/// A multi-tenant order schema with realistic keys: line items hang off a three-column composite
+/// key, and the shipper hangs off a single non-first column of the parent.
+priv fn my_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("orders", ["tenant_id", "region", "id", "shipper_id", "placed_at"])?
+        .with_table("shippers", ["id", "name"])?
+        .with_table("order_items", ["tenant_id", "region", "order_id", "sku", "quantity"])?
+        .with_many("items", "orders", "order_items", [
+            FieldPair.new("tenant_id", "tenant_id"),
+            FieldPair.new("region", "region"),
+            FieldPair.new("id", "order_id"),
+        ])?
+        .with_one("shipper", "orders", "shippers", [FieldPair.new("shipper_id", "id")])?
+}
+
+priv fn my_plan() -> Plan fails { RelationsError } {
+    Plan.new(my_schema()?, "orders")?
+        .eager(["shipper"], Eager.all())?
+        .eager(["items"], Eager.all())?
+}
+
+priv fn my_keys(move tuples: Vec<Vec<Value>>) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for t in tuples.view_of() {
+        out.push(Key.new(t.clone()))
+    }
+    out
+}
+
+test "filters, order and a per-parent cap keep the mysql marker order" {
+    let capped = Eager.only(["sku", "quantity"])
+        .with_filters([
+            Filter.Cmp { column: "quantity", op: BinOp.Gt, value: Value.int(0) },
+            Filter.IsNotNull { column: "sku" },
+        ])
+        .with_order([OrderTerm.desc("sku")])
+        .per_parent(2)
+    let p = Plan.new(my_schema()?, "orders")?.eager(["items"], capped)?
+    let one = Key.new([Value.text("acme"), Value.text("eu"), Value.int(7)])
+    let q = p.query_for_parent(1, one, Dialect.Mysql)?
+    assert q.sql == "SELECT `order_items`.`sku`, `order_items`.`quantity`, `order_items`.`tenant_id`, `order_items`.`region`, `order_items`.`order_id` FROM `order_items` WHERE (`order_items`.`tenant_id`, `order_items`.`region`, `order_items`.`order_id`) IN ((?, ?, ?)) AND `order_items`.`quantity` > ? AND `order_items`.`sku` IS NOT NULL ORDER BY `order_items`.`sku` DESC LIMIT 2"
+    assert q.values() == [Value.text("acme"), Value.text("eu"), Value.int(7), Value.int(0)]
+    assert q.placeholder_count() == 4
+    let two = my_keys([
+        [Value.text("acme"), Value.text("eu"), Value.int(7)],
+        [Value.text("acme"), Value.text("us"), Value.int(8)],
+    ])
+    let .Some(ranked) = p.query_at(1, two.view_of(), Dialect.Mysql)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert ranked.sql.contains("ROW_NUMBER() OVER (PARTITION BY `order_items`.`tenant_id`, `order_items`.`region`, `order_items`.`order_id` ORDER BY `order_items`.`sku` DESC) AS `__bf_rank`")
+    assert ranked.sql.ends_with(") AS bf_children WHERE `__bf_rank` <= 2 ORDER BY `__bf_rank`")
+    assert ranked.binds.len() == 7
+    assert ranked.placeholder_count() == 7
+    assert ranked.values()[6] == Value.int(0)
+    assert ranked.path == ["items"]
+}
+
+test "anonymous markers still fold to one shape per level" {
+    let p = my_plan()?
+    let one_key = my_keys([[Value.int(1)]])
+    let three_keys = my_keys([[Value.int(1)], [Value.int(2)], [Value.int(3)]])
+    let .Some(narrow) = p.query_at(1, one_key.view_of(), Dialect.Mysql)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    let .Some(wide) = p.query_at(1, three_keys.view_of(), Dialect.Mysql)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert narrow.placeholder_count() == 1
+    assert wide.placeholder_count() == 3
+    assert narrow.shape_of() == "SELECT `shippers`.`id`, `shippers`.`name` FROM `shippers` WHERE `shippers`.`id` IN (_)"
+    assert narrow.shape_of() == wide.shape_of()
+}

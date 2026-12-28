@@ -1,0 +1,203 @@
+namespace bf_diff_sqlite
+
+priv fn pragma_parts(sql: str) -> Vec<str> {
+    let words = std.text.split_whitespace(sql.trim())
+    if words.len() < 2 || std.text.lower(words[0]) != "pragma" {
+        return []
+    }
+    let tail = std.text.join(words.slice(1, words.len()), " ")
+    let parts = tail.split("=")
+    let raw = parts[0].trim()
+    let end = raw.find("(") ?? raw.len()
+    let name = std.text.lower(raw[0..end].trim())
+    let assignment = if parts.len() == 2 { std.text.upper(parts[1].replace("'", "").replace("\"", "").replace(";", "").trim()) } else { "" }
+    [name, assignment]
+}
+
+priv fn sqlite_exec(mut conn: bf_sqlite.Conn, sql: str) needs { std.sys.Fs } fails { Error } {
+    match try conn.run(sql, []) {
+        .Ok(_) => {},
+        .Err(err) => fail invalid(bf_sqlite.Error.message(err)),
+    }
+}
+
+priv fn sqlite_query(mut conn: bf_sqlite.Conn, sql: str) -> bf_sqlite.ResultSet needs { std.sys.Fs } fails { Error } {
+    match try conn.all(sql, []) {
+        .Ok(rows) => rows,
+        .Err(err) => fail invalid(bf_sqlite.Error.message(err)),
+    }
+}
+
+priv fn pragma_read(mut conn: bf_sqlite.Conn, setting: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = match try conn.all("PRAGMA $setting", []) {
+        .Ok(result) => result,
+        .Err(.Unsupported) => return -1,
+        .Err(err) => fail invalid(bf_sqlite.Error.message(err)),
+    }
+    if rows.rows.get_view(0) is .Some(first) {
+        if first.values.get_view(0) is .Some(value) {
+            return value.as_i64() ?? -1
+        }
+    }
+    -1
+}
+
+priv fn pragma_restore(mut conn: bf_sqlite.Conn, foreign_keys: i64, legacy_alter: i64) needs { std.sys.Fs } fails { Error } {
+    if foreign_keys >= 0 {
+        sqlite_exec(mut conn, "PRAGMA foreign_keys = $foreign_keys")?
+    }
+    if legacy_alter >= 0 {
+        sqlite_exec(mut conn, "PRAGMA legacy_alter_table = $legacy_alter")?
+    }
+}
+
+priv fn ignore_sqlite(mut conn: bf_sqlite.Conn, sql: str) needs { std.sys.Fs } {
+    sqlite_exec(mut conn, sql) ?? ()
+}
+
+priv fn restore_on_error(mut conn: bf_sqlite.Conn, foreign_keys: i64, legacy_alter: i64) needs { std.sys.Fs } {
+    pragma_restore(mut conn, foreign_keys, legacy_alter) ?? ()
+}
+
+priv fn rollback_apply(mut conn: bf_sqlite.Conn, nested: bool) needs { std.sys.Fs } {
+    if !conn.is_in_transaction() {
+        return
+    }
+    if nested {
+        ignore_sqlite(mut conn, "ROLLBACK TO bloodflow_apply")
+        ignore_sqlite(mut conn, "RELEASE bloodflow_apply")
+    } else {
+        ignore_sqlite(mut conn, "ROLLBACK")
+    }
+}
+
+priv fn verify_keys(mut conn: bf_sqlite.Conn) needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_query(mut conn, "PRAGMA foreign_key_check")?
+    if rows.is_empty() {
+        return
+    }
+    let sample: Vec<str> = []
+    for i in 0..std.num.min(rows.len(), 5) {
+        let row = rows.rows[i].clone()
+        let table = row.values[0].as_text() ?? "?"
+        let id = (row.values[1].as_i64()).map { move value => "$value" } ?? "NULL"
+        let parent = row.values[2].as_text() ?? "?"
+        let slot = row.values[3].as_i64() ?? 0
+        sample.push("$table rowid $id -> $parent[$slot]")
+    }
+    let total = rows.len()
+    let more = if total > 5 { " (showing 5 of $total)" } else { "" }
+    fail invalid("plan left $total orphaned row(s): ${std.text.join(sample, "; ")}$more")
+}
+
+priv fn is_session_pragma(name: str) -> bool {
+    name == "foreign_keys" || name == "legacy_alter_table"
+}
+
+priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool) needs { std.sys.Fs } fails { Error } {
+    sqlite_exec(mut conn, if nested { "SAVEPOINT bloodflow_apply" } else { "BEGIN IMMEDIATE" })?
+    errdefer rollback_apply(mut conn, nested)
+    let checked = false
+    for change in steps {
+        let pragma = pragma_parts(change.sql)
+        let setting = pragma.get_cloned(0) ?? ""
+        checked = setting == "foreign_key_check"
+        if checked {
+            verify_keys(mut conn)?
+        } else if !setting.is_empty() {
+            sqlite_query(mut conn, change.sql)?
+        } else {
+            sqlite_exec(mut conn, change.sql)?
+        }
+    }
+    if !checked {
+        verify_keys(mut conn)?
+    }
+    sqlite_exec(mut conn, if nested { "RELEASE bloodflow_apply" } else { "COMMIT" })?
+}
+
+/// Apply a SQLite plan atomically and preserve the connection's session settings.
+/// Ordinary work joins an existing transaction through a savepoint. A rebuild
+/// needs connection-level PRAGMAs and must start outside an existing transaction.
+pub fn apply_plan(mut conn: bf_sqlite.Conn, changes: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let steps = decode_steps(changes)?
+    let executed: Vec<str> = []
+    let work: Vec<InputStep> = []
+    let rebuild = false
+    let validate = false
+    for change in steps {
+        if change.sql.trim().is_empty() {
+            continue
+        }
+        let pragma = pragma_parts(change.sql)
+        let setting = pragma.get_cloned(0) ?? ""
+        executed.push(change.sql.clone())
+        if is_session_pragma(setting) {
+            rebuild = rebuild || !(pragma.get_cloned(1) ?? "").is_empty()
+            continue
+        }
+        rebuild = rebuild || change.kind.starts_with("rebuild_")
+        validate = validate || setting == "foreign_key_check"
+        work.push(change.clone())
+    }
+    if work.is_empty() {
+        return executed
+    }
+
+    let nested = conn.is_in_transaction()
+    if nested && rebuild {
+        fail invalid("SQLite table rebuild needs an autocommit connection so foreign_keys can be disabled before BEGIN")
+    }
+    if !nested && (rebuild || validate) {
+        let foreign = pragma_read(mut conn, "foreign_keys")?
+        let legacy = pragma_read(mut conn, "legacy_alter_table")?
+        errdefer restore_on_error(mut conn, foreign, legacy)
+        sqlite_exec(mut conn, "PRAGMA foreign_keys = OFF")?
+        if legacy >= 0 {
+            sqlite_exec(mut conn, "PRAGMA legacy_alter_table = OFF")?
+        }
+        run_work(mut conn, work, nested)?
+        pragma_restore(mut conn, foreign, legacy)?
+    } else {
+        run_work(mut conn, work, nested)?
+    }
+    executed
+}
+
+pub enum Error {
+    Invalid { detail: str }
+}
+
+pub fn message(error: Error) -> str {
+    match error {
+        .Invalid { detail } => detail.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct InputStep {
+    sql: str = "",
+    kind: str = "",
+}
+
+priv fn decode_steps(changes: str) -> Vec<InputStep> fails { Error } {
+    std.json.decode(changes) catch {
+        std.json.Bad { .. } => fail invalid("plan is not a JSON array of changes")
+    }
+}
+
+priv fn invalid(detail: str) -> Error {
+    .Invalid { detail: detail.clone() }
+}
+
+/// Open a SQLite connection in autocommit mode. Use ":memory:" for a disposable database.
+pub fn connect(path: str) -> bf_sqlite.Conn needs { std.sys.Fs } fails { Error } {
+    if path == ":memory:" {
+        return bf_sqlite.Conn.open_memory() catch {
+            error => fail invalid(bf_sqlite.Error.message(error))
+        }
+    }
+    bf_sqlite.Conn.open(path) catch {
+        error => fail invalid(bf_sqlite.Error.message(error))
+    }
+}

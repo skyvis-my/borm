@@ -1,0 +1,434 @@
+namespace bf_diff
+
+priv struct RenameMap {
+    tables: Map<str, str>,
+    columns: Map<str, Map<str, str>>,
+}
+
+priv fn empty_renames() -> RenameMap {
+    RenameMap { tables: Map.new(), columns: Map.new() }
+}
+
+priv fn table_target(renames: RenameMap, name: str) -> str {
+    renames.tables.lookup(std.text.lower(name)) ?? name.clone()
+}
+
+priv fn table_source(renames: RenameMap, target: str) -> str {
+    for source in renames.tables.keys_view() {
+        if same_name(table_target(renames, source), target) {
+            return source.clone()
+        }
+    }
+    target.clone()
+}
+
+priv fn column_translations(renames: RenameMap, before: str, after: str) -> Map<str, str> {
+    let source = std.text.lower(before)
+    let target = std.text.lower(after)
+    let result = renames.columns.lookup(source) ?? Map.new<str, str>()
+    if target != source {
+        if renames.columns.get_view(target) is .Some(extra) {
+            for key in extra.keys_view() {
+                let value = extra.lookup(key) ?? ""
+                result.insert(key.clone(), value)
+            }
+        }
+    }
+    result
+}
+
+priv fn record_rename(mut renames: RenameMap, table: str, source: str, target: str) {
+    let key = std.text.lower(source)
+    if table.is_empty() {
+        renames.tables.insert(key, target.clone())
+        return
+    }
+    let owner = std.text.lower(table)
+    let columns = renames.columns.lookup(owner) ?? Map.new<str, str>()
+    columns.insert(key, target.clone())
+    renames.columns.insert(owner, columns)
+}
+
+priv fn rename_source(value: std.json.Value) -> std.json.Value {
+    first_value(value, ["from", "old", "source", "fromName", "before", "currentName"])
+}
+
+priv fn rename_destination(value: std.json.Value) -> std.json.Value {
+    first_value(value, ["to", "new", "target", "toName", "after", "name"])
+}
+
+priv fn read_rename_entry(mut renames: RenameMap, value: std.json.Value, where: str, table: str, name: str) fails { Error } {
+    let from = rename_source(value)
+    let source_value = if from.is_null() && !name.is_empty() { std.json.Value.Str { value: name.clone() } } else { from }
+    let target_value = if value.is_str() && !name.is_empty() {
+        value.clone()
+    } else {
+        rename_destination(value)
+    }
+    if source_value.is_null() || target_value.is_null() {
+        fail invalid("$where needs both a source and a target name")
+    }
+    let source = identifier(source_value, "$where.from")?
+    let target = identifier(target_value, "$where.to")?
+    record_rename(mut renames, table, source, target)
+}
+
+priv fn read_table_renames(mut renames: RenameMap, value: std.json.Value) fails { Error } {
+    for entry in named(value, "renames.tables")? {
+        read_rename_entry(mut renames, entry.value, "renames.tables", "", entry.key)?
+    }
+}
+
+priv fn read_column_renames(mut renames: RenameMap, value: std.json.Value) fails { Error } {
+    if value.is_object() {
+        for table in named(value, "renames.columns")? {
+            let owner = identifier(.Str { value: table.key.clone() }, "renames.columns table")?
+            for entry in named(table.value, "renames.columns.$owner")? {
+                read_rename_entry(mut renames, entry.value, "renames.columns.$owner", owner, entry.key)?
+            }
+        }
+    } else {
+        for entry in named(value, "renames.columns")? {
+            let owner = identifier(first_value(entry.value, ["table", "tableName"]), "renames.columns table")?
+            read_rename_entry(mut renames, entry.value, "renames.columns", owner, "")?
+        }
+    }
+}
+
+priv fn read_renames(document: str, before: Schema, after: Schema) -> RenameMap fails { Error } {
+    let renames = empty_renames()
+    if document.trim().is_empty() {
+        return renames
+    }
+    let value = read_json(document, "renames")?
+    if value.is_null() {
+        return renames
+    }
+    if value.as_str() is .Some(word) {
+        if std.text.lower(word) != "auto" {
+            fail invalid("renames must be a mapping, a list or \"auto\", got '$word'")
+        }
+        for candidate in rename_suggestions(before, after, renames) {
+            if candidate.recommended {
+                record_rename(mut renames, if candidate.kind == "table" { "" } else { candidate.table.clone() },
+                    candidate.source, candidate.target)
+            }
+        }
+        return renames
+    }
+    if value.is_array() {
+        let entries = named(value, "renames")?
+        let qualified: Vec<u64> = []
+        for i in 0..entries.len() {
+            let entry = entries[i].value.clone()
+            let where = "renames[$i]"
+            if !entry.is_object() {
+                fail invalid("$where must be an object")
+            }
+            let kind = std.text.lower(nullable_string(first_value(entry, ["kind", "type"]), "$where.kind")?)
+            let owner = first_value(entry, ["table", "tableName"])
+            let untyped = kind.is_empty() && owner.is_null()
+            let source = rename_source(entry).as_str() ?? ""
+            if untyped && source.contains(".") {
+                qualified.push(i)
+            } else if kind == "table" || untyped {
+                read_rename_entry(mut renames, entry, where, "", "")?
+            } else if kind == "column" {
+                let table = identifier(owner, "$where.table")?
+                read_rename_entry(mut renames, entry, where, table, "")?
+            } else {
+                fail invalid("$where.kind must be \"table\" or \"column\", got '$kind'")
+            }
+        }
+        for i in qualified {
+            let entry = entries[i].value.clone()
+            let where = "renames[$i]"
+            let source = (rename_source(entry).as_str() ?? "").split(".")
+            let target = (rename_destination(entry).as_str() ?? "").split(".")
+            if source.len() != 2 || target.len() < 1 || target.len() > 2 {
+                fail invalid("$where needs table.column names for a column rename")
+            }
+            let owner = identifier(.Str { value: source[0].clone() }, "$where.table")?
+            if target.len() == 2 && !same_name(target[0], table_target(renames, owner)) {
+                fail invalid("$where cannot move a column to another table")
+            }
+            let from = identifier(.Str { value: source[1].clone() }, "$where.from")?
+            let to = identifier(.Str { value: target[target.len() - 1].clone() }, "$where.to")?
+            record_rename(mut renames, owner, from, to)
+        }
+    } else if value.is_object() {
+        if value.len() > 0 && value.get_view("tables").is_none() && value.get_view("columns").is_none() {
+            fail invalid("renames object must use the \"tables\" and/or \"columns\" keys")
+        }
+        read_table_renames(mut renames, pick(value, ["tables"]))?
+        read_column_renames(mut renames, pick(value, ["columns"]))?
+    } else {
+        fail invalid("renames must be an object or a list")
+    }
+
+    let targets: Set<str> = Set.new()
+    for source in renames.tables.keys_view() {
+        let target = table_target(renames, source)
+        if table_at(before, source).is_none() {
+            fail invalid("cannot rename table '$source': it is not in the before schema")
+        }
+        if table_at(after, target).is_none() {
+            fail invalid("cannot rename table '$source' to '$target': it is not in the after schema")
+        }
+        if table_at(after, source).is_some() && !same_name(source, target) {
+            fail invalid("table rename '$source' -> '$target' is ambiguous: '$source' is still in the after schema, so it is being replaced rather than renamed")
+        }
+        let key = std.text.lower(target)
+        if !targets.insert(key.clone()) {
+            fail invalid("two tables cannot be renamed to the same name")
+        }
+        if table_at(before, key).is_some() && !renames.tables.contains(key) {
+            fail invalid("cannot rename onto '$target': that table keeps its name, so the rename would overwrite it")
+        }
+    }
+    for owner in renames.columns.keys_view() {
+        let old_owner = table_source(renames, owner)
+        let current = table_target(renames, old_owner)
+        let .Some(old_index) = table_at(before, old_owner) else {
+            fail invalid("cannot rename a column in '$owner': table '$owner' is not in the before schema")
+        }
+        let columns = renames.columns.lookup(owner) ?? Map.new<str, str>()
+        for source in columns.keys_view() {
+            let target = columns.lookup(source) ?? ""
+            if column_at(before.tables[old_index], source).is_none() {
+                fail invalid("cannot rename column '$owner'.'$source': no such column in the before schema")
+            }
+            let .Some(index) = table_at(after, current) else {
+                fail invalid("cannot rename column '$owner'.'$source': no such table in the after schema")
+            }
+            if column_at(after.tables[index], target).is_none() {
+                fail invalid("cannot rename column '$owner'.'$source' to '$target': no such column in the after schema")
+            }
+        }
+    }
+    renames
+}
+
+@derive(std.Json)
+priv struct Candidate {
+    @std.Json(rename: "to")
+    target: str,
+    confidence: f64,
+}
+
+@derive(std.Json)
+priv struct Suggestion {
+    kind: str,
+    table: str,
+    @std.Json(rename: "from")
+    source: str,
+    @std.Json(rename: "to")
+    target: str,
+    confidence: f64,
+    ambiguous: bool,
+    recommended: bool,
+    detail: str,
+    alternatives: Vec<Candidate>,
+}
+
+@derive(Copy)
+priv struct MatchingBlock {
+    start_a: u64,
+    start_b: u64,
+    len: u64,
+}
+
+priv fn matching_chars(a: [std.text.Char], b: [std.text.Char]) -> u64 {
+    let best = MatchingBlock { start_a: 0, start_b: 0, len: 0 }
+    let previous: Vec<u64> = Vec.filled(b.len() + 1, 0)
+    let current: Vec<u64> = Vec.filled(b.len() + 1, 0)
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let len = if a[i] == b[j] { previous[j] + 1 } else { 0 }
+            current[j + 1] = len
+            if len > best.len {
+                best = MatchingBlock { start_a: i + 1 - len, start_b: j + 1 - len, len: len }
+            }
+        }
+        std.mem.swap(mut previous, mut current)
+    }
+    if best.len == 0 {
+        return 0
+    }
+    let end_a = best.start_a + best.len
+    let end_b = best.start_b + best.len
+    best.len +
+        matching_chars(a[0..best.start_a], b[0..best.start_b]) +
+        matching_chars(a[end_a..a.len()], b[end_b..b.len()])
+}
+
+priv fn name_similarity(source: str, target: str) -> f64 {
+    let a: Vec<std.text.Char> = []
+    let b: Vec<std.text.Char> = []
+    for char in std.text.lower(source).chars() {
+        a.push(char)
+    }
+    for char in std.text.lower(target).chars() {
+        b.push(char)
+    }
+    2.0 * matching_chars(a, b).to_f64() / (a.len() + b.len()).to_f64()
+}
+
+priv fn rounded(score: f64) -> f64 {
+    ((score * 10000.0 + 0.5).to_u64()).to_f64() / 10000.0
+}
+
+priv fn columns_in_common(source: Table, target: Table) -> u64 {
+    let shared: u64 = 0
+    for column in target.columns {
+        if column_at(source, column.name).is_some() {
+            shared += 1
+        }
+    }
+    shared
+}
+
+priv fn table_score(dialect: Dialect, source: Table, target: Table) -> f64 {
+    let shared = columns_in_common(source, target)
+    let jaccard = shared.to_f64() / (source.columns.len() + target.columns.len() - shared).to_f64()
+    let known: Set<str> = Set.new()
+    for column in source.columns {
+        known.insert(canonical_type(dialect, column.declared))
+    }
+    let matching_types: u64 = 0
+    for column in target.columns {
+        if known.contains(canonical_type(dialect, column.declared)) {
+            matching_types += 1
+        }
+    }
+    let overlap = matching_types.to_f64() / std.num.max(source.columns.len(), target.columns.len()).to_f64()
+    let same_pk = !source.primary.columns.is_empty() && lower_names(source.primary.columns) == lower_names(target.primary.columns)
+    let pk_score = if same_pk { 0.15 } else { 0.0 }
+    rounded(0.2 * name_similarity(source.name, target.name) + 0.45 * jaccard + 0.2 * overlap + pk_score)
+}
+
+priv fn column_score(dialect: Dialect, source: Column, target: Column, source_index: u64, target_index: u64) -> f64 {
+    let src = canonical_type(dialect, source.declared)
+    let dst = canonical_type(dialect, target.declared)
+    let src_base = src[0..src.find("(") ?? src.len()]
+    let dst_base = dst[0..dst.find("(") ?? dst.len()]
+    let same_type = if src == dst { 0.45 } else if src_base == dst_base { 0.225 } else { 0.0 }
+    let nullable = if source.nullable == target.nullable { 0.1 } else { 0.0 }
+    let position = if source_index <= target_index + 1 && target_index <= source_index + 1 { 0.1 } else { 0.0 }
+    rounded(0.35 * name_similarity(source.name, target.name) + same_type + nullable + position)
+}
+
+priv fn rank_cmp(a: Candidate, b: Candidate) -> Ordering {
+    if a.confidence > b.confidence {
+        return .Less
+    }
+    if a.confidence < b.confidence {
+        return .Greater
+    }
+    std.text.lower(a.target).cmp(std.text.lower(b.target))
+}
+
+priv fn make_suggestions(kind: str, owner: str, sources: [str], scores: [Vec<Candidate>]) -> Vec<Suggestion> {
+    let result: Vec<Suggestion> = []
+    for i in 0..scores.len() {
+        let rank = scores[i].clone()
+        if rank.is_empty() {
+            continue
+        }
+        rank.sort_by { a, b => rank_cmp(a, b) }
+        let best = rank[0].clone()
+        let ambiguous = rank.len() > 1 && best.confidence - rank[1].confidence < 0.1
+        for j in 0..scores.len() {
+            if i == j {
+                continue
+            }
+            for rival in scores[j] {
+                if rival.target == best.target {
+                    ambiguous = ambiguous || best.confidence - rival.confidence < 0.1
+                    break
+                }
+            }
+            break
+        }
+        let name = sources[i].clone()
+        result.push(Suggestion {
+            kind: kind.clone(),
+            table: if owner.is_empty() { name.clone() } else { owner.clone() },
+            source: name,
+            target: best.target.clone(),
+            confidence: best.confidence,
+            ambiguous: ambiguous,
+            recommended: !ambiguous && best.confidence >= 0.75,
+            detail: "",
+            alternatives: rank.slice(1, std.num.min(rank.len(), 4)),
+        })
+    }
+    result
+}
+
+priv fn rename_suggestions(before: Schema, after: Schema, renames: RenameMap) -> Vec<Suggestion> {
+    let table_sources: Vec<str> = []
+    let table_scores: Vec<Vec<Candidate>> = []
+    let destinations: Vec<Table> = []
+    for target in after.tables {
+        if table_at(before, target.name).is_none() && table_source(renames, target.name) == target.name {
+            destinations.push(target.clone())
+        }
+    }
+    for source in before.tables {
+        if table_at(after, source.name).is_some() || renames.tables.contains(std.text.lower(source.name)) {
+            continue
+        }
+        let scores: Vec<Candidate> = []
+        for target in destinations {
+            scores.push(Candidate { target: target.name.clone(), confidence: table_score(before.dialect, source, target) })
+        }
+        table_sources.push(source.name.clone())
+        table_scores.push(scores)
+    }
+    let result = make_suggestions("table", "", table_sources, table_scores)
+    for suggestion in mut result {
+        let src = table_at(before, suggestion.source) ?? 0
+        let dst = table_at(after, suggestion.target) ?? 0
+        let shared = columns_in_common(before.tables[src], after.tables[dst])
+        let count = after.tables[dst].columns.len()
+        let percentage = (suggestion.confidence * 100.0).to_u64()
+        suggestion.detail = "$shared/$count columns in common, type signature match $percentage%"
+    }
+
+    for source in before.tables {
+        let after_name = table_target(renames, source.name)
+        let .Some(index) = table_at(after, after_name) else { continue }
+        let target = after.tables[index].clone()
+        let mapped = column_translations(renames, source.name, target.name)
+        let renamed: Set<str> = Set.new()
+        for key in mapped.keys_view() {
+            renamed.insert(std.text.lower(mapped.lookup(key) ?? ""))
+        }
+        let names: Vec<str> = []
+        let scores: Vec<Vec<Candidate>> = []
+        for i in 0..source.columns.len() {
+            let column = source.columns[i].clone()
+            if column_at(target, column.name).is_some() || mapped.contains(std.text.lower(column.name)) {
+                continue
+            }
+            let rank: Vec<Candidate> = []
+            for j in 0..target.columns.len() {
+                let candidate = target.columns[j].clone()
+                if column_at(source, candidate.name).is_none() && !renamed.contains(std.text.lower(candidate.name)) {
+                    rank.push(Candidate { target: candidate.name.clone(), confidence: column_score(before.dialect, column, candidate, i, j) })
+                }
+            }
+            names.push(column.name.clone())
+            scores.push(rank)
+        }
+        for suggestion in make_suggestions("column", source.name, names, scores) {
+            let item = suggestion.clone()
+            let from = column_at(source, item.source) ?? 0
+            let to = column_at(target, item.target) ?? 0
+            item.detail = "declared type '${source.columns[from].declared}' -> '${target.columns[to].declared}' in table '${source.name}'"
+            result.push(item)
+        }
+    }
+    result
+}

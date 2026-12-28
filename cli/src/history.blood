@@ -1,0 +1,149 @@
+namespace bf_cli
+
+pub struct Migration {
+    name: str,
+    stem: str,
+    path: str,
+    sql: str,
+    checksum: str,
+}
+
+pub fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn migration_files(p: Project) -> Vec<Migration> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Migration> = []
+    for path in list(p.directory, ".sql") {
+        let name = leaf(path)
+        let sql = read(path)?
+        let stem = name[0..name.len() - 4].clone()
+        let digest = checksum(sql)
+        out.push(Migration { name: name, stem: stem, path: path.clone(), sql: sql, checksum: digest })
+    }
+    out
+}
+
+pub fn journal(p: Project) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(p.meta, "_journal.json")
+    if !exists(path) {
+        return object([("version", string("7")), ("dialect", string(p.dialect)), ("entries", array([]))])
+    }
+    let data = read_json(path)?
+    if get(data, "entries") is .List { .. } { return data }
+    fail invalid("$path: expected an object with an \"entries\" list")
+}
+
+pub fn tag_of(name: str) -> str {
+    let at: u64 = 0
+    while at < name.len() && name.byte(at) >= 48 && name.byte(at) <= 57 { at += 1 }
+    name[0..at].clone()
+}
+
+pub fn check_finding(severity: str, path: str, message: str) -> std.json.Value {
+    object([("severity", string(severity)), ("path", string(path)), ("message", string(message))])
+}
+
+pub fn integrity(p: Project, files: [Migration]) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Error } {
+    let findings: Vec<std.json.Value> = []
+    if !directory_exists(p.directory) {
+        let severity = if exists(p.directory) { "error" } else { "warning" }
+        findings.push(check_finding(severity, p.directory, "migration path is not a directory"))
+        return findings
+    }
+    let journal_path = std.path.join(p.meta, "_journal.json")
+    let data = journal(p) catch {
+        error => {
+            findings.push(check_finding("error", journal_path, error.message))
+            return findings
+        }
+    }
+    let checksums_path = std.path.join(p.meta, "checksums.json")
+    let sidecar = if exists(checksums_path) { read_json(checksums_path)? } else { object([]) }
+    let checksums = get(sidecar, "files")
+    let tags = Set.new<str>()
+    let entries = items(get(data, "entries"))
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let tag = txt(entry, "tag")
+        if tag.is_empty() || !tags.insert(tag.clone()) {
+            findings.push(check_finding("error", journal_path, "missing or duplicate migration tag '$tag'"))
+        }
+        if !(get(entry, "idx") is .Number { .. }) || uint(entry, "idx") != i {
+            findings.push(check_finding("error", journal_path, "invalid or non-contiguous idx at entry $i"))
+        }
+        let found = false
+        for file in files {
+            if file.stem != tag { continue }
+            found = true
+            let expected = txt(entry, "checksum")
+            if !expected.is_empty() && expected != file.checksum {
+                findings.push(check_finding("error", file.path, "content changed after generation (journal checksum mismatch)"))
+            }
+            break
+        }
+        if !found { findings.push(check_finding("error", journal_path, "no .sql file for tag '$tag'")) }
+        let snapshot = std.path.join(p.meta, "${tag_of(tag)}_snapshot.json")
+        if !exists(snapshot) {
+            findings.push(check_finding("warning", snapshot, "missing snapshot for tag '$tag'"))
+        } else {
+            let _ = schema_file(snapshot) catch { error => {
+                findings.push(check_finding("error", snapshot, error.message))
+                .Null
+            } }
+        }
+    }
+    for file in files {
+        if !tags.contains(file.stem) && exists(journal_path) {
+            findings.push(check_finding("warning", file.path, "not listed in the journal"))
+        }
+        let expected = txt_or(checksums, file.name, txt(sidecar, file.name))
+        if !expected.is_empty() && file.checksum != expected {
+            findings.push(check_finding("error", file.path, "content changed after generation (checksums.json mismatch)"))
+        }
+        let (parts, _) = sql_parts(file.sql)
+        if parts.is_empty() {
+            findings.push(check_finding("warning", file.path, "migration contains no executable statement"))
+        }
+    }
+    findings
+}
+
+pub fn reconciliation(p: Project, files: [Migration]) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let entries = items(get(journal(p)?, "entries"))
+    let snapshots = list(p.meta, "_snapshot.json")
+    let latest: std.json.Value = if snapshots.is_empty() { .Null } else { string(snapshots[snapshots.len() - 1]) }
+    object([
+        ("files", unsigned(files.len)), ("journalEntries", unsigned(entries.len())),
+        ("snapshots", unsigned(snapshots.len())), ("latestSnapshot", latest),
+    ])
+}
+
+pub fn next_number(files: [Migration], entries: [std.json.Value]) -> str {
+    let next: u64 = 0
+    let tags: Vec<str> = []
+    for file in files { tags.push(tag_of(file.stem)) }
+    for entry in entries { tags.push(tag_of(txt(entry, "tag"))) }
+    for tag in tags {
+        let n = std.num.parse_u64(tag) ?? std.u64.MAX
+        if n != std.u64.MAX && n >= next { next = n + 1 }
+    }
+    let number = "$next"
+    while number.len() < 4 { number = "0$number" }
+    number
+}
+
+pub fn slug(name: str) -> str {
+    let result = ""
+    let separator = false
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name.byte(i))
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            if separator && !result.is_empty() { result.push("_") }
+            result.push(std.text.from_utf8_slice([c]) ?? "")
+            separator = false
+        } else { separator = true }
+    }
+    if result.is_empty() { "migration" } else { result }
+}

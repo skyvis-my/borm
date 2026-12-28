@@ -1,0 +1,235 @@
+namespace bf_d1kit
+
+pub const PRAGMA_ALLOWLIST: [str; 13] = [
+    "foreign_keys", "defer_foreign_keys", "table_info", "table_list", "index_list",
+    "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "quick_check",
+    "optimize", "case_sensitive_like", "recursive_triggers"
+]
+
+pub fn identifier_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+pub fn identifier_byte(b: u8) -> bool {
+    identifier_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn skip_noise(sql: str, start: u64) -> u64 {
+    let i = start
+    while i < sql.len() {
+        if space(sql.byte(i)) {
+            i += 1
+        } else if i + 1 < sql.len() && sql.byte(i) == '-' && sql.byte(i + 1) == '-' {
+            i = sql.find_from("\n", i + 2) ?? sql.len()
+        } else if i + 1 < sql.len() && sql.byte(i) == '/' && sql.byte(i + 1) == '*' {
+            let end = sql.find_from("*/", i + 2) catch { NotFound => return sql.len() }
+            i = end + 2
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn word_end(sql: str, start: u64) -> u64 {
+    let i = start
+    while i < sql.len() && identifier_byte(sql.byte(i)) { i += 1 }
+    i
+}
+
+pub fn leading_keyword(sql: str) -> str {
+    let start = skip_noise(sql, 0)
+    if start >= sql.len() || !identifier_start(sql.byte(start)) { return "" }
+    std.text.lower(sql[start..word_end(sql, start)])
+}
+
+priv fn quote_end(sql: str, start: u64, close: u8) -> u64 {
+    let i = start + 1
+    while i < sql.len() {
+        if sql.byte(i) == close {
+            if close != ']' && i + 1 < sql.len() && sql.byte(i + 1) == close {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    sql.len()
+}
+
+priv fn flush(sql: str, start: u64, end: u64, mut result: Vec<str>) {
+    if skip_noise(sql, start) < end { result.push(sql[start..end].trim()) }
+}
+
+/// Keep quoted text, comments, CASE expressions and trigger bodies intact.
+pub fn split_statements(sql: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let depth: u64 = 0
+    let create = false
+    let compound = false
+    while i < sql.len() {
+        let clean = skip_noise(sql, i)
+        if clean != i {
+            i = clean
+            continue
+        }
+        let b = sql.byte(i)
+        if b == '\'' || b == '"' || b == 96 || b == '[' {
+            i = quote_end(sql, i, if b == '[' { ']' } else { b })
+        } else if b == ';' && depth == 0 {
+            flush(sql, start, i, mut result)
+            start = i + 1
+            i = start
+            create = false
+            compound = false
+        } else if identifier_start(b) {
+            let end = word_end(sql, i)
+            let word = std.text.lower(sql[i..end])
+            if word == "create" && i == skip_noise(sql, start) { create = true }
+            if create && (word == "trigger" || word == "function") { compound = true }
+            if word == "case" || (word == "begin" && (compound || depth > 0)) {
+                depth += 1
+            } else if word == "end" && depth > 0 {
+                depth -= 1
+            }
+            i = end
+        } else {
+            i += 1
+            while i < sql.len() && !sql.is_char_boundary(i) { i += 1 }
+        }
+    }
+    flush(sql, start, sql.len(), mut result)
+    result
+}
+
+pub fn render_statements(statements: [str]) -> str {
+    let sql = ""
+    for i in 0..statements.len() {
+        if i > 0 { sql.push("\n") }
+        sql.push(statements[i])
+        sql.push(";")
+    }
+    sql
+}
+
+pub fn is_transaction_control(sql: str) -> bool {
+    let key = leading_keyword(sql)
+    key == "begin" || key == "commit" || key == "end" || key == "rollback" || key == "savepoint" || key == "release"
+}
+
+pub fn is_blocked_on_d1(sql: str) -> bool {
+    let key = leading_keyword(sql)
+    key == "attach" || key == "detach" || key == "vacuum" || key == "reindex" || key == "analyze"
+}
+
+pub fn normalize_line_endings(sql: str) -> str {
+    let flat = sql.replace("\r\n", "\n").replace("\r", "\n")
+    let out: Vec<str> = []
+    for line in flat.split("\n") {
+        let end = line.len()
+        while end > 0 && space(line.byte(end - 1)) { end -= 1 }
+        out.push(line[0..end].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn object_identifier(sql: str, at: u64) -> (str, u64) {
+    if at >= sql.len() { return ("", at) }
+    let b = sql.byte(at)
+    if b == '"' || b == 96 || b == '[' {
+        let close = if b == '[' { ']' } else { b }
+        let end = quote_end(sql, at, close)
+        if end <= at + 1 || sql.byte(end - 1) != close { return ("", at) }
+        let value = sql[(at + 1)..(end - 1)].clone()
+        if b == '"' { return (value.replace("\"\"", "\""), end) }
+        if b == 96 { return (value.replace("``", "`"), end) }
+        return (value.clone(), end)
+    }
+    let end = word_end(sql, at)
+    (sql[at..end].clone(), end)
+}
+
+@derive(Eq)
+pub struct SchemaObject { pub kind: str, pub name: str }
+
+pub fn object_names(statements: [str]) -> Vec<SchemaObject> {
+    let objects: Vec<SchemaObject> = []
+    for sql in statements {
+        let start = skip_noise(sql, 0)
+        let operation = leading_keyword(sql)
+        if operation != "create" && operation != "drop" && operation != "alter" { continue }
+        let at = skip_noise(sql, word_end(sql, start))
+        let kind = leading_keyword(sql[at..sql.len()])
+        if kind == "temp" || kind == "temporary" || kind == "unique" || kind == "virtual" {
+            at = skip_noise(sql, word_end(sql, at))
+            kind = leading_keyword(sql[at..sql.len()])
+        }
+        if kind != "table" && kind != "index" && kind != "view" && kind != "trigger" { continue }
+        at = skip_noise(sql, word_end(sql, at))
+        if leading_keyword(sql[at..sql.len()]) == "if" {
+            at = skip_noise(sql, word_end(sql, at))
+            if leading_keyword(sql[at..sql.len()]) == "not" { at = skip_noise(sql, word_end(sql, at)) }
+            if leading_keyword(sql[at..sql.len()]) != "exists" { continue }
+            at = skip_noise(sql, word_end(sql, at))
+        }
+        let (name, end) = object_identifier(sql, at)
+        let next = skip_noise(sql, end)
+        if next < sql.len() && sql.byte(next) == '.' {
+            let (qualified, _) = object_identifier(sql, skip_noise(sql, next + 1))
+            if !qualified.is_empty() { objects.push(SchemaObject { kind: move kind, name: move qualified }) }
+        } else if !name.is_empty() {
+            objects.push(SchemaObject { kind: move kind, name: move name })
+        }
+    }
+    objects
+}
+
+@derive(Copy, Eq)
+pub enum Severity { Warning, Error }
+
+pub struct Violation {
+    pub code: str
+    pub severity: Severity
+    pub message: str
+    pub statement_index: u64
+    pub sql_preview: str
+}
+
+priv fn violation(code: str, severity: Severity, message: str, index: u64, sql: str) -> Violation {
+    let flat = sql.trim().replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let preview = if flat.len() > 70 { "${flat[0..flat.floor_char_boundary(69)]}…" } else { flat.clone() }
+    Violation {
+        code: code.clone(), severity: severity, message: message.clone(), statement_index: index,
+        sql_preview: move preview
+    }
+}
+
+pub fn check_d1_compatibility(statements: [str], limit: Option<u64> = .None, pragmas: [str] = PRAGMA_ALLOWLIST) -> Vec<Violation> {
+    let problems: Vec<Violation> = []
+    for i in 0..statements.len() {
+        let sql = statements[i]
+        let key = leading_keyword(sql)
+        if is_transaction_control(sql) {
+            problems.push(violation("transaction_control", .Error, "D1 batches already execute in a transaction", i, sql))
+        } else if key == "attach" || key == "detach" || key == "vacuum" || key == "reindex" {
+            problems.push(violation("unsupported_$key", .Error, "D1 does not support $key", i, sql))
+        } else if key == "pragma" {
+            let start = skip_noise(sql, word_end(sql, skip_noise(sql, 0)))
+            let pragma = leading_keyword(sql[start..sql.len()])
+            let allowed = false
+            for candidate in pragmas { if candidate == pragma { allowed = true } }
+            if !pragma.is_empty() && !allowed {
+                problems.push(violation("pragma_unsupported", .Warning, "D1 may ignore PRAGMA $pragma", i, sql))
+            }
+        }
+        if limit is .Some(maximum) && sql.len() > maximum {
+            problems.push(violation("statement_too_large", .Error, "statement is ${sql.len()} bytes, over the $maximum byte limit", i, sql))
+        }
+    }
+    problems
+}

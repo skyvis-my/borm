@@ -1,0 +1,189 @@
+namespace bf_introspect
+
+priv fn named(entries: Vec<std.json.Value>, name: str) -> std.json.Value fails { Error } {
+    for entry in entries {
+        if text(entry, "name") == name { return entry.clone() }
+    }
+    fail .Invalid { detail: "missing catalog fixture '$name'" }
+}
+
+priv fn sqlite_exec(db: str, sql: str) -> str needs { std.sys.Process } fails { Error } {
+    run_catalog("sqlite3", ["-batch", "-bail", "-init", "/dev/null", "--", db.clone(), sql.clone()])?
+}
+
+test "SQLite catalog preserves SQL, ordered keys, generated columns and index metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-introspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let first = "$dir/source.db"
+        let second = "$dir/rebuild.db"
+        sqlite_exec(first, SQLITE_DDL)?
+        sqlite_exec(first, "CREATE TABLE _bloodflow_backfill_progress (id INTEGER PRIMARY KEY); CREATE TABLE explicit_unique (x); CREATE UNIQUE INDEX eo ON explicit_unique(x);")?
+        let model = pull("sqlite", first, "MAIN")?
+        let issues = validate(model)?
+        assert issues == "[]"
+        let tables = items(parse(model)?, "tables")
+        assert tables.len() == 7
+        assert text(tables[0], "name") == "authors"
+        assert text(tables[6], "name") == "tags"
+        let posts = named(tables, "posts")?
+        assert columns_json(posts, "primaryKey") == "[\"id\",\"slug\"]"
+        assert text(named(items(posts, "columns"), "title")?, "default") == "'untitled'"
+        assert text(named(items(posts, "columns"), "meta")?, "default") == "json_object('k', 1)"
+        let generated = field(named(items(posts, "columns"), "searches")?, "generated")
+        assert text(generated, "mode") == "virtual"
+        assert field(generated, "expression").is_null()
+        assert flag(named(items(posts, "indexes"), "pe")?, "expressions")
+        assert flag(named(items(posts, "indexes"), "px")?, "partial")
+        let explicit = named(tables, "explicit_unique")?
+        let index = named(items(explicit, "indexes"), "eo")?
+        assert flag(index, "unique")
+        assert text(index, "origin") == "explicit"
+        let tags = named(tables, "tags")?
+        let keys = items(tags, "foreignKeys")
+        assert columns_json(keys[0], "referencedColumns") == "[\"id\",\"slug\"]"
+        assert text(keys[0], "onDelete") == "CASCADE"
+        assert field(tags, "checkConstraints").is_null()
+
+        let script = render(model)?
+        assert script.contains("AUTOINCREMENT")
+        assert script.contains("CHECK (length(name) > 0)")
+        assert script.contains("WITHOUT ROWID")
+        assert script.contains("STRICT")
+        assert script.contains("\"odd\"\"name\"")
+        sqlite_exec(second, script)?
+        assert pull("sqlite", second, "")? == model
+        sqlite_exec(second, "PRAGMA foreign_keys = ON; INSERT INTO authors(name) VALUES ('Reader'); INSERT INTO posts(id,slug,author_id) VALUES (1,'title',1);")?
+        assert sqlite_exec(second, "SELECT searches FROM posts")? == "title!"
+        let rejected = try sqlite_exec(second, "INSERT INTO authors(name) VALUES ('')")
+        assert rejected.is_err()
+    }
+}
+
+priv fn columns_json(value: std.json.Value, key: str) -> str {
+    field(value, key).encode()
+}
+
+test "SQLite reports hidden virtual columns and omits shadow tables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-introspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = "${tmp.path()}/virtual.db"
+        sqlite_exec(db, "CREATE VIRTUAL TABLE ft USING fts5(body)")?
+        let tables = items(parse(pull("sqlite", db, "")?)?, "tables")
+        assert tables.len() == 1
+        assert text(tables[0], "kind") == "virtual"
+        assert flag(named(items(tables[0], "columns"), "rank")?, "hidden")
+    }
+}
+
+test "SQLite executor query supports attached schemas, exclusions and empty databases" {
+    provide { std.sys.Host } {
+        let query = sqlite_query("a\"'b", ["skip'it"])?
+        let setup = """
+ATTACH DATABASE ':memory:' AS "a""'b";
+CREATE TABLE "a""'b"."skip'it" (n);
+CREATE TABLE "a""'b".keep (n);
+"""
+        let all = sqlite_exec(":memory:", "$setup\n$query")?
+        let tables = items(parse(all)?, "tables")
+        assert tables.len() == 1
+        assert text(tables[0], "schema") == "a\"'b"
+        assert text(tables[0], "name") == "keep"
+        assert pull("sqlite", ":memory:", "")? == "{\"dialect\":\"sqlite\",\"tables\":[]}"
+        let unknown = try pull("sqlite", ":memory:", "bogus")
+        assert unknown.is_err()
+    }
+}
+
+test "missing database and unsupported dialect return useful failures" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-introspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = "${tmp.path()}/missing.db"
+        let absent = try pull("sqlite", db, "")
+        assert absent.is_err()
+        assert !(std.sys.Fs.exists(db)?)
+        let unknown = try pull("other", db, "")
+        let .Err(error) = unknown else {
+            assert false
+            return
+        }
+        assert message(error).contains("unknown dialect")
+    }
+}
+
+priv fn pg_exec(dsn: str, sql: str) -> str needs { std.sys.Process } fails { Error } {
+    run_catalog("psql", ["-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "--dbname=$dsn", "--command=$sql"])?
+}
+
+@tag("postgres")
+test "PostgreSQL catalog round-trips in disposable databases" {
+    provide { std.sys.Host } {
+        let admin = std.sys.Env.var("BLOODFLOW_TEST_DSN") ?? ""
+        assert admin.starts_with("host=/tmp/bloodflow-pg.")
+        let tmp = std.r#test.TempDir.with_prefix("bf_catalog")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let id = std.path.file_name(tmp.path())?
+        let source_name = "${id}_source"
+        let target_name = "${id}_target"
+        let source = "$admin dbname=$source_name"
+        let target = "$admin dbname=$target_name"
+        pg_exec(admin, "CREATE DATABASE ${quote(source_name)}")?
+        defer {
+            let _ = pg_exec(admin, "DROP DATABASE ${quote(source_name)}") ?? ""
+        }
+        pg_exec(admin, "CREATE DATABASE ${quote(target_name)}")?
+        defer {
+            let _ = pg_exec(admin, "DROP DATABASE ${quote(target_name)}") ?? ""
+        }
+        pg_exec(source, POSTGRES_DDL)?
+        pg_exec(source, "ALTER TABLE posts ADD CONSTRAINT unvalidated CHECK (id > 0) NOT VALID; CREATE SEQUENCE shared_seq INCREMENT 3; ALTER TABLE plain ALTER COLUMN a SET DEFAULT nextval('shared_seq'); ALTER TABLE plain ALTER COLUMN b SET DEFAULT nextval('shared_seq');")?
+        let major = std.num.parse_u64(pg_exec(source, "SHOW server_version_num")?)?
+        let mode = if major >= 180000 { "VIRTUAL" } else { "STORED" }
+        pg_exec(source, "CREATE TABLE generated_test (n int, twice int GENERATED ALWAYS AS (n*2) $mode)")?
+        pg_exec(source, """
+CREATE TABLE explicit_parent (id integer);
+CREATE UNIQUE INDEX explicit_parent_id ON explicit_parent (id);
+CREATE TABLE explicit_child (parent_id integer REFERENCES explicit_parent (id));
+""")?
+
+        let first = pull("postgres", source, "")?
+        assert_valid(first)?
+        assert validate(first)? == "[]"
+        let tables = items(parse(first)?, "tables")
+        assert tables.len() == 8
+        assert text(tables[0], "name") == "authors"
+        assert text(tables[7], "name") == "tags"
+        let authors = items(tables[0], "columns")
+        let id_column = named(authors, "id")?
+        assert text(id_column, "identity") == "always"
+        assert flag(field(id_column, "sequence"), "owned")
+        let posts = named(tables, "posts")?
+        let sequence = field(named(items(posts, "columns"), "id")?, "sequence")
+        assert text(sequence, "name") == "posts_id_seq"
+        assert flag(sequence, "owned")
+        let generated = field(named(items(named(tables, "generated_test")?, "columns"), "twice")?, "generated")
+        assert text(generated, "mode") == std.text.lower(mode)
+        assert !text(generated, "expression").is_empty()
+        let idx = named(items(posts, "indexes"), "pe")?
+        assert flag(idx, "expressions")
+        assert text(idx, "method") == "hash"
+        assert text(named(items(posts, "indexes"), "px")?, "predicate").contains("view_count")
+        assert !flag(named(items(posts, "checkConstraints"), "unvalidated")?, "validated")
+        let tags = named(tables, "tags")?
+        let key = named(items(tags, "foreignKeys"), "tags_to_posts")?
+        assert columns_json(key, "referencedColumns") == "[\"id\",\"slug\"]"
+        assert text(key, "onDelete") == "CASCADE"
+        assert pull("postgres", source, "public")? == first
+        assert items(parse(pull("postgres", source, "pg_catalog")?)?, "tables").is_empty()
+
+        let statements = render_statements(first)?
+        for statement in statements {
+            pg_exec(target, statement)?
+        }
+        assert pull("postgres", target, "")? == first
+        assert pg_exec(target, "INSERT INTO generated_test(n) VALUES (21) RETURNING twice")? == "42"
+    }
+}

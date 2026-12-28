@@ -1,0 +1,35 @@
+namespace compare_pg.stats
+
+test "percentiles use nearest rank" {
+    let samples: Vec<u64> = []
+    for i in 0u64..READS {
+        samples.push(READS - i)
+    }
+    let result = metrics(move samples)?
+    assert result.p50 == 500
+    assert result.p95 == 950
+    assert result.p99 == 990
+    assert result.total == 500500
+}
+
+test "gate requires the upper bootstrap bound to meet the limit" {
+    let rng = std.rand.seeded(SEED)
+    let ranks = bootstrap(BLOCKS, mut rng)
+    assert estimate(Vec.filled(BLOCKS, 1.0), ranks, 1.0).gate == .Pass
+    assert estimate(Vec.filled(BLOCKS, 1.1), ranks, 1.0).gate == .Fail
+    let changes: Vec<f64> = []
+    for _ in 0u64..(BLOCKS / 2) {
+        changes.push(0.0)
+        changes.push(1.2)
+    }
+    assert estimate(move changes, ranks, 1.0).gate == .Inconclusive
+}
+
+test "reject missing or zero samples" {
+    let missing = try metrics(Vec.filled(READS - 1, 1u64))
+    assert missing.is_err()
+    let samples = Vec.filled(READS, 1u64)
+    samples[999] = 0
+    let zero = try metrics(move samples)
+    assert zero.is_err()
+}

@@ -1,0 +1,100 @@
+namespace bf_acceptance
+
+priv fn parse(model: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(model)?
+}
+
+priv fn array(value: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    if value is .List { items } { return Vec { items: items.clone() } }
+    fail .Assertion { detail: "expected JSON array, got ${value.encode()}" }
+}
+
+priv fn values(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { Error, NotFound } {
+    array(value.get(key)?)?
+}
+
+priv fn string(value: std.json.Value) -> str fails { Error } {
+    if value is .Str { value: text } { return text.clone() }
+    fail .Assertion { detail: "expected JSON string, got ${value.encode()}" }
+}
+
+priv fn field(value: std.json.Value, key: str) -> str fails { Error, NotFound } {
+    string(value.get(key)?)?
+}
+
+priv fn boolean(value: std.json.Value, key: str) -> bool fails { Error, NotFound } {
+    if value.get(key)? is .Bool { value: flag } { return flag }
+    fail .Assertion { detail: "expected boolean field $key" }
+}
+
+priv fn strings(value: std.json.Value) -> Vec<str> fails { Error } {
+    let result: Vec<str> = []
+    for item in array(value)? { result.push(string(item)?) }
+    result
+}
+
+priv fn normalized_scalar(value: std.json.Value) -> str {
+    std.text.lower(value.as_str() ?? value.encode())
+}
+
+priv fn write(directory: str, name: str, sql: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(directory, name), sql)?
+}
+
+priv fn command_output(command: std.sys.Command, context: str, secret: str, scratch: str) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => {
+            let diagnostic = "${output.stdout}${output.stderr}".trim().clone()
+            if !secret.is_empty() { diagnostic = diagnostic.replace(secret, "<test database>") }
+            if !scratch.is_empty() { diagnostic = diagnostic.replace(scratch, "<scratch database>") }
+            fail .Assertion { detail: "$context failed: $diagnostic" }
+        }
+        _ => ?
+    }
+    output.stdout.trim().clone()
+}
+
+/// Query the database independently of the migration and introspection modules under test.
+priv fn sql(dialect: str, url: str, statement: str) -> str
+    needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let command = if dialect == "sqlite" { std.sys.command("sqlite3") } else { std.sys.command("psql") }
+    let args: Vec<str> = if dialect == "sqlite" {
+        ["-batch", "-bail", "-init", "/dev/null", "-noheader", "-separator", "|", url.clone(),
+         "PRAGMA foreign_keys=ON; $statement"]
+    } else {
+        ["-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", url.clone(), "-c", statement.clone()]
+    }
+    for arg in args { std.sys.arg(mut command, arg) }
+    command_output(command, "$dialect SQL", url, "")?
+}
+
+priv fn live(dialect: str, url: str) -> str needs { std.sys.Process } fails { Error } {
+    bf_introspect.pull(dialect, url, "") catch {
+        error => fail .Assertion { detail: "$dialect catalog: ${bf_introspect.message(error).replace(url, "<test database>")}" }
+    }
+}
+
+priv fn plan(before: str, after: str) -> Vec<std.json.Value> fails { Error, std.json.Bad } {
+    let changes = bf_diff.plan(before, after, "{}") catch {
+        error => fail .Assertion { detail: "schema diff: ${bf_diff.message(error)}" }
+    }
+    array(parse(changes)?)?
+}
+
+priv fn synced(before: str, after: str, label: str) fails { Error, std.json.Bad } {
+    let steps = plan(before, after)?
+    expect(steps.is_empty(), "$label: ${std.json.encode(steps)}")?
+}
+
+priv fn script(steps: Vec<std.json.Value>) -> str fails { Error } {
+    bf_diff.to_sql(std.json.encode(steps), "--> statement-breakpoint") catch {
+        error => fail .Assertion { detail: "render migration plan: ${bf_diff.message(error)}" }
+    }
+}
+
+priv fn table_names(model: str) -> Vec<str> fails { Error, NotFound, std.json.Bad } {
+    let result: Vec<str> = []
+    for table in values(parse(model)?, "tables")? { result.push(field(table, "name")?) }
+    result
+}

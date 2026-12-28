@@ -1,0 +1,320 @@
+namespace bf_introspect
+
+@derive(std.Json)
+priv struct Issue {
+    level: str,
+    path: str,
+    message: str,
+}
+
+/// Return the catalog contract violations as JSON objects with level, path and message.
+pub fn validate(model: str) -> str fails { Error } {
+    std.json.encode(issues(parse(model)?))
+}
+
+/// Reject contract errors while allowing catalog data outside the pull scope.
+pub fn assert_valid(model: str) fails { Error } {
+    let details = ""
+    for issue in issues(parse(model)?) {
+        if issue.level == "error" {
+            details.push("\n  ${issue.path}: ${issue.message}")
+        }
+    }
+    if !details.is_empty() { fail .Invalid { detail: "schema is not valid:$details" } }
+}
+
+priv fn invalid(mut found: Vec<Issue>, path: str, detail: str) {
+    found.push(Issue { level: "error", path: path.clone(), message: detail.clone() })
+}
+
+priv fn warn(mut found: Vec<Issue>, path: str, detail: str) {
+    found.push(Issue { level: "warning", path: path.clone(), message: detail.clone() })
+}
+
+priv fn required_fields(value: std.json.Value, keys: [str], path: str, mut found: Vec<Issue>) {
+    for key in keys {
+        if value.get_view(key).is_none() {
+            invalid(mut found, "$path.$key", "missing required key")
+        }
+    }
+}
+
+priv fn issues(root: std.json.Value) -> Vec<Issue> {
+    let found: Vec<Issue> = []
+    if !root.is_object() {
+        invalid(mut found, "$", "schema must be an object")
+        return found
+    }
+    let dialect = text(root, "dialect")
+    if dialect != "postgres" && dialect != "sqlite" {
+        invalid(mut found, "$.dialect", "expected sqlite or postgres")
+    }
+    let tables = field(root, "tables")
+    if !tables.is_array() {
+        invalid(mut found, "$.tables", "expected a list")
+        return found
+    }
+    let entries = array(tables)
+    let seen = Set.new<str>()
+    for i in 0..entries.len() {
+        let table = entries[i]
+        let path = "$.tables[$i]"
+        if !table.is_object() {
+            invalid(mut found, path, "expected an object")
+            continue
+        }
+        let name = text(table, "name")
+        let label = qualify(text(table, "schema"), name)
+        if !name.is_empty() && !seen.insert(label.clone()) {
+            invalid(mut found, "$path.name", "duplicate table $label")
+        }
+        validate_table(table, path, mut found)
+    }
+    validate_references(entries, mut found)
+    found
+}
+
+priv fn validate_table(table: std.json.Value, path: str, mut found: Vec<Issue>) {
+    required_fields(table, ["name", "schema", "columns", "primaryKey", "indexes", "foreignKeys"], path, mut found)
+    let name = text(table, "name")
+    if name.is_empty() {
+        invalid(mut found, "$path.name", "table name must be a non-empty string")
+        return
+    }
+    let schema = field(table, "schema")
+    if !schema.is_null() && !schema.is_str() {
+        invalid(mut found, "$path.schema", "schema must be a string or null")
+    }
+    if name == "_bloodflow_migrations" || name == "_bloodflow_backfill_progress" {
+        warn(mut found, "$path.name", "$name is migration state and is excluded by pull()")
+    }
+    let columns = items(table, "columns")
+    if columns.is_empty() {
+        invalid(mut found, "$path.columns", "expected a non-empty list")
+        return
+    }
+    let known = Set.new<str>()
+    for i in 0..columns.len() {
+        let name = validate_column(columns[i], "$path.columns[$i]", mut found)
+        if !name.is_empty() { known.insert(name.clone()) }
+    }
+    let primary = field(table, "primaryKey")
+    validate_primary(primary, known, "$path.primaryKey", mut found)
+    validate_indexes(field(table, "indexes"), primary, known, "$path.indexes", mut found)
+    validate_keys(field(table, "foreignKeys"), known, "$path.foreignKeys", mut found)
+    let checks = field(table, "checkConstraints")
+    if !checks.is_null() && !checks.is_array() {
+        invalid(mut found, "$path.checkConstraints", "expected a list or null")
+    }
+}
+
+priv fn validate_column(column: std.json.Value, path: str, mut found: Vec<Issue>) -> str {
+    if !column.is_object() {
+        invalid(mut found, path, "expected an object")
+        return ""
+    }
+    required_fields(column, ["name", "type", "nullable", "default"], path, mut found)
+    let name = text(column, "name")
+    if name.is_empty() {
+        invalid(mut found, "$path.name", "column name must be a non-empty string")
+        return ""
+    }
+    if !field(column, "type").is_str() { invalid(mut found, "$path.type", "type must be a string") }
+    if !field(column, "nullable").is_bool() { invalid(mut found, "$path.nullable", "nullable must be a boolean") }
+    let default_value = field(column, "default")
+    if !default_value.is_null() && !default_value.is_str() {
+        invalid(mut found, "$path.default", "default must be a string or null")
+    }
+    let generated = field(column, "generated")
+    if !generated.is_null() {
+        if !generated.is_object() {
+            invalid(mut found, "$path.generated", "must be an object or null")
+        } else {
+            let mode = text(generated, "mode")
+            if mode != "virtual" && mode != "stored" {
+                invalid(mut found, "$path.generated.mode", "expected virtual or stored")
+            }
+            if !default_value.is_null() {
+                invalid(mut found, "$path.default", "generated columns must not set a default")
+            }
+        }
+    }
+    let identity = field(column, "identity")
+    if !identity.is_null() {
+        let value = identity.as_str() ?? ""
+        if value != "always" && value != "by-default" {
+            invalid(mut found, "$path.identity", "expected always, by-default or null")
+        }
+        if !default_value.is_null() {
+            invalid(mut found, "$path.default", "identity columns must not set a default")
+        }
+    }
+    let sequence = field(column, "sequence")
+    if !sequence.is_null() {
+        if !sequence.is_object() || !field(sequence, "name").is_str() {
+            invalid(mut found, "$path.sequence", "must be an object with a name, or null")
+        } else if identity.is_null() && default_value.is_null() {
+            warn(mut found, "$path.sequence", "sequence without a column default")
+        }
+    }
+    let hidden = field(column, "hidden")
+    if !hidden.is_null() && !hidden.is_bool() {
+        invalid(mut found, "$path.hidden", "hidden must be a boolean or null")
+    }
+    name
+}
+
+priv fn names_only(value: std.json.Value) -> bool {
+    if !value.is_array() { return false }
+    for element in array(value) {
+        if !element.is_str() { return false }
+    }
+    true
+}
+
+priv fn validate_primary(primary: std.json.Value, known: Set<str>, path: str, mut found: Vec<Issue>) {
+    if !names_only(primary) {
+        invalid(mut found, path, "expected a list of column names")
+        return
+    }
+    let names = Set.new<str>()
+    let duplicate = false
+    for column in array(primary) {
+        let name = column.as_str() ?? ""
+        if !known.contains(name) { invalid(mut found, path, "unknown column '$name'") }
+        if !names.insert(name.clone()) { duplicate = true }
+    }
+    if duplicate { invalid(mut found, path, "duplicate column names") }
+}
+
+priv fn validate_indexes(indexes: std.json.Value, primary: std.json.Value, known: Set<str>, path: str, mut found: Vec<Issue>) {
+    if !indexes.is_array() {
+        invalid(mut found, path, "expected a list")
+        return
+    }
+    let entries = array(indexes)
+    let seen = Set.new<str>()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let at = "$path[$i]"
+        if !entry.is_object() {
+            invalid(mut found, at, "expected an object")
+            continue
+        }
+        let name = text(entry, "name")
+        if name.is_empty() {
+            invalid(mut found, "$at.name", "index name must be non-empty")
+        } else if !seen.insert(name.clone()) {
+            invalid(mut found, "$at.name", "duplicate index '$name'")
+        }
+        let origin = text(entry, "origin")
+        if origin != "primary" && origin != "unique" && origin != "explicit" {
+            invalid(mut found, "$at.origin", "expected primary, unique or explicit")
+        }
+        let columns = field(entry, "columns")
+        if !names_only(columns) {
+            invalid(mut found, "$at.columns", "expected a list of names")
+            continue
+        }
+        if !flag(entry, "expressions") {
+            for column in array(columns) {
+                let name = column.as_str() ?? ""
+                if !known.contains(name) { invalid(mut found, "$at.columns", "unknown column '$name'") }
+            }
+        } else if columns.len() == 0 {
+            warn(mut found, "$at.columns", "expression-only index has no columns")
+        }
+        for key in ["unique", "primary", "partial"] {
+            if !field(entry, key).is_bool() { invalid(mut found, "$at.$key", "expected a boolean") }
+        }
+        if flag(entry, "primary") && columns != primary {
+            invalid(mut found, "$at.columns", "primary index must match primaryKey")
+        }
+        if flag(entry, "partial") && text(entry, "predicate").is_empty() && text(entry, "definition").is_empty() {
+            warn(mut found, "$at.predicate", "partial index without a predicate")
+        }
+    }
+}
+
+priv fn valid_action(action: str) -> bool {
+    action == "NO ACTION" || action == "RESTRICT" || action == "CASCADE" || action == "SET NULL" || action == "SET DEFAULT"
+}
+
+priv fn validate_keys(keys: std.json.Value, known: Set<str>, path: str, mut found: Vec<Issue>) {
+    if !keys.is_array() {
+        invalid(mut found, path, "expected a list")
+        return
+    }
+    let entries = array(keys)
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let at = "$path[$i]"
+        if !entry.is_object() {
+            invalid(mut found, at, "expected an object")
+            continue
+        }
+        let columns = items(entry, "columns")
+        if columns.is_empty() {
+            invalid(mut found, "$at.columns", "expected a non-empty list")
+            continue
+        }
+        for column in columns {
+            let name = column.as_str() ?? ""
+            if !known.contains(name) { invalid(mut found, "$at.columns", "unknown column '$name'") }
+        }
+        if text(entry, "referencedTable").is_empty() {
+            invalid(mut found, "$at.referencedTable", "must be a non-empty string")
+        }
+        let referenced = field(entry, "referencedColumns")
+        if !referenced.is_array() {
+            invalid(mut found, "$at.referencedColumns", "expected a list")
+        } else if referenced.len() != 0 && referenced.len() != columns.len() {
+            invalid(mut found, "$at.referencedColumns", "must have the same length as columns when it is set")
+        }
+        if !valid_action(text(entry, "onUpdate")) || !valid_action(text(entry, "onDelete")) {
+            invalid(mut found, at, "unsupported referential action")
+        }
+        let match_type = field(entry, "match")
+        let match_text = match_type.as_str() ?? ""
+        if !match_type.is_null() && match_text != "NONE" && match_text != "SIMPLE" && match_text != "PARTIAL" && match_text != "FULL" {
+            invalid(mut found, "$at.match", "unsupported MATCH value")
+        }
+    }
+}
+
+priv fn validate_references(tables: Vec<std.json.Value>, mut found: Vec<Issue>) {
+    let known = Map.new<str, Set<str>>()
+    for table in tables {
+        if !table.is_object() { continue }
+        let columns = Set.new<str>()
+        for column in items(table, "columns") {
+            if field(column, "name").as_str() is .Some(name) { columns.insert(name.clone()) }
+        }
+        if field(table, "name").as_str() is .Some(name) {
+            known.insert(qualify(text(table, "schema"), name), move columns)
+        }
+    }
+    for i in 0..tables.len() {
+        let table = tables[i]
+        let keys = items(table, "foreignKeys")
+        for j in 0..keys.len() {
+            let key = keys[j]
+            if !key.is_object() { continue }
+            let path = "$.tables[$i].foreignKeys[$j]"
+            let referenced_schema = text(key, "referencedSchema")
+            let schema = if referenced_schema.is_empty() { text(table, "schema") } else { referenced_schema.clone() }
+            let name = text(key, "referencedTable")
+            let target = qualify(schema, name)
+            let .Some(columns) = known.get_view(target) else {
+                warn(mut found, path, "references $target, which is outside the schema")
+                continue
+            }
+            for column in items(key, "referencedColumns") {
+                let name = column.as_str() ?? ""
+                if !columns.contains(name) {
+                    invalid(mut found, "$path.referencedColumns", "unknown column '$name'")
+                }
+            }
+        }
+    }
+}

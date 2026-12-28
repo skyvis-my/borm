@@ -1,0 +1,73 @@
+namespace flow_checks
+
+/// The upstream migrations run on the vendor engines. Each constraint failure must
+/// be the expected one, so syntax errors cannot be mistaken for a rejected row.
+priv fn sqlite_oracle(ddl: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let seed = "INSERT INTO notices(id,title) VALUES (1,?1)"
+    let bind = ".parameter set ?1 \"Today's ?1 · $$1\""
+    let rows = sqlite([
+        ddl.clone(), bind.clone(), ".nullvalue NULL", "$seed RETURNING *",
+        "SELECT count(*) FROM notices",
+        "UPDATE notices SET priority=1 RETURNING priority",
+        "DELETE FROM notices RETURNING id"
+    ])?
+    assert rows == "1|Today's ?1 · $$1|NULL|0\n1\n1\n1"
+    for invalid in ["1, 'duplicate'", "2, NULL"] {
+        let cmd = std.sys.command("sqlite3")
+        for arg in ["-batch", "-bail", "-init", "/dev/null", ":memory:", ddl.clone(),
+                    ".parameter init", bind.clone(), seed.clone(), "INSERT INTO notices(id,title) VALUES ($invalid)"] {
+            std.sys.arg(mut cmd, arg)
+        }
+        let result = std.sys.Process.run_status(cmd)?
+        assert result.status != .Code { code: 0 }
+        let why = if invalid.starts_with("1") { "UNIQUE constraint failed: notices.id" }
+                  else { "NOT NULL constraint failed: notices.title" }
+        assert result.stderr.contains(why)
+    }
+}
+
+priv fn pg_oracle(ddl: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let host = std.os.env("PGHOST")?
+    assert host.starts_with("/tmp/bloodflow-pg.")
+    assert std.os.env("PGDATA")? == "$host/data"
+    let cmd = std.sys.command("psql")
+    let probe = [r"PREPARE put(text) AS INSERT INTO notices(id,title) VALUES (1,$1) RETURNING *;
+        EXECUTE put('Today''s ?1 · $1');",
+        r"DO $probe$
+        BEGIN
+            BEGIN
+                INSERT INTO notices(id,title) VALUES (1,'duplicate');
+                RAISE EXCEPTION 'duplicate accepted';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+            BEGIN
+                INSERT INTO notices(id,title) VALUES (2,NULL);
+                RAISE EXCEPTION 'null accepted';
+            EXCEPTION WHEN not_null_violation THEN NULL;
+            END;
+        END $probe$;",
+        "SELECT count(*) FROM notices;",
+        "UPDATE notices SET priority=1 RETURNING priority;",
+        "DELETE FROM notices RETURNING id;",
+        "ROLLBACK;"
+    ]
+    for arg in ["-XqAt", "-v", "ON_ERROR_STOP=1", "-P", "null=NULL", "-c",
+                "BEGIN; CREATE SCHEMA oracle; SET LOCAL search_path = oracle;\n$ddl"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    for statement in probe {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, statement)
+    }
+    let rows = std.sys.Process.run(cmd)?.stdout.trim()
+    assert rows == "1|Today's ?1 · $$1|NULL|0\n1\n1\n1"
+}
+
+pub fn oracle() needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero, NotFound } {
+    for version in ["stable", "rc"] {
+        let file = if version == "stable" { "0000_notices.sql" } else { "20261228093359_notices/migration.sql" }
+        let base = "fixtures/upstream/$version"
+        sqlite_oracle(std.sys.Fs.read_text("$base/sqlite/$file")?)?
+        pg_oracle(std.sys.Fs.read_text("$base/postgresql/$file")?)?
+    }
+}

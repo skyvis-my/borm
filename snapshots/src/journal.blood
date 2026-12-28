@@ -1,0 +1,269 @@
+namespace bf_snapshots
+
+pub struct MigrationEntry {
+    pub idx: u64,
+    pub tag: str,
+    pub when: Option<i64>,
+    pub breakpoints: bool,
+    pub snapshot_path: str,
+    pub sql_path: Option<str>,
+    pub schema: str,
+    pub version: str,
+    pub prev_ids: Vec<str>,
+    pub provenance: Provenance
+}
+
+pub struct MigrationSeries {
+    pub dialect: str,
+    pub entries: Vec<MigrationEntry>,
+    pub warnings: Vec<str>,
+    pub journal_version: Option<str>,
+    pub layout: str
+}
+
+pub fn latest(series: MigrationSeries) -> str fails { Error } {
+    if series.entries.is_empty() { fail diagnostic("chain_error", "the migration folder has no entries") }
+    series.entries[series.entries.len() - 1].schema.clone()
+}
+
+pub fn sql(entry: MigrationEntry) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(path) = entry.sql_path else { return .None }
+    let source = std.sys.Fs.read_text(path) catch { _ => fail invalid("$path: cannot read the file") }
+    .Some(move source)
+}
+
+priv struct ResolvedEntry {
+    raw: std.json.Value,
+    tag: str,
+    snapshot: str,
+    sql: Option<str>
+}
+
+priv fn find_journal(root: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for relative in ["meta/_journal.json", "_journal.json"] {
+        let path = std.path.join(root, relative)
+        if path_kind(path) == .Some(.File) && get(read_document(path)?, "entries").is_array() {
+            return .Some(move path)
+        }
+    }
+    .None
+}
+
+priv fn dir_entries(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.list(path) catch { _ => fail invalid("$path: cannot list the directory") }
+}
+
+priv fn resolve_folders(root: str) -> Vec<ResolvedEntry> needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<ResolvedEntry> = []
+    for child in dir_entries(root)? {
+        let folder = std.path.join(root, child.name)
+        let snapshot = std.path.join(folder, "snapshot.json")
+        if path_kind(snapshot) == .Some(.File) {
+            let migration = std.path.join(folder, "migration.sql")
+            entries.push(ResolvedEntry {
+                raw: obj(),
+                tag: child.name.clone(),
+                snapshot: snapshot.clone(),
+                sql: if path_kind(migration) == .Some(.File) { .Some(migration.clone()) } else { .None }
+            })
+        }
+    }
+    entries.sort_by { a, z => a.tag.cmp(z.tag) }
+    if entries.is_empty() { fail diagnostic("chain_error", "$root has neither meta/_journal.json nor a folder containing snapshot.json") }
+    entries
+}
+
+priv fn resolve_sql(root: str, tag: str, prefix: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(root, "$tag.sql")
+    if path_kind(path) == .Some(.File) { return .Some(move path) }
+    let names: Vec<str> = []
+    for child in dir_entries(root)? {
+        if child.name.starts_with("${prefix}_") && child.name.ends_with(".sql") &&
+            path_kind(std.path.join(root, child.name)) == .Some(.File) {
+            names.push(child.name.clone())
+        }
+    }
+    if names.len() > 1 {
+        names.sort()
+        fail diagnostic("chain_error", "$prefix matches several SQL files: ${std.text.join(names, ", ")}")
+    }
+    if names.len() == 0 { return .None }
+    .Some(std.path.join(root, names[0]))
+}
+
+priv fn resolve_journal(path: str, journal: std.json.Value) -> Vec<ResolvedEntry> needs { std.sys.Fs } fails { Error } {
+    let folder = parent_path(path)
+    let root = journal_root(path)
+    let out: Vec<ResolvedEntry> = []
+    let items = list(get(journal, "entries"))
+    for i in 0..items.len() {
+        let item = items[i]
+        if !item.is_object() { fail diagnostic("chain_error", "journal entry $i is not an object") }
+        let tag = field(item, "tag")
+        if tag == "" { fail diagnostic("chain_error", "journal entry $i has no tag") }
+        let prefix = tag.split("_")[0].clone()
+        let snapshot = std.path.join(folder, "${prefix}_snapshot.json")
+        if path_kind(snapshot) != .Some(.File) {
+            let idx = integer(get(item, "idx")) ?? i.to_i64()
+            let digits = "$idx"
+            while digits.len() < 4 { digits = "0$digits" }
+            let fallback_path = std.path.join(folder, "${digits}_snapshot.json")
+            if path_kind(fallback_path) != .Some(.File) {
+                fail diagnostic("chain_error", "journal entry '$tag' points at ${leaf(snapshot)}, which is not in $folder")
+            }
+            snapshot = move fallback_path
+        }
+        let migration = resolve_sql(root, tag, prefix)?
+        out.push(ResolvedEntry { raw: item.clone(), tag: move tag, snapshot: move snapshot, sql: move migration })
+    }
+    out
+}
+
+priv fn chain_label(path: str) -> str {
+    if leaf(path) == "snapshot.json" { leaf(parent_path(path)) } else { leaf(path) }
+}
+
+priv fn parent_rows(raw: std.json.Value, states: Map<str, Vec<std.json.Value>>, label: str) -> Vec<std.json.Value> fails { Error } {
+    let parents: Vec<Vec<std.json.Value>> = []
+    let missing: Vec<str> = []
+    for item in list(get(raw, "prevIds")) {
+        let id = string(item)
+        if id == ORIGIN_ID { continue }
+        if states.get_view(id) is .Some(rows) { parents.push(rows.to_owned()) } else { missing.push(move id) }
+    }
+    if missing.len() > 0 {
+        fail diagnostic("chain_error", "$label is a delta snapshot whose parent state(s) ${std.text.join(missing, ", ")} were not read before it")
+    }
+    merge_states(parents)?
+}
+
+priv fn ancestors_of(parents: Vec<str>, lineage: Map<str, Vec<str>>) -> Set<str> {
+    let ancestors: Set<str> = Set.new()
+    let pending = parents.clone()
+    while pending.len() > 0 {
+        let id = pending.pop() ?? ""
+        for grand in lineage.get(id) ?? [] {
+            if ancestors.insert(grand.clone()) { pending.push(grand.clone()) }
+        }
+    }
+    ancestors
+}
+
+/// Read all snapshots in journal or folder order and materialize entity deltas.
+pub fn load_migrations(path: str) -> MigrationSeries needs { std.sys.Fs } fails { Error } {
+    let root = path.clone()
+    if path_kind(root) == .Some(.File) {
+        if leaf(root) != "_journal.json" {
+            fail invalid("$root is a single document; use load() for one snapshot or pass its folder")
+        }
+        root = journal_root(root)
+    }
+    if path_kind(root) != .Some(.Dir) { fail invalid("$root is not a directory") }
+    let journal_path = find_journal(root)?
+    let journal: std.json.Value = .Null
+    let resolved = if journal_path is .Some(file) {
+        journal = read_document(file)?
+        resolve_journal(file, journal)?
+    } else {
+        resolve_folders(root)?
+    }
+    let journal_dialect = get(journal, "dialect")
+    let journal_version = get(journal, "version")
+    let entries: Vec<MigrationEntry> = []
+    let warnings: Vec<str> = []
+    let known: Set<str> = Set.new()
+    let states: Map<str, Vec<std.json.Value>> = Map.new()
+    let claimed: Map<str, str> = Map.new()
+    let lineage: Map<str, Vec<str>> = Map.new()
+    let previous_id = ""
+    let previous_when: Option<i64> = .None
+    let dialect = ""
+    for entry in resolved {
+        let snapshot_path = entry.snapshot
+        let label = chain_label(snapshot_path)
+        let data = read_document(snapshot_path)?
+        let materialized = materialize(data, states, label) catch { error => fail located(error, snapshot_path) }
+        let schema = materialized.schema
+        let id = field(schema, "id")
+        if materialized.rows is .Some(rows) {
+            if id != "" { states.insert(id.clone(), rows.clone()) }
+        }
+        let current_dialect = field(schema, "dialect")
+        if dialect == "" { dialect = current_dialect.clone() }
+        if current_dialect != dialect {
+            fail diagnostic("chain_error", "$label uses dialect '$current_dialect' but the series is '$dialect'")
+        }
+        if journal_dialect.is_str() && string(journal_dialect).trim() != "" &&
+            normalize_dialect(string(journal_dialect))? != current_dialect {
+            fail diagnostic("chain_error", "the journal declares dialect '${string(journal_dialect)}' but $label declares '$current_dialect'")
+        }
+        let parents = strings(schema, "prevIds")?
+        let ancestors = ancestors_of(parents, lineage)
+        for parent in parents {
+            if parent == ORIGIN_ID { continue }
+            if claimed.get_view(parent) is .Some(previous) {
+                if !ancestors.contains(parent) { fail diagnostic("chain_error", "$label and $previous both point at parent snapshot $parent") }
+            }
+            claimed.insert(parent.clone(), label.clone())
+        }
+        if !entries.is_empty() && !parents.is_empty() && parents[0] != previous_id {
+            fail diagnostic("chain_error", "$label follows '${parents[0]}', but the previous snapshot is '$previous_id'")
+        }
+        if parents.len() > 1 {
+            warnings.push("$label merges ${parents.len()} parents: ${std.text.join(parents, ", ")}")
+        }
+        if !known.insert(id.clone()) { fail diagnostic("chain_error", "snapshot id '$id' is used more than once") }
+        lineage.insert(id.clone(), parents.clone())
+        previous_id = id.clone()
+        let tag = entry.tag
+        let when = get(entry.raw, "when").as_i64()
+        if when is .Some(time) {
+            if previous_when is .Some(previous) {
+                if time <= previous { warnings.push("'$tag' (when: $time) does not follow the previous entry's timestamp $previous; the migrator would skip it") }
+            }
+            previous_when = .Some(time)
+        }
+        let position = entries.len()
+        if first(get(entry.raw, "idx"), get(entry.raw, "id")).as_i64() is .Some(idx) {
+            if idx != position.to_i64() { warnings.push("'$tag' has idx $idx at position $position") }
+        }
+        entries.push(MigrationEntry {
+            idx: position,
+            tag: tag.clone(),
+            when: when,
+            breakpoints: truth(first(get(entry.raw, "breakpoints"), b(true))),
+            snapshot_path: snapshot_path.clone(),
+            sql_path: entry.sql.clone(),
+            schema: render(schema)?,
+            version: stringify(get(data, "version")),
+            prev_ids: move parents,
+            provenance: provenance(data, materialized.rows, .Some(snapshot_path.clone()))
+        })
+    }
+    if dialect == "" {
+        dialect = if journal_dialect.is_null() { "postgresql" } else { normalize_dialect(string(journal_dialect))? }
+    }
+    MigrationSeries {
+        dialect: move dialect,
+        entries: move entries,
+        warnings: move warnings,
+        journal_version: if journal_version.is_null() { .None } else { .Some(stringify(journal_version)) },
+        layout: if journal_path.is_some() { "journal" } else { "folder" }
+    }
+}
+
+priv struct Materialized {
+    schema: std.json.Value,
+    rows: Option<Vec<std.json.Value>>
+}
+
+priv fn materialize(raw: std.json.Value, states: Map<str, Vec<std.json.Value>>, label: str) -> Materialized fails { Error } {
+    let version = integer(get(raw, "version")) ?? 0
+    if uses_entities(raw, version) {
+        let parent: Option<Vec<std.json.Value>> = if field(raw, "type") == "diff" { .Some(parent_rows(raw, states, label)?) } else { .None }
+        let rows = entity_rows(raw, version, parent)?
+        let schema = entity_schema_from_rows(raw, drizzle_dialect(raw)?, rows)?
+        return Materialized { schema: move schema, rows: .Some(move rows) }
+    }
+    Materialized { schema: convert(raw, .None)?, rows: .None }
+}

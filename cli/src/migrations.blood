@@ -1,0 +1,186 @@
+namespace bf_cli
+
+pub fn migration_run(action: str, p: Project, url: str, opts: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let dialect = if p.dialect == "d1" { "sqlite" } else { p.dialect.clone() }
+    let raw = bf_migrate.run(action, dialect, url, p.directory, std.json.encode(opts)) catch {
+        error => fail failure(bf_migrate.message(error))
+    }
+    document(raw, "migration $action")?
+}
+
+priv fn absent_db(p: Project, url: str) -> bool needs { std.sys.Fs } {
+    (p.dialect == "sqlite" || p.dialect == "d1") && !url.starts_with("file:") && url != ":memory:" && !exists(url)
+}
+
+priv fn migration_name(item: std.json.Value) -> str {
+    let id = if item is .Str { value } { value.clone() } else { txt_or(item, "migration_id", txt(item, "name")) }
+    if id.ends_with(".sql") || id.is_empty() { id } else { "$id.sql" }
+}
+
+priv fn migration_names(status: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in items(get(status, key)) { out.push(migration_name(entry)) }
+    out
+}
+
+priv fn risk_scan(files: [Migration], pending: [str], postgres: bool) -> std.json.Value {
+    let wanted = Set.new<str>()
+    for name in pending { let _ = wanted.insert(name.clone()) }
+    let found: Vec<std.json.Value> = []
+    for file in files {
+        if !wanted.contains(file.name) { continue }
+        let (parts, _) = sql_parts_for(file.sql, postgres)
+        for statement in parts {
+            let (kind, detail) = risk(statement)
+            if kind.is_empty() { continue }
+            found.push(object([
+                ("file", string(file.name)), ("kind", string(kind)), ("detail", string(detail)),
+                ("statement", string(statement)),
+            ]))
+        }
+    }
+    object([("destructive", array(found)), ("count", unsigned(found.len()))])
+}
+
+pub fn status(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let files = migration_files(p)?
+    let url = database_url(p, args)?
+    let snapshot = if absent_db(p, url) { object([]) } else { migration_run("status", p, url, object([]))? }
+    let applied = migration_names(snapshot, "applied")
+    let details = Map.new<str, std.json.Value>()
+    for entry in items(get(snapshot, "applied")) { details.insert(migration_name(entry), entry.clone()) }
+    let local: Vec<str> = []
+    let rows: Vec<std.json.Value> = []
+    let applied_count: u64 = 0
+    let pending_count: u64 = 0
+    let human = "status ${txt(connection(p, url, true), "target")}\n"
+    for file in files {
+        local.push(file.name.clone())
+        let row = details.get(file.name) ?? std.json.Value.Null
+        let state = if applied.contains(file.name) { "applied" } else { "pending" }
+        if state == "applied" { applied_count += 1 } else { pending_count += 1 }
+        if !args.has("quiet-summary") { human.push("  $state ${file.name}\n") }
+        let (parts, _) = sql_parts_for(file.sql, p.dialect == "postgresql")
+        rows.push(object([
+            ("name", string(file.name)), ("state", string(state)), ("checksum", get(row, "checksum")),
+            ("localChecksum", string(file.checksum)), ("statements", unsigned(parts.len())),
+            ("appliedAt", get(row, "applied_at")),
+        ]))
+    }
+    let orphans = set_difference(applied, local)
+    let issues = integrity(p, files)?
+    let counts = issue_counts(issues)
+    human.push("  ${files.len()} file(s), $applied_count applied, $pending_count pending, ${orphans.len()} orphaned\n")
+    let result = report(object([
+        ("connection", connection(p, url, true)), ("directory", string(p.directory)), ("migrations", array(rows)),
+        ("counts", object([("files", unsigned(files.len())), ("applied", unsigned(applied_count)),
+            ("pending", unsigned(pending_count)), ("orphans", unsigned(orphans.len()))])),
+        ("orphans", strings(orphans)), ("journal", reconciliation(p, files)?),
+        ("integrity", counts), ("issues", array(issues)), ("siblings", siblings()),
+    ]), human)
+    if args.has("exit-code") && pending_count > 0 {
+        result.code = 4
+        result.data = with_fields(result.data, [("ok", boolean(true))])
+    }
+    result
+}
+
+pub fn migrate(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let files = migration_files(p)?
+    if files.is_empty() {
+        return report(object([
+            ("directory", string(p.directory)), ("files", unsigned(0)), ("applied", array([])),
+            ("pending", array([])), ("message", string("no migration files found")),
+        ]), "no migrations in ${p.directory}\n")
+    }
+    let url = database_url(p, args)?
+    let dry = args.has("dry-run")
+    let before = if absent_db(p, url) { object([]) } else { migration_run("status", p, url, object([]))? }
+    let applied = migration_names(before, "applied")
+    let names: Vec<str> = []
+    for file in files { names.push(file.name.clone()) }
+    let pending = set_difference(names, applied)
+    let orphans = set_difference(applied, names)
+    let risks = risk_scan(files, pending, p.dialect == "postgresql")
+    let data = object([
+        ("directory", string(p.directory)), ("connection", connection(p, url, dry)),
+        ("files", unsigned(files.len())), ("applied", strings(applied)),
+        ("pending", strings(pending)), ("orphans", strings(orphans)),
+        ("risks", risks.clone()), ("dryRun", boolean(dry)), ("result", .Null), ("remaining", .Null),
+    ])
+    let human = "migrate ${p.directory}\n  ${files.len()} file(s), ${pending.len()} pending\n"
+    for name in pending { human.push("  pending $name\n") }
+    if dry { return report(data, "${human}  dry run: nothing executed\n") }
+    let allowed = args.has("allow-destructive") || bool_or(p.doc, "allowDestructive", false) || args.has("skip-risk-check")
+    if uint(risks, "count") > 0 && (!allowed || args.has("fail-on-destructive")) {
+        fail confirm("${pending.len()} pending migration(s) contain destructive statements",
+            "Review them, then re-run with --allow-destructive.", data)
+    }
+    let result = migration_run("apply", p, url, object([])) catch {
+        error => fail Error { code: error.code, message: error.message.clone(), data: data.clone() }
+    }
+    let ran = migration_names(result, "applied")
+    let remaining = if url == ":memory:" { set_difference(pending, ran) }
+        else { migration_names(migration_run("status", p, url, object([]))?, "pending") }
+    let payload = with_fields(data, [
+        ("result", object([("count", unsigned(ran.len())), ("names", strings(ran)), ("reported", boolean(true))])),
+        ("remaining", strings(remaining)),
+    ])
+    if !remaining.is_empty() {
+        fail Error { code: 1, message: "${remaining.len()} migration(s) still pending after apply", data: payload }
+    }
+    report(payload, "${human}  applied: ${ran.len()}\n")
+}
+
+pub fn select_migration(files: [Migration], wanted: str) -> u64 fails { Error } {
+    let number = std.num.parse_u64(wanted) ?? std.u64.MAX
+    for i in 0..files.len {
+        let file = files[i]
+        if file.name == wanted || file.stem == wanted {
+            return i
+        }
+        if number != std.u64.MAX && (std.num.parse_u64(tag_of(file.stem)) ?? std.u64.MAX) == number {
+            return i
+        }
+    }
+    fail failure("no migration matches '$wanted'")
+}
+
+pub fn baseline(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let files = migration_files(p)?
+    if files.is_empty() { fail failure("${p.directory} has no migration files to baseline") }
+    let raw = args.opt("to")
+    let through = if raw.is_empty() { files.len() - 1 } else { select_migration(files, raw)? }
+    let selected: Vec<str> = []
+    for i in 0..through + 1 { selected.push(files[i].name.clone()) }
+    let url = database_url(p, args)?
+    let dry = args.has("dry-run")
+    let state = if absent_db(p, url) { object([]) } else { migration_run("status", p, url, object([]))? }
+    let already = migration_names(state, "applied")
+    if !already.is_empty() && !args.has("force") {
+        fail confirm("database already records ${already.len()} migration(s)", "Pass --force to add history anyway.", .Null)
+    }
+    let payload = object([
+        ("directory", string(p.directory)), ("connection", connection(p, url, dry)),
+        ("files", unsigned(files.len())), ("selected", strings(selected)), ("alreadyApplied", strings(already)),
+        ("existingTables", .Null), ("dryRun", boolean(dry)), ("result", .Null),
+    ])
+    let human = "baseline ${txt(connection(p, url, dry), "target")}\n  ${selected.len()} selected migration(s)\n"
+    if dry {
+        let count: std.json.Value = if absent_db(p, url) { .Null } else {
+            let (actual, _) = live_schema(p, url, false)?
+            unsigned(items(get(actual, "tables")).len())
+        }
+        return report(with_fields(payload, [("existingTables", count)]), "${human}  dry run: nothing written\n")
+    }
+    if !args.has("yes") {
+        fail confirm("baseline will write history for ${selected.len()} migration(s)", "Re-run with --yes.", .Null)
+    }
+    let result = migration_run("baseline", p, url, object([("target", string(files[through].stem))]))?
+    let ran = migration_names(result, "baselined")
+    let remaining = migration_names(result, "pending")
+    report(with_fields(payload, [
+        ("result", object([("count", unsigned(ran.len())), ("names", strings(ran)), ("reported", boolean(true))])),
+        ("remainingPending", strings(remaining)), ("journalLatest", string(tag_of(files[files.len() - 1].stem))),
+    ]), "${human}  marked: ${ran.len()}\n")
+}

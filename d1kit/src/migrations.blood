@@ -1,0 +1,251 @@
+namespace bf_d1kit
+
+pub const MIGRATION_GLOB: str = "*.sql"
+
+pub fn compute_checksum(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn file_stem(name: str) -> str {
+    let last: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { last = i }
+    }
+    if last == 0 { name.clone() } else { name[0..last].clone() }
+}
+
+pub fn order_from_filename(name: str, default: i64) -> i64 {
+    let stem = file_stem(name)
+    let i: u64 = 0
+    while i < stem.len() && stem.byte(i) >= '0' && stem.byte(i) <= '9' { i += 1 }
+    if i == 0 || i > 6 { return default }
+    if i < stem.len() && stem.byte(i) != '-' && stem.byte(i) != '_' && stem.byte(i) != '.' { return default }
+    std.num.parse_i64(stem[0..i]) ?? default
+}
+
+pub fn parse_directives(sql: str) -> Map<str, str> {
+    let directives = Map.new<str, str>()
+    for line in sql.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let offset: u64 = if trimmed.starts_with("--") { 2 } else if trimmed.starts_with("#") { 1 } else { 0 }
+        if offset > 0 {
+            let comment = trimmed[offset..trimmed.len()].trim()
+            if comment.starts_with("d1kit:") {
+                let body = comment[6..comment.len()].clone()
+                for part in body.split(",") {
+                    let eq = part.find("=") ?? part.len()
+                    let key = std.text.lower(part[0..eq].trim())
+                    if key.is_empty() { continue }
+                    let value = if eq == part.len() { "" } else { part[(eq + 1)..part.len()].trim() }
+                    let begin: u64 = 0
+                    let end = value.len()
+                    while begin < end && (value.byte(begin) == '\'' || value.byte(begin) == '"') { begin += 1 }
+                    while end > begin && (value.byte(end - 1) == '\'' || value.byte(end - 1) == '"') { end -= 1 }
+                    directives.insert(move key, value[begin..end].clone())
+                }
+            }
+            continue
+        }
+        if !trimmed.starts_with("/*") && !trimmed.starts_with("*") { break }
+    }
+    directives
+}
+
+pub struct Migration {
+    pub name: str
+    pub order_no: i64
+    pub sql: str
+    pub checksum: str
+    pub statements: Vec<str>
+    pub directives: Map<str, str>
+    pub path: Option<str> = .None
+    pub journal: Option<JournalEntry> = .None
+}
+
+pub fn Migration.from_bytes(data: [u8], name: str, order_no: Option<i64> = .None, path: Option<str> = .None,
+                            journal: Option<JournalEntry> = .None) -> Migration fails { Error } {
+    let label = path.clone() ?? name.clone()
+    let sql = std.text.from_utf8_slice(data) catch {
+        std.Malformed => fail Error.File { path: label.clone(), message: "file is not valid UTF-8" }
+    }
+    let statements = split_statements(sql)
+    if statements.is_empty() {
+        fail Error.File { path: label.clone(), message: "migration contains no executable SQL statements" }
+    }
+    let directives = parse_directives(sql)
+    Migration {
+        name: name.clone(), order_no: order_no ?? order_from_filename(name, 0), sql: sql.clone(),
+        checksum: compute_checksum(data), statements: move statements, directives: move directives,
+        path: path.clone(), journal: journal.clone()
+    }
+}
+
+pub fn Migration.from_file(path: str, order_no: Option<i64> = .None, journal: Option<JournalEntry> = .None) -> Migration
+    needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError => fail Error.File { path: path.clone(), message: "cannot read migration file" }
+    }
+    let start = std.path.file_name(path) ?? path.clone()
+    Migration.from_bytes(data.view_of(), file_stem(start), order_no, .Some(path.clone()), journal)?
+}
+
+pub fn Migration.group(migration: Migration) -> Option<str> {
+    let .Some(group) = migration.directives.lookup("group") else { return .None }
+    if group.is_empty() { .None } else { .Some(group.clone()) }
+}
+
+priv fn flag(migration: Migration, key: str) -> bool {
+    let .Some(raw) = migration.directives.lookup(key) else { return false }
+    let value = std.text.lower(raw.trim())
+    value == "" || value == "1" || value == "true" || value == "yes" || value == "on"
+}
+
+pub fn Migration.idempotent(migration: Migration) -> bool { flag(migration, "idempotent") }
+pub fn Migration.no_transaction(migration: Migration) -> bool { flag(migration, "no-transaction") }
+pub fn Migration.size_bytes(migration: Migration) -> u64 { migration.sql.len() }
+
+pub struct MigrationGroup {
+    pub name: Option<str>
+    pub migrations: Vec<Migration>
+}
+
+pub struct MigrationSource {
+    pub directory: str = ""
+    pub migrations: Vec<Migration>
+    pub journal: Journal = Journal {}
+    pub journal_used: bool = false
+    pub problems: Vec<str> = []
+}
+
+pub fn MigrationSource.names(source: MigrationSource) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in source.migrations { out.push(m.name.clone()) }
+    out
+}
+
+pub fn MigrationSource.by_name(source: MigrationSource, name: str) -> Option<Migration> {
+    for m in source.migrations {
+        if m.name == name { return .Some(m.clone()) }
+    }
+    .None
+}
+
+pub fn MigrationSource.max_order(source: MigrationSource) -> i64 {
+    let order: i64 = 0
+    for m in source.migrations { order = std.num.max(order, m.order_no) }
+    order
+}
+
+pub fn migration_groups(migrations: [Migration]) -> Vec<MigrationGroup> {
+    let out: Vec<MigrationGroup> = []
+    let start: u64 = 0
+    while start < migrations.len() {
+        let group = migrations[start].group()
+        let members: Vec<Migration> = [migrations[start].clone()]
+        let end = start + 1
+        if group is .Some(name) {
+            while end < migrations.len() && migrations[end].group() == .Some(name.clone()) {
+                members.push(migrations[end].clone())
+                end += 1
+            }
+        }
+        out.push(MigrationGroup { name: move group, migrations: move members })
+        start = end
+    }
+    out
+}
+
+pub fn MigrationSource.raise_if_broken(source: MigrationSource) fails { Error } {
+    if !source.problems.is_empty() {
+        fail Error.Source { message: "${source.directory}: ${std.text.join(source.problems, "; ")}" }
+    }
+}
+
+pub struct LoadOptions {
+    pub use_journal: Option<bool> = .None
+    pub glob: str = MIGRATION_GLOB
+    pub require_contiguous: bool = false
+}
+
+priv fn compare_order(a: i64, b: i64, left: str, right: str) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    std.text.cmp(left, right)
+}
+
+priv fn match_file(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let after_star: Option<u64> = .None
+    let matched: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            after_star = .Some(p)
+            matched = n
+        } else if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == name.byte(n)) {
+            p += 1
+            n += 1
+        } else if after_star is .Some(restart) {
+            matched += 1
+            n = matched
+            p = restart
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+pub fn load_migrations(directory: str, options: LoadOptions = LoadOptions {}) -> MigrationSource needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(directory) catch {
+        std.sys.IoError => fail Error.Source { message: "cannot list migration directory $directory" }
+    }
+    let journal = load_journal(directory)?
+    let journal_used = options.use_journal ?? (std.sys.Fs.exists(journal_path(directory)) ?? false)
+    let files: Vec<str> = []
+    for entry in entries {
+        if match_file(options.glob, entry.name) { files.push(entry.name.clone()) }
+    }
+    if files.is_empty() {
+        fail Error.Source { message: "no ${options.glob} files found in $directory" }
+    }
+    files.sort_by { a, b => compare_order(order_from_filename(a, 1_000_000_000), order_from_filename(b, 1_000_000_000), a, b) }
+    let migrations: Vec<Migration> = []
+    let tags: Vec<str> = []
+    let orders = Map.new<i64, str>()
+    for i in 0..files.len() {
+        let name = file_stem(files[i])
+        let journal_entry: Option<JournalEntry> = if journal_used { journal.entry_for(name) } else { .None }
+        let order = if journal_entry is .Some(entry) { entry.idx } else { order_from_filename(files[i], i.to_i64() + 1) }
+        if orders.lookup(order) is .Some(prior) {
+            fail Error.DuplicateOrder { order: order, names: [prior.clone(), name.clone()] }
+        }
+        orders.insert(order, name.clone())
+        migrations.push(Migration.from_file(std.path.join(directory, files[i]), .Some(order), journal_entry)?)
+        tags.push(move name)
+    }
+    migrations.sort_by { a, b => compare_order(a.order_no, b.order_no, a.name, b.name) }
+    let problems = if journal_used { journal.cross_check(tags.view_of()) } else { [] }
+    if options.require_contiguous {
+        for i in 1..migrations.len() {
+            if migrations[i].order_no - migrations[i - 1].order_no != 1 {
+                problems.push("migration order numbers are not contiguous")
+                break
+            }
+        }
+    }
+    MigrationSource {
+        directory: directory.clone(), migrations: move migrations, journal: move journal,
+        journal_used: journal_used, problems: move problems
+    }
+}
+
+pub fn migrations_from_strings(items: [(str, str)], start: i64 = 1) -> Vec<Migration> fails { Error } {
+    let out: Vec<Migration> = []
+    for i in 0..items.len() {
+        let name = items[i].0
+        out.push(Migration.from_bytes(std.bytes.of_str(items[i].1), name, .Some(order_from_filename(name, start + i.to_i64())))?)
+    }
+    out
+}

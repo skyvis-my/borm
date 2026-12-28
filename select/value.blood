@@ -1,11 +1,21 @@
 namespace bf_select
 
-/// Database family a statement is rendered for. It selects the placeholder syntax and the
-/// dialect-specific clauses a query may use.
+/// Database family a statement is rendered for. It selects the placeholder and identifier syntax and
+/// the dialect-specific clauses a query may use.
 @derive(Copy, Eq, Show)
 pub enum Dialect {
+    /// `$1`, `$2`, … placeholders and `"quoted"` identifiers.
     Postgres
+    /// `?1`, `?2`, … numbered placeholders and `"quoted"` identifiers.
     Sqlite
+    /// MySQL 8: bare `?` placeholders, filled in emission order, and `` `quoted` `` identifiers.
+    Mysql
+}
+
+/// The string that wraps one identifier part. No quote byte can appear inside a name, because
+/// `is_identifier` admits only letters, digits and `_`.
+pub fn Dialect.quote(d: Dialect) -> str {
+    if d is .Mysql { "`" } else { "\"" }
 }
 
 /// One query parameter, held beside the SQL text instead of written into it.
@@ -34,12 +44,13 @@ pub enum Nullability {
     Nullable
 }
 
-/// A rendered query: SQL text with numbered placeholders plus its parameters in SQL order.
+/// A rendered query: SQL text with placeholders plus its parameters in SQL order.
 @derive(Eq, Show)
 pub struct Statement {
-    /// SQL with `$1`, `$2`, … on Postgres or `?1`, `?2`, … on SQLite.
+    /// SQL with `$1`, `$2`, … on Postgres, `?1`, `?2`, … on SQLite, or bare `?` on MySQL.
     pub sql: str
-    /// Parameters, ordered by placeholder number. Position `i` fills placeholder `i + 1`.
+    /// Parameters, ordered by placeholder. Position `i` fills placeholder `i + 1` — on MySQL, the
+    /// `(i + 1)`-th `?`, since those placeholders carry no number.
     pub binds: Vec<Bind> = []
 }
 
@@ -56,7 +67,8 @@ pub enum Error {
     BindCountMismatch { params: u64, binds: u64 }
     /// A keyset cursor has one value per key column, and both must be present.
     CursorLengthMismatch { keys: u64, values: u64 }
-    /// Keyset comparison against `NULL` never matches, so a cursor value may not be one.
+    /// Keyset comparison against `NULL` never matches, so a cursor value may not be one unless its
+    /// key names where `NULL` sorts.
     NullCursorValue { index: u64 }
     /// The clause exists in this dialect only.
     UnsupportedClause { clause: str, dialect: Dialect }

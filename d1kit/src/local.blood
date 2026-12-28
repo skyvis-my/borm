@@ -1,0 +1,118 @@
+namespace bf_d1kit
+
+pub linear struct SqliteDatabase {
+    priv connection: bf_sqlite.Conn
+    pub path: str
+    pub d1_like: bool
+}
+
+pub fn open_local(path: str, d1_like: bool = false, timeout_ms: i64 = 5000) -> SqliteDatabase
+    needs { std.sys.Fs } fails { Error } {
+    if path != ":memory:" && (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError => fail Error.Sql { message: "cannot create directory $parent" }
+        }
+    }
+    let db = if path == ":memory:" {
+        bf_sqlite.Conn.open_memory() catch { e => fail Error.Sql { message: bf_sqlite.Error.message(e) } }
+    } else {
+        bf_sqlite.Conn.open(path) catch { e => fail Error.Sql { message: bf_sqlite.Error.message(e) } }
+    }
+    db.set_busy_timeout(std.time.millis(timeout_ms))
+    SqliteDatabase { connection: move db, path: path.clone(), d1_like: d1_like }
+}
+
+pub fn SqliteDatabase.close(move db: SqliteDatabase) needs { std.sys.Fs } {
+    let SqliteDatabase { connection: conn, path: _, d1_like: _ } = move db
+    bf_sqlite.Conn.close(move conn)
+}
+
+pub fn SqliteDatabase.in_transaction(db: SqliteDatabase) -> bool { db.connection.is_in_transaction() }
+pub fn SqliteDatabase.changes(db: SqliteDatabase) -> i64 { db.connection.total_changes() }
+
+pub fn SqliteDatabase.all(mut db: SqliteDatabase, statement: Statement) -> bf_sqlite.ResultSet
+    needs { std.sys.Fs } fails { Error } {
+    db.connection.all(statement.sql, statement.params) catch {
+        e => fail Error.Sql { message: bf_sqlite.Error.message(e) }
+    }
+}
+
+priv fn local_statements(mut conn: bf_sqlite.Conn, statements: [Statement], started: u64, atomic: bool)
+    -> BatchResult needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..statements.len() {
+        let statement = statements[i]
+        if (try conn.run(statement.sql, statement.params)) is .Err(e) {
+            return BatchResult {
+                outcome: if atomic { .NotApplied } else { .Partial }, statements: statements.len(),
+                failed_index: .Some(i), error: bf_sqlite.Error.message(e), duration_ms: elapsed_ms(started)
+            }
+        }
+    }
+    BatchResult { outcome: .Applied, statements: statements.len(), duration_ms: elapsed_ms(started) }
+}
+
+pub fn SqliteDatabase.exec(mut db: SqliteDatabase, statements: [Statement], atomic: bool = true)
+    -> BatchResult needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    assert_no_transaction_control(statements)?
+    if statements.len() == 0 { return BatchResult { outcome: .Applied } }
+    let start = std.sys.Clock.now()
+    if !atomic { return local_statements(mut db.connection, statements, start, false) }
+    if (try db.connection.script("BEGIN IMMEDIATE")) is .Err(e) {
+        fail Error.TransactionFailed {
+            result: BatchResult { outcome: .NotApplied, statements: statements.len(), error: bf_sqlite.Error.message(e) }
+        }
+    }
+    let result = local_statements(mut db.connection, statements, start, true)
+    if result.applied() {
+        if (try db.connection.script("COMMIT")) is .Ok(_) { return result }
+        result.outcome = .NotApplied
+        result.error = "commit failed"
+    }
+    if db.connection.is_in_transaction() {
+        if (try db.connection.script("ROLLBACK")) is .Err(e) {
+            result.error.push("; rollback: ${bf_sqlite.Error.message(e)}")
+        }
+        if db.connection.is_in_transaction() {
+            fail Error.AtomicityViolation { message: "rollback did not close the transaction for ${db.path}" }
+        }
+    }
+    fail Error.TransactionFailed { result: move result }
+}
+
+priv fn close_shared(move shared: std.sync.Shared<std.sync.Mutex<SqliteDatabase>>) needs { std.sys.Fs } {
+    shared.release_mutex_with { move db => SqliteDatabase.close(move db) }
+}
+
+priv fn open_shared(path: str, d1_like: bool) -> std.sync.Shared<std.sync.Mutex<SqliteDatabase>> needs { std.sys.Fs } fails { Error } {
+    let db = open_local(path, d1_like)?
+    std.sync.Shared.new_mutex(move db)
+}
+
+pub layer Database.Local(path: str, d1_like: bool): Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let shared: std.sync.Shared<std.sync.Mutex<SqliteDatabase>> = open_shared(path, d1_like)?
+    defer close_shared(move shared)
+
+    fn label() -> str { "sqlite:$path" }
+    fn supports_atomic() -> bool { true }
+    fn all(statement: Statement) -> bf_sqlite.ResultSet fails { Error } {
+        shared.with_mutex { mut db => SqliteDatabase.all(mut db, statement)? }
+    }
+    fn exec(statements: [Statement], atomic: bool) -> BatchResult fails { Error } {
+        shared.with_mutex { mut db => SqliteDatabase.exec(mut db, statements, atomic)? }
+    }
+}
+
+pub struct LocalInfo {
+    pub path: str
+    pub tables: Vec<str>
+    pub journal_mode: str
+    pub user_version: i64
+}
+
+pub fn local_info(path: str) -> LocalInfo needs { Database } fails { Error } {
+    let mode = Database.all(stmt("PRAGMA journal_mode"))?
+    let version = Database.all(stmt("PRAGMA user_version"))?
+    let journal_mode = ((mode.scalar() ?? .None) ?? bf_sqlite.Value.Null).as_text() ?? ""
+    let user_version = ((version.scalar() ?? .None) ?? bf_sqlite.Value.Null).as_i64() ?? 0
+    LocalInfo { path: path.clone(), tables: table_names()?, journal_mode: move journal_mode, user_version: user_version }
+}

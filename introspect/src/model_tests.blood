@@ -1,0 +1,140 @@
+namespace bf_introspect
+
+test "validation reports independent model errors at their paths and tolerates warnings" {
+    let model = """
+{
+  "dialect": "sqlite",
+  "tables": [{
+    "name": "child",
+    "schema": "main",
+    "columns": [{"name":"id","type":1,"nullable":"n","default":0,"generated":{"mode":"bad"},"identity":"unknown","sequence":7,"hidden":1}],
+    "primaryKey": ["bad","bad"],
+    "indexes": [{"name":"ix","columns":["bad"],"origin":"typo","unique":0,"primary":true,"partial":true}],
+    "foreignKeys": [{"columns":["bad"],"referencedTable":"outside","referencedColumns":["x","y"],"match":"INVALID","onUpdate":"CASCAED","onDelete":"NO ACTION"}],
+    "checkConstraints": ""
+  }]
+}
+"""
+    let found = array(parse(validate(model)?)?)
+    let paths = Set.new<str>()
+    for issue in found {
+        assert !text(issue, "message").is_empty()
+        let path = text(issue, "path")
+        let result = "${text(issue, "level")}:$path"
+        paths.insert(result.clone())
+    }
+    for expected in [
+        "error:$.tables[0].columns[0].type", "error:$.tables[0].columns[0].nullable",
+        "error:$.tables[0].columns[0].default", "error:$.tables[0].columns[0].generated.mode",
+        "error:$.tables[0].columns[0].identity", "error:$.tables[0].columns[0].sequence",
+        "error:$.tables[0].columns[0].hidden", "error:$.tables[0].primaryKey",
+        "error:$.tables[0].indexes[0].origin", "error:$.tables[0].indexes[0].unique",
+        "error:$.tables[0].indexes[0].columns", "warning:$.tables[0].indexes[0].predicate",
+        "error:$.tables[0].foreignKeys[0].match", "error:$.tables[0].foreignKeys[0].columns",
+        "error:$.tables[0].foreignKeys[0].referencedColumns", "warning:$.tables[0].foreignKeys[0]",
+        "error:$.tables[0].foreignKeys[0]", "error:$.tables[0].checkConstraints",
+    ] {
+        assert paths.contains(expected)
+    }
+    let rejected = try assert_valid(model)
+    let .Err(error) = rejected else {
+        assert false
+        return
+    }
+    assert message(error).contains("$.tables[0].columns[0].identity")
+    assert !message(error).contains("outside the schema")
+}
+
+test "validation checks schema-scoped table names and resolves referenced columns" {
+    let model = """
+{
+  "dialect":"postgres",
+  "tables":[
+    {"name":"a","schema":"first","columns":[{"name":"actual","type":"int","nullable":false,"default":null}],"primaryKey":[],"indexes":[],"foreignKeys":[]},
+    {"name":"a","schema":"second","columns":[{"name":"id","type":"int","nullable":false,"default":null}],"primaryKey":[],"indexes":[],"foreignKeys":[
+      {"columns":["id"],"referencedSchema":"first","referencedTable":"a","referencedColumns":["id"],"onUpdate":"NO ACTION","onDelete":"NO ACTION"}
+    ]}
+  ]
+}
+"""
+    let found = array(parse(validate(model)?)?)
+    assert found.len() == 1
+    assert text(found[0], "path") == "$.tables[1].foreignKeys[0].referencedColumns"
+    assert text(found[0], "level") == "error"
+    let absent = model.replace("\"referencedSchema\":\"first\"", "\"referencedSchema\":\"another\"")
+    assert_valid(absent)?
+    assert validate(absent)?.contains("warning")
+    let duplicate = model.replace("\"schema\":\"second\"", "\"schema\":\"first\"")
+    assert validate(duplicate)?.contains("duplicate table")
+}
+
+test "validation handles empty, missing and malformed fields without trapping" {
+    assert validate("{\"dialect\":\"postgres\",\"tables\":[]}")? == "[]"
+    assert validate("[]")?.contains("must be an object")
+    assert validate("{\"dialect\":\"invalid\",\"tables\":true}")?.contains("$.tables")
+    assert validate("{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"x\",\"foreignKeys\":1}]}")?.contains("missing required key")
+    let malformed = try validate("{")
+    assert malformed.is_err()
+}
+
+test "SQLite structural rendering preserves defaults, constraints and index predicates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-introspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = "${tmp.path()}/source.db"
+        let second = "${tmp.path()}/target.db"
+        sqlite_exec(first, SQLITE_STRUCTURAL_DDL)?
+        let model = pull("sqlite", first, "")?
+        let strip = """
+SELECT json_set(
+  ${literal(model)},
+  '$.tables[0].definition', NULL, '$.tables[1].definition', NULL, '$.tables[2].definition', NULL,
+  '$.tables[1].indexes[0].definition', NULL, '$.tables[1].indexes[1].definition', NULL
+)
+"""
+        let structural = sqlite_exec(":memory:", strip)?
+        let ddl = render(structural)?
+        assert ddl.contains("CREATE TABLE \"main\".\"authors\"")
+        assert ddl.contains("UNIQUE (\"name\")")
+        assert ddl.contains("PRIMARY KEY (\"id\", \"slug\")")
+        assert ddl.contains("ON DELETE CASCADE ON UPDATE SET NULL")
+        sqlite_exec(second, ddl)?
+        let rebuilt = pull("sqlite", second, "")?
+        assert_valid(rebuilt)?
+        let posts = named(items(parse(rebuilt)?, "tables"), "posts")?
+        assert text(named(items(posts, "columns"), "weight")?, "default") == "0.0"
+        assert text(named(items(posts, "columns"), "title")?, "default") == "'untitled'"
+        assert flag(named(items(posts, "indexes"), "ps")?, "unique")
+    }
+}
+
+test "DDL refuses unsupported catalog constructs and keeps ordering and quoting" {
+    assert render("{\"dialect\":\"sqlite\"}")? == ""
+    let model = """
+{"dialect":"sqlite","tables":[
+ {"name":"z","definition":"CREATE TABLE z (a);; "},
+ {"name":"a\\"b","columns":[
+   {"name":"wide col","type":"TEXT","nullable":false,"default":"json_object('a', 1)"},
+   {"name":"hidden","type":"TEXT","nullable":true,"hidden":true}
+ ]}
+]}
+"""
+    let script = render(model)?
+    assert script.starts_with("CREATE TABLE \"a\"\"b\"")
+    assert script.contains("DEFAULT (json_object('a', 1))")
+    assert !script.contains("hidden")
+    assert script.ends_with("CREATE TABLE z (a);\n")
+    for bad in [
+        "{\"dialect\":\"pg\"}",
+        "{\"dialect\":\"postgres\",\"tables\":[{\"name\":\"t\",\"kind\":\"partitioned\"}]}",
+        "{\"dialect\":\"postgres\",\"tables\":[{\"name\":\"t\",\"foreignKeys\":[{\"name\":\"fk\"}]}]}",
+        "{\"dialect\":\"postgres\",\"tables\":[{\"name\":\"t\",\"indexes\":[{\"name\":\"ix\",\"constraint\":\"excluded\"}]}]}",
+        "{\"dialect\":\"postgres\",\"tables\":[{\"name\":\"t\",\"indexes\":[{\"name\":\"ix\",\"origin\":\"unique\"}]}]}",
+        "{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"col\",\"generated\":{\"mode\":\"stored\"}}]}]}",
+        "{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"indexes\":[{\"name\":\"ix\",\"partial\":true}]}]}",
+        "{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"indexes\":[{\"name\":\"ix\",\"expressions\":true}]}]}",
+    ] {
+        let result = try render(bad)
+        assert result.is_err()
+    }
+}

@@ -1,0 +1,135 @@
+namespace bf_analysis
+
+
+priv struct AnalysisError { detail: str }
+
+priv fn object() -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn array(move values: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: values.items }
+}
+
+priv fn string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn boolean(value: bool) -> std.json.Value {
+    .Bool { value: value }
+}
+
+priv fn get(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+priv fn field(value: std.json.Value, key: str) -> str {
+    get(value, key).as_str() ?? ""
+}
+
+priv fn flag(value: std.json.Value, key: str) -> bool {
+    get(value, key).as_bool() ?? false
+}
+
+priv fn count(value: std.json.Value, key: str) -> u64 {
+    get(value, key).as_u64() ?? 0
+}
+
+priv fn number(value: std.json.Value, key: str) -> f64 {
+    get(value, key).as_f64() ?? std.f64.NAN
+}
+
+priv fn items(value: std.json.Value) -> Vec<std.json.Value> {
+    if value is .List { items } { Vec { items: items.clone() } } else { [] }
+}
+
+priv fn names(value: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in items(value) { result.push(item.as_str() ?? "") }
+    result
+}
+
+priv fn strings(values: Vec<str>) -> std.json.Value {
+    let result: Vec<std.json.Value> = []
+    for value in values { result.push(string(value)) }
+    array(move result)
+}
+
+priv fn put(mut obj: std.json.Value, key: str, move item: std.json.Value) {
+    let original = std.mem.replace(mut obj, .Null)
+    match move original {
+        .Object { keys, values } => {
+            let out_keys = Vec { items: move keys }
+            let out_values = Vec { items: move values }
+            for i in 0..out_keys.len() {
+                if out_keys[i] == key {
+                    out_values[i] = move item
+                    obj = .Object { keys: out_keys.items, values: out_values.items }
+                    return
+                }
+            }
+            out_keys.push(key.clone())
+            out_values.push(move item)
+            obj = .Object { keys: out_keys.items, values: out_values.items }
+        },
+        other => { obj = move other },
+    }
+}
+
+priv fn obj(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = Vec.with_capacity(fields.len())
+    let values: Vec<std.json.Value> = Vec.with_capacity(fields.len())
+    for (key, item) in move fields {
+        keys.push(move key)
+        values.push(move item)
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn uint(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+priv fn rounded(value: f64, scale: f64) -> f64 {
+    if (value * scale).is_finite() { round_scaled(value, scale) / scale } else { value }
+}
+
+/// When multiplication lands on a half, its fused residual distinguishes an exact midpoint
+/// from a representable number just below or above it.
+priv fn round_scaled(value: f64, scale: f64) -> f64 {
+    let scaled = value * scale
+    if scaled - scaled.floor() == 0.5 {
+        let residual = std.f64.fma(value, scale, -scaled)
+        if residual < 0.0 { return scaled.floor() }
+        if residual > 0.0 { return scaled.ceil() }
+    }
+    scaled.round_ties_even()
+}
+
+priv fn real(value: f64, scale: f64) -> std.json.Value {
+    if value.is_finite() { std.json.Value.from_f64(rounded(value, scale)) } else { .Null }
+}
+
+priv fn shown(value: std.json.Value) -> str {
+    if value.is_null() { "None" } else { value.as_str() ?? value.encode() }
+}
+
+priv fn decimal(value: f64, digits: u64, sign: bool) -> str {
+    if !value.is_finite() { return "-" }
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    let mag = round_scaled(value.abs(), scale)
+    let prefix = if value.to_bits() >> 63 == 1 { "-" } else if sign { "+" } else { "" }
+    if mag >= std.u64.MAX.to_f64() { return "$prefix${std.json.Value.from_f64(value.abs()).encode()}" }
+    let encoded = mag.to_u64()
+    let unit = scale.to_u64()
+    let result = "$prefix${encoded / unit}"
+    if digits > 0 {
+        result.push(".")
+        let fraction = "${encoded % unit}"
+        for _ in fraction.len()..digits { result.push("0") }
+        result.push(fraction)
+    }
+    result
+}

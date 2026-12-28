@@ -1,0 +1,118 @@
+namespace bf_introspect
+
+priv fn read_sqlite(url: str, schema: str, exclude: Vec<str>, include_bookkeeping: bool) -> str needs { std.sys.Process } fails { Error } {
+    let target = sqlite_path(url)
+    if target.is_empty() {
+        fail .Unsupported { detail: "a SQLite database path is required" }
+    }
+    let raw = run_catalog("sqlite3", [
+        "-batch", "-bail", "-readonly", "-init", "/dev/null", "--", target.clone(),
+        sqlite_query(schema, exclude, include_bookkeeping)?,
+    ])?
+    if raw.is_empty() {
+        fail .Catalog { detail: "unknown SQLite schema '$schema'" }
+    }
+    raw
+}
+
+priv fn sqlite_path(url: str) -> str {
+    if url.starts_with("sqlite://") || url.starts_with("sqlite3://") {
+        let start: u64 = if url.starts_with("sqlite://") { 9 } else { 10 }
+        let path = url[start..url.len()].clone()
+        if path.starts_with("//") {
+            return path[2..path.len()].clone()
+        }
+        if path.starts_with("/") {
+            return path[1..path.len()].clone()
+        }
+        return path
+    }
+    url.clone()
+}
+
+/// Read one JSON column named model through an existing SQLite or D1 executor.
+/// An existing connection can inspect a database attached under the chosen schema.
+pub fn sqlite_query(schema: str, exclude: Vec<str>, include_bookkeeping: bool = false) -> str fails { Error } {
+    require_catalog_name(schema)?
+    let target = if schema.is_empty() { "main" } else { schema.clone() }
+    let master = qualify(target, "sqlite_master")
+    let schema_literal = literal(target)
+    let excluded = table_filter("l.name", exclude, include_bookkeeping)?
+    """
+WITH tables AS (
+    SELECT l.schema AS sch, l.name AS tbl, l.type AS kind, m.sql AS definition
+    FROM pragma_table_list l
+    LEFT JOIN ${master} m ON m.type = 'table' AND m.name = l.name
+    WHERE l.schema = ${schema_literal} COLLATE NOCASE
+      AND l.type IN ('table', 'virtual')
+      AND substr(l.name, 1, 7) <> 'sqlite_'
+      $excluded
+), table_json AS (
+    SELECT json_object(
+        'name', t.tbl, 'schema', t.sch, 'kind', t.kind,
+        'columns', json((SELECT json_group_array(json(entry)) FROM (
+            SELECT json_object(
+                'name', x.name, 'type', coalesce(x.type, ''),
+                'nullable', json(CASE WHEN x."notnull" THEN 'false' ELSE 'true' END),
+                'default', x.dflt_value, 'generated', json(CASE x.hidden
+                    WHEN 2 THEN json_object('mode', 'virtual', 'expression', NULL)
+                    WHEN 3 THEN json_object('mode', 'stored', 'expression', NULL) END),
+                'identity', NULL, 'sequence', NULL,
+                'hidden', json(CASE WHEN x.hidden = 1 THEN 'true' ELSE 'false' END)
+            ) AS entry
+            FROM pragma_table_xinfo(t.tbl, t.sch) x ORDER BY x.cid
+        ))),
+        'primaryKey', json((SELECT json_group_array(name) FROM (
+            SELECT x.name FROM pragma_table_xinfo(t.tbl, t.sch) x
+            WHERE x.pk > 0 ORDER BY x.pk
+        ))),
+        'indexes', json((SELECT json_group_array(json(entry)) FROM (
+            SELECT json_object(
+                'name', i.name,
+                'columns', json((SELECT json_group_array(name) FROM (
+                    SELECT x.name FROM pragma_index_xinfo(i.name, t.sch) x
+                    WHERE x.key = 1 AND x.name IS NOT NULL ORDER BY x.seqno
+                ))),
+                'unique', json(CASE WHEN i."unique" THEN 'true' ELSE 'false' END),
+                'primary', json(CASE WHEN i.origin = 'pk' THEN 'true' ELSE 'false' END),
+                'origin', CASE i.origin WHEN 'pk' THEN 'primary' WHEN 'u' THEN 'unique' ELSE 'explicit' END,
+                'partial', json(CASE WHEN i.partial THEN 'true' ELSE 'false' END),
+                'predicate', NULL, 'method', NULL,
+                'expressions', json(CASE WHEN EXISTS (
+                    SELECT 1 FROM pragma_index_xinfo(i.name, t.sch) x WHERE x.key = 1 AND x.name IS NULL
+                ) THEN 'true' ELSE 'false' END),
+                'constraint', NULL, 'definition', m.sql
+            ) AS entry
+            FROM pragma_index_list(t.tbl, t.sch) i
+            LEFT JOIN ${master} m ON m.type = 'index' AND m.name = i.name
+            ORDER BY i.name
+        ))),
+        'foreignKeys', json((SELECT json_group_array(json(entry)) FROM (
+            SELECT json_object(
+                'name', NULL, 'columns', json(f.columns), 'referencedSchema', t.sch,
+                'referencedTable', f.parent, 'referencedColumns', json(f.parent_columns),
+                'onUpdate', f.on_update, 'onDelete', f.on_delete, 'match', f.match,
+                'deferrable', NULL, 'deferred', NULL, 'definition', NULL
+            ) AS entry
+            FROM (
+                SELECT id, "table" AS parent, on_update, on_delete, match,
+                       json_group_array("from") AS columns,
+                       json_group_array("to") FILTER (WHERE "to" IS NOT NULL) AS parent_columns,
+                       -- The separator sorts before hex digits, preserving tuple order.
+                       group_concat(hex("from"), '!') AS column_order,
+                       group_concat(hex("to"), '!') FILTER (WHERE "to" IS NOT NULL) AS parent_order
+                FROM (SELECT * FROM pragma_foreign_key_list(t.tbl, t.sch)
+                      WHERE "from" IS NOT NULL ORDER BY id, seq)
+                GROUP BY id
+            ) f
+            ORDER BY f.column_order, f.parent, f.parent_order, f.id
+        ))),
+        'checkConstraints', NULL, 'definition', t.definition
+    ) AS item
+    FROM tables t ORDER BY t.tbl
+)
+SELECT json_object('dialect', 'sqlite', 'tables',
+                   json((SELECT json_group_array(json(item)) FROM table_json))) AS model
+WHERE EXISTS (SELECT 1 FROM pragma_database_list WHERE name = ${schema_literal} COLLATE NOCASE);
+"""
+}

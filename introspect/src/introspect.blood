@@ -1,0 +1,115 @@
+namespace bf_introspect
+
+pub const CONTRACT_VERSION: u64 = 1
+
+pub enum Error {
+    Unsupported { detail: str }
+    Catalog { detail: str }
+    Invalid { detail: str }
+    Render { detail: str }
+}
+
+pub fn message(e: Error) -> str {
+    match e {
+        .Unsupported { detail } => detail.clone(),
+        .Catalog { detail } => detail.clone(),
+        .Invalid { detail } => detail.clone(),
+        .Render { detail } => detail.clone(),
+    }
+}
+
+/// Read the catalog with sqlite3 or psql. An empty schema means SQLite main or all
+/// user schemas in PostgreSQL.
+pub fn pull(dialect: str, url: str, schema: str) -> str needs { std.sys.Process } fails { Error } {
+    pull_excluding(dialect, url, schema, [])?
+}
+
+pub fn pull_excluding(dialect: str, url: str, schema: str, exclude: Vec<str>, include_bookkeeping: bool = false) -> str needs { std.sys.Process } fails { Error } {
+    let raw = match dialect {
+        "sqlite" | "d1" => read_sqlite(url, schema, exclude, include_bookkeeping)?,
+        "postgres" | "postgresql" => read_postgres(url, schema, exclude, include_bookkeeping)?,
+        _ => fail .Unsupported { detail: "unknown dialect '$dialect'. Expected sqlite or postgres" },
+    }
+    let value = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail .Catalog { detail: "catalog query did not return a JSON schema" },
+    }
+    value.encode()
+}
+
+priv fn parse(model: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(model) catch {
+        std.json.Bad { .. } => fail .Invalid { detail: "schema must be valid JSON" },
+    }
+}
+
+priv fn run_catalog(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    let command = std.sys.command(program)
+    command.args = move args
+    let output = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => fail .Catalog { detail: "$program catalog query failed: ${output.stderr.trim()}" },
+        std.sys.IoError { .. } => fail .Catalog { detail: "could not run $program for the catalog query" },
+    }
+    output.stdout.trim()
+}
+
+priv fn quote(name: str) -> str {
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+priv fn qualify(schema: str, name: str) -> str {
+    if schema.is_empty() { return quote(name) }
+    "${quote(schema)}.${quote(name)}"
+}
+
+priv fn literal(value: str) -> str {
+    "'${value.replace("'", "''")}'"
+}
+
+priv fn require_catalog_name(name: str) fails { Error } {
+    for i in 0..name.len() {
+        if name.byte(i) == 0 {
+            fail .Unsupported { detail: "catalog identifier contains NUL" }
+        }
+    }
+}
+
+priv fn table_filter(column: str, exclude: Vec<str>, include_bookkeeping: bool) -> str fails { Error } {
+    let names: Vec<str> = []
+    if !include_bookkeeping {
+        names.push("'_bloodflow_migrations'")
+        names.push("'_bloodflow_backfill_progress'")
+    }
+    for name in exclude {
+        require_catalog_name(name)?
+        names.push(literal(name))
+    }
+    if names.is_empty() { return "" }
+    "AND $column NOT IN (${std.text.join(names, ", ")})"
+}
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value {
+    v.get(name) ?? .Null
+}
+
+priv fn text(v: std.json.Value, name: str) -> str {
+    field(v, name).as_str() ?? ""
+}
+
+priv fn flag(v: std.json.Value, name: str) -> bool {
+    field(v, name).as_bool() ?? false
+}
+
+priv fn array(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List { items } {
+        let result: Vec<std.json.Value> = []
+        for item in items.view_of() {
+            result.push(item.clone())
+        }
+        return result
+    }
+    []
+}
+
+priv fn items(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    array(field(v, name))
+}

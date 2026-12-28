@@ -1,0 +1,75 @@
+namespace bf_cli_checks
+
+fn lifecycle(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    init(p)?
+    expect(exists(p, "bloodflow.json")?, "init did not create a project config")?
+    let _ = json_run(p, 0, ["check"])?
+    let _ = json_run(p, 0, ["generate", "--name", "Create Core!", "--dry-run"])?
+    expect(!exists(p, "migrations/0000_create_core.sql")?, "generation dry run wrote SQL")?
+
+    let made = json_run(p, 0, ["generate", "--name", "Create Core!"])?
+    expect(made.get("tag")?.as_str() == .Some("0000_create_core"), "the migration name was not slugified")?
+    let sql = read(p, "migrations/0000_create_core.sql")?
+    expect(sql.contains("statement-breakpoint"), "the generated SQL omitted the statement breakpoint")?
+    let journal = std.json.Value.parse(read(p, "migrations/meta/_journal.json")?)?
+    expect(journal.get("entries")?.len() == 1, "the first generation should write one journal entry")?
+    let snapshot = std.json.Value.parse(read(p, "migrations/meta/0000_snapshot.json")?)?
+    expect(snapshot.get("dialect")?.as_str() == .Some("sqlite"), "the migration snapshot has the wrong dialect")?
+    let checksums = std.json.Value.parse(read(p, "migrations/meta/checksums.json")?)?
+    expect(checksums.get("files")?.get("0000_create_core.sql")?.as_str().is_some(), "the generated migration has no checksum")?
+    let idle = json_run(p, 0, ["generate", "--name", "again"])?
+    expect(idle.get("changed")?.as_bool() == .Some(false), "generating twice reported changes")?
+    expect(!exists(p, "migrations/0001_again.sql")?, "a no-op generation wrote a migration")?
+
+    let _ = json_run(p, 0, ["status"])?
+    let _ = json_run(p, 0, ["migrate", "--dry-run"])?
+    let _ = json_run(p, 0, ["verify"])?
+    expect(!exists(p, "dev.db")?, "status, migration dry run, or offline verify created the project database")?
+    let _ = json_run(p, 0, ["migrate"])?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name IN ('users', 'orders')")? == "2", "bootstrap did not install both example tables")?
+    let _ = json_run(p, 0, ["migrate"])?
+    let _ = json_run(p, 0, ["drift"])?
+    let _ = json_run(p, 0, ["verify", "--live"])?
+
+    let _ = sqlite(p, "dev.db", "INSERT INTO users(id, email) VALUES (1, 'keep@example.test')")?
+    let path = "schema/0001_core.json"
+    let schema = std.json.Value.parse(read(p, path)?)?
+    let tables = schema.get("tables")?
+    let amended: Vec<std.json.Value> = []
+    for i in 0..tables.len() {
+        let table = tables.at(i)?
+        if table.get("name")?.as_str() == .Some("users") {
+            let columns = table.get("columns")?
+            let next = std.buf.new<std.json.Value>()
+            for j in 0..columns.len() { next.push(columns.at(j)?) }
+            next.push(std.json.Value.parse("""
+                {"name":"nickname","type":"text","nullable":true}
+            """)?)
+            amended.push(replace_field(table, "columns", .List { items: move next }))
+        } else {
+            amended.push(move table)
+        }
+    }
+    let result = std.buf.new<std.json.Value>()
+    for table in amended { result.push(table.clone()) }
+    write(p, path, replace_field(schema, "tables", .List { items: move result }).encode())?
+    let _ = json_run(p, 0, ["plan", "--output", "upgrade.sql"])?
+    expect(read(p, "upgrade.sql")?.contains("nickname"), "incremental plan did not use the latest snapshot")?
+    let _ = json_run(p, 0, ["generate", "--name", "nickname", "--no-breakpoints"])?
+    let _ = json_run(p, 0, ["migrate"])?
+    expect(sqlite(p, "dev.db", "SELECT email FROM users WHERE id = 1 AND nickname IS NULL")? == "keep@example.test", "upgrade lost the pre-existing row")?
+    let _ = json_run(p, 0, ["verify", "--live"])?
+}
+
+
+fn replace_field(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push(key, value)
+    out.finish()
+}

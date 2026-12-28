@@ -1,0 +1,236 @@
+namespace bf_diff
+
+@derive(std.Json)
+pub struct Change {
+    pub sql: str,
+    pub destructive: bool,
+    pub reason: str,
+    pub phase: str,
+    pub kind: str,
+    pub table: str,
+}
+
+priv fn step(mut changes: Vec<Change>, phase: str, kind: str, table: str, sql: str, destructive: bool, reason: str) {
+    changes.push(Change {
+        sql: sql.clone(),
+        destructive: destructive,
+        reason: reason.clone(),
+        phase: phase.clone(),
+        kind: kind.clone(),
+        table: table.clone(),
+    })
+}
+
+priv fn quote(dialect: Dialect, name: str) -> str {
+    if dialect == .Postgres {
+        return "\"${name.replace("\"", "\"\"")}\""
+    }
+    "`${name.replace("`", "``")}`"
+}
+
+priv fn qualify(dialect: Dialect, table: Table, name: str) -> str {
+    if dialect == .Postgres && !table.schema_name.is_empty() {
+        return "${quote(dialect, table.schema_name)}.${quote(dialect, name)}"
+    }
+    quote(dialect, name)
+}
+
+priv fn quoted_names(dialect: Dialect, names: [str]) -> str {
+    let out: Vec<str> = []
+    for name in names {
+        out.push(quote(dialect, name))
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn primary_name(table: Table) -> str {
+    if !table.primary.name.is_empty() {
+        return table.primary.name.clone()
+    }
+    truncate_name("${table.name}_pkey")
+}
+
+priv fn foreign_name(table: Table, fk: ForeignKey) -> str {
+    if !fk.name.is_empty() {
+        return fk.name.clone()
+    }
+    let stem = std.text.join(lower_names(fk.columns), "_")
+    truncate_name("${table.name}_${stem}_fkey")
+}
+
+priv fn is_single_key(table: Table, column: Column) -> bool {
+    table.primary.columns.len() == 1 && same_name(table.primary.columns[0], column.name)
+}
+
+priv fn column_sql(dialect: Dialect, table: Table, column: Column, inline_primary: bool) -> str {
+    let declared = emit_type(dialect, column)
+    let definition = "${quote(dialect, column.name)} $declared"
+    let rowid = inline_primary && dialect == .SQLite && is_single_key(table, column)
+    if rowid {
+        definition.push(" PRIMARY KEY")
+        if is_auto(dialect, column) {
+            definition.push(" AUTOINCREMENT")
+        }
+    }
+    if !column.default_sql.is_empty() {
+        definition.push(" DEFAULT ${column.default_sql}")
+    }
+    if !column.nullable && !(rowid && std.text.upper(declared) == "INTEGER") {
+        definition.push(" NOT NULL")
+    }
+    definition
+}
+
+priv fn foreign_sql(dialect: Dialect, table: Table, fk: ForeignKey) -> str {
+    let cols = quoted_names(dialect, fk.columns)
+    let refs = quoted_names(dialect, fk.ref_columns)
+    let result = if dialect == .Postgres { "CONSTRAINT ${quote(dialect, foreign_name(table, fk))} " } else { "" }
+    result.push("FOREIGN KEY ($cols) REFERENCES ${quote(dialect, fk.ref_table)} ($refs)")
+    if !fk.on_delete.is_empty() {
+        result.push(" ON DELETE ${fk.on_delete}")
+    }
+    if !fk.on_update.is_empty() {
+        result.push(" ON UPDATE ${fk.on_update}")
+    }
+    result
+}
+
+priv fn primary_sql(dialect: Dialect, table: Table) -> str {
+    let prefix = if dialect == .Postgres { "CONSTRAINT ${quote(dialect, primary_name(table))} " } else { "" }
+    "${prefix}PRIMARY KEY (${quoted_names(dialect, table.primary.columns)})"
+}
+
+priv fn create_table_sql(dialect: Dialect, table: Table, name: str, keys: [ForeignKey]) -> str {
+    let definitions: Vec<str> = []
+    for column in table.columns {
+        definitions.push(column_sql(dialect, table, column, true))
+    }
+    if !table.primary.columns.is_empty() && (dialect == .Postgres || table.primary.columns.len() > 1) {
+        definitions.push(primary_sql(dialect, table))
+    }
+    for fk in keys {
+        definitions.push(foreign_sql(dialect, table, fk))
+    }
+    "CREATE TABLE ${qualify(dialect, table, name)} (\n\t${std.text.join(definitions, ",\n\t")}\n)"
+}
+
+priv fn alter_table(dialect: Dialect, table: Table) -> str {
+    "ALTER TABLE ${qualify(dialect, table, table.name)}"
+}
+
+priv fn alter_column(dialect: Dialect, table: Table, name: str) -> str {
+    "${alter_table(dialect, table)} ALTER COLUMN ${quote(dialect, name)}"
+}
+
+priv fn create_index_sql(dialect: Dialect, table: Table, index: Index) -> str {
+    let unique = if index.unique { "UNIQUE " } else { "" }
+    let predicate = if index.predicate.is_empty() { "" } else { " WHERE ${index.predicate}" }
+    "CREATE ${unique}INDEX ${quote(dialect, index.name)} ON ${qualify(dialect, table, table.name)} (${quoted_names(dialect, index.columns)})$predicate"
+}
+
+priv fn create_index(mut changes: Vec<Change>, dialect: Dialect, table: Table, index: Index, why: str) {
+    let risk = if index.unique {
+        "; creating it fails if ${table.name} already holds duplicate values for (${std.text.join(index.columns, ", ")})"
+    } else { "" }
+    step(mut changes, "post", "create_index", table.name, create_index_sql(dialect, table, index), false,
+        "$why; an index only adds structure and leaves rows untouched$risk")
+}
+
+priv fn drop_index(mut changes: Vec<Change>, dialect: Dialect, table: Table, index: Index, why: str, destructive: bool) {
+    step(mut changes, "contract", "drop_index", table.name, "DROP INDEX ${quote(dialect, index.name)}", destructive, why)
+}
+
+priv fn add_foreign(mut changes: Vec<Change>, table: Table, fk: ForeignKey, why: str) {
+    step(mut changes, "post", "add_foreign_key", table.name, "${alter_table(.Postgres, table)} ADD ${foreign_sql(.Postgres, table, fk)}", false,
+        "foreign key '${foreign_name(table, fk)}' is added once the tables it links exist ($why)")
+}
+
+priv fn drop_foreign(mut changes: Vec<Change>, physical: Table, target: Table, fk: ForeignKey, why: str) {
+    let name = foreign_name(physical, fk)
+    step(mut changes, "contract", "drop_foreign_key", target.name,
+        "${alter_table(.Postgres, target)} DROP CONSTRAINT ${quote(.Postgres, name)}", true,
+        "$why, so rows may come to point at values that no longer exist in the parent table")
+}
+
+priv fn create_identity_sql(table: Table, column: Column) -> Vec<str> {
+    let sequence = truncate_name("${table.name}_${std.text.lower(column.name)}_seq")
+    let quoted = quote(.Postgres, sequence)
+    let table_name = qualify(.Postgres, table, table.name)
+    let column_name = quote(.Postgres, column.name)
+    let regclass = "${sql_string(sequence)}::regclass"
+    [
+        "CREATE SEQUENCE $quoted",
+        "${alter_column(.Postgres, table, column.name)} SET DEFAULT nextval($regclass)",
+        "ALTER SEQUENCE $quoted OWNED BY $table_name.$column_name",
+        "SELECT setval($regclass, (SELECT COALESCE(MAX($column_name), 0) + 1 FROM $table_name), false)",
+    ]
+}
+
+priv fn drop_identity_sql(table: Table, column: Column) -> Vec<str> {
+    let plain = if table.schema_name.is_empty() { table.name.clone() } else { "${table.schema_name}.${table.name}" }
+    [
+        "${alter_column(.Postgres, table, column.name)} DROP DEFAULT",
+        "DO $$$$ BEGIN EXECUTE format('DROP SEQUENCE IF EXISTS %s', pg_get_serial_sequence(${sql_string(plain)}, ${sql_string(column.name)})); END $$$$",
+    ]
+}
+
+priv fn before_rebuild(mut changes: Vec<Change>) {
+    step(mut changes, "pre", "pragma", "", "PRAGMA foreign_keys = OFF", false,
+        "defer referential checks while tables are swapped; must run outside a transaction")
+    step(mut changes, "pre", "pragma", "", "PRAGMA legacy_alter_table = OFF", false,
+        "make ALTER TABLE ... RENAME update foreign key references in other tables")
+}
+
+priv fn after_rebuild(mut changes: Vec<Change>) {
+    step(mut changes, "post", "pragma", "", "PRAGMA foreign_key_check", false,
+        "verify no orphaned foreign keys were produced by the rebuild")
+    step(mut changes, "post", "pragma", "", "PRAGMA foreign_keys = ON", false,
+        "restore referential enforcement")
+}
+
+priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, pairs: [ColumnPair], dropped: [u64],
+                       keys: Vec<str>, reasons: Vec<str>) {
+    let staging = "new_${target.name}"
+    let loss: Vec<str> = []
+    let names: Vec<str> = []
+    for i in dropped {
+        names.push(source.columns[i].name.clone())
+    }
+    if !names.is_empty() {
+        loss.push("Values in ${quoted_names(.SQLite, names)} cannot be carried over and are lost.")
+    }
+    if !keys.is_empty() {
+        loss.push("${std.text.join(keys, "; ")} stop being enforced by the rebuilt table.")
+    }
+    let destructive = !loss.is_empty()
+    let warning = if destructive { " ${std.text.join(loss, " ")}" } else { "" }
+    let reason = "rebuild table '${target.name}' to change its structure: ${std.text.join(reasons, "; ")}"
+    step(mut changes, "contract", "rebuild_create", target.name, create_table_sql(.SQLite, target, staging, target.foreign), destructive,
+        "$reason: staging table '$staging' holds the new definition.$warning")
+    if !pairs.is_empty() {
+        let destinations: Vec<str> = []
+        let origins: Vec<str> = []
+        let lookup: Map<u64, u64> = Map.new()
+        for pair in pairs {
+            lookup.insert(pair.target, pair.source)
+        }
+        for i in 0..target.columns.len() {
+            if lookup.lookup(i) is .Some(j) {
+                destinations.push(target.columns[i].name.clone())
+                origins.push(source.columns[j].name.clone())
+            }
+        }
+        step(mut changes, "contract", "rebuild_copy", target.name,
+            "INSERT INTO ${quote(.SQLite, staging)} (${quoted_names(.SQLite, destinations)})\nSELECT ${quoted_names(.SQLite, origins)} FROM ${quote(.SQLite, target.name)}",
+            destructive, "$reason: copy the surviving rows and renamed columns.$warning")
+    }
+    step(mut changes, "contract", "rebuild_swap", target.name, "DROP TABLE ${quote(.SQLite, target.name)}", destructive,
+        "$reason: replace the old definition.$warning")
+    step(mut changes, "contract", "rebuild_rename", target.name,
+        "ALTER TABLE ${quote(.SQLite, staging)} RENAME TO ${quote(.SQLite, target.name)}", destructive,
+        "$reason: publish the rebuilt table under its original name.")
+    for index in target.indexes {
+        step(mut changes, "post", "create_index", target.name, create_index_sql(.SQLite, target, index), destructive,
+            "$reason: indexes are dropped with the old table and must be recreated.")
+    }
+}

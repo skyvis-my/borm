@@ -116,6 +116,118 @@ test "a null cursor value is refused, not silently dropped" {
     assert nulled == .Some(Error.NullCursorValue { index: 1 })
 }
 
+test "a nulls-first key takes a null cursor and seeks past the null block" {
+    let a = column<i64>("a")
+    let asc = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek([SeekKey.asc(a).nulls(.First)], [Bind.Null], 10)?
+        .render(.Postgres)?
+    assert asc.sql ==
+        r#"SELECT "id" FROM "t" WHERE "a" IS NOT NULL ORDER BY "a" ASC NULLS FIRST LIMIT 10"#
+    assert asc.binds.is_empty()
+    let desc = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek([SeekKey.desc(a).nulls(.First)], [Bind.Null], 10)?
+        .render(.Postgres)?
+    assert desc.sql ==
+        r#"SELECT "id" FROM "t" WHERE "a" IS NOT NULL ORDER BY "a" DESC NULLS FIRST LIMIT 10"#
+}
+
+test "a nulls-last key widens the comparison to cover the null block" {
+    let a = column<i64>("a")
+    let asc = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek([SeekKey.asc(a).nulls(.Last)], [Bind.I64(5)], 10)?
+        .render(.Postgres)?
+    assert asc.sql ==
+        r#"SELECT "id" FROM "t" WHERE ("a" > $1) OR ("a" IS NULL) ORDER BY "a" ASC NULLS LAST LIMIT 10"#
+    assert asc.binds == [Bind.I64(5)]
+    let desc = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek([SeekKey.desc(a).nulls(.Last)], [Bind.I64(5)], 10)?
+        .render(.Postgres)?
+    assert desc.sql ==
+        r#"SELECT "id" FROM "t" WHERE ("a" < $1) OR ("a" IS NULL) ORDER BY "a" DESC NULLS LAST LIMIT 10"#
+}
+
+test "a null cursor on a nulls-last key ends the walk instead of restarting it" {
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek([SeekKey.asc(column<i64>("a")).nulls(.Last)], [Bind.Null], 10)?
+    let s = page.render(.Sqlite)?
+    assert s.sql == r#"SELECT "id" FROM "t" WHERE 1 = 0 ORDER BY "a" ASC NULLS LAST LIMIT 10"#
+    assert s.binds.is_empty()
+}
+
+test "a composite cursor with a null keeps branch comparisons, not a row-value one" {
+    let a = column<i64>("a")
+    let b = column<i64>("b")
+    let page = Select.new(row2(a, b))
+        .from_table("t")
+        .seek([SeekKey.asc(a), SeekKey.asc(b).nulls(.First)], [Bind.I64(1), Bind.Null], 5)?
+    let s = page.render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "a", "b" FROM "t" WHERE ("a" > $1) OR (("a" = $2) AND ("b" IS NOT NULL)) ORDER BY "a" ASC, "b" ASC NULLS FIRST LIMIT 5"#
+    assert s.binds == [Bind.I64(1), Bind.I64(1)]
+}
+
+test "mixed directions drop the branch a null cursor cannot continue" {
+    let score = column<i64>("score")
+    let id = column<i64>("id")
+    let page = Select.new(row1(id))
+        .from_table("runs")
+        .r#where(compare(column<i64>("tenant"), .Eq, Bind.I64(4)))
+        .seek([SeekKey.desc(score).nulls(.Last), SeekKey.asc(id)], [Bind.Null, Bind.U64(9)], 5)?
+    let s = page.render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "id" FROM "runs" WHERE ("tenant" = $1) AND (("score" IS NULL) AND ("id" > $2)) ORDER BY "score" DESC NULLS LAST, "id" ASC LIMIT 5"#
+    assert s.binds == [Bind.I64(4), Bind.U64(9)]
+}
+
+test "the nulls clause rides on the ordering of every page" {
+    let a = column<i64>("a")
+    let b = column<i64>("b")
+    let first = Select.new(row2(a, b))
+        .from_table("t")
+        .seek([SeekKey.asc(a).nulls(.Last), SeekKey.desc(b).nulls(.First)], [], 10)?
+        .render(.Postgres)?
+    assert first.sql ==
+        r#"SELECT "a", "b" FROM "t" ORDER BY "a" ASC NULLS LAST, "b" DESC NULLS FIRST LIMIT 10"#
+    assert first.binds.is_empty()
+    let next = Select.new(row2(a, b))
+        .from_table("t")
+        .seek([SeekKey.asc(a).nulls(.Last), SeekKey.desc(b).nulls(.First)], [Bind.I64(1), Bind.I64(2)], 10)?
+        .render(.Sqlite)?
+    assert next.sql ==
+        r#"SELECT "a", "b" FROM "t" WHERE (("a" > ?1) OR ("a" IS NULL)) OR (("a" = ?2) AND ("b" < ?3)) ORDER BY "a" ASC NULLS LAST, "b" DESC NULLS FIRST LIMIT 10"#
+    assert next.binds == [Bind.I64(1), Bind.I64(1), Bind.I64(2)]
+}
+
+test "naming a position on one key does not license a null on another" {
+    let trailing: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek(
+            [SeekKey.asc(column<i64>("a")).nulls(.Last), SeekKey.asc(column<i64>("b"))],
+            [Bind.I64(1), Bind.Null],
+            10
+        )?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert trailing == .Some(Error.NullCursorValue { index: 1 })
+    let leading: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek(
+            [SeekKey.asc(column<i64>("a")), SeekKey.desc(column<i64>("b")).nulls(.First)],
+            [Bind.Null, Bind.Null],
+            10
+        )?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert leading == .Some(Error.NullCursorValue { index: 0 })
+}
+
 test "seek requires its own ordering and cannot combine with offset" {
     let base = Select.new(row1(column<i64>("id"))).from_table("users")
     let empty = try base.clone().seek([], [], 10)

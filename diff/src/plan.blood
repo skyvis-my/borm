@@ -1,0 +1,158 @@
+namespace bf_diff
+
+priv fn rename_hints(before: Schema, after: Schema, renames: RenameMap) -> Map<str, str> {
+    let hints: Map<str, str> = Map.new()
+    for item in rename_suggestions(before, after, renames) {
+        let confident = !item.ambiguous && item.confidence >= 0.5
+        if item.kind == "table" {
+            let detail = if confident {
+                "If '${item.source}' was renamed to '${item.target}', declare it in renames to keep the rows."
+            } else {
+                "A same-name table was added; if this is a rename, declare it in renames to keep the rows."
+            }
+            hints.insert("table|${std.text.lower(item.source)}", detail)
+        } else {
+            let detail = if confident {
+                "If ${item.table}.${item.source} was renamed to ${item.target}, declare it in renames to keep the values."
+            } else {
+                "If this column was renamed, declare it in renames to keep the values."
+            }
+            hints.insert("column|${std.text.lower(item.table)}|${std.text.lower(item.source)}", detail)
+        }
+    }
+    hints
+}
+
+priv fn change_table(mut changes: Vec<Change>, dialect: Dialect, source: Table, target: Table, renames: RenameMap,
+                     options: PlanOptions, hints: Map<str, str>, detached: Set<str>) -> bool {
+    let columns = match_columns(source, target, renames)
+    let primary_changed = lower_names(source.primary.columns) != lower_names(target.primary.columns)
+    let keys = match_foreign(source, target, renames)
+    if dialect == .SQLite {
+        let removed: Vec<ForeignKey> = []
+        for fk in keys.dropped {
+            removed.push(fk.current.clone())
+        }
+        let reasons = sqlite_rebuild_reasons(source, target, columns, primary_changed, keys.added, removed, options.version)
+        if !reasons.is_empty() {
+            let lost: Vec<str> = []
+            if primary_changed && !source.primary.columns.is_empty() {
+                lost.push("the primary key on (${std.text.join(source.primary.columns, ", ")})")
+            }
+            for fk in removed {
+                lost.push("the foreign key (${std.text.join(fk.columns, ", ")}) to ${fk.ref_table}(${std.text.join(fk.ref_columns, ", ")})")
+            }
+            rebuild_sqlite(mut changes, source, target, columns.kept, columns.dropped, lost, reasons)
+            return true
+        }
+    }
+
+    for i in columns.added {
+        add_column(mut changes, dialect, target, target.columns[i])
+    }
+    for pair in columns.kept {
+        alter_columns(mut changes, dialect, target, source.columns[pair.source], target.columns[pair.target], options.expand_contract)
+    }
+    for i in columns.dropped {
+        let name = std.text.lower(source.columns[i].name)
+        drop_column(mut changes, dialect, target, source.columns[i],
+            hints.lookup("column|${std.text.lower(target.name)}|$name") ?? "")
+    }
+    if dialect == .Postgres {
+        change_primary(mut changes, source, target, primary_changed)
+        change_foreign(mut changes, source, target, keys, detached)
+    }
+    change_indexes(mut changes, dialect, source, target)
+    false
+}
+
+priv fn build_plan(before: Schema, after: Schema, renames: RenameMap, options: PlanOptions) -> Vec<Change> {
+    let dialect = after.dialect
+    let hints = rename_hints(before, after, renames)
+    let pairs = match_tables(before, after, renames)
+    let paired_sources: Set<u64> = Set.new()
+    let paired_targets: Set<u64> = Set.new()
+    let changes: Vec<Change> = []
+    let restore: Vec<Change> = []
+    let detached = if dialect == .Postgres { detach_keys(mut changes, mut restore, before, after, pairs, renames) } else { Set.new<str>() }
+    let pragmas = false
+    for pair in pairs {
+        paired_sources.insert(pair.source)
+        paired_targets.insert(pair.target)
+        let source = before.tables[pair.source].clone()
+        let target = after.tables[pair.target].clone()
+        if !same_name(source.name, target.name) {
+            pragmas = pragmas || dialect == .SQLite
+            step(mut changes, "expand", "rename_table", target.name,
+                "${alter_table(dialect, source)} RENAME TO ${quote(dialect, target.name)}", false,
+                "table '${source.name}' is renamed to '${target.name}'; renaming keeps rows, keys and indexes instead of dropping and recreating the table")
+        }
+    }
+    let added: Vec<u64> = []
+    for i in 0..after.tables.len() {
+        if !paired_targets.contains(i) {
+            added.push(i)
+        }
+    }
+    emit_created_tables(mut changes, before, after, added, pairs)
+    for pair in pairs {
+        if change_table(mut changes, dialect, before.tables[pair.source], after.tables[pair.target], renames, options, hints, detached) {
+            pragmas = true
+        }
+    }
+    let dropped: Vec<u64> = []
+    for i in 0..before.tables.len() {
+        if !paired_sources.contains(i) {
+            dropped.push(i)
+        }
+    }
+    emit_dropped_tables(mut changes, before, after, dropped, hints)
+    let ordered: Vec<Change> = []
+    if pragmas {
+        before_rebuild(mut ordered)
+        after_rebuild(mut changes)
+    }
+    for phase in ["expand", "backfill", "contract", "post"] {
+        if phase == "post" {
+            for change in restore {
+                ordered.push(change.clone())
+            }
+        }
+        for change in changes {
+            if change.phase == phase {
+                ordered.push(change.clone())
+            }
+        }
+    }
+    ordered
+}
+
+priv fn check_dialects(before: Schema, after: Schema) fails { Error } {
+    if before.dialect != after.dialect {
+        fail invalid("cannot diff a ${dialect_name(before.dialect)} schema against a ${dialect_name(after.dialect)} schema")
+    }
+}
+
+/// Plan a migration between two JSON schema documents using SQLite 3.35 or later.
+pub fn plan(before: str, after: str, renames: str) -> str fails { Error } {
+    plan_with(before, after, renames, false, [3, 35])?
+}
+
+/// Plan with optional PostgreSQL shadow-column rewrites and a minimum SQLite version.
+pub fn plan_with(before: str, after: str, renames: str, expand_contract: bool, min_sqlite_version: Vec<u64>) -> str fails { Error } {
+    let source = parse_schema(before)?
+    let target = parse_schema(after)?
+    check_dialects(source, target)?
+    let map = read_renames(renames, source, target)?
+    let options = PlanOptions { expand_contract: expand_contract, version: min_sqlite_version.clone() }
+    std.json.encode(build_plan(source, target, map, options))
+}
+
+/// Return ranked rename candidates with confidence, ambiguity and up to three alternatives.
+pub fn suggest_renames(before: str, after: str, renames: str) -> str fails { Error } {
+    let source = parse_schema(before)?
+    let target = parse_schema(after)?
+    check_dialects(source, target)?
+    let map = read_renames(renames, source, target)?
+    std.json.encode(rename_suggestions(source, target, map))
+}

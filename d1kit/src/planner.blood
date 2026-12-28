@@ -1,0 +1,201 @@
+namespace bf_d1kit
+
+pub struct PlanIssue {
+    pub code: str
+    pub severity: Severity
+    pub message: str
+    pub migration: Option<str> = .None
+}
+
+pub struct PlanStep {
+    pub key: str
+    pub migrations: Vec<Migration>
+    pub statements: Vec<Statement>
+    pub atomic: bool = true
+}
+
+pub fn PlanStep.names(step: PlanStep) -> Vec<str> {
+    let names: Vec<str> = []
+    for migration in step.migrations { names.push(migration.name.clone()) }
+    names
+}
+
+pub fn PlanStep.sql_statements(step: PlanStep) -> u64 {
+    let count: u64 = 0
+    for migration in step.migrations { count += migration.statements.len() }
+    count
+}
+
+pub fn PlanStep.size_bytes(step: PlanStep) -> u64 {
+    let count: u64 = 0
+    for statement in step.statements { count += statement.sql.len() }
+    count
+}
+
+pub struct MigrationPlan {
+    pub steps: Vec<PlanStep> = []
+    pub applied: Vec<HistoryRecord> = []
+    pub issues: Vec<PlanIssue> = []
+    pub pending_names: Vec<str> = []
+    pub dialect: str = "sqlite"
+    pub history_table: str = ""
+    pub ownership: Ownership = .Managed
+    pub files: u64 = 0
+}
+
+pub fn MigrationPlan.errors(plan: MigrationPlan) -> Vec<PlanIssue> {
+    let errors: Vec<PlanIssue> = []
+    for issue in plan.issues { if issue.severity == .Error { errors.push(issue.clone()) } }
+    errors
+}
+
+pub fn MigrationPlan.warnings(plan: MigrationPlan) -> Vec<PlanIssue> {
+    let warnings: Vec<PlanIssue> = []
+    for issue in plan.issues { if issue.severity == .Warning { warnings.push(issue.clone()) } }
+    warnings
+}
+
+pub fn MigrationPlan.is_empty(plan: MigrationPlan) -> bool { plan.steps.is_empty() }
+
+pub fn MigrationPlan.raise_if_blocked(plan: MigrationPlan) fails { Error } {
+    let errors = plan.errors()
+    if !errors.is_empty() { fail Error.Blocked { issues: move errors } }
+}
+
+pub fn MigrationPlan.statement_count(plan: MigrationPlan) -> u64 {
+    let count: u64 = 0
+    for step in plan.steps { count += step.statements.len() }
+    count
+}
+
+@derive(Copy)
+pub struct PlanOptions {
+    pub for_d1: bool = false
+    pub allow_out_of_order: bool = false
+    pub allow_drift: bool = false
+    pub max_statements_per_batch: u64 = MAX_STATEMENTS_PER_BATCH
+    pub max_statement_bytes: Option<u64> = .None
+}
+
+priv fn issue(code: str, severity: Severity, message: str, migration: str) -> PlanIssue {
+    PlanIssue { code: code.clone(), severity: severity, message: message.clone(), migration: .Some(migration.clone()) }
+}
+
+pub fn build_plan(migrations: [Migration], records: [HistoryRecord], options: PlanOptions = PlanOptions {},
+    history: MigrationHistory = MigrationHistory {}, inserts: Map<str, Vec<Statement>> = Map.new(),
+    ensure: [Statement] = []) -> MigrationPlan {
+    let plan = MigrationPlan { files: migrations.len(), history_table: history.table_name.clone(), ownership: history.ownership }
+    let known = Set.new<str>()
+    let indexed = Map.new<str, HistoryRecord>()
+    for record in records {
+        if !record.name.is_empty() { indexed.insert(record.name.clone(), record.clone()) }
+    }
+    let max_applied: i64 = 0
+    for migration in migrations {
+        known.insert(migration.name.clone())
+        if indexed.get_view(migration.name) is .Some(record) {
+            plan.applied.push(record.to_owned())
+            let order = record.order_no ?? migration.order_no
+            max_applied = std.num.max(max_applied, order)
+        }
+    }
+    for name in indexed.keys_view() {
+        if !known.contains(name) {
+            plan.issues.push(issue("history_drift", if options.allow_drift { .Warning } else { .Error },
+                "$name is recorded in ${history.table_name} but has no file", name))
+        }
+    }
+    for group in migration_groups(migrations) {
+        let pending: Vec<Migration> = []
+        for migration in group.migrations {
+            if migration.no_transaction() {
+                plan.issues.push(issue("no_transaction", .Warning, "SQL may partially apply if this file fails", migration.name))
+            }
+            if migration.statements.is_empty() {
+                plan.issues.push(issue("empty_migration", .Error, "no statements to run", migration.name))
+            }
+            if indexed.get_view(migration.name) is .Some(record) {
+                if !record.checksum.is_empty() && !record.matches(migration) {
+                    plan.issues.push(issue("checksum_mismatch", .Error, "file checksum ${migration.checksum} differs from recorded ${record.checksum}", migration.name))
+                }
+            } else if !options.allow_out_of_order && !plan.applied.is_empty() && migration.order_no < max_applied {
+                plan.issues.push(issue("out_of_order", .Error, "order ${migration.order_no} is behind applied order $max_applied", migration.name))
+            } else {
+                plan.pending_names.push(migration.name.clone())
+                pending.push(migration.clone())
+            }
+        }
+        if pending.is_empty() { continue }
+        let key = group.name.clone() ?? pending[0].name.clone()
+        let statements: Vec<Statement> = if plan.steps.is_empty() { ensure.to_vec() } else { [] }
+        let atomic = true
+        for migration in pending {
+            if migration.no_transaction() { atomic = false }
+            if options.for_d1 {
+                for violation in check_d1_compatibility(migration.statements.view_of(), options.max_statement_bytes) {
+                    plan.issues.push(issue(violation.code, violation.severity, violation.message, migration.name))
+                }
+            }
+            for sql in migration.statements { statements.push(stmt(sql)) }
+            if inserts.get_view(migration.name) is .Some(rows) {
+                for row in rows.view_of() { statements.push(row.clone()) }
+            }
+        }
+        if options.for_d1 {
+            let injected: Vec<str> = []
+            if plan.steps.is_empty() { for statement in ensure { injected.push(statement.sql.clone()) } }
+            for migration in pending {
+                if inserts.get_view(migration.name) is .Some(rows) {
+                    for row in rows.view_of() { injected.push(row.sql.clone()) }
+                }
+            }
+            for violation in check_d1_compatibility(injected.view_of(), options.max_statement_bytes) {
+                plan.issues.push(issue(violation.code, violation.severity, violation.message, key))
+            }
+        }
+        if statements.len() > options.max_statements_per_batch {
+            plan.issues.push(issue("batch_too_large", .Error,
+                "${statements.len()} statements exceed the ${options.max_statements_per_batch} per-batch limit", key))
+        }
+        if !statements.is_empty() {
+            plan.steps.push(PlanStep { key: move key, migrations: move pending, statements: move statements, atomic: atomic })
+        }
+    }
+    plan
+}
+
+pub fn plan_source(source: MigrationSource, history: MigrationHistory, options: PlanOptions = PlanOptions {}) -> MigrationPlan
+    needs { Database, std.sys.Clock } fails { Error } {
+    let issues: Vec<PlanIssue> = []
+    for problem in source.problems {
+        issues.push(PlanIssue { code: if problem.contains("journal") { "journal_mismatch" } else { "invalid_source" },
+            severity: .Error, message: problem.clone() })
+    }
+    for problem in history.validate()? {
+        issues.push(PlanIssue { code: "history_schema", severity: .Error, message: problem.clone() })
+    }
+    if !issues.is_empty() { fail Error.Blocked { issues: move issues } }
+    let records = history.records()?
+    let columns = history.columns()?
+    let inserts = Map.new<str, Vec<Statement>>()
+    for migration in source.migrations {
+        inserts.insert(migration.name.clone(), history.insert_statements(migration, columns.view_of())?)
+    }
+    let ensure = history.ensure_table_statements()?
+    build_plan(source.migrations.view_of(), records.view_of(), options, history, inserts, ensure.view_of())
+}
+
+pub fn describe_plan(plan: MigrationPlan) -> str {
+    let text = "history table: ${plan.history_table} (${plan.ownership})\nfiles: ${plan.files}  applied: ${plan.applied.len()}  pending: ${plan.pending_names.len()}"
+    if plan.steps.is_empty() { text.push("\nnothing to apply") }
+    for i in 0..plan.steps.len() {
+        let step = plan.steps[i]
+        let mode = if step.atomic { "atomic" } else { "non-atomic" }
+        text.push("\n  ${i + 1}. ${std.text.join(step.names(), ", ")} — ${step.sql_statements()} statement(s), $mode")
+    }
+    for issue in plan.issues {
+        let label = if issue.severity == .Error { "error" } else { "warning" }
+        text.push("\n  $label: ${issue.code}: ${issue.message}")
+    }
+    text
+}

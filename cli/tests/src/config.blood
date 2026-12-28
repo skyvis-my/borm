@@ -1,0 +1,69 @@
+namespace bf_cli_checks
+
+fn configuration(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    let _ = json_run(p, 0, ["init", "--dry-run"])?
+    expect(!exists(p, "bloodflow.json")?, "init dry run created the config")?
+    let _ = json_run(p, 0, ["init", "--dir", "custom", "--dialect", "pg", "--schema-dir", "definitions", "--directory", "changes", "--no-example"])?
+    let custom = std.json.Value.parse(read(p, "custom/bloodflow.json")?)?
+    expect(custom.get("dialect")?.as_str() == .Some("postgresql"), "init did not normalize a dialect alias")?
+    expect(exists(p, "custom/changes/meta")? && !exists(p, "custom/definitions/0001_core.json")?, "init ignored custom paths or --no-example")?
+    init(p)?
+    let schema = read(p, "schema/0001_core.json")?
+    let _ = json_run(p, 5, ["init"])?
+    let _ = json_run(p, 0, ["init", "--force", "--name", "Reinitialized", "--db-url", "dev.db"])?
+    expect(read(p, "schema/0001_core.json")? == schema, "forced initialization overwrote a schema file")?
+    let config = read(p, "bloodflow.json")?
+    expect(config.contains("Reinitialized"), "forced initialization did not replace config")?
+
+    std.sys.Fs.make_dir_all(std.path.join(p.root, "nested/subdir"))?
+    let nested = Project { binary: p.binary.clone(), root: std.path.join(p.root, "nested/subdir") }
+    let _ = json_run(nested, 0, ["check"])?
+    let _ = json_run(nested, 0, ["generate", "--name", "core", "--config", "../../bloodflow.json"])?
+    expect(exists(p, "migrations/0000_core.sql")?, "relative artifact path used the invocation directory instead of the config directory")?
+    let forced = child(p, ["migrate", "--db-url", "flag.db", "--json"], .None, "env.db")?
+    exit_code(forced, 0, "database override on the command line")?
+    expect(exists(p, "flag.db")? && !exists(p, "env.db")? && !exists(p, "dev.db")?, "database URL precedence did not prefer the flag")?
+    let from_env = child(p, ["migrate", "--json"], .None, "env.db")?
+    exit_code(from_env, 0, "database override from the environment")?
+    expect(exists(p, "env.db")? && !exists(p, "dev.db")?, "database URL precedence did not prefer the environment over config")?
+    write(p, "malformed.json", "{")?
+    let _ = json_run(p, 3, ["check", "--config", "malformed.json"])?
+    let _ = json_run(p, 3, ["init", "--dir", "bad", "--dialect", "oracle"])?
+}
+
+fn offline_verification(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound } {
+    init(p)?
+    let _ = json_run(p, 0, ["generate", "--name", "core"])?
+    // This file cannot be opened as a SQLite database. Live verification must
+    // surface that failure, while an offline replay succeeds independently.
+    let poison = "intentionally not a SQLite database"
+    write(p, "dev.db", poison)?
+    let tracked = sqlite_shim(p, """
+        #!/bin/sh
+        for arg in "$$@"; do
+            if [ "$$arg" = "$$HOME/dev.db" ]; then touch "$$HOME/project-db-opened"; fi
+        done
+        exec /usr/bin/sqlite3 "$$@"
+    """)?
+    let _ = json_run(tracked, 0, ["verify"])?
+    expect(!exists(p, "project-db-opened")?, "offline verify opened the configured database")?
+    let _ = json_run(tracked, 3, ["verify", "--live"])?
+    expect(exists(p, "project-db-opened")?, "live verify skipped the configured database")?
+    expect(read(p, "dev.db")? == poison, "verification changed the configured database")?
+    let sql = read(p, "migrations/0000_core.sql")?
+    write(p, "migrations/0000_core.sql", "$sql\n-- unrecorded modification\n")?
+    let bad = json_run(p, 3, ["check"])?
+    expect(bad.encode().contains("0000_core.sql"), "integrity failure did not identify the modified migration")?
+    let _ = json_run(p, 3, ["verify", "--skip-replay"])?
+}
+
+fn d1_local(p: Project) needs { std.sys.Process }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p, "d1")?
+    let _ = json_run(p, 0, ["generate", "--name", "core"])?
+    let _ = json_run(p, 0, ["migrate"])?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name IN ('users', 'orders')")? == "2", "D1 CLI did not use the local SQLite stand-in")?
+    let _ = json_run(p, 0, ["pull", "--print"])?
+}

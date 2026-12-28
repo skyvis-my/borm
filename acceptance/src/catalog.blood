@@ -1,0 +1,87 @@
+namespace bf_acceptance
+
+priv fn generated_ddl(dialect: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(if dialect == "sqlite" { "build/notices.sqlite.sql" } else { "build/notices.pg.sql" })?
+}
+
+priv fn generated_model(dialect: str, extra_column: str) -> str
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let model = parse(std.sys.Fs.read_text("build/notices.json")?)?
+    let tables = values(model, "tables")?
+    expect(tables.len() == 1, "expected a generated catalog with one table")?
+    let table = tables[0]
+    let updated = std.json.object()
+    if table is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "columns" && !extra_column.is_empty() {
+                let columns = array(values[i])?
+                columns.push(parse(extra_column)?)
+                updated.push("columns", .List { items: columns.items.clone() })
+            } else {
+                updated.push(keys[i], values[i])
+            }
+        }
+    }
+    let target = std.json.object()
+    target.push("dialect", .Str { value: dialect.clone() })
+    let updated_tables: Vec<std.json.Value> = [updated.finish()]
+    target.push("tables", .List { items: updated_tables.items.clone() })
+    target.finish().encode()
+}
+
+priv fn catalog(dialect: str, url: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    // The catalog launcher already executed PostgreSQL DDL before running the example.
+    if dialect == "sqlite" { let _ = sql(dialect, url, generated_ddl(dialect)?)? }
+    let model = generated_model(dialect, "")?
+    let actual = live(dialect, url)?
+    bf_introspect.assert_valid(actual) catch {
+        error => fail .Assertion { detail: "invalid live catalog: ${bf_introspect.message(error)}" }
+    }
+    synced(actual, model, "live catalog to generated model")?
+    synced(model, actual, "generated model to live catalog")?
+
+    let tables = values(parse(actual)?, "tables")?
+    expect(tables.len() == 1, "expected exactly one live table")?
+    let table = tables[0]
+    let expected = values(parse(model)?, "tables")?[0]
+    expect(field(table, "name")? == field(expected, "name")?, "live table name differs")?
+    expect(table.get("primaryKey")? == expected.get("primaryKey")?.get("columns")?, "live primary key differs")?
+    expect(table.get("foreignKeys")? == expected.get("foreignKeys")?, "live foreign keys differ")?
+
+    let columns = values(table, "columns")?
+    let expected_columns = values(expected, "columns")?
+    expect(columns.len() == expected_columns.len(), "live column count differs")?
+    for i in 0..columns.len() {
+        let column = columns[i]
+        let expected_column = expected_columns[i]
+        let name = field(expected_column, "name")?
+        expect(field(column, "name")? == name, "live column order differs at $name")?
+        expect(boolean(column, "nullable")? == boolean(expected_column, "nullable")?, "$name nullability differs")?
+        let typ = field(expected_column, "type")?
+        if typ == "timestamptz(6)" {
+            typ = if dialect == "sqlite" { "text" } else { "timestamp(6) with time zone" }
+        }
+        expect(std.text.lower(field(column, "type")?) == typ, "$name type differs")?
+        let default = column.get("default")?
+        let expected_default = expected_column.get("default")?
+        expect(default.is_null() == expected_default.is_null() &&
+            normalized_scalar(default) == normalized_scalar(expected_default), "$name default differs")?
+    }
+
+    let expected_indexes = values(expected, "indexes")?
+    let index_count: u64 = 0
+    for index in values(table, "indexes")? {
+        if field(index, "origin")? != "explicit" { continue }
+        expect(index_count < expected_indexes.len(), "unexpected explicit live index")?
+        let expected_index = expected_indexes[index_count]
+        let expected_keys: Vec<str> = []
+        for key in values(expected_index, "columns")? { expected_keys.push(field(key, "column")?) }
+        let name = field(expected_index, "name")?
+        expect(field(index, "name")? == name, "live index name differs")?
+        expect(strings(index.get("columns")?)? == expected_keys, "$name columns differ")?
+        expect(boolean(index, "unique")? == boolean(expected_index, "unique")?, "$name uniqueness differs")?
+        index_count += 1
+    }
+    expect(index_count == expected_indexes.len(), "explicit index count differs")?
+}

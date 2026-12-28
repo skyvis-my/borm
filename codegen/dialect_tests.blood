@@ -86,3 +86,110 @@ test "quoted identifiers escape doubled quotes" {
     assert quote_ident(Dialect.Postgres, "id") == "\"id\""
     assert quote_ident(Dialect.Sqlite, "we\"ird") == "\"we\"\"ird\""
 }
+
+// MySQL 8 differs from the two dialects above in every rule the scanner depends on: markers are
+// anonymous `?` and nothing else, `'` and `"` both open a string, backticks open an identifier, `--`
+// only comments when a space or control character follows, `#` comments on its own, block comments do
+// not nest, and a `/*! ... */` body runs as SQL. Each statement text below was prepared against a
+// MySQL 8.0.46 server and counted by how many values EXECUTE accepted; the texts the server rejects
+// outright are the ones the scanner refuses to read as markers.
+
+test "mysql markers are anonymous question marks" {
+    assert placeholder(Dialect.Mysql, 1) == "?"
+    assert placeholder(Dialect.Mysql, 12) == "?"
+    assert Dialect.Mysql.name() == "mysql"
+}
+
+test "a bare mysql question mark is the next slot, in order" {
+    let found = scan_placeholders("SELECT ?, ?, ?", Dialect.Mysql)
+    assert found.len() == 3
+    assert found[0] == 1
+    assert found[1] == 2
+    assert found[2] == 3
+}
+
+test "mysql refuses a numbered marker rather than reading it as a slot" {
+    let found = scan_placeholders("SELECT ?2, ?1", Dialect.Mysql)
+    assert found.len() == 0
+    let sqlite = scan_placeholders("SELECT ?2, ?1", Dialect.Sqlite)
+    assert sqlite.len() == 2
+    assert sqlite[0] == 2
+    assert sqlite[1] == 1
+}
+
+test "mysql reads no dollar marker and no dollar quote" {
+    let found = scan_placeholders("SELECT $1, ?", Dialect.Mysql)
+    assert found.len() == 1
+    assert found[0] == 1
+}
+
+test "a question mark in a mysql string or identifier is text" {
+    let single = scan_placeholders("SELECT '?', ?", Dialect.Mysql)
+    assert single.len() == 1
+    assert single[0] == 1
+    let doubled = scan_placeholders("SELECT 'a''?', ?", Dialect.Mysql)
+    assert doubled.len() == 1
+    let backtick = scan_placeholders("SELECT 1 AS `col?`, ?", Dialect.Mysql)
+    assert backtick.len() == 1
+    assert backtick[0] == 1
+    let doubled_backtick = scan_placeholders("SELECT 1 AS `a``b?`, ?", Dialect.Mysql)
+    assert doubled_backtick.len() == 1
+}
+
+test "mysql reads double quotes as a string, or as an identifier that is still not code" {
+    let found = scan_placeholders(r#"SELECT "a?", ?"#, Dialect.Mysql)
+    assert found.len() == 1
+    assert found[0] == 1
+    let aliased = scan_placeholders(r#"SELECT 1 AS "a?", ?"#, Dialect.Mysql)
+    assert aliased.len() == 1
+}
+
+test "a mysql backslash escapes inside a string but not inside an identifier" {
+    let literal = scan_placeholders(r"SELECT 'a\?', ?", Dialect.Mysql)
+    assert literal.len() == 1
+    assert literal[0] == 1
+    let ident = scan_placeholders(r"SELECT 1 AS `a\`, ?, ?", Dialect.Mysql)
+    assert ident.len() == 2
+    assert ident[0] == 1
+    assert ident[1] == 2
+}
+
+test "a mysql double dash needs a space behind it, and a hash needs none" {
+    let arithmetic = scan_placeholders("SELECT 1--?", Dialect.Mysql)
+    assert arithmetic.len() == 1
+    let commented = scan_placeholders("SELECT 1 -- ?", Dialect.Mysql)
+    assert commented.len() == 0
+    let hash = scan_placeholders("SELECT ? # a ? comment", Dialect.Mysql)
+    assert hash.len() == 1
+    assert hash[0] == 1
+    let other = scan_placeholders("SELECT ? # ?", Dialect.Sqlite)
+    assert other.len() == 2
+}
+
+test "mysql block comments do not nest" {
+    let found = scan_placeholders("SELECT /* ? /* ? */ ?, ?", Dialect.Mysql)
+    assert found.len() == 2
+    assert found[0] == 1
+    assert found[1] == 2
+    let nested = scan_placeholders("SELECT /* ? /* ? */ */ x", Dialect.Sqlite)
+    assert nested.len() == 0
+}
+
+test "mysql runs a version comment as sql and reads a hint as data" {
+    let version = scan_placeholders("SELECT /*! ?, ? */, 1", Dialect.Mysql)
+    assert version.len() == 2
+    let numbered = scan_placeholders("SELECT /*!80031 ?, ? */, 1", Dialect.Mysql)
+    assert numbered.len() == 2
+    let after = scan_placeholders("SELECT /*! ? */, ?", Dialect.Mysql)
+    assert after.len() == 2
+    let hint = scan_placeholders("SELECT /*+ ? */ 1", Dialect.Mysql)
+    assert hint.len() == 0
+    let other = scan_placeholders("SELECT /*! ?, ? */, 1", Dialect.Sqlite)
+    assert other.len() == 0
+}
+
+test "mysql identifiers are quoted with backticks and double their own quote" {
+    assert quote_ident(Dialect.Mysql, "id") == "`id`"
+    assert quote_ident(Dialect.Mysql, "we`ird") == "`we``ird`"
+    assert quote_ident(Dialect.Mysql, "select") == "`select`"
+}

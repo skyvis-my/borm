@@ -11,12 +11,12 @@ specific prepared reads with a different dataset and protocol.
 
 ## Run from the workspace root
 
-Use Blood 0.0.25 and Python 3.13. Install the PostgreSQL binaries for
+Use Blood 0.0.25. Install the PostgreSQL binaries for
 17, 18 and 19, setting PG17_BIN, PG18_BIN and PG19_BIN as needed.
 
 ```sh
 make bench-matrix
-python3 benchmarks/analysis/analyze.py --dir build/bench-19 --json build/bench-19/report.json
+blood run bf_analysis.main -- --dir build/bench-19 --json build/bench-19/report.json
 make bench-resources
 make bench-d1
 ```
@@ -30,8 +30,13 @@ the default 7 rounds, 60 samples and 10 warmups per round.
 The matrix target tests correctness and writes build/workloads.md.
 The separate analyzer exits 1 on failure or 2 for inconclusive results.
 To replay the archived measurements, extract the tarball into a fresh
-build directory and run `python3 benchmarks/summary.py` from its parent
-with the repository's scripts available.
+directory and pass its path to the summary command from the workspace root.
+
+```sh
+recorded=$(mktemp -d)
+tar -xzf benchmarks/samples.tar.gz -C "$recorded"
+blood run bf_reports.main -- summary "$recorded"
+```
 
 ## What is timed
 
@@ -54,7 +59,8 @@ the analyzer found zero equal-work mismatches on each major.
 
 The summary compares nearest-rank percentiles within matched rounds,
 then reports median changes with 10,000 round resamples for p95 (seed
-271828). The rate uses the reciprocal of mean timed latency. The
+271828 with Blood's seeded random generator). The rate uses the reciprocal
+of mean timed latency. The
 diagnostic analyzer instead computes percentiles of individual call
 ratios. This is sensitive to single-call jitter. Its p95 is **not** the
 ratio of two p95 latencies. Keep the two reports separate.

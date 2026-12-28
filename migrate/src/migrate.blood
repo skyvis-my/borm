@@ -1,0 +1,176 @@
+namespace bf_migrate
+
+@derive(std.Json)
+priv struct BaselineResult {
+    baselined: Vec<str>
+    already: Vec<str>
+    pending: Vec<str>
+    target: Option<str>
+}
+
+priv fn baseline(mut conn: Connection, files: [Migration], opts: Options, directory: str) -> BaselineResult needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let limit = files.len()
+    if opts.target is .Some(target) {
+        let .Some(selected) = find_file(files, target) else { fail Error.Source("baseline target '$target' is not a file in $directory") }
+        limit = selected + 1
+    }
+    tables(mut conn)?
+    begin(mut conn)?
+    let rows = history(mut conn)?
+    let batch = next_batch(mut conn)?
+    let plan = order(files, rows)
+    for row in rows {
+        if row.status != "applied" { fail require_recovery(row) }
+    }
+    let result = BaselineResult { baselined: [], already: [], pending: [], target: opts.target.clone() }
+    for i in 0..files.len() {
+        let file = files[i]
+        let known = plan.skipped.contains(file.id)
+        if i >= limit {
+            if !known { result.pending.push(file.id.clone()) }
+            continue
+        }
+        if known {
+            result.already.push(file.id.clone())
+        } else {
+            record_baseline(mut conn, attempt(file, "baseline", batch))?
+            result.baselined.push(file.id.clone())
+        }
+    }
+    exec(mut conn, "COMMIT")?
+    result
+}
+
+priv fn recover(mut conn: Connection, files: [Migration], opts: Options) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let action = opts.action.clone() ?? ""
+    if !has_table(mut conn, HISTORY_TABLE)? { fail Error.Usage("no $HISTORY_TABLE table to recover") }
+    let has_progress = has_table(mut conn, PROGRESS_TABLE)?
+    let rows = history(mut conn)?
+    let batch = next_batch(mut conn)?
+    let resolved: Vec<str> = []
+    for row in rows {
+        let id = row.migration_id
+        if opts.migration_id is .Some(target) {
+            if target != id { continue }
+        }
+        let selected = find_file(files, id)
+        if action == "rechecksum" {
+            let .Some(i) = selected else { continue }
+            if files[i].checksum == row.checksum { continue }
+            exec(mut conn, "UPDATE $HISTORY_TABLE SET checksum = ${literal(files[i].checksum)}, error = NULL WHERE migration_id = ${literal(id)}")?
+        } else {
+            if row.status == "applied" { continue }
+            if action == "retry" {
+                if selected is .Some(i) {
+                    if files[i].directives.concurrent_index { drop_invalid_indexes(mut conn, files[i])? }
+                }
+            }
+            begin(mut conn)?
+            if action == "retry" {
+                let keeps_cursor = if selected is .Some(i) { files[i].directives.resumable } else { row.kind == "resumable" }
+                if has_progress && !keeps_cursor {
+                    exec(mut conn, "DELETE FROM $PROGRESS_TABLE WHERE migration_id = ${literal(id)}")?
+                }
+                exec(mut conn, "DELETE FROM $HISTORY_TABLE WHERE migration_id = ${literal(id)}")?
+            } else {
+                let checksum = if selected is .Some(i) { files[i].checksum.clone() } else { row.checksum.clone() }
+                let a = Attempt { id: id.clone(), checksum: checksum, kind: row.kind.clone(), started_at: stamp(), batch: batch }
+                record_baseline(mut conn, a)?
+                if has_progress { exec(mut conn, "DELETE FROM $PROGRESS_TABLE WHERE migration_id = ${literal(id)}")? }
+            }
+            exec(mut conn, "COMMIT")?
+        }
+        resolved.push(id.clone())
+    }
+    if opts.migration_id is .Some(target) {
+        if resolved.is_empty() {
+            let reason = if action == "rechecksum" { "does not differ from its file; nothing to rechecksum" } else { "is not pending or failed; nothing to recover" }
+            fail Error.Usage("$target $reason")
+        }
+    }
+    resolved
+}
+
+priv fn validate(action: str, opts: Options) -> u64 fails { Error } {
+    if action != "status" && action != "apply" && action != "baseline" && action != "recover" {
+        fail Error.Usage("unknown migration action $action")
+    }
+    if action == "recover" {
+        let change = opts.action.clone() ?? ""
+        if change != "retry" && change != "mark_applied" && change != "rechecksum" {
+            fail Error.Usage("recovery action must be 'retry', 'mark_applied' or 'rechecksum'")
+        }
+    }
+    if opts.timeout is .Some(value) { let _ = seconds(value, "timeout")? }
+    if opts.max_passes is .Some(0) { fail Error.Usage("max_passes must be an integer of at least 1") }
+    if opts.lock_timeout is .Some(value) { seconds(value, "lock_timeout")? } else { 30_000 }
+}
+
+priv fn sqlite_url(url: str) -> str {
+    if url.starts_with("sqlite://") { return url[9..url.len()].clone() }
+    if url.starts_with("sqlite:") { return url[7..url.len()].clone() }
+    url.clone()
+}
+
+priv fn file_path(url: str) -> str {
+    if url.starts_with("file:") {
+        let end = url.find("?") ?? url.len()
+        let path: str = ""
+        std.enc.push_percent_decode_lossy(mut path, url[5..end])
+        return path
+    }
+    url.clone()
+}
+
+priv fn dispatch(mut conn: Connection, action: str, url: str, directory: str, files: [Migration], opts: Options, lock: u64, started: u64) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    match action {
+        "apply" => std.json.encode(apply(mut conn, url, files, opts, lock, started)?),
+        "baseline" => std.json.encode(baseline(mut conn, files, opts, directory)?),
+        "recover" => std.json.encode(recover(mut conn, files, opts)?),
+        _ => fail Error.Usage("unknown migration action $action"),
+    }
+}
+
+priv fn run_live(action: str, postgres: bool, url: str, directory: str, files: [Migration], opts: Options, lock: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let started = std.sys.Clock.now()
+    let sqlite_path = if postgres { "" } else { file_path(url) }
+    let memory = sqlite_path == ":memory:" || url.contains("?mode=memory") || url.contains("&mode=memory")
+    if action == "status" {
+        let missing = !postgres && !memory && !(std.sys.Fs.exists(sqlite_path) catch { e => fail Error.Database(std.text.show(e)) })
+        let conn = open(if missing { ":memory:" } else { url }, postgres, !postgres && !missing && !memory)?
+        defer { close(move conn) }
+        configure(mut conn, lock)?
+        let database = if missing { sqlite_path.clone() } else { "" }
+        return std.json.encode(report_status(mut conn, files, database)?)
+    }
+    if !postgres && !memory {
+        // A second SQLite connection holds a reserved lock across committed migration units.
+        let canonical = std.path.resolve(sqlite_path) ?? sqlite_path.clone()
+        let guard = open("$canonical.bloodflow.lock", false, false)?
+        defer { close(move guard) }
+        configure(mut guard, lock)?
+        begin(mut guard)?
+        let conn = open(url, false, false)?
+        defer { close(move conn) }
+        configure(mut conn, lock)?
+        return dispatch(mut conn, action, url, directory, files, opts, lock, started)?
+    }
+    let conn = open(url, postgres, false)?
+    defer { close(move conn) }
+    configure(mut conn, lock)?
+    if postgres { advisory_lock(mut conn, lock)? }
+    dispatch(mut conn, action, url, directory, files, opts, lock, started)?
+}
+
+/// Run an ordered migration operation. Options and the returned report are JSON.
+pub fn run(action: str, dialect: str, url: str, directory: str, options: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let postgres = dialect == "postgres" || dialect == "postgresql"
+    if !postgres && dialect != "sqlite" { fail Error.Usage("unknown migration dialect $dialect") }
+    if url.is_empty() { fail Error.Usage("migration database URL must not be empty") }
+    let raw = if options.is_empty() { "{}" } else { options.clone() }
+    let opts = std.json.decode<Options>(raw) catch { e => fail Error.Usage("invalid migration options: ${std.text.show(e)}") }
+    let lock = validate(action, opts)?
+    let files = discover(directory)?
+    let database = if postgres { url.clone() } else { sqlite_url(url) }
+    run_live(action, postgres, database, directory, files, opts, lock)?
+}

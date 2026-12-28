@@ -1,0 +1,49 @@
+namespace bf_d1kit
+
+test "split compound triggers, doubled quotes, brackets, comments, and CASE" {
+    let script = """
+        CREATE TABLE [t;1](n TEXT);
+        -- comment ; should be kept
+        CREATE TRIGGER "tr" AFTER INSERT ON [t;1] BEGIN
+          UPDATE [t;1] SET n = CASE WHEN n='it''s;a' THEN 'b' ELSE n END;
+          INSERT INTO [t;1] VALUES ('ñ;');
+        END;
+        /* third ; statement */ SELECT n FROM [t;1];
+        -- ignored ;
+        """
+    let statements = split_statements(script)
+    assert statements.len() == 3
+    assert statements[1].contains("THEN 'b' ELSE n END;")
+    assert statements[1].contains("('ñ;');")
+    assert !statements[2].contains("ignored")
+    assert split_statements(render_statements(statements.view_of())) == statements
+    assert split_statements("SELECT 1").len() == 1
+    assert split_statements("; -- hi\n ; /* x */").is_empty()
+}
+
+test "inspect quoted qualified schema names and control statements" {
+    let objects = object_names(["/* outside */ CREATE UNIQUE INDEX IF NOT EXISTS main.\"idx weird\" ON t(x)",
+        "DROP TABLE [t]", "ALTER TABLE main.`a` ADD COLUMN b", "SELECT 'CREATE TABLE false_object'"])
+    assert objects.len() == 3
+    assert objects[0].name == "idx weird"
+    assert objects[1].kind == "table"
+    assert objects[2].name == "a"
+    assert leading_keyword(" \n/*p*/ -- skip\n SELECT 1") == "select"
+    for sql in ["BEGIN", "commit", "END", " /* hi */ ROLLBACK", "savepoint p", "release p"] {
+        assert is_transaction_control(sql)
+    }
+    assert !is_transaction_control("SELECT 'BEGIN'")
+    assert normalize_line_endings("a  \r\nb\r\tc  \n") == "a\nb\n\tc\n"
+}
+
+test "D1 policy distinguishes blocking controls from undocumented pragmas" {
+    let violations = check_d1_compatibility(["BEGIN", "ATTACH 'a' AS b", "DETACH b", "VACUUM", "REINDEX",
+        "PRAGMA journal_mode", "PRAGMA table_info(t)"])
+    assert violations.len() == 6
+    assert violations[0].code == "transaction_control"
+    assert violations[4].code == "unsupported_reindex"
+    assert violations[5].severity == .Warning
+    assert violations[5].code == "pragma_unsupported"
+    assert check_d1_compatibility(["SELECT 'é'"], .Some(10))[0].code == "statement_too_large"
+    assert check_d1_compatibility(["PRAGMA journal_mode"], .None, ["journal_mode"]).is_empty()
+}

@@ -154,6 +154,13 @@ priv fn check_insert(i: Insert, d: Dialect) fails { BuildError } {
             if target is .Any && d is .Postgres { fail .TargetRequired { dialect: d } }
         }
     }
+    // The clause-level refusal runs after `check_target` so that a `Constraint` arbiter — a more
+    // specific gap — is still reported as `OnConstraint` even on a dialect (MySQL 8) that rejects the
+    // whole `ON CONFLICT` clause. Every other target shape then fails as the unsupported clause rather
+    // than rendering syntax the server rejects.
+    if i.conflict.is_some() && !d.supports(.OnConflict) {
+        fail .Unsupported { dialect: d, feature: .OnConflict }
+    }
     check_returning(i)?
 }
 
@@ -219,7 +226,7 @@ priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>]) -> Query fai
             sql.push(")")
         }
     } else {
-        sql.push(" DEFAULT VALUES")
+        sql.push(d.default_values())
     }
     write_conflict(mut sql, mut binds, i, d)?
     push_returning(mut sql, d, i.returning, i.table)?

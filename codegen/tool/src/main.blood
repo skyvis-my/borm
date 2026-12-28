@@ -1,0 +1,388 @@
+namespace bf_gen
+
+priv const help_text: str = """
+Build-time static query compiler for Bloodflow.
+
+Usage:
+  blood run bf_gen.main -- generate --config FILE [--check]
+  blood run bf_gen.main -- generate --group NAME --tables FILE... --queries FILE... [--out DIR]
+  blood run bf_gen.main -- explain [CODE]
+
+Options:
+  --group NAME          generated namespace
+  --tables FILE...      JSON table descriptions
+  --queries FILE...     JSON query descriptions
+  --out DIR             output directory (default: gen/<group>)
+  --config FILE         group configuration
+  --check               report drift without writing
+  --no-prune            keep outputs this generator no longer produces
+  --mysql               also emit mysql.blood with anonymous ? markers
+  --print NAME          write one rendered file to stdout
+  --json                diagnostic and per-group summary as JSON
+  --quiet               suppress summaries and warnings
+  --on-unknown MODE     error or text (default: error)
+
+Exit codes: 0 ok, 1 diagnostics, 2 drift, 3 usage or an unknown code.
+"""
+
+priv struct Options {
+    command: str = ""
+    config: str = ""
+    name: str = ""
+    tables: Vec<str> = []
+    queries: Vec<str> = []
+    out: str = ""
+    print_file: str = ""
+    code: str = ""
+    json: bool = false
+    quiet: bool = false
+    unknown_text: bool = false
+    check: bool = false
+    no_prune: bool = false
+    mysql: bool = false
+    help: bool = false
+}
+
+priv struct Group {
+    name: str
+    tables: Vec<str>
+    queries: Vec<str>
+    out: str
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args())
+    }
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(opts) = parse_options(args) else { return 3 }
+    if opts.help {
+        write_stdout(help_text)
+        return 0
+    }
+    if opts.command == "explain" { return explain(opts.code) }
+    let diags = Diagnostics { unknown_text: opts.unknown_text }
+    let groups = groups_for(opts, mut diags)
+    let reports: Vec<std.json.Value> = []
+    let drift = false
+    for group in groups {
+        let .Some(report) = run_group(group, opts, mut diags) else { continue }
+        if field(report, "drift").as_bool() ?? false { drift = true }
+        reports.push(move report)
+    }
+    if opts.json {
+        let summary = "errors=${diags.errors} warnings=${diags.warnings} info=0"
+        let output = std.json.object()
+        output.push("ok", .Bool { value: diags.errors == 0 })
+        output.push("errors", std.json.Value.from_u64(diags.errors))
+        output.push("summary", json_string(summary))
+        output.push("groups", std.json.Value.parse(std.json.encode(reports)) ?? .Null)
+        write_stdout("${std.json.encode_pretty(output.finish())}\n")
+    } else if !diags.items.is_empty() && (!opts.quiet || diags.errors > 0) {
+        std.sys.Stdio.eprintln(diags.render().trim())
+    }
+    if diags.errors > 0 { return 1 }
+    if drift { return 2 }
+    0
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bf_gen: could not write stdout")
+    }
+}
+
+priv fn parse_options(args: [str]) -> Option<Options> needs { std.sys.Stdio } {
+    let opts = Options {}
+    let at: u64 = 0
+    while at < args.len {
+        let original = args[at]
+        let equals = if original.starts_with("--") { original.find("=") ?? original.len() } else { original.len() }
+        let flag = original[0..equals]
+        let attached = if equals < original.len() { original[equals + 1..original.len()].clone() } else { "" }
+        if flag == "-h" || flag == "--help" {
+            opts.help = true
+            return .Some(move opts)
+        }
+        if opts.command.is_empty() && (flag == "generate" || flag == "explain") {
+            opts.command = flag.clone()
+        } else if flag == "--json" || flag == "--quiet" || flag == "--check" || flag == "--no-prune" || flag == "--mysql" {
+            if equals < original.len() || ((flag == "--check" || flag == "--no-prune" || flag == "--mysql") && opts.command != "generate") {
+                return usage("unexpected argument '$original'")
+            }
+            match flag {
+                "--json" => { opts.json = true },
+                "--quiet" => { opts.quiet = true },
+                "--check" => { opts.check = true },
+                "--mysql" => { opts.mysql = true },
+                _ => { opts.no_prune = true }
+            }
+        } else if opts.command == "generate" && (flag == "--tables" || flag == "--queries") {
+            let paths: Vec<str> = []
+            if equals < original.len() {
+                paths.push(attached.clone())
+            } else {
+                while at + 1 < args.len && !args[at + 1].starts_with("-") {
+                    at += 1
+                    paths.push(args[at].clone())
+                }
+            }
+            if flag == "--tables" { opts.tables = move paths } else { opts.queries = move paths }
+        } else if flag == "--on-unknown" || (opts.command == "generate" && contains_word(["--config", "--group", "--out", "--print"], flag)) {
+            let value = attached.clone()
+            if equals == original.len() {
+                if at + 1 == args.len || args[at + 1].starts_with("-") { return usage("$flag needs an argument") }
+                at += 1
+                value = args[at].clone()
+            }
+            match flag {
+                "--config" => { opts.config = move value },
+                "--group" => { opts.name = move value },
+                "--out" => { opts.out = move value },
+                "--print" => { opts.print_file = move value },
+                _ => {
+                    if value != "error" && value != "text" { return usage("--on-unknown must be error or text") }
+                    opts.unknown_text = value == "text"
+                }
+            }
+        } else if opts.command == "explain" && opts.code.is_empty() && !flag.starts_with("-") {
+            opts.code = flag.clone()
+        } else {
+            return usage("unexpected argument '$original'")
+        }
+        at += 1
+    }
+    if opts.command.is_empty() { return usage("expected generate or explain") }
+    .Some(move opts)
+}
+
+priv fn usage(message: str) -> Option<Options> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bf_gen: $message\nRun with --help for usage.")
+    .None
+}
+
+priv fn valid_group(name: str) -> bool {
+    if name.is_empty() || !ident_start(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !ident_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn groups_for(opts: Options, mut diags: Diagnostics) -> Vec<Group> needs { std.sys.Fs } {
+    let out: Vec<Group> = []
+    let no_source = Source { path: "" }
+    if opts.config.is_empty() {
+        if opts.name.is_empty() {
+            diags.add("error", "missing_group", "generate needs --group NAME or --config FILE", no_source, .None, "a group names one Blood namespace, so two groups cannot share a tree")
+        } else if !valid_group(opts.name) {
+            diags.error("bad_group_name", "group name '${opts.name}' is not a Blood identifier", no_source)
+        } else if opts.tables.is_empty() && opts.queries.is_empty() {
+            diags.error("missing_inputs", "group '${opts.name}' names no --tables or --queries file", no_source)
+        } else {
+            let dir = if opts.out.is_empty() { std.path.join("gen", opts.name) } else { opts.out.clone() }
+            out.push(Group { name: opts.name.clone(), tables: opts.tables.clone(), queries: opts.queries.clone(), out: move dir })
+        }
+        return out
+    }
+    let .Some(input) = read_input(opts.config, mut diags) else { return out }
+    let root = if input.root.is_object() { field(input.root, "groups") } else { input.root.clone() }
+    if !root.is_array() || root.len() == 0 {
+        diags.error("bad_config", "${opts.config}: expected a non-empty list under \"groups\"", input.source)
+        return out
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..root.len() {
+        let entry = root.at(i) ?? .Null
+        let .Some(name) = field(entry, "name").as_str() else {
+            diags.error("bad_group_entry", "${opts.config}: groups[$i] needs a string \"name\"", input.source)
+            continue
+        }
+        if !valid_group(name) {
+            diags.error("bad_group_name", "groups[$i].name '$name' is not a Blood identifier", input.source)
+            continue
+        }
+        if !seen.insert(name.clone()) {
+            diags.error("duplicate_group", "group '$name' appears twice in ${opts.config}", input.source)
+            continue
+        }
+        let dir = string_field(entry, "out")
+        if dir.is_empty() { dir = std.path.join("gen", name) }
+        out.push(Group { name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
+    }
+    out
+}
+
+priv fn path_list(value: std.json.Value) -> Vec<str> {
+    if value.as_str() is .Some(path) { return [path] }
+    let out: Vec<str> = []
+    if value.is_array() {
+        for i in 0..value.len() {
+            if (value.at(i) ?? .Null).as_str() is .Some(path) { out.push(move path) }
+        }
+    }
+    out
+}
+
+priv fn json_string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn explain(code: str) -> u8 needs { std.sys.Stdio } {
+    let codes = remedies()
+    if !code.is_empty() {
+        if codes.lookup(code) is .Some(message) {
+            write_stdout("$code\n  $message\n")
+            return 0
+        }
+        let close = nearest(code, codes.keys_view())
+        let ideas = if close.is_empty() { "" } else { "; did you mean ${std.text.join(close, ", ")}" }
+        write_stdout("no code '$code'$ideas\n")
+        return 3
+    }
+    let result = ""
+    for key in sorted_keys(codes) {
+        result.push(key)
+        for i in key.len()..33 { result.push(" ") }
+        result.push("${codes.get(key) ?? ""}\n")
+    }
+    write_stdout(result)
+    0
+}
+
+priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Stdio } {
+    let errors = diags.errors
+    let inputs: Map<str, str> = Map.new()
+    let tables: Vec<Table> = []
+    let queries: Vec<CompiledQuery> = []
+    for file in group.tables {
+        if read_input(file, mut diags) is .Some(input) {
+            inputs.insert(file.clone(), digest(input.source.text))
+            for table in read_tables(input, mut diags) { tables.push(table.clone()) }
+        }
+    }
+    for file in group.queries {
+        if read_input(file, mut diags) is .Some(input) {
+            inputs.insert(file.clone(), digest(input.source.text))
+            for query in read_queries(input, mut diags) {
+                if compile_query(query, tables, file, mut diags) is .Some(compiled) { queries.push(move compiled) }
+            }
+        }
+    }
+    if diags.errors != errors { return .None }
+    check_collisions(group.name, tables, queries, opts.mysql, mut diags)
+    if diags.errors != errors { return .None }
+
+    let sources = sorted_keys(inputs)
+    let listed = if sources.is_empty() { "none" } else { std.text.join(sources, ", ") }
+    let files: Map<str, str> = Map.new()
+    if !tables.is_empty() {
+        files.insert("models.blood", emit_models(group.name, tables, listed))
+    }
+    for query in queries {
+        let rel = "q_${snake(query.query.name)}.blood"
+        files.insert(move rel, emit_query(group.name, query, query.source, mut diags))
+    }
+    files.insert("metadata.blood", emit_metadata(group.name, tables, queries, listed))
+    if opts.mysql && !queries.is_empty() {
+        files.insert("mysql.blood", emit_mysql(group.name, queries, listed))
+    }
+    if !opts.print_file.is_empty() {
+        return print_one(opts.print_file, group.name, files, mut diags)
+    }
+
+    let result = apply(group.out, files, inputs, opts.check, !opts.no_prune, mut diags)
+    let empty = Source { path: "" }
+    if !result.foreign.is_empty() {
+        diags.add("warning", "foreign_output", "${group.out} holds files this generator did not write: ${std.text.join(result.foreign, ", ")}", empty, .None, "keep hand-written code beside a generated tree")
+    }
+    if result.unreadable {
+        diags.add("warning", "unreadable_manifest", "${group.out}/manifest.json: unreadable manifest", empty, .None, "every file is re-rendered and the manifest is rewritten")
+    }
+    let report = std.json.object()
+    report.push("group", json_string(group.name))
+    report.push("out", json_string(group.out))
+    let drift = opts.check && result.changed()
+    report.push("drift", .Bool { value: drift })
+    if drift {
+        diags.add("warning", "output_drift", "${group.out} is not up to date with its inputs", empty, .None, "run: blood run bf_gen.main -- generate with the same inputs")
+        report.push("detail", json_string(result.describe()))
+        report.push("write", std.json.Value.parse(std.json.encode(result.write)) ?? .Null)
+        report.push("prune", std.json.Value.parse(std.json.encode(result.prune)) ?? .Null)
+        if !opts.json {
+            let write = if result.write.is_empty() { "nothing" } else { std.text.join(result.write, ", ") }
+            let prune = if result.prune.is_empty() { "nothing" } else { std.text.join(result.prune, ", ") }
+            std.sys.Stdio.eprintln("drift in ${group.out}: ${result.describe()}\n  would write: $write\n  would prune: $prune")
+        }
+    } else {
+        report.push("tables", std.json.Value.from_u64(tables.len()))
+        report.push("queries", std.json.Value.from_u64(queries.len()))
+        report.push("files", std.json.Value.from_u64(files.len()))
+        report.push("plan", json_string(result.describe()))
+        if !opts.json && !opts.quiet {
+            write_stdout("${group.name}: ${tables.len()} table(s), ${queries.len()} query(ies), ${files.len()} file(s) -> ${group.out} (${result.describe()})\n")
+        }
+    }
+    .Some(report.finish())
+}
+
+priv fn print_one(wanted: str, group: str, files: Map<str, str>, mut diags: Diagnostics) -> Option<std.json.Value> needs { std.sys.Stdio } {
+    let available: Vec<str> = []
+    let query = "q_${snake(wanted)}"
+    for rel in sorted_keys(files) {
+        let stem = rel[0..rel.len() - 6]
+        if stem == wanted || stem == query {
+            write_stdout(files.get(rel) ?? "")
+            let report = std.json.object()
+            report.push("printed", json_string(rel))
+            return .Some(report.finish())
+        }
+        available.push(stem.clone())
+    }
+    diags.add("error", "unknown_output", "group '$group' renders no file as '$wanted'", Source { path: "" }, .None, "available: ${std.text.join(available, ", ")}")
+    .None
+}
+
+priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], mysql: bool, mut diags: Diagnostics) {
+    let registry: Map<str, str> = Map.new()
+    let files: Map<str, str> = Map.new()
+    registry.insert("schema_meta", "group metadata")
+    for table in tables {
+        let owner = "table '${table.name}'"
+        claim(group, model_type(table.name), owner, mut registry, mut diags)
+        claim(group, "${blood_ident(table.name)}_meta", owner, mut registry, mut diags)
+        let columns: Map<str, str> = Map.new()
+        for col in table.columns {
+            claim(group, blood_ident(col.name), "$owner column '${col.name}'", mut columns, mut diags)
+        }
+    }
+    for compiled in queries {
+        let query = compiled.query
+        let name = blood_ident(query.name)
+        let owner = "query '${query.name}'"
+        claim(group, row_type(query.name), owner, mut registry, mut diags)
+        for symbol in ["${name}_pg", "${name}_lite", "bind_$name", "decode_$name", "${name}_meta"] {
+            claim(group, symbol, owner, mut registry, mut diags)
+        }
+        if mysql {
+            claim(group, "${name}_mysql", owner, mut registry, mut diags)
+            claim(group, "bind_${name}_mysql", owner, mut registry, mut diags)
+        }
+        claim(group, "q_${snake(query.name)}.blood", owner, mut files, mut diags)
+        let params: Map<str, str> = Map.new()
+        params.insert("out", "binder output")
+        for param in query.params {
+            claim(group, blood_ident(param.name), "$owner parameter '${param.name}'", mut params, mut diags)
+        }
+    }
+}
+
+priv fn claim(group: str, key: str, owner: str, mut registry: Map<str, str>, mut diags: Diagnostics) {
+    if registry.lookup(key) is .Some(previous) {
+        diags.add("error", "name_collision", "group '$group': 2 inputs would declare '$key': $previous, $owner", Source { path: "" }, .None, "generated names must stay unique")
+    } else {
+        registry.insert(key.clone(), owner.clone())
+    }
+}

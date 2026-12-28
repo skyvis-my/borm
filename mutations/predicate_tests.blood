@@ -43,6 +43,63 @@ test "null tests bind nothing" {
     assert Predicate.is_null("nick").bind_count() == 0
 }
 
+priv fn refuses_null(op: Op, column: str, instead: str) {
+    let got = try sql_of(Predicate.cmp(op, column, Value.Null))
+    assert got.err() == .Some(BuildError.NullCompare { column: column.clone(), op, instead: instead.clone() })
+}
+
+test "a comparison against null is refused with an operator-specific suggestion" {
+    refuses_null(.Eq, "nick", "is_null")
+    refuses_null(.Ne, "nick", "is_not_null")
+    refuses_null(.Lt, "score", "a non-null value")
+    refuses_null(.Le, "score", "a non-null value")
+    refuses_null(.Gt, "id", "a non-null value")
+    refuses_null(.Ge, "id", "a non-null value")
+    let sqlite = try (Delete { table: users(), filters: [Predicate.cmp(.Eq, "nick", Value.Null)] }).build(.Sqlite)
+    assert sqlite.err() == .Some(BuildError.NullCompare { column: "nick", op: .Eq, instead: "is_null" })
+}
+
+test "a null operand is refused however the comparison is nested" {
+    let both = try sql_of(Predicate.And([Predicate.cmp(.Eq, "id", Value.Int(1)), Predicate.cmp(.Eq, "nick", Value.Null)]))
+    assert both.err() == .Some(BuildError.NullCompare { column: "nick", op: .Eq, instead: "is_null" })
+    let negated = try sql_of(Predicate.not(Predicate.cmp(.Ne, "nick", Value.Null)))
+    assert negated.err() == .Some(BuildError.NullCompare { column: "nick", op: .Ne, instead: "is_not_null" })
+    let deep = try sql_of(Predicate.Not(Predicate.Or([Predicate.is_null("nick"), Predicate.cmp(.Ge, "score", Value.Null)])))
+    assert deep.err() == .Some(BuildError.NullCompare { column: "score", op: .Ge, instead: "a non-null value" })
+}
+
+test "a null operand is refused whether or not the table is checked" {
+    let gone = try sql_of(Predicate.cmp(.Eq, "nope", Value.Null))
+    assert gone.err() == .Some(BuildError.NullCompare { column: "nope", op: .Eq, instead: "is_null" })
+    let bare = try (Delete { table: anonymous(), filters: [Predicate.cmp(.Ne, "whatever", Value.Null)] }).build(.Sqlite)
+    assert bare.err() == .Some(BuildError.NullCompare { column: "whatever", op: .Ne, instead: "is_not_null" })
+}
+
+test "an upsert guard refuses null, an assignment still allows it" {
+    let guard = try (Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a@b.c")]]
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["email"])
+            sets: [Assignment.set("nick", Value.Null)]
+            check: .Some(Predicate.cmp(.Eq, "score", Value.Null))
+        })
+    }).build(.Postgres)
+    assert guard.err() == .Some(BuildError.NullCompare { column: "score", op: .Eq, instead: "is_null" })
+    let q = Update {
+        table: users()
+        sets: [Assignment.set("nick", Value.Null), Assignment.raw("meta", "'{}'")]
+        filters: [Predicate.is_null("score"), Predicate.cmp(.Eq, "id", Value.Int(4))]
+    }.build(.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1, \"meta\" = '{}' WHERE \"score\" IS NULL AND \"id\" = $2"
+    assert q.binds == [Value.Null, Value.Int(4)]
+    let cleared = Update { table: users() }.patch([Change.clear("nick"), Change.keep("meta")]).build(.Postgres)?
+    assert cleared.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1"
+    let required = try Update { table: users(), sets: [Assignment.set("email", Value.Null)] }.build(.Postgres)
+    assert required.err() == .Some(BuildError.NullInRequired { column: "email" })
+}
+
 test "conjunctions are parenthesised so a nested or cannot reassociate" {
     let a = Predicate.cmp(.Eq, "id", Value.Int(1))
     let b = Predicate.cmp(.Gt, "score", Value.Float(2.0))
@@ -102,8 +159,6 @@ test "a predicate checks the column it names" {
     assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
     let wrong = try sql_of(Predicate.cmp(.Eq, "id", Value.Text("x")))
     assert wrong.err() == .Some(BuildError.TypeMismatch { column: "id", expected: .Int, found: .Text })
-    let nulled = try sql_of(Predicate.cmp(.Eq, "email", Value.Null))
-    assert nulled.err() == .Some(BuildError.NullInRequired { column: "email" })
     let wide = try sql_of(Predicate.cmp(.Eq, "meta", Value.Json("{}")))
     assert wide.is_ok()
 }

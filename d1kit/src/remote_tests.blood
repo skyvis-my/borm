@@ -1,0 +1,143 @@
+namespace bf_d1kit
+
+priv fn test_d1_config() -> D1Config {
+    D1Config { account_id: "account", database_id: "database", api_token: "local-test-token" }
+}
+
+test "REST envelopes keep binds out of SQL and redact request traces" {
+    provide { std.sys.SystemFs, HttpTransport.FakeD1, std.sys.Clock.Fixed } {
+        let client = D1Client.new(test_d1_config())?
+        assert client.config.redacted().api_token == "[redacted]"
+        assert (try D1Client.new(D1Config { database_id: "../escape", account_id: "test", api_token: "x" })) is .Err(Error.Configuration { .. })
+        let _ = client.batch([
+            stmt("CREATE TABLE data(x TEXT, y INTEGER)"),
+            stmt("INSERT INTO data VALUES (?, ?)", [bf_sqlite.Value.text("a'1"), bf_sqlite.Value.Int(42)])
+        ])?
+        let requests = FakeD1Control.requests()
+        assert requests.len() == 1
+        assert requests[0].url.ends_with("/accounts/account/d1/database/database/query")
+        assert client.requests[0].headers.lookup("Authorization") == .Some("[redacted]")
+        assert client.requests[0].body.is_none()
+        let body = std.json.Value.parse(requests[0].body ?? "")?
+        let statements = json_field(body, "batch")
+        let insert = statements.at(1)?
+        assert json_string(insert, "sql") == "INSERT INTO data VALUES (?, ?)"
+        assert json_field(insert, "params").at(0)?.as_str() == .Some("a'1")
+        let vals = client.raw_rows(stmt("SELECT y, x FROM data"))?
+        assert vals[0][0].as_i64() == .Some(42)
+        assert vals[0][1].as_text() == .Some("a'1")
+        assert client.query(stmt("SELECT 1; SELECT 2"))?.len() == 2
+        assert client.read(stmt("SELECT x FROM data"))?.len() == 1
+        assert batch_sql([stmt(" "), stmt("SELECT 1")])?.len() == 1
+        assert parse_failed_statement_index("D1: ERROR IN LINE 2", 2) == .Some(1)
+        assert parse_failed_statement_index("D1: at line 3", 2).is_none()
+        assert encode_query([("name", "a &é")]) == "name=a%20%26%C3%A9"
+    }
+}
+
+test "read retries honor backoff and writes including a write CTE never replay" {
+    provide { std.sys.SystemFs, HttpTransport.FakeD1, std.sys.Clock.Fixed } {
+        let client = D1Client.new(test_d1_config())?
+        client.retry = RetryPolicy { base_delay: 1.0, jitter: 0.0, max_delay: 3.0 }
+        assert client.retry.delay_before(2, .Some(2.0), 0.0) == 2.0
+        assert client.retry.delay_before(10, .None, 0.0) == 3.0
+        FakeD1Control.enqueue(Fault { kind: .Http, status: 429, only_write: false, remaining: 2, retry_after: .Some("0.5") })
+        assert client.read(stmt("SELECT 1 AS n"))?.len() == 1
+        assert client.request_count == 3
+        assert client.retry_count == 2
+        FakeD1Control.enqueue(Fault { kind: .Timeout })
+        assert (try client.query(stmt("WITH s AS (SELECT 1) INSERT INTO t SELECT * FROM s"))) is .Err(Error.Indeterminate { .. })
+        assert client.request_count == 4
+        FakeD1Control.enqueue(Fault { kind: .Http, status: 403, code: 10000, only_write: false })
+        assert (try client.list_databases()) is .Err(Error.Api { status: 403, .. })
+        assert client.request_count == 5
+    }
+}
+
+test "atomic remote writes distinguish SQL rejection, ambiguous server errors, and short results" {
+    provide { std.sys.SystemFs, HttpTransport.FakeD1, std.sys.Clock.Fixed } {
+        let client = D1Client.new(test_d1_config())?
+        let failure = try client.execute_atomic([stmt("CREATE TABLE lost(x)"), stmt("INSERT INTO missing VALUES (1)")])
+        assert failure is .Err(Error.TransactionFailed { result: BatchResult { failed_index: .Some(1), .. } })
+        assert (try client.execute_atomic([stmt("SAVEPOINT s")])) is .Err(Error.UnsupportedStatement { .. })
+        let writes = FakeD1Control.writes()
+        FakeD1Control.enqueue(Fault { kind: .Http, status: 500, message: "D1_EXEC_ERROR: no such table" })
+        assert (try client.execute_atomic([stmt("CREATE TABLE fail(x)")])) is .Err(Error.TransactionFailed { .. })
+        FakeD1Control.enqueue(Fault { kind: .Http, status: 500 })
+        assert (try client.execute_atomic([stmt("CREATE TABLE retry(x)")])) is .Err(Error.OutcomeUnknown { .. })
+        FakeD1Control.enqueue(Fault { kind: .ShortBatch })
+        assert (try client.execute_atomic([stmt("CREATE TABLE returned_short(x)")])) is .Err(Error.OutcomeUnknown { .. })
+        assert FakeD1Control.writes() == writes + 3
+        let names = client.raw_rows(stmt("SELECT name FROM sqlite_master WHERE type='table'"))?
+        assert names.len() == 1
+        assert names[0][0].as_text() == .Some("returned_short")
+    }
+}
+
+test "remote administration uses one-shot writes and polls export with the returned bookmark" {
+    provide { std.sys.SystemFs, HttpTransport.FakeD1, std.sys.Clock.Fixed } {
+        let client = D1Client.new(test_d1_config())?
+        assert client.list_databases()?.len() == 1
+        let created = client.create_database("other", .Some("eu"), .Some("weur"))?
+        let id = json_string(created, "uuid")
+        assert json_string(client.get_database(.Some(id.clone()))?, "name") == "other"
+        assert client.find_database("other")?.is_some()
+        let _ = client.delete_database(id)?
+        assert (try client.get_database(.Some(id.clone()))) is .Err(Error.Api { status: 404, .. })
+        assert client.find_database("other")?.is_none()
+        let result = client.export(ExportOptions { poll_interval_ms: 0 })?
+        assert json_string(result, "status") == "complete"
+        let requests = FakeD1Control.requests()
+        let last = requests[requests.len() - 1]
+        assert last.url.ends_with("/export")
+        assert json_string(std.json.Value.parse(last.body ?? "")?, "current_bookmark") == "export-bookmark"
+    }
+}
+
+test "remote migration recovery proves commit, replays safely once, or stops" {
+    let config = test_d1_config()
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, HttpTransport.FakeD1, Database.Remote(config) } {
+        let history = MigrationHistory {}
+        let first = source([("0001_first", "CREATE TABLE first(x)")])?
+        let plan = plan_source(first, history, PlanOptions { for_d1: true })?
+        assert FakeD1Control.writes() == 0
+        assert apply_plan(plan, history, ApplyOptions { dry_run: true })?.ok()
+        assert FakeD1Control.writes() == 0
+        FakeD1Control.enqueue(Fault { kind: .Timeout, commit: true })
+        let committed = apply_plan(plan, history)?
+        assert committed.steps[0].reconciled
+        assert !committed.steps[0].replayed
+        assert FakeD1Control.writes() == 1
+        let replay = source([("0002_replay", "-- d1kit: idempotent\nCREATE TABLE IF NOT EXISTS replay(x)")])?
+        let allow = PlanOptions { for_d1: true, allow_drift: true }
+        let planned = plan_source(replay, history, allow)?
+        FakeD1Control.enqueue(Fault { kind: .Timeout })
+        let replayed = apply_plan(planned, history)?
+        assert replayed.steps[0].replayed
+        assert FakeD1Control.writes() == 3
+        let unsafe = source([("0003_unsafe", "CREATE TABLE unsafe(x)")])?
+        let stopped = plan_source(unsafe, history, allow)?
+        FakeD1Control.enqueue(Fault { kind: .Timeout })
+        assert (try apply_plan(stopped, history)) is .Err(Error.RecoveryRequired { .. })
+        assert FakeD1Control.writes() == 4
+        let inconsistent = source([("0004_inconsistent", "-- d1kit: idempotent\nCREATE TABLE inconsistent(x)")])?
+        let unhappy = plan_source(inconsistent, history, allow)?
+        FakeD1Control.enqueue(Fault { kind: .CommitWithoutHistory })
+        let report = apply_plan(unhappy, history, ApplyOptions { raise_on_error: false })?
+        assert !report.ok()
+        assert report.steps[0].batch.error.contains("atomicity violation")
+        assert !report.steps[0].replayed
+        assert FakeD1Control.writes() == 5
+    }
+}
+
+test "sequence D1 execution reports partial state and leaves the first statement committed" {
+    let config = test_d1_config()
+    config.transaction_mode = .Sequence
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, HttpTransport.FakeD1, Database.Remote(config) } {
+        let batch = Database.exec([stmt("CREATE TABLE first(x)"), stmt("INSERT INTO missing VALUES (1)")], true)?
+        assert batch.outcome == .Partial
+        assert batch.failed_index == .Some(1)
+        assert table_names()? == ["first"]
+    }
+}

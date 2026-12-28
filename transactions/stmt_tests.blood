@@ -137,11 +137,11 @@ test "importing unnumbered question marks numbers them in order" {
     assert got[1] == sql.Val.Text("x")
 }
 
-test "one imported statement renders numbered placeholders for every dialect" {
+test "one imported statement renders placeholders for each dialect" {
     let s = Sql.import(.Sqlite, "INSERT INTO t(a, b) VALUES(?, ?)", [sql.int(5i64), sql.real(1.5)])?
     assert s.render(.Sqlite)? == "INSERT INTO t(a, b) VALUES(?1, ?2)"
     assert s.render(.Postgres)? == "INSERT INTO t(a, b) VALUES($1, $2)"
-    assert s.render(.Mysql)? == "INSERT INTO t(a, b) VALUES(?1, ?2)"
+    assert s.render(.Mysql)? == "INSERT INTO t(a, b) VALUES(?, ?)"
     assert s.render(.Duckdb)? == "INSERT INTO t(a, b) VALUES($1, $2)"
 }
 
@@ -244,6 +244,60 @@ test "identifiers are quoted per dialect and unsafe names are refused" {
     assert (try quote_ident(.Postgres, "1abc")).err() is .Some(_)
 }
 
+test "the scanner reads mysql backticks as identifiers and backslashes as escapes" {
+    let ticks = placeholders(.Mysql, "SELECT `a\\`b` FROM t WHERE id = ?1")?
+    assert ticks.slots.len() == 1u64
+    assert ticks.slots[0] == Placeholder { at: 32u64, end: 34u64, slot: 1u64 }
+    assert ticks.foreign is .None
+    let quoted = placeholders(.Mysql, "SELECT 'don\\'t' AS d, \"x\\\"y\" AS q FROM t WHERE id = ?")?
+    assert quoted.slots.len() == 1u64
+    assert quoted.slots[0] == Placeholder { at: 52u64, end: 53u64, slot: 0u64 }
+    let doubled = placeholders(.Mysql, "SELECT 'it''s ?1' FROM t WHERE id = ?2")?
+    assert doubled.slots.len() == 1u64
+    assert doubled.slots[0] == Placeholder { at: 36u64, end: 38u64, slot: 2u64 }
+    let closed = placeholders(.Mysql, "SELECT '\\\\' AS root, ?1")?
+    assert closed.slots.len() == 1u64
+    assert closed.slots[0] == Placeholder { at: 21u64, end: 23u64, slot: 1u64 }
+}
+
+test "mysql needs whitespace or end of text after a double dash" {
+    let arith = placeholders(.Mysql, "SELECT ?1--?2")?
+    assert arith.slots.len() == 2u64
+    assert arith.slots[0] == Placeholder { at: 7u64, end: 9u64, slot: 1u64 }
+    assert arith.slots[1] == Placeholder { at: 11u64, end: 13u64, slot: 2u64 }
+    let tail = placeholders(.Mysql, "SELECT ?1 -- gone ?2\n?3")?
+    assert tail.slots.len() == 2u64
+    assert tail.slots[1] == Placeholder { at: 21u64, end: 23u64, slot: 3u64 }
+    let end = placeholders(.Mysql, "SELECT ?1--")?
+    assert end.slots.len() == 1u64
+    let hash = placeholders(.Mysql, "SELECT ?1 # gone ?2\n?3")?
+    assert hash.slots.len() == 2u64
+    assert hash.slots[1] == Placeholder { at: 20u64, end: 22u64, slot: 3u64 }
+    let lite = placeholders(.Sqlite, "SELECT ?1--?2")?
+    assert lite.slots.len() == 1u64
+    let marks = placeholders(.Sqlite, "SELECT ?1 # x ?2")?
+    assert marks.slots.len() == 2u64
+}
+
+test "square brackets quote an sqlite identifier and nothing in mysql" {
+    let lite = placeholders(.Sqlite, "SELECT [a ?1] FROM t WHERE b = ?2")?
+    assert lite.slots.len() == 1u64
+    assert lite.slots[0] == Placeholder { at: 31u64, end: 33u64, slot: 2u64 }
+    let mys = placeholders(.Mysql, "SELECT [a ?1] FROM t WHERE b = ?2")?
+    assert mys.slots.len() == 2u64
+    assert mys.slots[0] == Placeholder { at: 10u64, end: 12u64, slot: 1u64 }
+    assert mys.slots[1] == Placeholder { at: 31u64, end: 33u64, slot: 2u64 }
+}
+
+test "importing mysql counts the placeholders its quoting and comments really hide" {
+    let text = "SELECT `a\\`b`, 'x\\'y' FROM `t` /* ?1 */ WHERE id = ? AND name = ? -- ?3"
+    let s = Sql.import(.Mysql, text, [sql.int(7i64), sql.text("ada")])?
+    assert s.bind_count() == 2u64
+    assert s.render(.Mysql)?.contains("id = ? AND name = ?")
+    let short = try Sql.import(.Mysql, text, [sql.int(7i64)])
+    assert short.err() == .Some(Error.BindCount { placeholders: 2u64, binds: 1u64 })
+}
+
 test "rendered statements run against a real SQLite connection with ordered binds" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL)")?
@@ -282,4 +336,17 @@ test "rendered statements run against a real SQLite connection with ordered bind
         assert got.len() == 1u64
         assert got[0] == Row { a: 4i64, b: "dave" }
     }
+}
+
+test "mysql repeats bind values per occurrence and counts every marker against the ceiling" {
+    let stmt = Sql.literal("SELECT ")
+    let first = stmt.bind(42i64)?
+    stmt.push(", ")
+    let _ = stmt.bind("second")?
+    stmt.push(", ")
+    stmt.bind_slot(first)?
+    let out = stmt.render_all(.Mysql)?
+    assert out.sql == "SELECT ?, ?, ?"
+    assert out.params == [sql.int(42), sql.text("second"), sql.int(42)]
+    assert (try stmt.render_all_within(.Mysql, 2)).err() == .Some(Error.TooManyBinds { count: 3, limit: 2 })
 }

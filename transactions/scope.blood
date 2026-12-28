@@ -64,6 +64,7 @@ pub struct Scope {
     priv limits: Option<Limits>,
     priv stmt: u64,
     priv transport: Transport,
+    priv aborted: bool = false,
 }
 
 /// Build a scope with an explicit transport and limit set. A connection wiring uses this to declare
@@ -84,13 +85,13 @@ pub fn Scope.limited(s: Scope, limits: Limits) -> Scope {
         .Some(current) => Limits.narrow(current, limits),
         .None => limits,
     }
-    Scope { dialect: s.dialect, tx: s.tx, limits: .Some(next), stmt: s.stmt, transport: s.transport }
+    Scope { dialect: s.dialect, tx: s.tx, limits: .Some(next), stmt: s.stmt, transport: s.transport, aborted: s.aborted }
 }
 
 /// Opt into the connection's prepared-statement cache for this scope's statements. `stmt_id == 0`,
 /// the default, always asks for uncached execution.
 pub fn Scope.prepared(s: Scope, stmt_id: u64) -> Scope {
-    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: stmt_id, transport: s.transport }
+    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: stmt_id, transport: s.transport, aborted: s.aborted }
 }
 
 /// The dialect statements are rendered for.
@@ -135,12 +136,13 @@ pub fn Scope.transport(s: Scope) -> Transport { s.transport }
 /// Re-point a scope at a transaction handle. `Tx.scope` is the only way to get one of these, so an
 /// `In(id)` routing cannot be aimed at a transaction that has already ended.
 pub fn Scope.in_tx(s: Scope, tx: sql.TxScope) -> Scope {
-    Scope { dialect: s.dialect, tx, limits: s.limits, stmt: s.stmt, transport: s.transport }
+    Scope { dialect: s.dialect, tx, limits: s.limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted }
 }
 
 /// Refuse an operation that needs a live connection, which is what makes D1 batch-only rather than
 /// merely inconvenient.
 pub fn Scope.require_direct(s: Scope) -> () fails { Error } {
+    if s.aborted && s.tx is .In(id) { fail Error.TxAborted { tx_id: id } }
     if s.transport is .BatchOnly { fail Error.Unsupported { what: Unsupported.InteractiveTx, dialect: s.dialect } }
 }
 
@@ -148,6 +150,7 @@ pub fn Scope.require_direct(s: Scope) -> () fails { Error } {
 /// binds across the whole request. Called by `Batch.run` and `Batch.to_d1`, and worth calling directly
 /// when a query is assembled somewhere else.
 pub fn Scope.check_submission(s: Scope, ops: [sql.BatchOp]) -> () fails { Error } {
+    if s.aborted && s.tx is .In(id) { fail Error.TxAborted { tx_id: id } }
     if ops.len() == 0u64 { fail Error.EmptyBatch }
     let limit: u64 = Scope.max_statements(s)
     if limit > 0u64 && ops.len() > limit { fail Error.TooManyStatements { count: ops.len(), limit } }
@@ -162,7 +165,8 @@ pub fn Scope.check_submission(s: Scope, ops: [sql.BatchOp]) -> () fails { Error 
 /// here runs this first, so an oversized statement is a typed `bf_transactions.Error` rather than a
 /// driver error or a truncated bind list.
 pub fn Scope.accepts(s: Scope, move q: Sql) -> Sql fails { Error } {
-    let binds: u64 = q.bind_count()
+    if s.aborted && s.tx is .In(id) { fail Error.TxAborted { tx_id: id } }
+    let binds: u64 = if s.dialect is .Mysql { q.hole_count() } else { q.bind_count() }
     let per_statement: u64 = Scope.max_binds(s)
     if binds > per_statement { fail Error.TooManyBinds { count: binds, limit: per_statement } }
     let ceiling: u64 = Scope.max_request_binds(s)

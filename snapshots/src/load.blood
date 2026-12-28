@@ -1,0 +1,93 @@
+namespace bf_snapshots
+
+/// Identify the supported snapshot or journal layout from its JSON.
+pub fn format_of(source: str) -> str fails { Error } {
+    format_of_value(parse(source)?)?
+}
+
+priv fn format_of_value(data: std.json.Value) -> str fails { Error } {
+    if !data.is_object() { fail invalid("a snapshot must be a JSON object") }
+    let declared = get(data, "format")
+    if declared == s("bloodflow.snapshot") { return "bloodflow" }
+    if get(data, "entries").is_array() { return "journal" }
+    if !declared.is_null() { fail diagnostic("format_conflict", "unknown snapshot format ${declared.encode()}") }
+    let version = get(data, "version")
+    let kind = field(data, "type")
+    if get(data, "ddl").is_array() || get(data, "deltas").is_array() ||
+        (uses_entities(data, integer(version) ?? 0) && (kind == "base" || kind == "diff" || has(data, "prevIds"))) {
+        return "drizzle-entities"
+    }
+    if !has(data, "format") && !version.is_null() && get(data, "tables").is_object() { return "drizzle-nested" }
+    fail invalid("unrecognized document: expected a bloodflow snapshot, a Drizzle snapshot or a migration journal")
+}
+
+priv fn convert(data: std.json.Value, parent: Option<Vec<std.json.Value>>) -> std.json.Value fails { Error } {
+    match format_of_value(data)? {
+        "bloodflow" => canonical_schema(data)?,
+        "journal" => fail diagnostic("chain_error", "this file is a migration journal; call load() with its folder or load_migrations() for the whole series"),
+        _ => drizzle_schema(data, parent)?
+    }
+}
+
+/// Canonical JSON with stable ordering, two-space indentation and one trailing newline.
+pub fn loads(source: str) -> str fails { Error } {
+    render(convert(parse(source)?, .None)?)?
+}
+
+/// Materialize a Drizzle delta against the supplied ordered entity rows.
+pub fn loads_with_parent(source: str, rows: Vec<std.json.Value>) -> str fails { Error } {
+    render(convert(parse(source)?, .Some(rows.clone()))?)?
+}
+
+priv fn read_document(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let source = std.sys.Fs.read_text(path) catch { _ => fail invalid("$path: cannot read the file") }
+    parse(source) catch { error => fail located(error, path) }
+}
+
+priv fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn parent_path(path: str) -> str {
+    std.path.parent(path) ?? "."
+}
+
+priv fn path_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if info.kind != .Symlink { return .Some(info.kind) }
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    let target = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return .None }
+    .Some(target.kind)
+}
+
+priv fn journal_root(path: str) -> str {
+    let folder = parent_path(path)
+    if leaf(folder) == "meta" { parent_path(folder) } else { folder.clone() }
+}
+
+/// Read a canonical snapshot, a Drizzle snapshot, a journal, or a migration directory.
+pub fn load(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let kind = path_kind(path)
+    if kind == .Some(.Dir) { return latest(load_migrations(path)?)? }
+    if kind.is_none() { fail located(invalid("no such snapshot"), path) }
+    let data = read_document(path)?
+    let format = format_of_value(data) catch { error => fail located(error, path) }
+    if format == "journal" { return latest(load_migrations(journal_root(path))?)? }
+    render(convert(data, .None)?) catch { error => fail located(error, path) }
+}
+
+/// Validate a snapshot and write its canonical bytes, creating parent directories as needed.
+pub fn dump(source: str, path: str) needs { std.sys.Fs } fails { Error } {
+    let canonical = loads(source)?
+    std.sys.Fs.make_dir_all(parent_path(path)) catch { _ => fail invalid("$path: cannot create the parent directory") }
+    std.sys.write_text(path, canonical) catch { _ => fail invalid("$path: cannot write the file") }
+}
+
+/// SHA-256 of canonical snapshot bytes.
+pub fn digest(canonical: str) -> str {
+    let bytes = std.crypto.sha256(std.bytes.of_str(canonical))
+    let hex = std.bytes.Bytes.new()
+    for byte in bytes { hex.push_hex(byte.to_u64(), 2, .Lower) }
+    hex.to_str() ?? ""
+}

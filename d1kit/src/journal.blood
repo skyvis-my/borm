@@ -1,0 +1,206 @@
+namespace bf_d1kit
+
+pub const JOURNAL_FILE: str = "_journal.json"
+pub const JOURNAL_VERSION: str = "7"
+
+pub struct JournalEntry {
+    pub idx: i64
+    pub tag: str
+    pub when: i64 = 0
+    pub version: str = JOURNAL_VERSION
+    pub dialect: str = "sqlite"
+    pub breakpoints: bool = true
+    pub folder: Option<str> = .None
+    pub extra: std.json.Value = .Null
+}
+
+pub fn JournalEntry.resolved_folder(entry: JournalEntry) -> str {
+    if entry.folder is .Some(folder) && !folder.is_empty() { return folder.clone() }
+    let end = entry.tag.find("_") ?? entry.tag.len()
+    let head = entry.tag[0..end]
+    let number: Option<u64> = try std.num.parse_u64(head)
+    if number.is_some() { head.clone() } else { entry.tag.clone() }
+}
+
+pub fn JournalEntry.sql_filename(entry: JournalEntry) -> str { "${entry.tag}.sql" }
+
+pub struct Journal {
+    pub version: str = JOURNAL_VERSION
+    pub dialect: str = "sqlite"
+    pub entries: Vec<JournalEntry> = []
+}
+
+pub fn Journal.next_idx(journal: Journal) -> i64 {
+    let maximum: i64 = -1
+    for entry in journal.entries {
+        maximum = std.num.max(maximum, entry.idx)
+    }
+    if maximum == std.i64.MAX { return maximum }
+    maximum + 1
+}
+
+pub fn Journal.tags(journal: Journal) -> Vec<str> {
+    let tags: Vec<str> = []
+    for entry in journal.entries { tags.push(entry.tag.clone()) }
+    tags
+}
+
+pub fn Journal.sorted_entries(journal: Journal) -> Vec<JournalEntry> {
+    let entries = journal.entries.clone()
+    entries.sort_by { a, b =>
+        if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { std.text.cmp(a.tag, b.tag) }
+    }
+    entries
+}
+
+pub fn Journal.entry_for(journal: Journal, tag: str) -> Option<JournalEntry> {
+    for entry in journal.entries {
+        if entry.tag == tag { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub fn Journal.add(mut journal: Journal, tag: str, when: i64, folder: Option<str> = .None, breakpoints: bool = true) fails { Error } {
+    if journal.entry_for(tag).is_some() {
+        fail Error.Journal { message: "journal already contains tag $tag" }
+    }
+    journal.entries.push(JournalEntry {
+        idx: journal.next_idx(), tag: tag.clone(), when: when, folder: folder.clone(), breakpoints: breakpoints
+    })
+}
+
+pub fn Journal.validate(journal: Journal) -> Vec<str> {
+    let problems: Vec<str> = []
+    let tags: Set<str> = Set.new()
+    let orders: Set<i64> = Set.new()
+    let low = std.i64.MAX
+    let high: i64 = 0
+    for entry in journal.entries {
+        if !tags.insert(entry.tag.clone()) { problems.push("duplicate journal tag ${entry.tag}") }
+        if !orders.insert(entry.idx) { problems.push("duplicate journal idx ${entry.idx}") }
+        if entry.idx < 0 { problems.push("negative journal idx for tag ${entry.tag}") }
+        if entry.tag.is_empty() { problems.push("journal entry with an empty tag") }
+        low = std.num.min(low, entry.idx)
+        high = std.num.max(high, entry.idx)
+    }
+    if low >= 0 && high >= low && high - low != journal.entries.len().to_i64() - 1 {
+        problems.push("journal idx values are not contiguous")
+    }
+    problems
+}
+
+pub fn Journal.cross_check(journal: Journal, files: [str]) -> Vec<str> {
+    let problems: Vec<str> = []
+    for entry in journal.entries {
+        let found = false
+        for file in files { if file == entry.tag { found = true } }
+        if !found { problems.push("journal references missing file ${entry.tag}.sql") }
+    }
+    for file in files {
+        if journal.entry_for(file).is_none() { problems.push("file $file.sql is not listed in the journal") }
+    }
+    problems
+}
+
+pub fn journal_path(directory: str, meta: str = "meta") -> str {
+    std.path.join(std.path.join(directory, meta), JOURNAL_FILE)
+}
+
+priv fn integer(value: std.json.Value, field: str) -> i64 fails { Error } {
+    if value.as_i64() is .Some(n) { return n }
+    if value.as_str() is .Some(text) {
+        let number: Option<i64> = try std.num.parse_i64(text)
+        if number is .Some(n) { return n }
+    }
+    fail Error.Journal { message: "journal field $field is not an integer" }
+}
+
+priv fn entry_from_json(value: std.json.Value) -> JournalEntry fails { Error } {
+    let .Object { keys: keys, values: values } = value else {
+        fail Error.Journal { message: "journal entry must be an object" }
+    }
+    let tag = json_field(value, "tag").as_str() ?? fail Error.Journal { message: "journal entry is missing a string tag" }
+    let idx = integer(json_field(value, "idx"), "idx")?
+    let when_value = json_field(value, "when")
+    let when = if when_value.is_null() { 0 } else { integer(when_value, "when")? }
+    let extra = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "tag" && key != "idx" && key != "when" && key != "version" &&
+            key != "breakpoints" && key != "folder" && key != "dialect" {
+            extra.push(key, values[i])
+        }
+    }
+    JournalEntry {
+        idx: idx, tag: move tag, when: when, version: json_string(value, "version", JOURNAL_VERSION),
+        dialect: json_string(value, "dialect", "sqlite"), breakpoints: json_field(value, "breakpoints").as_bool() ?? true,
+        folder: json_field(value, "folder").as_str(), extra: std.json.ObjectBuilder.finish(move extra)
+    }
+}
+
+priv fn entry_json(entry: JournalEntry) -> std.json.Value {
+    let object = std.json.object()
+    object.push("idx", std.json.Value.from_i64(entry.idx))
+    object.push("version", json_text(entry.version))
+    object.push("when", std.json.Value.from_i64(entry.when))
+    object.push("tag", json_text(entry.tag))
+    object.push("breakpoints", std.json.Value.Bool { value: entry.breakpoints })
+    if entry.folder is .Some(folder) && !folder.is_empty() { object.push("folder", json_text(folder)) }
+    if entry.extra is .Object { keys: keys, values: values } {
+        for i in 0..keys.len() { object.push(keys[i], values[i]) }
+    }
+    std.json.ObjectBuilder.finish(move object)
+}
+
+pub fn load_journal(directory: str, meta: str = "meta") -> Journal needs { std.sys.Fs } fails { Error } {
+    let path = journal_path(directory, meta)
+    if !(std.sys.Fs.exists(path) ?? false) { return Journal {} }
+    let data = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError => fail Error.Journal { message: "cannot read $path" }
+        std.Malformed => fail Error.Journal { message: "invalid UTF-8 in $path" }
+    }
+    let raw = std.json.Value.parse(data) catch {
+        std.json.Bad => fail Error.Journal { message: "invalid JSON in $path" }
+    }
+    if !raw.is_object() { fail Error.Journal { message: "$path must contain a JSON object" } }
+    let journal = Journal { version: json_string(raw, "version", JOURNAL_VERSION), dialect: json_string(raw, "dialect", "sqlite") }
+    if raw.get_view("entries") is .Some(entries) {
+        let .List { items: items } = entries else {
+            fail Error.Journal { message: "$path entries must be a list" }
+        }
+        for i in 0..items.len() { journal.entries.push(entry_from_json(items[i])?) }
+    }
+    let problems = journal.validate()
+    if !problems.is_empty() {
+        fail Error.Journal { message: "$path: ${std.text.join(problems, "; ")}" }
+    }
+    journal
+}
+
+pub fn atomic_write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+pub fn write_journal(directory: str, journal: Journal, meta: str = "meta") -> str needs { std.sys.Fs } fails { Error } {
+    let problems = journal.validate()
+    if !problems.is_empty() {
+        fail Error.Journal { message: "invalid journal: ${std.text.join(problems, "; ")}" }
+    }
+    let ordered = journal.sorted_entries()
+    let entries: Vec<std.json.Value> = []
+    for entry in ordered { entries.push(entry_json(entry)) }
+    let object = std.json.object()
+    object.push("version", json_text(journal.version))
+    object.push("dialect", json_text(journal.dialect))
+    object.push("entries", json_list(move entries))
+    let compact = std.json.ObjectBuilder.finish(move object).encode()
+    let text = std.json.format_pretty(compact) ?? compact
+    let path = journal_path(directory, meta)
+    atomic_write_text(path, "$text\n") catch {
+        std.sys.IoError => fail Error.Journal { message: "cannot atomically write $path" }
+    }
+    path
+}

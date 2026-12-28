@@ -7,18 +7,26 @@ namespace bloodflow_codegen
 pub enum Dialect {
     Postgres
     Sqlite
+    Mysql
 }
 
 pub fn Dialect.name(d: Dialect) -> str {
     match d {
         .Postgres => "postgres"
         .Sqlite => "sqlite"
+        .Mysql => "mysql"
     }
 }
 
 /// Marker for a 1-based parameter slot. Generated SQL is baked once per dialect, so this
 /// serves validation and diagnostics rather than run-time SQL assembly.
+///
+/// MySQL markers are anonymous, so `index` cannot appear in the text: the position of each `?`
+/// is what binds it, which makes emission order part of the generated contract.
 pub fn placeholder(d: Dialect, index: u64) -> str {
+    if d is .Mysql {
+        return "?"
+    }
     let out = if d is .Postgres { "$" } else { "?" }
     std.text.push_u64(mut out, index)
     out
@@ -28,24 +36,31 @@ pub fn placeholder_lead(d: Dialect) -> u8 {
     match d {
         .Postgres => 0x24
         .Sqlite => 0x3F
+        .Mysql => 0x3F
     }
 }
 
-/// Double-quotes an identifier. Both target dialects accept `"..."`; the branch is kept so a
-/// future divergence cannot silently leak into generated SQL.
+/// Quote an identifier. PostgreSQL and SQLite take `"..."` with an embedded quote doubled; MySQL 8
+/// takes backticks with an embedded backtick doubled. The branch is kept so a future divergence
+/// cannot silently leak into generated SQL.
 pub fn quote_ident(d: Dialect, name: str) -> str {
+    if d is .Mysql {
+        return "`${name.replace("`", "``")}`"
+    }
     let escaped = name.replace("\"", "\"\"")
     "\"${escaped}\""
 }
 
-/// 1-based parameter slots in `sql`, in order of appearance. String literals, quoted
-/// identifiers, dollar-quoted bodies and both comment forms are skipped, so a `$1` or `?2`
-/// written inside text is never counted. A bare SQLite `?` takes one more than the largest
-/// slot already seen, matching SQLite's own numbering.
+/// 1-based parameter slots in `sql`, in order of appearance. String literals, quoted identifiers,
+/// dollar-quoted bodies and comment forms are skipped, so a `$1`, `?2` or `?` written inside text
+/// is never counted. A bare SQLite `?` takes one more than the largest slot already seen, matching
+/// SQLite's own numbering. A bare MySQL `?` can only ever be the next slot, because MySQL counts
+/// its anonymous markers by position.
 ///
 /// Unlike the build-time scanner, this one is dialect-filtered: PostgreSQL treats `?` as an
-/// operator, so a baked `$n` statement re-scanned here never counts one. That is what lets
-/// `StaticQuery.validate` catch SQL baked for the other dialect.
+/// operator, and MySQL reads neither `$n` nor `?n` as a marker, so a statement baked for another
+/// dialect re-scans here as a different set of slots. That is what lets `StaticQuery.validate`
+/// catch SQL baked for the other dialect.
 pub fn scan_placeholders(sql: str, d: Dialect) -> Vec<u64> {
     let found: Vec<u64> = []
     let lead = placeholder_lead(d)
@@ -57,21 +72,29 @@ pub fn scan_placeholders(sql: str, d: Dialect) -> Vec<u64> {
         }
         let c = sql.byte(i)
 
-        if c == 0x2D && i + 1 < n && sql.byte(i + 1) == 0x2D {
+        if c == 0x2D && opens_line_comment(sql, i, d) {
             continue(skip_line_comment(sql, i + 2), highest)
         }
+        if c == 0x23 && d is .Mysql {
+            // `#` runs to the end of the line in MySQL and means nothing elsewhere.
+            continue(skip_line_comment(sql, i + 1), highest)
+        }
         if c == 0x2F && i + 1 < n && sql.byte(i + 1) == 0x2A {
-            continue(skip_block_comment(sql, i + 2), highest)
+            let .Some(body) = executable_comment_body(sql, i + 2, d) else {
+                continue(skip_block_comment(sql, i + 2, d), highest)
+            }
+            continue(body, highest)
         }
-        if c == 0x27 || c == 0x22 {
-            continue(skip_delimited(sql, i, c), highest)
+        if is_quote(c, d) {
+            continue(skip_quoted(sql, i, c, d), highest)
         }
-        if c == 0x24 {
+        if c == 0x24 && d != Dialect.Mysql {
             if inside_ident(sql, i) {
                 continue(i + 1, highest)
             }
             // A `$` that follows an identifier byte continues that identifier: PostgreSQL allows
-            // `$` inside names, so `col$1` is one name and not a reference to slot 1.
+            // `$` inside names, so `col$1` is one name and not a reference to slot 1. MySQL allows
+            // it too, and has no `$` marker to confuse it with.
             let .Some(after_body) = skip_dollar_quote(sql, i) else {
                 let .Some((value, next)) = digits_after(sql, i + 1) else {
                     continue(i + 1, highest)
@@ -83,6 +106,12 @@ pub fn scan_placeholders(sql: str, d: Dialect) -> Vec<u64> {
         }
         if c == lead && c != 0x24 {
             // `$` is handled above, including the identifier case, so it cannot be reached twice.
+            if d is .Mysql && i + 1 < n && is_digit(sql.byte(i + 1)) {
+                // MySQL has no numbered marker: `?1` is a marker followed by a literal, a statement
+                // the server refuses. Counting one would let SQL baked for another dialect bind its
+                // values in the wrong order instead of failing validation.
+                continue(i + 1, highest)
+            }
             let .Some((value, next)) = digits_after(sql, i + 1) else {
                 let slot = highest + 1
                 found.push(slot)
@@ -93,6 +122,45 @@ pub fn scan_placeholders(sql: str, d: Dialect) -> Vec<u64> {
         }
 
         continue(i + 1, highest)
+    }
+}
+
+/// `'` and `"` open a string in every target dialect; MySQL reads `"` as an identifier quote under
+/// ANSI_QUOTES, which is still not code. Backticks quote identifiers in MySQL and are an ordinary
+/// character in the others.
+priv fn is_quote(c: u8, d: Dialect) -> bool {
+    c == 0x27 || c == 0x22 || (c == 0x60 && d is .Mysql)
+}
+
+/// `--` opens a line comment, except that MySQL requires the second dash to be followed by
+/// whitespace or a control character, so `a--1` is `a - -1` there and a marker behind the dashes
+/// stays a marker. `at` points at the first dash.
+priv fn opens_line_comment(sql: str, at: u64, d: Dialect) -> bool {
+    let n = sql.len()
+    if at + 1 >= n || sql.byte(at) != 0x2D || sql.byte(at + 1) != 0x2D {
+        return false
+    }
+    d != Dialect.Mysql || at + 2 >= n || is_control(sql.byte(at + 2))
+}
+
+priv fn is_control(c: u8) -> bool {
+    c <= 0x20 || c == 0x7F
+}
+
+/// `at` points just past `/*`. MySQL parses the body of a `/*! ... */` version comment as SQL, so a
+/// marker written there is a real parameter and scanning resumes inside it. `at` then returns the
+/// offset past the opening `/*!` and its optional version number. `.None` — meaning: skip the whole
+/// comment — covers an ordinary block comment and a `/*+ ... */` optimizer hint, whose body is data.
+priv fn executable_comment_body(sql: str, at: u64, d: Dialect) -> Option<u64> {
+    let n = sql.len()
+    if d != Dialect.Mysql || at >= n || sql.byte(at) != 0x21 {
+        return .None
+    }
+    loop (i: u64 = at + 1) {
+        if i >= n || !is_digit(sql.byte(i)) {
+            break .Some(i)
+        }
+        continue(i + 1)
     }
 }
 
@@ -140,14 +208,16 @@ priv fn skip_line_comment(sql: str, at: u64) -> u64 {
     }
 }
 
-/// `at` points just past `/*`. Block comments nest in both target dialects.
-priv fn skip_block_comment(sql: str, at: u64) -> u64 {
+/// `at` points just past `/*`. Block comments nest in PostgreSQL and SQLite; MySQL 8 has no nested
+/// comments, so the first `*/` closes and an inner `/*` is only text.
+priv fn skip_block_comment(sql: str, at: u64, d: Dialect) -> u64 {
+    let nests = d != Dialect.Mysql
     let n = sql.len()
     loop (i: u64 = at, depth: u64 = 1) {
         if i + 1 >= n {
             break n
         }
-        if sql.byte(i) == 0x2F && sql.byte(i + 1) == 0x2A {
+        if nests && sql.byte(i) == 0x2F && sql.byte(i + 1) == 0x2A {
             continue(i + 2, depth + 1)
         }
         if sql.byte(i) == 0x2A && sql.byte(i + 1) == 0x2F {
@@ -160,8 +230,20 @@ priv fn skip_block_comment(sql: str, at: u64) -> u64 {
     }
 }
 
-/// `at` points at the opening quote; returns the offset past the closing one. A doubled
-/// delimiter is an escaped delimiter, not a terminator.
+/// `at` points at the opening quote; returns the offset past the closing one. A MySQL string literal
+/// additionally honours `\` escapes, so `'\''` does not close the literal and cannot expose a `?`
+/// behind it; a MySQL quoted identifier does not, because the lexer takes `\` there as an ordinary
+/// character. UTF-8 continuation bytes are all above 0x7F, so a byte-wise walk cannot land inside a
+/// multi-byte character.
+priv fn skip_quoted(sql: str, at: u64, quote: u8, d: Dialect) -> u64 {
+    if d is .Mysql && quote != 0x60 {
+        return skip_mysql_literal(sql, at, quote)
+    }
+    skip_delimited(sql, at, quote)
+}
+
+/// `at` points at the opening quote; returns the offset past the closing one, treating a doubled
+/// delimiter as an escaped delimiter rather than a terminator.
 priv fn skip_delimited(sql: str, at: u64, quote: u8) -> u64 {
     let n = sql.len()
     loop (i: u64 = at + 1) {
@@ -169,6 +251,26 @@ priv fn skip_delimited(sql: str, at: u64, quote: u8) -> u64 {
             break n
         }
         if sql.byte(i) == quote {
+            if i + 1 < n && sql.byte(i + 1) == quote {
+                continue(i + 2)
+            }
+            break i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn skip_mysql_literal(sql: str, at: u64, quote: u8) -> u64 {
+    let n = sql.len()
+    loop (i: u64 = at + 1) {
+        if i >= n {
+            break n
+        }
+        let c = sql.byte(i)
+        if c == 0x5C {
+            continue(i + 2)
+        }
+        if c == quote {
             if i + 1 < n && sql.byte(i + 1) == quote {
                 continue(i + 2)
             }

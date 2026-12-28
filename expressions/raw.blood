@@ -19,6 +19,8 @@ priv enum Mode {
     Dash,
     /// Just read a `/`, which may start a `/*` comment.
     Slash,
+    /// Just read a `/*`, whose next byte decides whether MySQL would execute the body.
+    SlashStar,
     /// Just read a `:` and not yet seen what follows it.
     Colon,
     /// Accumulating a `:name` parameter name.
@@ -27,10 +29,14 @@ priv enum Mode {
     Single,
     /// Inside `'...'`, having just read a `'` that may be a doubled quote.
     SingleEnd,
-    /// Inside a `"..."` quoted identifier.
+    /// Inside a `"..."` quoted identifier (a string literal on MySQL, which lexes the same way).
     Double,
     /// Inside `"..."`, having just read a `"` that may be a doubled quote.
     DoubleEnd,
+    /// Inside a `` `...` `` quoted identifier, the delimiter MySQL 8 uses.
+    Backtick,
+    /// Inside `` `...` ``, having just read a `` ` `` that may be a doubled backtick.
+    BacktickEnd,
     /// Inside a `--` comment.
     Line,
     /// Inside a `/* */` comment.
@@ -133,6 +139,12 @@ priv fn neutral(mut sc: Scan, b: u8) {
         sc.mode = Mode.Double
         return
     }
+    if b == '`' {
+        sc.buf.push_byte(b)
+        sc.start = sc.at
+        sc.mode = Mode.Backtick
+        return
+    }
     if b == '-' {
         sc.buf.push_byte(b)
         sc.start = sc.at
@@ -153,6 +165,10 @@ priv fn neutral(mut sc: Scan, b: u8) {
     }
     if b == ';' {
         reject(mut sc, Error.StatementSeparator { at: sc.at })
+        return
+    }
+    if b == '#' {
+        reject(mut sc, Error.DialectComment { at: sc.at })
         return
     }
     if b == '\\' {
@@ -195,6 +211,19 @@ priv fn step(mut sc: Scan, b: u8) {
                 neutral(mut sc, b)
             }
         },
+        Mode.Backtick => {
+            sc.buf.push_byte(b)
+            if b == '`' { sc.mode = Mode.BacktickEnd }
+        },
+        Mode.BacktickEnd => {
+            if b == '`' {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Backtick
+            } else {
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
         Mode.Line => {
             sc.buf.push_byte(b)
             if b == '\n' { sc.mode = Mode.Neutral }
@@ -226,10 +255,23 @@ priv fn step(mut sc: Scan, b: u8) {
         Mode.Slash => {
             if b == '*' {
                 sc.buf.push_byte(b)
-                sc.mode = Mode.Block
+                sc.mode = Mode.SlashStar
             } else {
                 sc.mode = Mode.Neutral
                 neutral(mut sc, b)
+            }
+        },
+        Mode.SlashStar => {
+            if b == '!' {
+                reject(mut sc, Error.DialectComment { at: sc.start })
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Block
+            } else if b == '*' {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.BlockEnd
+            } else {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Block
             }
         },
         Mode.Colon => {
@@ -279,15 +321,19 @@ priv fn feed(mut sc: Scan, src: str) {
 
 /// True when the scanner is inside a run whose text would swallow an interpolated value.
 ///
-/// `SingleEnd` and `DoubleEnd` are deliberately not inside: an interpolation hole can only sit
-/// between static chunks, and at that point a closing quote has ended the run. If the next chunk
-/// opens with the same quote the scanner reads it as a doubled quote inside a literal, and if it
+/// `SingleEnd`, `DoubleEnd` and `BacktickEnd` are deliberately not inside: an interpolation hole can
+/// only sit between static chunks, and at that point a closing quote has ended the run. If the next
+/// chunk opens with the same quote the scanner reads it as a doubled quote inside a literal, and if it
 /// does not the literal was closed; either way the emitted text lexes the same way, so a `;` or a
 /// placeholder in that run is still caught.
+///
+/// `SlashStar` is inside: the `/*` is already buffered, so a value placed there begins a comment body
+/// on every dialect that has block comments.
 @inline
 priv fn inside_literal(m: Mode) -> bool {
     match m {
-        Mode.Single | Mode.Double | Mode.Line | Mode.Block | Mode.BlockEnd | Mode.Param => true,
+        Mode.Single | Mode.Double | Mode.Backtick | Mode.Line | Mode.Block | Mode.BlockEnd |
+        Mode.SlashStar | Mode.Param => true,
         _ => false,
     }
 }
@@ -314,14 +360,21 @@ priv fn scan_raw(src: str, holes: bool, cap: u64) -> Expr {
 /// Trusted raw SQL text, validated rather than escaped.
 ///
 /// `src` is emitted as literal SQL after a lexical scan that refuses anything capable of changing
-/// statement structure: `;`, a backslash, a driver placeholder (`?`, `?1`, `$1`), a `$` (which also
-/// covers PostgreSQL dollar-quoting), an unterminated string literal, quoted identifier, block
-/// comment, or a line comment running to the end of the text. A `/* */` comment must be closed and
-/// may not nest.
+/// statement structure: `;`, a backslash, a driver placeholder (`?`, `?1`, `$1`) even on the MySQL
+/// render that uses `?` itself, a `$` (which also covers PostgreSQL dollar-quoting), an unterminated
+/// string literal, quoted identifier (delimited by `'`, `"`, or a MySQL backtick), block comment, or a
+/// line comment running to the end of the text. A `/* */` comment must be closed and may not nest.
+///
+/// Two comment forms are refused outright because they mean different things on different dialects and
+/// the text is scanned once but rendered for all three: `#`, a MySQL line comment but an operator byte
+/// on PostgreSQL, and `/*! ... */`, which MySQL executes as SQL. Both record
+/// `Error.DialectComment`. MySQL also drops a statement on `#` without needing whitespace, so the
+/// scan never treats it as ordinary text; write dialect-specific text with `Expr` combinators or
+/// `Dialect` gating instead.
 ///
 /// `:name` is not allowed here (it records `Error.UnboundParameter`); use `raw_params` or
 /// `raw_named`. A PostgreSQL `::` cast is accepted and gated to `Dialect.Postgres`, so rendering the
-/// fragment for SQLite fails instead of emitting invalid SQL.
+/// fragment for SQLite or MySQL fails instead of emitting invalid SQL.
 ///
 /// The scan is deferred like every other failure: the returned fragment carries the first error and
 /// `Expr.is_ok` is false.

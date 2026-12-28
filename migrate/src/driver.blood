@@ -1,0 +1,182 @@
+namespace bf_migrate
+
+pub enum Error {
+    Usage(str),
+    Source(str),
+    Database(str),
+    Drift(str),
+    OutOfOrder(str),
+    Failure(str),
+    LockTimeout(str),
+    StatementTimeout(str),
+    RecoveryRequired(str),
+    BackfillNotConverged(str),
+}
+
+pub fn message(error: Error) -> str {
+    match error {
+        .Usage(text) | .Source(text) | .Database(text) | .Drift(text) | .OutOfOrder(text) |
+        .Failure(text) | .LockTimeout(text) | .StatementTimeout(text) | .RecoveryRequired(text) |
+        .BackfillNotConverged(text) => text.clone(),
+    }
+}
+
+priv linear struct Connection {
+    child: std.sys.IoChild
+    postgres: bool
+}
+
+priv fn open(url: str, postgres: bool, read_only: bool) -> Connection needs { std.sys.Process } fails { Error } {
+    let command = std.sys.command("/bin/sh")
+    // An exec'd client can be killed directly on timeout. Its watcher also stops the
+    // session when the Blood process is killed before it can close its pipes.
+    let watcher = """
+        parent=$$1
+        shift
+        worker=$$$$
+        (
+            while kill -0 "$$worker" 2>/dev/null; do
+                if ! kill -0 "$$parent" 2>/dev/null; then
+                    kill -KILL "$$worker" 2>/dev/null
+                    exit
+                fi
+                sleep 0.05
+            done
+        ) </dev/null >/dev/null 2>&1 &
+        exec "$$@"
+        """
+    for arg in ["-c", watcher, "bloodflow-db", "${std.sys.Process.pid()}", if postgres { "psql" } else { "sqlite3" }] {
+        std.sys.arg(mut command, arg)
+    }
+    if postgres {
+        for arg in ["-X", "-q", "-A", "-t", "-w", "-P", "pager=off", "-d", url.clone()] {
+            std.sys.arg(mut command, arg)
+        }
+    } else {
+        for arg in ["-batch", "-bail", "-noheader", "-init", "/dev/null"] { std.sys.arg(mut command, arg) }
+        if read_only { std.sys.arg(mut command, "-readonly") }
+        std.sys.arg(mut command, "--")
+        std.sys.arg(mut command, url)
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .MergeStdout
+    let child = std.sys.spawn_io(command, options) catch { e => fail Error.Database("could not start database client: ${std.text.show(e)}") }
+    Connection { child: child, postgres: postgres }
+}
+
+priv fn close(move conn: Connection) needs { std.sys.Process } {
+    let Connection { child, postgres } = move conn
+    let _ = postgres
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn db_error(output: str) -> Error {
+    let text = output.trim()
+    if text.contains("statement timeout") { return .StatementTimeout(text) }
+    if text.contains("lock timeout") || text.contains("database is locked") || text.contains("database table is locked") {
+        return .LockTimeout(text)
+    }
+    .Database(text)
+}
+
+priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let mark = "__bloodflow_result_${conn.child.pid()}_${std.sys.Clock.now()}__"
+    let tag = "$mark "
+    let tail = if conn.postgres { "\\echo $mark :SQLSTATE\n" } else { ".print $mark 00000\n" }
+    let request = "$sql\n$tail"
+    conn.child.write_all(request) catch { e => fail Error.Database("database session write failed: ${std.text.show(e)}") }
+    let output = std.bytes.Bytes.new()
+    let begun = std.sys.Clock.now()
+    loop {
+        let n = if timeout is .Some(ms) {
+            let allowed = ms * 1_000_000
+            let used = std.sys.Clock.now() - begun
+            let remaining = if allowed > used { allowed - used } else { 1 }
+            conn.child.read_stdout_within(mut output, remaining) catch { e => {
+                if e.kind is .TimedOut {
+                    let _ = try std.sys.Process.kill(conn.child.pid().to_u64(), 9)
+                    fail Error.StatementTimeout("SQLite migration unit exceeded its statement timeout")
+                }
+                fail Error.Database("database session read failed: ${std.text.show(e)}")
+            } }
+        } else {
+            conn.child.read_stdout_some(mut output) catch { e =>
+                fail Error.Database("database session read failed: ${std.text.show(e)}")
+            }
+        }
+        // Decode after a complete marker line, so partial UTF-8 from a pipe read never becomes output.
+        let bytes = output.view_of()
+        if bytes.len() >= tag.len() + 6 && bytes[bytes.len() - 1] == 10 {
+            let pos = bytes.len() - tag.len() - 6
+            if std.bytes.eq(bytes[pos..pos + tag.len()], tag) {
+                let response = output.to_str() catch { _ => fail Error.Database("database client returned invalid UTF-8") }
+                let state = response[pos + tag.len()..response.len() - 1]
+                let result = response[0..pos].trim()
+                if state != "00000" { fail db_error(result) }
+                return result
+            }
+        }
+        if n == 0 {
+            let output_text = output.to_str() ?? ""
+            if output_text.is_empty() {
+                fail Error.Database("database client closed the session")
+            }
+            fail db_error(output_text)
+        }
+    }
+}
+
+priv fn execute_statement(mut conn: Connection, sql: str, timeout: Option<u64>, capture: bool) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let statement = "$sql\n;"
+    if capture { return exchange(mut conn, statement, timeout)? }
+    let command = if conn.postgres { "\\o" } else { ".output" }
+    let reset = if conn.postgres { command.clone() } else { "$command stdout" }
+    exchange(mut conn, "$command /dev/null\n$statement\n$reset", timeout)?
+}
+
+priv fn query(mut conn: Connection, sql: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    exchange(mut conn, "$sql\n;", .None)?
+}
+
+priv fn exec(mut conn: Connection, sql: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let _ = query(mut conn, sql)?
+}
+
+priv fn literal(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+priv fn begin(mut conn: Connection) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    exec(mut conn, if conn.postgres { "BEGIN" } else { "BEGIN IMMEDIATE" })?
+}
+
+priv fn advisory_lock(mut conn: Connection, timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    // First 64 bits of SHA-256("bloodflow:migrate"), interpreted as a signed bigint.
+    exec(mut conn, "SET lock_timeout = $timeout")?
+    exec(mut conn, "SELECT pg_advisory_lock(6619810462113878974)")?
+    exec(mut conn, "RESET lock_timeout")?
+}
+
+priv fn configure(mut conn: Connection, lock_timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.postgres {
+        exec(mut conn, "SET standard_conforming_strings = on")?
+        exec(mut conn, "SET client_min_messages = warning")?
+    } else {
+        let _ = exchange(mut conn, ".timeout $lock_timeout", .None)?
+    }
+}
+
+priv fn unit_settings(mut conn: Connection, local: bool, timeout: Option<u64>, lock_timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.postgres {
+        let scope = if local { "LOCAL" } else { "SESSION" }
+        exec(mut conn, "SET $scope lock_timeout = $lock_timeout")?
+        exec(mut conn, "SET $scope statement_timeout = ${timeout ?? 0}")?
+    } else {
+        let _ = exchange(mut conn, ".timeout $lock_timeout", .None)?
+    }
+}
+
+priv fn reset_timeouts(mut conn: Connection) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.postgres {
+        exec(mut conn, "RESET lock_timeout")?
+        exec(mut conn, "RESET statement_timeout")?
+    }
+}

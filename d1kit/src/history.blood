@@ -1,0 +1,189 @@
+namespace bf_d1kit
+
+pub const DEFAULT_HISTORY_TABLE: str = "_bloodflow_migrations"
+pub const HISTORY_COLUMNS: [str; 8] = ["order_no", "name", "checksum", "applied_at", "execution_ms", "source", "statements", "group_name"]
+pub const REQUIRED_COLUMNS: [str; 3] = ["applied_at", "checksum", "name"]
+
+@derive(Copy, Eq, Show)
+pub enum Ownership { Managed, Application }
+
+pub struct MigrationHistory {
+    pub table_name: str = DEFAULT_HISTORY_TABLE
+    pub ownership: Ownership = .Managed
+    pub write_rows: bool = true
+    pub applied_at: Option<str> = .None
+}
+
+pub fn quote_identifier(name: str) -> str fails { Error } {
+    if name.is_empty() || !identifier_start(name.byte(0)) {
+        fail Error.Configuration { message: "invalid SQL identifier: $name" }
+    }
+    for i in 1..name.len() {
+        if !identifier_byte(name.byte(i)) { fail Error.Configuration { message: "invalid SQL identifier: $name" } }
+    }
+    "\"$name\""
+}
+
+pub struct HistoryRecord {
+    pub name: str
+    pub checksum: str
+    pub applied_at: str = ""
+    pub order_no: Option<i64> = .None
+    pub execution_ms: Option<f64> = .None
+    pub source: str = "managed"
+    pub statements: Option<i64> = .None
+    pub group_name: Option<str> = .None
+    pub extra: Map<str, bf_sqlite.Value> = Map.new()
+}
+
+pub fn HistoryRecord.matches(record: HistoryRecord, migration: Migration) -> bool {
+    record.checksum == migration.checksum
+}
+
+priv fn history_value(result: bf_sqlite.ResultSet, row: bf_sqlite.Row, name: str) -> bf_sqlite.Value {
+    let .Some(index) = result.column_index(name) else { return .Null }
+    row.value(index) ?? bf_sqlite.Value.Null
+}
+
+priv fn int_value(value: bf_sqlite.Value) -> Option<i64> {
+    if value.as_i64() is .Some(n) { return .Some(n) }
+    let .Some(text) = value.as_text() else { return .None }
+    let number: Option<i64> = try std.num.parse_i64(text)
+    number
+}
+
+priv fn real_value(value: bf_sqlite.Value) -> Option<f64> {
+    if value.as_f64() is .Some(n) { return .Some(n) }
+    let .Some(text) = value.as_text() else { return .None }
+    let number: Option<f64> = try std.num.parse_f64(text)
+    number
+}
+
+pub fn MigrationHistory.exists(history: MigrationHistory) -> bool needs { Database } fails { Error } {
+    let _ = quote_identifier(history.table_name)?
+    let rows = Database.all(stmt("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        [bf_sqlite.Value.text(history.table_name)]))?
+    !rows.is_empty()
+}
+
+pub fn MigrationHistory.columns(history: MigrationHistory) -> Vec<str> needs { Database } fails { Error } {
+    let table = quote_identifier(history.table_name)?
+    let result = Database.all(stmt("PRAGMA table_info($table)"))?
+    let names: Vec<str> = []
+    for row in result.rows {
+        if history_value(result, row, "name").as_text() is .Some(name) { names.push(std.text.lower(name)) }
+    }
+    names
+}
+
+pub fn MigrationHistory.records(history: MigrationHistory) -> Vec<HistoryRecord> needs { Database } fails { Error } {
+    if !history.exists()? { return [] }
+    let table = quote_identifier(history.table_name)?
+    let columns = history.columns()?
+    let sort = if columns.contains("order_no") { "order_no" } else { "rowid" }
+    let result = Database.all(stmt("SELECT * FROM $table ORDER BY $sort ASC, name ASC"))?
+    let records: Vec<HistoryRecord> = []
+    for row in result.rows {
+        let extra = Map.new<str, bf_sqlite.Value>()
+        for i in 0..result.columns.len() {
+            let name = result.columns[i].name
+            let known = false
+            for column in HISTORY_COLUMNS { if std.text.lower(name) == column { known = true } }
+            if !known { extra.insert(name.clone(), row.value(i) ?? bf_sqlite.Value.Null) }
+        }
+        records.push(HistoryRecord {
+            name: history_value(result, row, "name").as_text() ?? "",
+            checksum: history_value(result, row, "checksum").as_text() ?? "",
+            applied_at: history_value(result, row, "applied_at").as_text() ?? "",
+            order_no: int_value(history_value(result, row, "order_no")),
+            execution_ms: real_value(history_value(result, row, "execution_ms")),
+            source: history_value(result, row, "source").as_text() ?? "unknown",
+            statements: int_value(history_value(result, row, "statements")),
+            group_name: history_value(result, row, "group_name").as_text(),
+            extra: move extra
+        })
+    }
+    records
+}
+
+pub fn MigrationHistory.by_name(history: MigrationHistory) -> Map<str, HistoryRecord> needs { Database } fails { Error } {
+    let index = Map.new<str, HistoryRecord>()
+    for record in history.records()? { index.insert(record.name.clone(), record.clone()) }
+    index
+}
+
+pub fn MigrationHistory.has(history: MigrationHistory, name: str) -> bool needs { Database } fails { Error } {
+    let table = quote_identifier(history.table_name)?
+    let result = Database.all(stmt("SELECT 1 AS hit FROM $table WHERE name = ?", [bf_sqlite.Value.text(name)]))?
+    !result.is_empty()
+}
+
+pub fn MigrationHistory.latest_order(history: MigrationHistory) -> i64 needs { Database } fails { Error } {
+    if !history.exists()? || !history.columns()?.contains("order_no") { return 0 }
+    let table = quote_identifier(history.table_name)?
+    let result = Database.all(stmt("SELECT MAX(order_no) AS max_order FROM $table"))?
+    let value = (result.scalar() ?? .None) ?? bf_sqlite.Value.Null
+    int_value(value) ?? 0
+}
+
+pub fn MigrationHistory.validate(history: MigrationHistory) -> Vec<str> needs { Database } fails { Error } {
+    let _ = quote_identifier(history.table_name)?
+    if history.ownership == .Managed { return [] }
+    if !history.exists()? { return ["application-owned history table ${history.table_name} does not exist"] }
+    let columns = history.columns()?
+    let problems: Vec<str> = []
+    for name in REQUIRED_COLUMNS {
+        if !columns.contains(name) { problems.push("history table ${history.table_name} is missing required column $name") }
+    }
+    problems
+}
+
+pub fn MigrationHistory.ensure_table_statements(history: MigrationHistory) -> Vec<Statement> fails { Error } {
+    if history.ownership != .Managed { return [] }
+    let table = quote_identifier(history.table_name)?
+    [stmt("CREATE TABLE IF NOT EXISTS $table (order_no INTEGER, name TEXT NOT NULL PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL, execution_ms REAL, source TEXT NOT NULL DEFAULT 'managed', statements INTEGER, group_name TEXT)")]
+}
+
+pub fn MigrationHistory.insert_statements(history: MigrationHistory, migration: Migration, present: [str],
+    source: str = "", execution_ms: Option<f64> = .None) -> Vec<Statement> needs { std.sys.Clock } fails { Error } {
+    if !history.write_rows { return [] }
+    let table = quote_identifier(history.table_name)?
+    let columns: Vec<str> = []
+    let marks: Vec<str> = []
+    let params: Vec<bf_sqlite.Value> = []
+    let label = if !source.is_empty() { source.clone() } else if history.ownership == .Managed { "managed" } else { "application" }
+    let now = history.applied_at ?? std.time.format_rfc3339(std.sys.Clock.wall())
+    for column in HISTORY_COLUMNS {
+        let keep = present.len() == 0
+        for have in present { if have == column { keep = true } }
+        if !keep { continue }
+        columns.push(quote_identifier(column)?)
+        marks.push("?")
+        params.push(match column {
+            "order_no" => bf_sqlite.Value.Int(migration.order_no)
+            "name" => bf_sqlite.Value.text(migration.name)
+            "checksum" => bf_sqlite.Value.text(migration.checksum)
+            "applied_at" => bf_sqlite.Value.text(now)
+            "execution_ms" => if execution_ms is .Some(ms) { bf_sqlite.Value.Real(ms) } else { bf_sqlite.Value.Null }
+            "source" => bf_sqlite.Value.text(label)
+            "statements" => bf_sqlite.Value.Int(migration.statements.len().to_i64())
+            _ => if migration.group() is .Some(group) { bf_sqlite.Value.text(group) } else { bf_sqlite.Value.Null }
+        })
+    }
+    if !columns.contains("\"name\"") || !columns.contains("\"checksum\"") {
+        fail Error.HistorySchema { message: "history table ${history.table_name} requires name and checksum columns" }
+    }
+    [Statement { sql: "INSERT INTO $table (${std.text.join(columns, ", ")}) VALUES (${std.text.join(marks, ", ")})", params: move params }]
+}
+
+pub fn MigrationHistory.delete_statements(history: MigrationHistory, names: [str]) -> Vec<Statement> fails { Error } {
+    let out: Vec<Statement> = []
+    if !history.write_rows { return out }
+    let table = quote_identifier(history.table_name)?
+    for name in names { out.push(stmt("DELETE FROM $table WHERE name = ?", [bf_sqlite.Value.text(name)])) }
+    out
+}
+
+pub fn MigrationHistory.count_statement(history: MigrationHistory) -> Statement fails { Error } {
+    stmt("SELECT COUNT(*) AS total FROM ${quote_identifier(history.table_name)?}")
+}

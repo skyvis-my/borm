@@ -77,6 +77,24 @@ test "empty IN lists select nothing or everything, never invalid SQL" {
     assert b.binds[1] == sql.int(8i64)
 }
 
+test "an empty IN list preserves the operand's own error" {
+    let no_ids: Vec<i64> = Vec.new<i64>()
+    let broken: Expr = raw("a;b")
+    let sep: Error = Error.StatementSeparator { at: 1u64 }
+    assert in_list(broken, no_ids).error() == Option.Some(sep.clone())
+    assert not_in_list(broken, no_ids).error() == Option.Some(sep.clone())
+    pred_fails(in_list(broken, no_ids), Dialect.Postgres, sep)
+    pred_fails(not_in_list(broken, no_ids), Dialect.Sqlite, sep)
+    pred_fails(and(in_list(broken, no_ids), eq(column("id")?, 1i64)), Dialect.Postgres, sep)
+    let big: Expr = bind(std.u64.MAX)
+    assert in_list(big, no_ids).error() == big.error()
+    assert not_in_list(big, no_ids).error() == big.error()
+    assert in_list(empty(), no_ids).error() == Option.Some(Error.EmptyList)
+    assert not_in_list(empty(), no_ids).error() == Option.Some(Error.EmptyList)
+    pred_both(in_list(column("id")?, no_ids), "1 = 0", "1 = 0")?
+    pred_both(not_in_list(column("id")?, no_ids), "1 = 1", "1 = 1")?
+}
+
 test "membership against a subquery keeps the fragment parenthesized" {
     let sub: Expr = splice([text("SELECT id FROM t"), bind(1i64)])
     pred_both(in_subquery(column("id")?, sub), "\"id\" IN (SELECT id FROM t$1)", "\"id\" IN (SELECT id FROM t?1)")?

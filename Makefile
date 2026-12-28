@@ -1,10 +1,10 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native cli-check codegen sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check parity-tests
+check: native cli-check generated-check sqlite-native oracle acceptance-build catalog compound roundtrip migration-check fixtures eager host-check
 	tools/negative
 
-native: toolchain
-	tools/with-postgres --tcp tools/test-native
+native: ddl
+	BLOODFLOW_D1_GENERATED=build/notices.sqlite.sql tools/with-postgres --tcp tools/test-native
 	blood check
 	blood lint
 	mkdir -p build
@@ -17,30 +17,46 @@ toolchain:
 		*) echo "Bloodflow requires Blood 0.0.25. Found $$version" >&2; exit 1 ;; \
 	esac
 
-.PHONY: oracle
-oracle:
-	tools/with-postgres python3 tools/oracle.py
+.PHONY: checks-build acceptance-build cli-build generator-build oracle
+checks-build: toolchain
+	mkdir -p build
+	blood build flow_checks.main -o build/flow-checks
+
+cli-build: toolchain
+	mkdir -p build
+	blood build bf_cli.main -o build/bloodflow
+
+acceptance-build: toolchain
+	mkdir -p build
+	blood build bf_acceptance.main -o build/acceptance
+
+generator-build: toolchain
+	mkdir -p build
+	blood build bf_gen.main -o build/generator
+
+oracle: checks-build
+	tools/with-postgres ./build/flow-checks oracle
 
 .PHONY: catalog
-catalog: toolchain ddl
+catalog: toolchain ddl checks-build
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	tools/with-postgres --tcp tools/catalog $(CATALOG_FLAGS)
 
 .PHONY: pg-matrix
-pg-matrix: toolchain generated-build ddl eager-build host-build
+pg-matrix: cli-build acceptance-build checks-build toolchain generated-build ddl eager-build host-build
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
 	tools/pg-matrix
 
 .PHONY: compound
-compound: toolchain ddl
+compound: toolchain ddl checks-build
 	blood build catalog.expressions.main -o build/expressions
-	./build/expressions | python3 tools/expressions.py
+	./build/expressions | ./build/flow-checks expressions
 	mkdir -p build
 	blood build catalog.compound.main -o build/compound
-	./build/compound | python3 tools/compound.py
+	./build/compound | ./build/flow-checks compound
 
 .PHONY: ddl
 ddl: toolchain
@@ -51,22 +67,21 @@ ddl: toolchain
 	BLOODFLOW_FORMAT=json ./build/ddl >build/notices.json
 
 .PHONY: introspection
-introspection:
-	tools/with-postgres python3 -m unittest discover -t . -s introspect/tests
+introspection: toolchain
+	tools/with-postgres --tcp tools/test-native -k bf_introspect
 
 .PHONY: d1-admin
 d1-admin: ddl
-	python3 -m unittest discover -s d1kit/tests -t .
-	python3 -m unittest acceptance.test_d1
+	BLOODFLOW_D1_GENERATED=build/notices.sqlite.sql blood test -k bf_d1kit
 
 .PHONY: eager-build eager
 eager-build: toolchain
 	mkdir -p build
 	blood build catalog.relations.main -o build/relations
 
-eager: eager-build
+eager: eager-build checks-build
 	blood build catalog.ranked.main -o build/ranked
-	./build/ranked | python3 tools/ranked.py
+	./build/ranked | ./build/flow-checks ranked
 	tools/with-postgres --tcp tools/relations
 
 .PHONY: host-build host-check
@@ -92,13 +107,16 @@ sqlite-native: toolchain
 	./build/sqlite-catalog
 
 .PHONY: schema-diff
-schema-diff:
-	tools/with-postgres python3 -m unittest discover -t . -s diff
+schema-diff: toolchain
+	tools/with-postgres --tcp tools/test-native -k bf_diff
 
 .PHONY: migrations fixtures
-migrations: ddl
-	tools/with-postgres python3 -m unittest acceptance.test_migrations
-	python3 -W error::ResourceWarning -m unittest discover -s migrate/tests -t .
+.PHONY: migration-check
+migrations: migration-check
+	tools/with-postgres --tcp tools/test-native -k bf_migrate
+
+migration-check: ddl acceptance-build
+	tools/with-postgres --tcp ./build/acceptance migrations
 
 fixtures: toolchain
 	mkdir -p build
@@ -113,41 +131,51 @@ compare-pg: toolchain
 	mkdir -p build
 	cd comparison && bun install --frozen-lockfile --ignore-scripts
 	blood build compare_pg.main --release -o build/compare-pg
+	blood build compare_pg.run.main --release -o build/compare-run
 	comparison/run
-	python3 comparison/report.py
+	blood build compare_pg.report.main --release -o build/compare-report
+	./build/compare-report
 	cat build/comparison/results.md
 
-.PHONY: snapshots
-snapshots:
-	python3 -I -m unittest discover -s snapshots/tests -t .
-	tools/with-postgres python3 -m unittest acceptance.test_roundtrip
+.PHONY: snapshots roundtrip
+snapshots: roundtrip
+	blood test -k bf_snapshots
+
+roundtrip: acceptance-build
+	tools/with-postgres --tcp ./build/acceptance roundtrip
 
 .PHONY: codegen generated-build
 generated-build: toolchain
 	mkdir -p build
 	blood build generated_probe.main -o build/generated-probe
 
-codegen: generated-build
-	python3 codegen/tool/gen.py generate --config codegen/fixtures/codegen.json --check
-	python3 -m unittest discover -s codegen/tool/tests
+codegen: generated-check
+	blood test -k bf_gen
+
+.PHONY: generated-check
+generated-check: generated-build generator-build
+	./build/generator generate --config codegen/fixtures/codegen.json --check
 	tools/with-postgres --tcp ./build/generated-probe
 
 .PHONY: cli-check
-cli-check:
-	python3 -m unittest discover -s cli/tests -t .
-	tools/with-postgres --tcp tools/acceptance
+cli-check: cli-build acceptance-build
+	blood build bf_cli_checks.main -o build/cli-checks
+	./build/cli-checks
+	tools/with-postgres --tcp tools/acceptance cli_flow
 
 .PHONY: parity-pg
 parity-pg: toolchain
 	mkdir -p build
 	cd comparison && bun install --frozen-lockfile --ignore-scripts
 	blood build compare_pg.main --release -o build/compare-pg
+	blood build compare_pg.run.main --release -o build/compare-run
 	PAIRED=1 comparison/run
-	python3 comparison/parity.py --gate --save
+	blood build compare_pg.parity.main --release -o build/compare-parity
+	./build/compare-parity --gate --save
 
 .PHONY: parity-tests
-parity-tests:
-	python3 -m unittest comparison.test_parity
+parity-tests: toolchain
+	blood test -k compare_pg
 
 .PHONY: site
 site: toolchain
@@ -173,12 +201,21 @@ benchmark: bench-build
 .PHONY: bench-matrix bench-d1 bench-resources
 bench-matrix: bench-build
 	benchmarks/matrix
-	python3 benchmarks/summary.py >build/workloads.md
-	python3 benchmarks/analysis/selftest.py --dir build/bench-19
+	blood build bf_reports.main -o build/reports
+	./build/reports summary >build/workloads.md
+	blood build bf_analysis.main --release -o build/analysis
+	./build/analysis selftest --dir build/bench-19
 
 bench-d1: d1-wasm
 	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node d1/js/harness.mjs
 
 bench-resources: toolchain
 	mkdir -p build
-	python3 benchmarks/resources.py
+	blood build bf_reports.main -o build/reports
+	./build/reports resources
+
+.PHONY: mysql-native
+mysql-native: toolchain
+	mkdir -p build
+	blood build mysql_example.main -o build/mysql-example
+	tools/with-mysql ./build/mysql-example

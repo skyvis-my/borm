@@ -1,0 +1,36 @@
+namespace bf_schema
+
+test "mysql creates referenced tables before foreign keys and quotes index names" {
+    let parent = Table.new("order")
+    parent.add_column(Column.new("id", ColumnType.serial()))
+    parent.set_primary_key(PrimaryKey.of(["id"]))
+    let child = Table.new("items")
+    child.add_column(Column.new("order_id", ColumnType.int()))
+    let label = Column.new("label", ColumnType.varchar(50))
+    label.default_value = .Some(DefaultValue.string("owner's"))
+    child.add_column(label)
+    child.add_foreign_key(ForeignKey.to(["order_id"], "order", ["id"]))
+    child.add_index(Index.new("select", [IndexColumn.of("label")]))
+    let db = Db.new()
+    db.add_table(child)
+    db.add_table(parent)
+    let ddl = db.ddl(.Mysql)?
+    assert ddl.starts_with("CREATE TABLE `order`")
+    assert ddl.contains("`id` int AUTO_INCREMENT")
+    assert ddl.contains("DEFAULT 'owner''s'")
+    assert ddl.contains("FOREIGN KEY (`order_id`) REFERENCES `order` (`id`)")
+    assert ddl.contains("CREATE INDEX `select` ON `items` (`label`)")
+}
+
+test "mysql rejects unkeyed serials and out-of-range decimal precision" {
+    let table = Table.new("sales")
+    table.add_column(Column.new("id", ColumnType.serial()))
+    let db = Db.new()
+    db.add_table(table)
+    assert (try db.ddl(.Mysql)).is_err()
+    table.set_primary_key(PrimaryKey.of(["id"]))
+    table.add_column(Column.new("amount", ColumnType.numeric(66, 2)))
+    let invalid = Db.new()
+    invalid.add_table(table)
+    assert (try invalid.ddl(.Mysql)).is_err()
+}

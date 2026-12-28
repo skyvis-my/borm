@@ -96,6 +96,7 @@ pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fai
         Scope.run(inner, Sql.literal(stmt))?
     }
     let out: T = body(mut handle)?
+    if handle.scope.aborted { fail Error.TxAborted { tx_id } }
     sql.Db.commit(handle.id)?
     handle.done = true
     out
@@ -110,12 +111,12 @@ pub fn Tx.id(t: Tx) -> u64 { t.id }
 /// The dialect this transaction renders for.
 pub fn Tx.dialect(t: Tx) -> sql.Dialect { t.scope.dialect() }
 
-/// Whether this transaction is still open. Readable only from inside the body, where it is always
-/// true: nothing downstream needs to ask, because the handle is linear and consumed when `tx_at`
-/// finishes, and a `Batch` made by `Tx.batch` cannot be returned from the body either — `Batch` is
-/// linear and `transaction` requires `Discard` of its result, so a scope aimed at a finished
-/// transaction cannot be built at all.
-pub fn Tx.is_open(t: Tx) -> bool { !t.done }
+/// A failed savepoint cleanup leaves only a full rollback available.
+pub fn Tx.is_open(t: Tx) -> bool { !t.done && !t.scope.aborted }
+
+pub fn Tx.is_aborted(t: Tx) -> bool { t.scope.aborted }
+
+pub fn Savepoint.is_aborted(sp: Savepoint) -> bool { sp.scope.aborted }
 
 /// Start a batch that joins this transaction: its statements are submitted as one call carrying
 /// `TxScope.In(id)`, so they take part in this transaction's commit or rollback.
@@ -125,23 +126,31 @@ pub fn Tx.batch(t: Tx) -> bf_transactions.Batch { bf_transactions.Batch.at(t.sco
 ///
 /// Success emits `RELEASE SAVEPOINT <name>`; failure emits `ROLLBACK TO SAVEPOINT <name>` followed by
 /// `RELEASE SAVEPOINT <name>` and propagates the body's error, so the transaction stays usable and the
-/// original failure is the one the caller sees. Savepoints nest to any depth through
+/// original failure is the one the caller sees. Failed cleanup aborts the enclosing transaction.
+/// Savepoints nest to any depth through
 /// `Savepoint.savepoint`.
 @inline
 pub fn Tx.savepoint<T>(mut t: Tx, body: |mut Savepoint| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, sql.Error, E } {
     let s: Scope = t.scope
+    Scope.require_direct(s)?
     check_savepoint(s.dialect())?
     let label: str = child_name(t.prefix, t.stamp)
     say(s, "SAVEPOINT ", label)?
     t.stamp += 1u64
     let handle: Savepoint = Savepoint { scope: s, name: label.clone(), stamp: 1u64, prefix: label.clone(), done: false }
     defer {
-        let Savepoint { done, scope: _, name: _, stamp: _, prefix: _ } = move handle
-        if !done { let _ = (try undo(s, label)).ok() }
+        let Savepoint { done, scope: child, name: _, stamp: _, prefix: _ } = move handle
+        if child.aborted || (!done && (try undo(s, label)).ok().is_none()) {
+            t.scope.aborted = true
+        }
     }
     let out: T = body(mut handle)?
-    say(s, "RELEASE SAVEPOINT ", handle.name)?
+    Scope.require_direct(handle.scope)?
+    // A failed RELEASE leaves the level indeterminate. Only full rollback is safe.
     handle.done = true
+    handle.scope.aborted = true
+    say(s, "RELEASE SAVEPOINT ", handle.name)?
+    handle.scope.aborted = false
     out
 }
 
@@ -164,18 +173,25 @@ pub fn Savepoint.batch(sp: Savepoint) -> bf_transactions.Batch { bf_transactions
 @inline
 pub fn Savepoint.savepoint<T>(mut sp: Savepoint, body: |mut Savepoint| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, sql.Error, E } {
     let s: Scope = sp.scope
+    Scope.require_direct(s)?
     check_savepoint(s.dialect())?
     let label: str = child_name(sp.prefix, sp.stamp)
     say(s, "SAVEPOINT ", label)?
     sp.stamp += 1u64
     let handle: Savepoint = Savepoint { scope: s, name: label.clone(), stamp: 1u64, prefix: label.clone(), done: false }
     defer {
-        let Savepoint { done, scope: _, name: _, stamp: _, prefix: _ } = move handle
-        if !done { let _ = (try undo(s, label)).ok() }
+        let Savepoint { done, scope: child, name: _, stamp: _, prefix: _ } = move handle
+        if child.aborted || (!done && (try undo(s, label)).ok().is_none()) {
+            sp.scope.aborted = true
+        }
     }
     let out: T = body(mut handle)?
-    say(s, "RELEASE SAVEPOINT ", handle.name)?
+    Scope.require_direct(handle.scope)?
+    // A failed RELEASE leaves the level indeterminate. Only full rollback is safe.
     handle.done = true
+    handle.scope.aborted = true
+    say(s, "RELEASE SAVEPOINT ", handle.name)?
+    handle.scope.aborted = false
     out
 }
 

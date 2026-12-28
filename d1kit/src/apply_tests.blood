@@ -1,0 +1,145 @@
+namespace bf_d1kit
+
+priv fn source(items: [(str, str)]) -> MigrationSource fails { Error } {
+    MigrationSource { migrations: migrations_from_strings(items)? }
+}
+
+test "local grouped plan puts history in its transaction and rolls back the failed group" {
+    provide { std.sys.Host, Database.Local(":memory:", false) } {
+        let history = MigrationHistory { applied_at: .Some("fixed") }
+        let files = source([
+            ("0001_base", "CREATE TABLE base(id INTEGER PRIMARY KEY); INSERT INTO base VALUES (1);"),
+            ("0002_group", "-- d1kit: group=r\nCREATE TABLE lost(id);"),
+            ("0003_bad", "-- d1kit: group=r\nINSERT INTO missing VALUES (1);")
+        ])?
+        let plan = plan_source(files, history)?
+        assert plan.steps.len() == 2
+        assert plan.steps[0].statements.len() == 4
+        assert plan.steps[1].names() == ["0002_group", "0003_bad"]
+        assert plan.steps[1].atomic
+        assert describe_plan(plan).contains("pending: 3")
+        assert apply_plan(plan, history, ApplyOptions { dry_run: true })?.names(.Planned).len() == 3
+        assert !history.exists()?
+        let report = apply_plan(plan, history, ApplyOptions { raise_on_error: false })?
+        assert !report.ok()
+        assert report.names(.Applied) == ["0001_base"]
+        assert report.steps[1].verified_not_applied
+        assert report.steps[1].batch.failed_index == .Some(2)
+        assert table_names()? == [DEFAULT_HISTORY_TABLE, "base"]
+        assert history.records()?.len() == 1
+        assert history.latest_order()? == 1
+        assert history.has("0001_base")?
+        assert history.records()?[0].applied_at == "fixed"
+        assert detect_inconsistencies(history, files.migrations.view_of())?.is_empty()
+        let reapplied = MigrationSource { migrations: [files.migrations[0].clone()] }
+        assert plan_source(reapplied, history)?.is_empty()
+        let edited = source([("0001_base", "SELECT 1")])?
+        let blocked = plan_source(edited, history)?
+        assert blocked.errors()[0].code == "checksum_mismatch"
+        assert (try apply_plan(blocked, history)) is .Err(Error.Blocked { .. })
+    }
+}
+
+test "explicitly nontransactional local failure leaves preceding statements visible" {
+    provide { std.sys.Host, Database.Local(":memory:", false) } {
+        let history = MigrationHistory {}
+        let files = source([("0001_partial", "-- d1kit: no-transaction\nCREATE TABLE partial(x); INSERT INTO missing VALUES(1);")])?
+        let plan = plan_source(files, history)?
+        assert plan.warnings()[0].code == "no_transaction"
+        let report = apply_plan(plan, history, ApplyOptions { raise_on_error: false })?
+        assert report.steps[0].batch.outcome == .Partial
+        assert !report.steps[0].atomic
+        assert table_names()?.contains("partial")
+        assert history.records()?.is_empty()
+        let state = reconcile_step(history, files.migrations[0])?
+        assert state.state == .Inconsistent
+        assert detect_inconsistencies(history, files.migrations.view_of())?.len() == 1
+        assert (try require_consistent(reconcile(history, files.migrations.view_of())?)) is .Err(Error.AtomicityViolation { .. })
+    }
+}
+
+test "application history validates its schema and keeps extra columns" {
+    provide { std.sys.Host, Database.Local(":memory:", false) } {
+        let history = MigrationHistory { table_name: "app_history", ownership: .Application }
+        let files = source([("0001_table'odd", "CREATE TABLE payload(x)")])?
+        assert history.ensure_table_statements()?.is_empty()
+        assert (try plan_source(files, history)) is .Err(Error.Blocked { .. })
+        let _ = Database.exec([stmt("CREATE TABLE invalid (name TEXT)")], true)?
+        let bad_schema = MigrationHistory { table_name: "invalid", ownership: .Application }
+        assert bad_schema.validate()?.len() == 2
+        assert (try quote_identifier("valid; DROP TABLE invalid")) is .Err(Error.Configuration { .. })
+        let _ = Database.exec([stmt("CREATE TABLE app_history(name TEXT PRIMARY KEY, checksum TEXT, applied_at TEXT, owner TEXT DEFAULT 'keep')")], true)?
+        let plan = plan_source(files, history)?
+        let insert = plan.steps[0].statements[1]
+        assert !insert.sql.contains("table'odd")
+        assert insert.params.len() == 3
+        assert apply_plan(plan, history)?.ok()
+        assert history.latest_order()? == 0
+        let rows = history.records()?
+        assert rows[0].name == "0001_table'odd"
+        assert (rows[0].extra.lookup("owner") ?? bf_sqlite.Value.Null).as_text() == .Some("keep")
+        assert (try Database.exec([insert.clone()], true)) is .Err(Error.TransactionFailed { .. })
+        let count = Database.all(history.count_statement()?)?
+        assert (count.scalar()? ?? bf_sqlite.Value.Null).as_i64() == .Some(1)
+        let _ = Database.exec(history.delete_statements(["0001_table'odd"])?.view_of(), true)?
+        assert history.records()?.is_empty()
+    }
+}
+
+test "app-owned row can be written by SQL, and missing rows still fail verification" {
+    provide { std.sys.Host, Database.Local(":memory:", false) } {
+        let history = MigrationHistory { table_name: "app", ownership: .Application, write_rows: false }
+        let _ = Database.exec([stmt("CREATE TABLE app(name TEXT, checksum TEXT, applied_at TEXT)")], true)?
+        let own = source([("0001_self", "INSERT INTO app VALUES ('0001_self', 'application hash', 'today')")])?
+        assert apply_plan(plan_source(own, history)?, history)?.ok()
+        let missing = source([("0002_missing", "CREATE TABLE partial(x)")])?
+        let plan = plan_source(missing, history, PlanOptions { allow_drift: true })?
+        let result = try apply_plan(plan, history)
+        assert result is .Err(Error.AtomicityViolation { .. })
+        let second = source([("0003_missing", "CREATE TABLE another(x)")])?
+        let relaxed = plan_source(second, history, PlanOptions { allow_drift: true })?
+        assert apply_plan(relaxed, history, ApplyOptions { verify_after: false })?.ok()
+    }
+}
+
+test "pure planning handles blank checksums, group adjacency, ordering, drift, and limits" {
+    let files = source([
+        ("0001_prior", "-- d1kit: group=r\nCREATE TABLE a(x)"),
+        ("0002_second", "-- d1kit: group=r\nCREATE TABLE b(x)"),
+        ("0003_middle", "PRAGMA journal_mode"),
+        ("0004_last", "-- d1kit: group=r\nVACUUM")
+    ])?
+    let options = PlanOptions { for_d1: true, max_statements_per_batch: 1 }
+    let planned = build_plan(files.migrations.view_of(), [], options)
+    assert planned.steps.len() == 3
+    assert planned.steps[0].migrations.len() == 2
+    assert planned.errors().len() == 2
+    assert planned.warnings()[0].code == "pragma_unsupported"
+    let records = [
+        HistoryRecord { name: "0002_second", checksum: "" },
+        HistoryRecord { name: "gone", checksum: "old" }
+    ]
+    let blocked = build_plan(files.migrations.view_of(), records)
+    assert blocked.errors().len() == 2
+    assert !blocked.pending_names.contains("0001_prior")
+    let allowed = build_plan(files.migrations.view_of(), records, PlanOptions { allow_drift: true, allow_out_of_order: true })
+    assert allowed.errors().is_empty()
+    assert allowed.pending_names.contains("0001_prior")
+}
+
+test "sequential groups preserve earlier commits and the connection remains reusable" {
+    provide { std.sys.Host, Database.Local(":memory:", false) } {
+        let groups: Vec<Vec<Statement>> = [
+            [stmt("CREATE TABLE kept(x)")],
+            [stmt("CREATE TABLE doomed(x)"), stmt("INSERT INTO missing VALUES(1)")],
+            [stmt("CREATE TABLE final(x)")]
+        ]
+        let batch = exec_sequential(groups.view_of(), false)?
+        assert batch.len() == 3
+        assert batch[1].outcome == .NotApplied
+        assert table_names()? == ["final", "kept"]
+        assert (try Database.exec([stmt("/* guard */ BEGIN")], true)) is .Err(Error.UnsupportedStatement { .. })
+        assert Database.exec([], true)?.applied()
+        assert local_info(":memory:")?.tables == ["final", "kept"]
+    }
+}

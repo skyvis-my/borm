@@ -1,0 +1,77 @@
+namespace compare_pg.parity
+
+priv fn ratios(blocks: Vec<compare_pg.data.Block>, version: str, name: str, ranks: Vec<compare_pg.stats.Ranks>, mut rows: str, mut details: str) -> bool fails { compare_pg.stats.Invalid } {
+    if blocks.len() != compare_pg.stats.BLOCKS {
+        fail .Blocks
+    }
+    let p50: Vec<f64> = []
+    let p95: Vec<f64> = []
+    let p99: Vec<f64> = []
+    let rate: Vec<f64> = []
+    let raw_p95: Vec<f64> = []
+    let flow_p95: Vec<f64> = []
+    for block in blocks {
+        let raw = compare_pg.stats.metrics(block.raw.clone())?
+        let flow = compare_pg.stats.metrics(block.flow.clone())?
+        p50.push(100.0 * (flow.p50.to_f64() / raw.p50.to_f64() - 1.0))
+        p95.push(100.0 * (flow.p95.to_f64() / raw.p95.to_f64() - 1.0))
+        p99.push(100.0 * (flow.p99.to_f64() / raw.p99.to_f64() - 1.0))
+        rate.push(100.0 * (1.0 - raw.total.to_f64() / flow.total.to_f64()))
+        raw_p95.push(raw.p95.to_f64())
+        flow_p95.push(flow.p95.to_f64())
+    }
+    let median_raw = compare_pg.stats.fixed(compare_pg.stats.median(move raw_p95) / 1000.0, 2)
+    let median_flow = compare_pg.stats.fixed(compare_pg.stats.median(move flow_p95) / 1000.0, 2)
+    let p95_result = compare_pg.stats.estimate(move p95, ranks, 1.0)
+    let p95_row = p95_result.row(false)
+    rows.push("\n| $version | $name | $median_raw | $median_flow | $p95_row")
+    details.push("\n| $version | $name | p50 | ${compare_pg.stats.estimate(move p50, ranks, 0.5).row(false)}")
+    details.push("\n| $version | $name | p95 | $p95_row")
+    details.push("\n| $version | $name | p99 | ${compare_pg.stats.estimate(move p99, ranks, 2.0).row(false)}")
+    details.push("\n| $version | $name | Rate/s | ${compare_pg.stats.estimate(move rate, ranks, 1.0).row(true)}")
+    p95_result.gate == .Pass
+}
+
+priv fn report(ranks: Vec<compare_pg.stats.Ranks>, mut rows: str, mut details: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, compare_pg.stats.Invalid } {
+    let passed = true
+    for major in compare_pg.stats.MAJORS {
+        let data = std.json.decode<compare_pg.data.Paired>(std.sys.Fs.read_text("${compare_pg.stats.ROOT}/paired-$major.json")?)?
+        let version = compare_pg.stats.version(data.postgres)
+        let point = ratios(data.point, version, compare_pg.stats.WORKLOADS[0], ranks, mut rows, mut details)?
+        let range = ratios(data.range, version, compare_pg.stats.WORKLOADS[1], ranks, mut rows, mut details)?
+        let join = ratios(data.join, version, compare_pg.stats.WORKLOADS[2], ranks, mut rows, mut details)?
+        passed = passed && point && range && join
+    }
+    passed
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, compare_pg.stats.Invalid } {
+    provide { std.sys.Host } {
+        let rows = """
+# Paired Bloodflow versus raw Blood pg
+
+Each change is the median of 200 within-block ratios. See [method](README.md).
+
+| PG | Query | Raw p95 µs | Flow p95 µs | p95 change | 95% interval | ≤1% |
+|---|---|---:|---:|---:|---:|---|
+"""
+        let details = """
+
+
+## All thresholds
+
+| PG | Query | Metric | Change | 95% interval | Gate |
+|---|---|---|---:|---:|---|
+"""
+        let rng = std.rand.seeded(compare_pg.stats.SEED)
+        let ranks = compare_pg.stats.bootstrap(compare_pg.stats.BLOCKS, mut rng)
+        let passed = report(ranks, mut rows, mut details)?
+        let output = "$rows$details\n"
+        let args = std.os.args()
+        if args.contains("--save") {
+            std.sys.write_text("${compare_pg.stats.ROOT}/parity.md", output)?
+        }
+        std.sys.Stdio.write_out(output)?
+        if args.contains("--gate") && !passed { 1 } else { 0 }
+    }
+}

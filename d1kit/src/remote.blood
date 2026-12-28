@@ -1,0 +1,47 @@
+namespace bf_d1kit
+
+pub fn D1Client.exec_sequence(mut client: D1Client, statements: [Statement]) -> BatchResult
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    assert_no_transaction_control(statements)?
+    let start = std.sys.Clock.now()
+    for i in 0..statements.len() {
+        let statement = statements[i]
+        if statement.sql.trim().is_empty() { continue }
+        let results = client.query(statement) catch {
+            e => return BatchResult { outcome: if may_have_committed(e) { .Unknown } else { .Partial },
+                statements: statements.len(), failed_index: .Some(i), error: e.message(), duration_ms: elapsed_ms(start) }
+        }
+        if results.is_empty() {
+            return BatchResult { outcome: .Unknown, statements: statements.len(), failed_index: .Some(i),
+                error: "D1 returned no statement result", duration_ms: elapsed_ms(start) }
+        }
+        for result in results {
+            if !result.success {
+                return BatchResult { outcome: .Partial, statements: statements.len(), failed_index: .Some(i),
+                    error: result.error.clone(), duration_ms: elapsed_ms(start) }
+            }
+        }
+    }
+    BatchResult { outcome: .Applied, statements: statements.len(), duration_ms: elapsed_ms(start) }
+}
+
+priv fn remote_exec(mut client: D1Client, statements: [Statement], atomic: bool) -> BatchResult
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    if atomic && client.config.transaction_mode == .Batch {
+        return client.execute_atomic(statements)?
+    }
+    client.exec_sequence(statements)?
+}
+
+pub layer Database.Remote(config: D1Config): Database needs { HttpTransport, std.sys.Clock } {
+    fn label() -> str { "d1:${config.database_name ?? config.database_id.clone()}" }
+    fn supports_atomic() -> bool { config.transaction_mode == .Batch }
+    fn all(statement: Statement) -> bf_sqlite.ResultSet fails { Error } {
+        let client = D1Client.new(config)?
+        client.raw(statement)?
+    }
+    fn exec(statements: [Statement], atomic: bool) -> BatchResult fails { Error } {
+        let client = D1Client.new(config)?
+        remote_exec(mut client, statements, atomic)?
+    }
+}

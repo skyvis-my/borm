@@ -5,24 +5,24 @@ compiles each statement against those descriptions only — no database, no refl
 native Blood: model types, SQL with the placeholder markers baked for each dialect, a specialized
 binder, a specialized row decoder, and offline metadata.
 
-Python here is a build tool. It uses the standard library only and is not needed at run time, so a
-released program carries no interpreter, no schema cache, and no query planner.
+The generator is a Blood package named `bf_gen`. The generated code uses the
+`bloodflow_codegen` runtime contract for bound parameters, row decoding and offline metadata.
 
 ## Running it
 
 All commands run from the repository root.
 
 ```sh
-python3 codegen/tool/gen.py generate --config codegen/fixtures/codegen.json
-python3 codegen/tool/gen.py generate --config codegen/fixtures/codegen.json --check
-python3 codegen/tool/gen.py explain unknown_column
+blood run bf_gen.main -- generate --config codegen/fixtures/codegen.json
+blood run bf_gen.main -- generate --config codegen/fixtures/codegen.json --check
+blood run bf_gen.main -- explain unknown_column
 ```
 
 `--check` renders everything, writes nothing, and exits nonzero if the committed output no longer
 matches its inputs; that is the CI gate. One group can also be built without a config file:
 
 ```sh
-python3 codegen/tool/gen.py generate --group blog \
+blood run bf_gen.main -- generate --group blog \
     --tables codegen/fixtures/blog.tables.json \
     --queries codegen/fixtures/blog.queries.json --out codegen/gen/blog
 ```
@@ -32,6 +32,7 @@ python3 codegen/tool/gen.py generate --group blog \
 | `--check` | report drift, write nothing, exit 2 if there is any |
 | `--print NAME` | render one file (`models`, `metadata`, or a query name) to stdout and stop |
 | `--no-prune` | keep outputs this generator no longer produces |
+| `--mysql` | also generate `mysql.blood` with anonymous markers and MySQL binders |
 | `--on-unknown text` | map an unmappable SQL type to `str` instead of refusing (warns per column) |
 | `--json` | diagnostics and the per-group summary as one JSON object on stdout |
 | `--quiet` | no summary when there is nothing to report; errors are still printed |
@@ -80,6 +81,7 @@ One directory per group, one namespace per directory (`bloodflow_codegen.gen.<gr
 | --- | --- |
 | `models.blood` | one struct per table, plus `table_meta()` for each |
 | `q_<query>.blood` | row struct, both baked `StaticQuery` constants, `bind_<query>()`, `decode_<query>()`, `<query>_meta()` |
+| `mysql.blood` | optional MySQL SQL text and binders |
 | `metadata.blood` | `schema_meta()` — the whole group, self-describing |
 | `manifest.json` | digests of the above, and of the inputs that produced them |
 
@@ -89,14 +91,15 @@ sanitize onto one name are a `name_collision` error, not a silent overwrite.
 
 Every generated struct derives `Eq` and `Show`, and `Copy` too when all of its fields are fixed-width
 scalars (`i64`, `bool`, `f64`, nullable or not). A row that carries text owns heap buffers, and
-calling that copyable would hide an allocation behind an assignment, so the two cases are emitted
-from one rule and `test_output.py` fails if a committed file ever disagrees with it.
+calling that copyable would hide an allocation behind an assignment. Models and query rows both
+use the same rule.
 
 Both marker forms are written from one input: `$1` for postgres, `?1` for sqlite, numbered from 1 up to
 the declared parameter count with no gap and no zero. A parameter may be used twice or named out of
 order (`BETWEEN $2 AND $1`), and a bare `?` takes the next slot; the binder still fills the slots in
 declaration order. Strings, quoted identifiers, comments and dollar-quoted bodies are masked before
-markers are found, so `'$1'` stays text.
+markers are found, so `'$1'` stays text. With `--mysql`, each real marker becomes an anonymous `?`. The
+MySQL binder takes arguments in declaration order and pushes one value per marker in SQL order.
 
 ## Incremental generation
 
@@ -109,49 +112,42 @@ The unit of incrementality is a file, decided by byte comparison against the ren
 * a file this generator never wrote is reported as `foreign_output` and left alone;
 * a manifest from another contract, or one that cannot be parsed, rewrites the manifest and reports
   the group as drifted, but still does not rewrite identical bytes;
-* output carries no timestamps and no absolute paths, so a regeneration is byte-for-byte reproducible
-  and `--check` is meaningful in CI.
+* output carries no timestamps. Repository-relative inputs keep generated headers portable across
+  checkouts.
 
 ## Diagnostics
 
 Every code the tool can raise has a documented remedy, and `explain` prints it:
 
 ```sh
-python3 codegen/tool/gen.py explain            # every code, one per line
-python3 codegen/tool/gen.py explain unknown_coumn   # exit 3, with the nearest real codes
+blood run bf_gen.main -- explain            # every code, one per line
+blood run bf_gen.main -- explain unknown_coumn   # exit 3, with the nearest real codes
 ```
 
 Positioned diagnostics quote the offending word inside the query's own SQL text, and entry-level ones
 name the file and the field. A broken input stops its group before anything is written rather than
 emitting half a namespace, and the other groups of a `--config` still get their turn, so one bad file
 reports itself instead of hiding whatever the next namespace also needs.
-`tool/tests/test_codes.py` fails the build if a code is raised without
-being documented, or documented without ever being raised.
+The diagnostic remedies live in `src/diagnostics.blood`.
 
 ## Testing
 
 ```sh
-python3 -m unittest discover -s codegen/tool/tests -t codegen/tool/tests
+blood test codegen/tool
+blood run bf_gen.main -- generate --config codegen/fixtures/codegen.json --check
 ```
 
-| File | Holds |
-| --- | --- |
-| `test_scanners.py` | masking, marker finding, slot numbering, tokenizing |
-| `test_types.py` | declared type names to logical types to Blood shapes |
-| `test_compile.py` | the JSON entry forms, and what each rejected or loosened query reports, and where |
-| `test_incremental.py` | plan/apply decisions and the command line contract |
-| `test_output.py` | the committed `gen/` tree, read back |
+The native tests cover SQL scanning, type mapping, compilation and emission for a new schema,
+positioned diagnostics, and incremental output in an in-memory filesystem.
 
 Run `make native` for the Blood package tests. Run `make codegen` for the
 offline suite, output comparison and [live query probe](../../examples/generated/main.blood).
 The probe sends the generated SQL and bound email to both native engines
 and passes the returned cells through the generated row decoder.
 
-## Not here
+## SQL coverage
 
-Scope 6 is static compilation and generation. Mutations are scope 4, expression typing and identifier
-quoting are scope 2, and the exact representations for decimals, timestamps, uuid and json — plus
-arrays — belong to scope 8 (`codecs`); until then those columns are carried as `str` and the shapes
-are declared in `sqltypes.py` in one place. `FULL` and `NATURAL` joins, and columns read through a
-CTE or a derived table, are refused rather than guessed, because guessing is what a build step must
-not do silently. The generator itself opens no database connections.
+The generator accepts static SELECT queries and opens no database connections. Supply types for
+projections from expressions, CTEs, and derived tables. FULL and NATURAL joins report
+`unsupported_join`. Decimal, timestamp, UUID and JSON fields use textual Blood representations,
+with the logical SQL type preserved in metadata. Type mappings live in `src/types.blood`.

@@ -1,0 +1,90 @@
+namespace bf_d1kit
+
+pub const MAX_STATEMENTS_PER_BATCH: u64 = 100
+
+pub struct Statement {
+    pub sql: str
+    pub params: Vec<bf_sqlite.Value> = []
+}
+
+pub fn stmt(sql: str, params: Vec<bf_sqlite.Value> = []) -> Statement {
+    Statement { sql: sql.clone(), params: params.clone() }
+}
+
+pub fn assert_no_transaction_control(statements: [Statement]) fails { Error } {
+    for i in 0..statements.len() {
+        for sql in split_statements(statements[i].sql) {
+            if is_transaction_control(sql) {
+                fail Error.UnsupportedStatement { index: i, keyword: leading_keyword(sql) }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Outcome { Applied, NotApplied, Partial, Unknown }
+
+pub struct BatchResult {
+    pub outcome: Outcome
+    pub statements: u64 = 0
+    pub failed_index: Option<u64> = .None
+    pub error: str = ""
+    pub duration_ms: f64 = 0.0
+    pub meta: std.json.Value = .Null
+}
+
+pub fn BatchResult.applied(result: BatchResult) -> bool { result.outcome == .Applied }
+pub fn BatchResult.unknown(result: BatchResult) -> bool { result.outcome == .Unknown }
+
+pub service Database {
+    fn label() -> str
+    fn supports_atomic() -> bool
+    fn all(statement: Statement) -> bf_sqlite.ResultSet fails { Error }
+    fn exec(statements: [Statement], atomic: bool) -> BatchResult fails { Error }
+}
+
+pub fn exec_sequential(groups: [Vec<Statement>], stop_on_error: bool = true)
+    -> Vec<BatchResult> needs { Database } fails { Error } {
+    let results: Vec<BatchResult> = []
+    for group in groups {
+        match try Database.exec(group.view_of(), true) {
+            .Ok(result) => results.push(move result)
+            .Err(e) => {
+                if stop_on_error { fail move e }
+                match e {
+                    .TransactionFailed { result: result } => results.push(result.clone())
+                    .OutcomeUnknown { result: result } => results.push(result.clone())
+                    _ => fail move e
+                }
+            }
+        }
+    }
+    results
+}
+
+pub fn elapsed_ms(started: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started).to_f64() / 1_000_000.0
+}
+
+pub fn table_names() -> Vec<str>
+    needs { Database } fails { Error } {
+    let result = Database.all(stmt("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"))?
+    let names: Vec<str> = []
+    for row in result.rows {
+        if row.values.get_view(0) is .Some(value) && value.as_text() is .Some(name) { names.push(move name) }
+    }
+    names
+}
+
+pub fn object_names_in_db() -> Vec<SchemaObject>
+    needs { Database } fails { Error } {
+    let result = Database.all(stmt("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"))?
+    let objects: Vec<SchemaObject> = []
+    for row in result.rows {
+        if row.values.get_view(0) is .Some(kind) && kind.as_text() is .Some(k) &&
+            row.values.get_view(1) is .Some(name) && name.as_text() is .Some(n) {
+            objects.push(SchemaObject { kind: move k, name: move n })
+        }
+    }
+    objects
+}

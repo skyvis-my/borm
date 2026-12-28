@@ -1,0 +1,461 @@
+namespace bf_d1kit
+
+pub const DEFAULT_BASE_URL: str = "https://api.cloudflare.com/client/v4"
+pub const RETRYABLE_STATUS: [u64; 8] = [429, 500, 502, 503, 504, 520, 522, 524]
+pub const RETRYABLE_CODES: [u64; 2] = [7429, 10015]
+
+@derive(Copy, Eq)
+pub enum TransactionMode { Batch, Sequence }
+
+pub struct D1Config {
+    pub account_id: str
+    pub database_id: str
+    pub database_name: Option<str> = .None
+    pub base_url: str = DEFAULT_BASE_URL
+    pub transaction_mode: TransactionMode = .Batch
+    pub api_token: str = ""
+    pub token_provider: Option<fn() -> str> = .None
+}
+
+pub fn D1Config.redacted(config: D1Config) -> D1Config {
+    D1Config { api_token: "[redacted]", token_provider: .None, ..config.clone() }
+}
+
+priv fn check_id(value: str) fails { Error } {
+    if value.is_empty() { fail Error.Configuration { message: "D1 identifier is required" } }
+    for b in std.bytes.of_str(value) {
+        if !identifier_byte(b) && b != '-' {
+            fail Error.Configuration { message: "D1 account and database ids must be bare identifiers" }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct RetryPolicy {
+    pub max_attempts: u64 = 4
+    pub base_delay: f64 = 0.25
+    pub max_delay: f64 = 8.0
+    pub multiplier: f64 = 2.0
+    pub jitter: f64 = 0.2
+    pub deadline: Option<f64> = .None
+}
+
+pub fn RetryPolicy.delay_before(policy: RetryPolicy, attempt: u64, retry_after: Option<f64>, sample: f64) -> f64 {
+    if retry_after is .Some(seconds) && seconds > 0.0 { return std.num.min(seconds, policy.max_delay) }
+    let raw = policy.base_delay
+    for _ in 1..attempt { raw = std.num.min(raw * policy.multiplier, policy.max_delay) }
+    raw = std.num.min(raw, policy.max_delay)
+    std.num.max(0.0, raw + raw * policy.jitter * sample)
+}
+
+pub struct D1Client {
+    pub config: D1Config
+    pub retry: RetryPolicy = RetryPolicy {}
+    pub timeout_ms: u64 = 30_000
+    pub user_agent: str = "d1kit/0.1"
+    pub requests: Vec<Request> = []
+    pub request_count: u64 = 0
+    pub retry_count: u64 = 0
+}
+
+pub fn D1Client.new(config: D1Config) -> D1Client fails { Error } {
+    check_id(config.account_id)?
+    check_id(config.database_id)?
+    if config.api_token.is_empty() && config.token_provider.is_none() {
+        fail Error.Configuration { message: "D1 API token is required" }
+    }
+    D1Client { config: config.clone() }
+}
+
+pub fn is_read_only(sql: str) -> bool {
+    let statements = split_statements(sql)
+    if statements.is_empty() { return false }
+    for statement in statements {
+        let key = leading_keyword(statement)
+        if key != "select" && key != "explain" { return false }
+    }
+    true
+}
+
+priv fn retry_after(response: Response) -> Option<f64> {
+    let .Some(header) = response.header("retry-after") else { return .None }
+    let seconds: Option<f64> = try std.num.parse_f64(header)
+    seconds
+}
+
+priv fn api_error(response: Response, method: str, path: str) -> Error {
+    let envelope = std.json.Value.parse(response.body) ?? std.json.Value.Null
+    let errors = json_field(envelope, "errors")
+    let messages: Vec<str> = []
+    if errors is .List { items: items } {
+        for i in 0..items.len() {
+            let entry = items[i]
+            let detail = entry.as_str() ?? json_string(entry, "message")
+            if !detail.is_empty() { messages.push(move detail) }
+        }
+    }
+    let detail = if messages.is_empty() { "HTTP ${response.status}" } else { std.text.join(messages, "; ") }
+    Error.Api {
+        status: response.status, message: "D1 API call failed ($method $path): $detail", errors: move errors,
+        retry_after: retry_after(response)
+    }
+}
+
+priv fn retryable(response: Response) -> bool {
+    for status in RETRYABLE_STATUS {
+        if response.status == status { return true }
+    }
+    if response.status < 400 { return false }
+    let body = std.json.Value.parse(response.body) ?? std.json.Value.Null
+    if json_field(body, "errors") is .List { items: entries } {
+        for i in 0..entries.len() {
+            let n = json_field(entries[i], "code").as_u64() ?? 0
+            for code in RETRYABLE_CODES { if n == code { return true } }
+        }
+    }
+    false
+}
+
+priv fn D1Client.path(client: D1Client, suffix: str = "") -> str {
+    "/accounts/${client.config.account_id}/d1/database$suffix"
+}
+
+priv fn D1Client.database_path(client: D1Client, action: str) -> str {
+    "/accounts/${client.config.account_id}/d1/database/${client.config.database_id}/$action"
+}
+
+pub fn D1Client.request(mut client: D1Client, method: str, path: str, body: Option<std.json.Value>,
+    safe: bool, query: [(str, str)] = []) -> std.json.Value needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let url = "${client.config.base_url}$path"
+    if query.len() > 0 { url.push("?${encode_query(query)}") }
+    let headers = Map.new<str, str>()
+    let token = if client.config.token_provider is .Some(resolve) { resolve() } else { client.config.api_token.clone() }
+    if token.is_empty() { fail Error.Configuration { message: "D1 API token is required" } }
+    headers.insert("Authorization", "Bearer $token")
+    headers.insert("User-Agent", client.user_agent.clone())
+    headers.insert("Accept", "application/json")
+    let encoded: Option<str> = if body is .Some(json) {
+        headers.insert("Content-Type", "application/json")
+        .Some(json.encode())
+    } else {
+        .None
+    }
+    let request = Request { method: method.clone(), url: move url, headers: move headers, body: move encoded,
+        timeout_ms: client.timeout_ms, safe: safe }
+    let started = std.sys.Clock.now()
+    let maximum = std.num.max(client.retry.max_attempts, 1)
+    for attempt in 1..=maximum {
+        client.request_count += 1
+        client.requests.push(Request { method: method.clone(), url: request.url.clone(), headers: request.redacted_headers(), safe: safe })
+        let after: Option<f64> = .None
+        let error = match try HttpTransport.send(request) {
+            .Ok(response) => {
+                if safe && retryable(response) {
+                    after = retry_after(response)
+                    api_error(response, method, path)
+                } else {
+                    if !response.ok() { fail api_error(response, method, path) }
+                    let envelope = std.json.Value.parse(response.body) catch {
+                        std.json.Bad => fail Error.Indeterminate { message: "D1 returned malformed JSON" }
+                    }
+                    if !envelope.is_object() {
+                        fail Error.Indeterminate { message: "D1 returned an invalid response envelope" }
+                    }
+                    if json_field(envelope, "success").as_bool() == .Some(false) { fail api_error(response, method, path) }
+                    return json_field(envelope, "result")
+                }
+            }
+            .Err(e) => {
+                if !safe || !(e is .Indeterminate { .. }) { fail move e }
+                e
+            }
+        }
+        if attempt == maximum { fail move error }
+        let elapsed = elapsed_ms(started) / 1000.0
+        let delay = client.retry.delay_before(attempt, after, (std.sys.Clock.now() % 2001).to_f64() / 1000.0 - 1.0)
+        if client.retry.deadline is .Some(deadline) {
+            if elapsed >= deadline { fail move error }
+            delay = std.num.min(delay, deadline - elapsed)
+        }
+        client.retry_count += 1
+        std.sys.Clock.sleep(std.time.millis((delay * 1000.0).to_i64()))
+    }
+    fail Error.Transport { message: "D1 returned no response" }
+}
+
+pub fn value_json(value: bf_sqlite.Value) -> std.json.Value fails { Error } {
+    match value {
+        .Null => std.json.Value.Null
+        .Int(i) => std.json.Value.from_i64(i)
+        .Real(n) => std.json.Value.from_f64(n)
+        .Text(_) => json_text(value.as_text() ?? fail Error.Configuration { message: "D1 does not accept invalid UTF-8 text" })
+        .Blob(bytes) => {
+            let values: Vec<std.json.Value> = []
+            for byte in bytes { values.push(std.json.Value.from_u64(byte.to_u64())) }
+            json_list(move values)
+        }
+    }
+}
+
+pub fn value_from_json(value: std.json.Value) -> bf_sqlite.Value fails { Error } {
+    if value.is_null() { return .Null }
+    if value.as_bool() is .Some(boolean) { return bf_sqlite.Value.bool(boolean) }
+    if value.as_i64() is .Some(integer) { return bf_sqlite.Value.Int(integer) }
+    if value.as_f64() is .Some(real) { return bf_sqlite.Value.Real(real) }
+    if value.as_str() is .Some(text) { return bf_sqlite.Value.text(text) }
+    if value is .List { items: items } {
+        let bytes: Vec<u8> = []
+        for i in 0..items.len() {
+            let byte = items[i].as_u64() ?? 256
+            if byte > 255 { fail Error.Indeterminate { message: "invalid byte array in D1 result" } }
+            bytes.push(byte.to_u8())
+        }
+        return .Blob(move bytes)
+    }
+    fail Error.Indeterminate { message: "unexpected cell type in D1 result" }
+}
+
+pub fn statement_json(statement: Statement) -> std.json.Value fails { Error } {
+    let params: Vec<std.json.Value> = []
+    for value in statement.params { params.push(value_json(value)?) }
+    let body = std.json.object()
+    body.push("sql", json_text(statement.sql))
+    body.push("params", json_list(move params))
+    std.json.ObjectBuilder.finish(move body)
+}
+
+pub fn batch_sql(statements: [Statement]) -> Vec<std.json.Value> fails { Error } {
+    let entries: Vec<std.json.Value> = []
+    for statement in statements {
+        if !statement.sql.trim().is_empty() { entries.push(statement_json(statement)?) }
+    }
+    entries
+}
+
+pub fn parse_failed_statement_index(message: str, count: u64) -> Option<u64> {
+    let lower = std.text.lower(message)
+    let start = if (try lower.find("error in line")) is .Ok(i) { i + 13 } else { (lower.find("at line") ?? return .None) + 7 }
+    let tail = lower[start..lower.len()].trim()
+    let end: u64 = 0
+    while end < tail.len() && tail.byte(end) >= '0' && tail.byte(end) <= '9' { end += 1 }
+    let index = std.num.parse_u64(tail[0..end]) ?? 0
+    if index == 0 || (count > 0 && index > count) { .None } else { .Some(index - 1) }
+}
+
+pub struct QueryResult {
+    pub success: bool
+    pub rows: Vec<std.json.Value>
+    pub meta: std.json.Value
+    pub error: str
+}
+
+pub fn QueryResult.changes(result: QueryResult) -> i64 { json_field(result.meta, "changes").as_i64() ?? 0 }
+pub fn QueryResult.duration_ms(result: QueryResult) -> f64 { json_field(result.meta, "duration").as_f64() ?? 0.0 }
+
+priv fn results(raw: std.json.Value) -> Vec<QueryResult> fails { Error } {
+    let .List { items: items } = raw else { fail Error.Indeterminate { message: "D1 result must be an array" } }
+    let out: Vec<QueryResult> = []
+    for i in 0..items.len() {
+        let entry = items[i]
+        if !entry.is_object() { fail Error.Indeterminate { message: "malformed D1 statement result" } }
+        let success = json_field(entry, "success").as_bool() ?? fail Error.Indeterminate { message: "missing D1 statement status" }
+        let rows: Vec<std.json.Value> = []
+        if json_field(entry, "results") is .List { items: results } {
+            for j in 0..results.len() { rows.push(results[j].clone()) }
+        }
+        out.push(QueryResult { success: success, rows: move rows, meta: json_field(entry, "meta"), error: json_string(entry, "error") })
+    }
+    out
+}
+
+pub fn D1Client.query(mut client: D1Client, statement: Statement) -> Vec<QueryResult>
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let path = client.database_path("query")
+    let payload = statement_json(statement)?
+    results(client.request("POST", path, .Some(move payload), is_read_only(statement.sql))?)?
+}
+
+pub fn D1Client.read(mut client: D1Client, statement: Statement) -> Vec<std.json.Value>
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let found = client.query(statement)?
+    if found.is_empty() { return [] }
+    if !found[0].success { fail Error.Sql { message: found[0].error.clone() } }
+    found[0].rows.clone()
+}
+
+pub fn D1Client.raw(mut client: D1Client, statement: Statement) -> bf_sqlite.ResultSet
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let path = client.database_path("raw")
+    let body = client.request("POST", path, .Some(statement_json(statement)?), is_read_only(statement.sql))?
+    if !body.is_array() || body.len() != 1 {
+        fail Error.Indeterminate { message: "expected one D1 raw response" }
+    }
+    let one = body.at(0) ?? std.json.Value.Null
+    if json_field(one, "success").as_bool() == .Some(false) {
+        fail Error.Sql { message: "D1 raw query failed" }
+    }
+    let data = json_field(one, "results")
+    let .List { items: raw_columns } = json_field(data, "columns") else {
+        fail Error.Indeterminate { message: "missing D1 raw columns" }
+    }
+    let .List { items: raw_rows } = json_field(data, "rows") else {
+        fail Error.Indeterminate { message: "missing D1 raw rows" }
+    }
+    let columns: Vec<bf_sqlite.Column> = []
+    let rows: Vec<bf_sqlite.Row> = []
+    for i in 0..raw_columns.len() {
+        let name = raw_columns[i].as_str() ?? fail Error.Indeterminate { message: "invalid D1 raw column" }
+        columns.push(bf_sqlite.Column { name: move name, decl: "" })
+    }
+    for i in 0..raw_rows.len() {
+        let .List { items: cells } = raw_rows[i] else {
+            fail Error.Indeterminate { message: "invalid D1 raw row" }
+        }
+        if cells.len() != columns.len() { fail Error.Indeterminate { message: "D1 raw column count does not match row" } }
+        let values: Vec<bf_sqlite.Value> = []
+        for j in 0..cells.len() { values.push(value_from_json(cells[j])?) }
+        rows.push(bf_sqlite.Row.of(move values))
+    }
+    let meta = json_field(one, "meta")
+    let changes = json_field(meta, "changes").as_i64() ?? 0
+    bf_sqlite.ResultSet { columns: move columns, rows: move rows, changes: changes, total_changes: changes,
+        last_insert_rowid: json_field(meta, "last_row_id").as_i64() ?? 0 }
+}
+
+pub fn D1Client.raw_rows(mut client: D1Client, statement: Statement) -> Vec<Vec<bf_sqlite.Value>>
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    client.raw(statement)?.raw()
+}
+
+pub fn D1Client.batch(mut client: D1Client, statements: [Statement]) -> Vec<QueryResult>
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let entries = batch_sql(statements)?
+    if entries.is_empty() { return [] }
+    let object = std.json.object()
+    object.push("batch", json_list(move entries))
+    let path = client.database_path("query")
+    results(client.request("POST", path, .Some(std.json.ObjectBuilder.finish(move object)), false)?)?
+}
+
+priv fn may_have_committed(error: Error) -> bool {
+    if error is .Indeterminate { .. } { return true }
+    let .Api { status: status, message: message, .. } = error else { return false }
+    let low = std.text.lower(message)
+    for marker in ["d1_exec_error", "d1_error", "error in line", "sql error", "syntax error", "constraint failed", "no such table", "already exists"] {
+        if low.contains(marker) { return false }
+    }
+    if status >= 400 && status < 500 { return false }
+    for code in RETRYABLE_STATUS { if status == code { return true } }
+    for marker in ["network connection lost", "overloaded", "timeout", "timed out", "reset", "transient issue"] {
+        if low.contains(marker) { return true }
+    }
+    false
+}
+
+pub fn D1Client.execute_atomic(mut client: D1Client, statements: [Statement]) -> BatchResult
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    assert_no_transaction_control(statements)?
+    let count: u64 = 0
+    for statement in statements { if !statement.sql.trim().is_empty() { count += 1 } }
+    if count == 0 { return BatchResult { outcome: .Applied } }
+    let started = std.sys.Clock.now()
+    let answer = client.batch(statements) catch {
+        e => {
+            let message = e.message()
+            let result = BatchResult { outcome: .NotApplied, statements: count, duration_ms: elapsed_ms(started),
+                failed_index: parse_failed_statement_index(message, count), error: move message }
+            if may_have_committed(e) {
+                result.outcome = .Unknown
+                fail Error.OutcomeUnknown { result: move result }
+            }
+            if e is .Api { .. } { fail Error.TransactionFailed { result: move result } }
+            fail move e
+        }
+    }
+    for i in 0..answer.len() {
+        if !answer[i].success {
+            fail Error.TransactionFailed { result: BatchResult { outcome: .NotApplied, statements: count,
+                failed_index: .Some(i), error: answer[i].error.clone(), duration_ms: elapsed_ms(started), meta: answer[i].meta.clone() } }
+        }
+    }
+    if count != answer.len() {
+        fail Error.OutcomeUnknown { result: BatchResult { outcome: .Unknown, statements: count,
+            error: "incomplete D1 batch response", duration_ms: elapsed_ms(started) } }
+    }
+    BatchResult { outcome: .Applied, statements: count, duration_ms: elapsed_ms(started), meta: answer[count - 1].meta.clone() }
+}
+
+pub fn D1Client.list_databases(mut client: D1Client, name: Option<str> = .None, page: u64 = 1, per_page: u64 = 100)
+    -> Vec<std.json.Value> needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let params: Vec<(str, str)> = [("page", "$page"), ("per_page", "$per_page")]
+    if name is .Some(n) { params.push(("name", n.clone())) }
+    let path = client.path()
+    let result = client.request("GET", path, .None, true, params.view_of())?
+    let entries = if result.is_object() { json_field(result, "databases") } else { result.clone() }
+    let databases: Vec<std.json.Value> = []
+    if entries is .List { items: items } {
+        for i in 0..items.len() { databases.push(items[i].clone()) }
+    }
+    databases
+}
+
+pub fn D1Client.find_database(mut client: D1Client, name: str) -> Option<std.json.Value>
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    for database in client.list_databases(.Some(name.clone()))? {
+        if json_string(database, "name") == name { return .Some(database.clone()) }
+    }
+    .None
+}
+
+pub fn D1Client.get_database(mut client: D1Client, database_id: Option<str> = .None) -> std.json.Value
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let id = database_id.clone() ?? client.config.database_id.clone()
+    check_id(id)?
+    let path = client.path("/$id")
+    client.request("GET", path, .None, true)?
+}
+
+pub fn D1Client.create_database(mut client: D1Client, name: str, jurisdiction: Option<str> = .None,
+    location_hint: Option<str> = .None) -> std.json.Value needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let body = std.json.object()
+    body.push("name", json_text(name))
+    if jurisdiction is .Some(j) { body.push("jurisdiction", json_text(j)) }
+    if location_hint is .Some(hint) { body.push("primary_location_hint", json_text(hint)) }
+    let path = client.path()
+    client.request("POST", path, .Some(std.json.ObjectBuilder.finish(move body)), false)?
+}
+
+pub fn D1Client.delete_database(mut client: D1Client, database_id: str) -> std.json.Value
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    check_id(database_id)?
+    let path = client.path("/$database_id")
+    client.request("DELETE", path, .None, false)?
+}
+
+pub struct ExportOptions {
+    pub bookmark: Option<str> = .None
+    pub timeout_ms: u64 = 120_000
+    pub poll_interval_ms: i64 = 1000
+    pub dump_options: Option<std.json.Value> = .None
+}
+
+pub fn D1Client.export(mut client: D1Client, options: ExportOptions = ExportOptions {}) -> std.json.Value
+    needs { HttpTransport, std.sys.Clock } fails { Error } {
+    let bookmark = options.bookmark.clone()
+    let path = client.database_path("export")
+    let start = std.sys.Clock.now()
+    let status = ""
+    while true {
+        let body = std.json.object()
+        body.push("output_format", json_text("polling"))
+        if bookmark is .Some(current) { body.push("current_bookmark", json_text(current)) }
+        if options.dump_options is .Some(dump) { body.push("dump_options", dump) }
+        let result = client.request("POST", path, .Some(std.json.ObjectBuilder.finish(move body)), false)?
+        status = json_string(result, "status")
+        if status == "complete" || status == "error" { return result }
+        if json_field(result, "at_bookmark").as_str() is .Some(next) { bookmark = .Some(move next) }
+        if elapsed_ms(start) >= options.timeout_ms.to_f64() { break }
+        std.sys.Clock.sleep(std.time.millis(options.poll_interval_ms))
+    }
+    fail Error.Transport { message: "D1 export timed out at bookmark ${bookmark ?? ""} (status $status)" }
+}

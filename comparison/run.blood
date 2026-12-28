@@ -1,0 +1,167 @@
+namespace compare_pg.run
+
+priv const BUN: str = "comparison/drizzle.ts"
+priv const CLIENT: str = "./build/compare-pg"
+priv const ARMS: [str; 3] = ["raw", "flow", "drizzle"]
+priv const ORDERS: [[u64; 3]; 6] = [
+    [0, 1, 2], [0, 2, 1], [1, 0, 2],
+    [1, 2, 0], [2, 0, 1], [2, 1, 0],
+]
+
+priv fn capture(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stderr = .Inherit
+    std.sys.Process.run(cmd)?.stdout.trim().clone()
+}
+
+priv fn setup() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("pgbench")
+    cmd.args = ["-i", "-s", "1", "postgres"]
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    std.sys.Process.run(cmd)?
+    let _ = capture("psql", ["-X", "-v", "ON_ERROR_STOP=1", "-c", "UPDATE pgbench_accounts SET abalance=(aid*31)%100000"])?
+    let _ = capture("psql", ["-X", "-v", "ON_ERROR_STOP=1", "-c", "VACUUM ANALYZE pgbench_accounts"])?
+}
+
+priv fn read_samples(lines: Vec<str>, index: u64) -> Vec<u64> fails { std.json.Bad, compare_pg.stats.Invalid } {
+    let samples = std.json.decode<Vec<u64>>(lines[index])?
+    if samples.len() != compare_pg.stats.READS {
+        fail compare_pg.stats.Invalid.Samples
+    }
+    for sample in samples {
+        if sample == 0 {
+            fail compare_pg.stats.Invalid.Samples
+        }
+    }
+    samples
+}
+
+priv fn client(queries: compare_pg.data.Queries, arm: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args: Vec<str> = ["point=${queries.point}", "range=${queries.range}", "join=${queries.join}", "ARM=$arm"]
+    if arm == "drizzle" {
+        args.push("bun")
+        args.push(BUN.clone())
+    } else {
+        args.push(CLIENT.clone())
+    }
+    capture("env", move args)?.lines()
+}
+
+priv fn unpaired(queries: compare_pg.data.Queries, arm: str) -> compare_pg.data.Workloads
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, compare_pg.stats.Invalid } {
+    let lines = client(queries, arm)?
+    if lines.len() != 3 {
+        fail compare_pg.stats.Invalid.RunnerOutput
+    }
+    compare_pg.data.Workloads {
+        point: read_samples(lines, 0)?,
+        range: read_samples(lines, 1)?,
+        join: read_samples(lines, 2)?,
+    }
+}
+
+priv fn collect(mut data: compare_pg.data.Run) needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, compare_pg.stats.Invalid, NotFound } {
+    for _ in 0u64..2 {
+        for order in ORDERS {
+            let arms = Map.new<str, compare_pg.data.Workloads>()
+            let names: Vec<str> = []
+            for index in order {
+                let arm = ARMS[index]
+                names.push(arm.clone())
+                arms.insert(arm.clone(), unpaired(data.queries, arm)?)
+            }
+            data.trials.push(compare_pg.data.Trial {
+                order: move names,
+                raw: arms.remove("raw") ?? fail NotFound {},
+                flow: arms.remove("flow") ?? fail NotFound {},
+                drizzle: arms.remove("drizzle") ?? fail NotFound {},
+            })
+            std.sys.Stdio.write_out("${data.postgres} ${data.trials.len()}\n")?
+        }
+    }
+}
+
+priv fn blocks(lines: Vec<str>, workload: u64) -> Vec<compare_pg.data.Block> fails { std.json.Bad, compare_pg.stats.Invalid } {
+    let out = Vec.with_capacity<compare_pg.data.Block>(compare_pg.stats.BLOCKS)
+    for block in 0u64..compare_pg.stats.BLOCKS {
+        let offset = (workload * compare_pg.stats.BLOCKS + block) * 2
+        out.push(compare_pg.data.Block {
+            raw: read_samples(lines, offset)?,
+            flow: read_samples(lines, offset + 1)?,
+        })
+    }
+    out
+}
+
+priv fn paired(move data: compare_pg.data.Run) -> compare_pg.data.Paired
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, compare_pg.stats.Invalid } {
+    let lines = client(data.queries, "paired")?
+    if lines.len() != 3 * compare_pg.stats.BLOCKS * 2 {
+        fail compare_pg.stats.Invalid.RunnerOutput
+    }
+    compare_pg.data.Paired {
+        postgres: data.postgres.clone(),
+        bun: data.bun.clone(),
+        blood: data.blood.clone(),
+        platform: data.platform.clone(),
+        queries: move data.queries,
+        trials: move data.trials,
+        point: blocks(lines, 0)?,
+        range: blocks(lines, 1)?,
+        join: blocks(lines, 2)?,
+    }
+}
+
+priv fn supported(major: str) -> bool {
+    for version in compare_pg.stats.MAJORS {
+        if version == major {
+            return true
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, compare_pg.stats.Invalid, NotFound } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 || !supported(args[0]) {
+            std.sys.Stdio.eprintln("Usage: build/compare-run 17|18|19")
+            return 1
+        }
+        let host = std.sys.Env.var("PGHOST") ?? ""
+        let pgdata = std.sys.Env.var("PGDATA") ?? ""
+        if !host.starts_with("/tmp/bloodflow-pg.") || pgdata != "$host/data" || std.sys.Env.var("BLOODFLOW_TEST_URL").is_none() {
+            std.sys.Stdio.eprintln("Use tools/with-postgres --tcp")
+            return 1
+        }
+        let major = args[0]
+        let version = capture("psql", ["-XAtc", "show server_version"])?
+        if !version.starts_with("$major.") {
+            std.sys.Stdio.eprintln("Expected PostgreSQL $major, got $version")
+            return 1
+        }
+        setup()?
+        let sql = capture("bun", [BUN.clone(), "--sql"])?
+        let data = compare_pg.data.Run {
+            postgres: version.clone(),
+            bun: capture("bun", ["--version"])?,
+            blood: capture("blood", ["--version"])?,
+            platform: capture("uname", ["-srm"])?,
+            queries: std.json.decode<compare_pg.data.Queries>(sql)?,
+            trials: [],
+        }
+        std.sys.Fs.make_dir_all(compare_pg.stats.ROOT)?
+        if std.sys.Env.var("PAIRED") == .Some("1") {
+            let result = paired(move data)?
+            std.sys.write_text("${compare_pg.stats.ROOT}/paired-$major.json", std.json.encode(result))?
+            std.sys.Stdio.write_out("$version paired run complete\n")?
+        } else {
+            collect(mut data)?
+            std.sys.write_text("${compare_pg.stats.ROOT}/$major.json", std.json.encode(data))?
+        }
+        0
+    }
+}

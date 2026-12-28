@@ -1,0 +1,283 @@
+namespace bf_analysis
+
+priv struct Settings {
+    baseline: str
+    floor: str
+    gated: Vec<str>
+    primary: str
+    secondary: Vec<str>
+    limits: std.json.Value
+    inconclusive: std.json.Value
+    level: f64
+    draws: u64
+    seed: u64
+}
+
+priv struct Pair {
+    arm: Vec<f64>
+    baseline: Vec<f64>
+}
+
+priv struct Ratios {
+    sorted: Vec<f64>
+    arm: Vec<f64>
+    baseline: Vec<f64>
+    dropped: u64
+}
+
+priv fn ratios(pairs: Vec<Pair>, metric: u64) -> Ratios {
+    let sorted: Vec<f64> = []
+    let a: Vec<f64> = []
+    let b: Vec<f64> = []
+    let dropped: u64 = 0
+    for pair in pairs {
+        let x = pair.arm[metric]
+        let y = pair.baseline[metric]
+        if x > 0.0 && y > 0.0 && x.is_finite() && y.is_finite() {
+            a.push(x)
+            b.push(y)
+            sorted.push(x / y)
+        } else {
+            dropped += 1
+        }
+    }
+    sorted.sort()
+    Ratios { sorted: move sorted, arm: move a, baseline: move b, dropped: dropped }
+}
+
+priv fn percentile_values(xs: Vec<f64>) -> std.json.Value {
+    obj([
+        ("p50", real(percentile(xs, 50.0), 1e6)),
+        ("p90", real(percentile(xs, 90.0), 1e6)),
+        ("p95", real(percentile(xs, 95.0), 1e6)),
+        ("p99", real(percentile(xs, 99.0), 1e6)),
+        ("mean", real(mean(xs), 1e6)),
+        ("trimmed_mean", real(trimmed_mean(xs), 1e6)),
+        ("min", real(percentile(xs, 0.0), 1e6)),
+        ("max", real(percentile(xs, 100.0), 1e6)),
+    ])
+}
+
+priv fn overhead(points: std.json.Value) -> std.json.Value {
+    let out = object()
+    for key in ["p50", "p90", "p95", "p99", "mean", "trimmed_mean", "min", "max"] {
+        put(mut out, key, real((number(points, key) - 1.0) * 100.0, 1e4))
+    }
+    out
+}
+
+priv fn side_tails(ratios: Ratios) -> std.json.Value {
+    let arms = ratios.arm.clone()
+    let bases = ratios.baseline.clone()
+    arms.sort()
+    bases.sort()
+    let out = object()
+    for (q, pct) in QUANTILES {
+        let a = percentile(arms, pct)
+        let b = percentile(bases, pct)
+        let ratio = a / b
+        put(mut out, q, obj([("arm_ns", real(a, 10.0)), ("base_ns", real(b, 10.0)),
+                             ("ratio", real(ratio, 1e6)), ("overhead_pct", real((ratio - 1.0) * 100.0, 1e4))]))
+    }
+    out
+}
+
+priv fn metric_index(metric: str) -> Option<u64> {
+    for i in 0..METRIC_FIELDS.len() {
+        if metric == METRIC_FIELDS[i] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn gate_block(workload: str, arm: str, pairs: Vec<Pair>, setup: Settings,
+                   primary: u64) -> std.json.Value {
+    let pr = ratios(pairs, primary)
+    let n = pr.sorted.len()
+    let considered = pairs.len()
+    let reasons: Vec<str> = []
+    let breaches: Vec<str> = []
+    let precision: Vec<str> = []
+    let min_cells = count(setup.inconclusive, "min_cells")
+    if n < min_cells { reasons.push("only $n paired cells (< min_cells $min_cells)") }
+    if pr.dropped.to_f64() / considered.to_f64() > number(setup.inconclusive, "max_dropped_fraction") {
+        reasons.push("${pr.dropped}/$considered cells unusable as ratio inputs")
+    }
+    let outliers = mad_outliers(pr.sorted)
+    let max_outliers = number(setup.inconclusive, "max_outlier_fraction")
+    if outliers > max_outliers {
+        reasons.push("${decimal(outliers * 100.0, 1, false)}% of ratios are MAD outliers (> ${decimal(max_outliers * 100.0, 0, false)}%)")
+    }
+    let intervals = if n == 0 { object() } else { bootstraps(pr.sorted, setup.level, setup.draws, setup.seed) }
+    if n > 0 { put(mut intervals, "mean_t", mean_interval(pr.sorted, setup.level)) }
+    let points = percentile_values(pr.sorted)
+    let over = overhead(points)
+    for (q, _) in QUANTILES {
+        let key = "${q}_overhead_pct_max"
+        let limit = number(setup.limits, key)
+        if !limit.is_finite() { continue }
+        let label = shown(get(setup.limits, key))
+        let point = number(over, q)
+        let ci = (number(get(intervals, "${q}_bootstrap"), "ci_hi") - 1.0) * 100.0
+        if !point.is_finite() {
+            reasons.push("$q undefined (no usable ratios)")
+        } else if point > limit {
+            breaches.push("$q overhead ${decimal(point, 3, true)}% > limit $label%")
+        } else if ci > limit {
+            precision.push("$q point is within $label% but its ${(setup.level * 100.0).to_u64()}% CI reaches ${decimal(ci, 3, true)}%")
+        }
+    }
+    let a_rps = n.to_f64() / (sum(pr.arm) / 1e9)
+    let b_rps = n.to_f64() / (sum(pr.baseline) / 1e9)
+    let throughput = a_rps / b_rps
+    let tmin = number(setup.limits, "throughput_ratio_min")
+    if tmin.is_finite() {
+        if throughput.is_nan() {
+            reasons.push("throughput ratio undefined")
+        } else if throughput < tmin {
+            breaches.push("throughput ratio ${decimal(throughput, 4, false)} < ${shown(get(setup.limits, "throughput_ratio_min"))}")
+        }
+    }
+    let verdict = if breaches.len() > 0 { "FAIL" } else if reasons.len() > 0 { "INCONCLUSIVE" } else { "PASS" }
+    let metrics = object()
+    for name in setup.secondary {
+        let .Some(metric) = metric_index(name) else {
+            put(mut metrics, name, obj([("cells", uint(0)), ("overhead_pct", overhead(percentile_values([])))]))
+            continue
+        }
+        let sub = ratios(pairs, metric)
+        put(mut metrics, name, obj([("cells", uint(sub.sorted.len())), ("overhead_pct", overhead(percentile_values(sub.sorted)))]))
+    }
+    obj([
+        ("workload", string(workload)), ("arm", string(arm)), ("baseline", string(setup.baseline)),
+        ("verdict", string(verdict)), ("primary_metric", string(setup.primary)), ("breaches", strings(breaches)),
+        ("reasons", strings(reasons)), ("ci_notes", strings(precision)),
+        ("cells", obj([("paired", uint(n)), ("dropped", uint(pr.dropped)), ("considered", uint(considered))])),
+        ("ratios", move points), ("overhead_pct", move over), ("tails", side_tails(pr)), ("intervals", move intervals),
+        ("throughput", obj([("arm_rps", real(a_rps, 1e3)), ("base_rps", real(b_rps, 1e3)), ("ratio", real(throughput, 1e6))])),
+        ("noise", obj([("mad_outlier_fraction", real(outliers, 1e4))])),
+        ("metrics", move metrics), ("gated", boolean(setup.gated.contains(arm))),
+    ])
+}
+
+priv fn apply_floor(mut block: std.json.Value, floor: std.json.Value, setup: Settings) {
+    let limits = setup.limits
+    let a_ov = get(block, "overhead_pct")
+    let f_ov = get(floor, "overhead_pct")
+    let a_iv = get(block, "intervals")
+    let f_iv = get(floor, "intervals")
+    let breaches = names(get(block, "breaches"))
+    let reasons = names(get(block, "reasons"))
+    let unresolved: Vec<str> = []
+    let dark: Vec<str> = []
+    let floor_points: Vec<str> = []
+    let quantiles = object()
+    let separated = object()
+    for (q, _) in QUANTILES {
+        let limit = number(limits, "${q}_overhead_pct_max")
+        if !limit.is_finite() { continue }
+        let point = number(f_ov, q)
+        let resolvable = point <= limit
+        put(mut quantiles, q, obj([("limit_pct", real(limit, 1e12)), ("floor_pct", get(f_ov, q)),
+                                  ("arm_pct", get(a_ov, q)), ("resolvable", boolean(resolvable))]))
+        if resolvable { continue }
+        dark.push(q.clone())
+        if point.is_finite() { floor_points.push("$q ${decimal(point, 2, true)}%") }
+        for breach in breaches {
+            if breach.starts_with("$q overhead") { unresolved.push(breach.clone()) }
+        }
+        let a = number(get(a_iv, "${q}_bootstrap"), "ci_lo")
+        let f = number(get(f_iv, "${q}_bootstrap"), "ci_hi")
+        if a.is_finite() && f.is_finite() { put(mut separated, q, boolean(a > f)) }
+    }
+    let limit = get(limits, "throughput_ratio_min")
+    let floor_ratio = get(get(floor, "throughput"), "ratio")
+    let arm_ratio = get(get(block, "throughput"), "ratio")
+    let t_ok = floor_ratio.is_null() || (floor_ratio.as_f64() ?? 0.0) >= (limit.as_f64() ?? 0.0)
+    if !t_ok {
+        for breach in breaches {
+            if breach.starts_with("throughput ratio") { unresolved.push(breach.clone()) }
+        }
+    }
+    if dark.len() > 0 {
+        let keys = std.text.join(dark, "/")
+        let points = std.text.join(floor_points, ", ")
+        reasons.push("$keys not resolvable in this cell set: the floor arm ${setup.floor}, which does a subset of the baseline's work, itself measures $points against the same baseline, past the limit — a longer cell or a quieter host is needed")
+    }
+    if !t_ok {
+        reasons.push("throughput not resolvable: the floor arm ${setup.floor} reaches only ${shown(floor_ratio)} rps against the baseline, below the ${shown(limit)} limit by measurement noise rather than work")
+    }
+    let enforced: Vec<str> = []
+    for breach in breaches {
+        if !unresolved.contains(breach) { enforced.push(breach.clone()) }
+    }
+    put(mut block, "resolvability", obj([
+        ("floor_arm", string(setup.floor)), ("quantiles", move quantiles), ("unresolvable", strings(dark)),
+        ("throughput", obj([("limit", move limit), ("floor_ratio", move floor_ratio), ("arm_ratio", move arm_ratio),
+                            ("resolvable", boolean(t_ok))])),
+        ("unresolved_breaches", strings(unresolved)), ("separated_tails", move separated),
+    ]))
+    put(mut block, "breaches", strings(enforced))
+    put(mut block, "reasons", strings(reasons))
+    if (dark.len() > 0 || !t_ok) && enforced.is_empty() {
+        put(mut block, "verdict", string("INCONCLUSIVE"))
+    }
+}
+
+priv fn resolve(mut blocks: Vec<std.json.Value>, setup: Settings, configured_baseline: str) {
+    if setup.floor.is_empty() || setup.floor == configured_baseline { return }
+    let floors: Map<str, std.json.Value> = Map.new()
+    for b in blocks {
+        if field(b, "arm") == setup.floor { floors.insert(field(b, "workload"), b.clone()) }
+    }
+    for b in mut blocks {
+        if !flag(b, "gated") || field(b, "arm") == setup.floor { continue }
+        let .Some(floor) = floors.get_view(field(b, "workload")) else { continue }
+        apply_floor(mut b, floor, setup)
+    }
+}
+
+priv fn collect_pairs(cells: Vec<Cell>, arm: str, baseline: str, workload: str) -> Vec<Pair> {
+    let pairs: Vec<Pair> = []
+    for cell in cells {
+        if cell.unstable || (!workload.is_empty() && cell.workload != workload) { continue }
+        let a: Option<u64> = .None
+        let b: Option<u64> = .None
+        for i in 0..cell.records.len() {
+            let row = cell.records[i]
+            if !row.ok { continue }
+            if row.arm == arm { a = .Some(i) }
+            if row.arm == baseline { b = .Some(i) }
+        }
+        if a is .Some(i) && b is .Some(j) {
+            pairs.push(Pair { arm: cell.records[i].metrics.clone(), baseline: cell.records[j].metrics.clone() })
+        }
+    }
+    pairs
+}
+
+priv fn memory_row(workload: str, arm: str, pairs: Vec<Pair>) -> std.json.Value {
+    let aa: Vec<f64> = []
+    let ba: Vec<f64> = []
+    let ac: Vec<f64> = []
+    let bc: Vec<f64> = []
+    let heap: Vec<f64> = []
+    for pair in pairs {
+        if pair.arm[3].is_finite() && pair.baseline[3].is_finite() {
+            aa.push(pair.arm[3])
+            ba.push(pair.baseline[3])
+        }
+        if pair.arm[4].is_finite() && pair.baseline[4].is_finite() {
+            ac.push(pair.arm[4])
+            bc.push(pair.baseline[4])
+        }
+        if pair.arm[5].is_finite() && pair.baseline[5].is_finite() { heap.push(pair.arm[5]) }
+    }
+    let arm_alloc = median(aa)
+    let base_alloc = median(ba)
+    obj([
+        ("workload", string(workload)), ("arm", string(arm)), ("cells", uint(pairs.len())),
+        ("arm_allocs_p50", real(arm_alloc, 10.0)), ("base_allocs_p50", real(base_alloc, 10.0)),
+        ("allocs_ratio_p50", real(arm_alloc / base_alloc, 1e4)), ("copies_ratio_p50", real(median(ac) / median(bc), 1e4)),
+        ("heap_delta_p50_bytes", real(median(heap), 10.0)),
+    ])
+}

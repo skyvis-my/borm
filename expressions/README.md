@@ -27,6 +27,7 @@ Placeholder numbering is emitted by this package, per dialect:
 | --- | --- | --- |
 | PostgreSQL | `$1, $2, …` | `SELECT … WHERE "age" > $1 AND "id" IN ($2, $3)` |
 | SQLite | `?1, ?2, …` | `SELECT … WHERE "age" > ?1 AND "id" IN (?2, ?3)` |
+| MySQL 8 | `?, ?, …` | <code>SELECT … WHERE `age` > ? AND `id` IN (?, ?)</code> |
 
 Numbering follows append order and is assigned at render time, so the same fragment rendered for two
 dialects yields two strings that each line up with the same ordered `binds` vector. `sql`'s own
@@ -78,9 +79,9 @@ Text that one dialect cannot accept is stored as an alternative rather than gues
 - `ORDER BY` always writes an explicit `NULLS FIRST`/`NULLS LAST`, because the dialects disagree on the
   default (`sql` reports `nulls_first_on_asc` = false for PostgreSQL, true for SQLite) and a keyset
   cursor must sort identically on both.
-- Identifiers are quoted eagerly with `"` — the byte both dialects use (`DialectCaps.quote_byte == 34`),
-  pinned by `dialect_tests.blood`. Quoting preserves case; a name that `sql.validate_ident` refuses
-  (`Error.InvalidIdentifier`) never reaches the text.
+- Identifiers are validated when built and quoted at render time. MySQL uses
+  backticks. PostgreSQL and SQLite use double quotes. MySQL rejects explicit
+  NULL ordering and cast targets it cannot express.
 
 ## Raw SQL
 
@@ -135,8 +136,7 @@ resulting `Query` is dialect-specific: build or execute it for the same `d`. Pos
 
 ## Gaps
 
-- PostgreSQL and SQLite only. MySQL and Duckdb are not mapped (`Dialect.from_sql` returns `None`), and
-  their quoting/placeholder differences are out of scope here.
+- `Dialect.from_sql` supports PostgreSQL, SQLite and MySQL. It returns `None` for DuckDB.
 - Expression result types and nullability are not tracked in the type system; `Pred` is a condition and
   `Expr` is a value fragment, but inference of projection types belongs to work area 3 (select) and
   static compilation to work area 6 (codegen).

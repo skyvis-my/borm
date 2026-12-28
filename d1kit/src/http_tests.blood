@@ -1,0 +1,31 @@
+namespace bf_d1kit
+
+test "HTTP parser leaves JSON intact after informational responses" {
+    let response = parse_http("HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Type: application/json\r\n\r\n{\"error\":\"slow down\"}")?
+    assert response.status == 429
+    assert response.header("RETRY-AFTER") == .Some("2")
+    assert response.header("content-type") == .Some("application/json")
+    assert response.body == "{\"error\":\"slow down\"}"
+    assert (try parse_http("HTTP/1.1 200 OK")) is .Err(Error.Indeterminate { .. })
+    assert (try parse_http("garbage\r\n\r\n")) is .Err(Error.Indeterminate { .. })
+}
+
+test "request traces redact authorization case insensitively" {
+    let headers = Map.new<str, str>()
+    headers.insert("aUtHoRiZaTiOn", "Bearer token")
+    headers.insert("Cookie", "sid=secret")
+    headers.insert("Accept", "application/json")
+    let request = Request { method: "GET", url: "https://example.invalid", headers: move headers }
+    let safe = request.redacted_headers()
+    assert safe.lookup("aUtHoRiZaTiOn") == .Some("[redacted]")
+    assert safe.lookup("Cookie") == .Some("[redacted]")
+    assert safe.lookup("Accept") == .Some("application/json")
+}
+
+
+test "HTTPS transport rejects a plaintext URL before any send" {
+    provide { std.sys.Process.Test, HttpTransport.Curl } {
+        let request = Request { method: "GET", url: "http://127.0.0.1:1", headers: Map.new() }
+        assert (try HttpTransport.send(request)) is .Err(Error.Configuration { .. })
+    }
+}

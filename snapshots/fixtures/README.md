@@ -45,16 +45,16 @@ that attribution is not independently verifiable from the files.
 | `v8-entities-pair` | folder | 8 | postgres | 1 | derived — rows rebuilt from the real `v10-entities-pair` by undoing `upToV8`/`upToV9` (no `footprints`, no `type`, `renames` list kept), id copied from `pg-v7-pair` |
 | `v8-entities-chain` | folder | 8 | postgres | 2 | derived — same treatment for the `pg-v6-rename` database, ids copied so the two chains stay comparable |
 | `v8-entities-features` | folder | 8 | postgres | 1 | derived — `v8-entities-chain`'s base state, alone, before its rename migration |
-| `v9-entities-features` | folder | 9 | postgres | 1 | derived — `make_derived.py`: the real v10 base with `concurrently` on index rows (the only 9→10 change) |
-| `v10-entities-indexdeltas` | folder | 10 | postgres | 2 | derived — `make_derived.py`: a base plus a diff whose operations address index rows |
+| `v9-entities-features` | folder | 9 | postgres | 1 | derived — `bf_snapshots_fixtures`: the real v10 base with `concurrently` on index rows (the only 9→10 change) |
+| `v10-entities-indexdeltas` | folder | 10 | postgres | 2 | derived — `bf_snapshots_fixtures`: a base plus a diff whose operations address index rows |
 
 Derived 1.x fixtures carry a placeholder `migration.sql` (`-- derived fixture: no SQL was generated
 for this snapshot`) instead of invented SQL.
 
-`v9-entities-features` and `v10-entities-indexdeltas` were produced by `make_derived.py`; the three
+`v9-entities-features` and `v10-entities-indexdeltas` were produced by the Blood fixture generator; the three
 `v8-entities-*` folders were assembled the same way in an earlier session from the real nested and
 v10 fixtures listed above, and no script for them is kept here. Their shape is pinned by
-`test_entities.py` and `test_parity.py` instead.
+the canonical digest assertions in `../src/snapshot_tests.blood` instead.
 
 ## `native/`
 
@@ -70,7 +70,7 @@ writer against something other than the Drizzle import path.
 ## `invalid/`
 
 43 entries: 32 documents, 10 folders that must fail the chain walk, and 1 folder that must load
-with exactly two warnings. Each is asserted by name in `tests/test_negatives.py`.
+with exactly two warnings. Each is asserted by name in `../src/snapshot_tests.blood`.
 
 | Group | Names |
 | --- | --- |
@@ -86,11 +86,13 @@ with exactly two warnings. Each is asserted by name in `tests/test_negatives.py`
 
 `chain-*` folders are journal layout; `folder-*` are 1.x folder layout.
 
-Regenerate the whole folder from the repository root:
+Regenerate the synthetic fixtures from the repository root.
 
 ```sh
-python3 snapshots/fixtures/make_fixtures.py     # invalid/
-python3 snapshots/fixtures/make_derived.py      # the two derived 1.x fixtures
+blood run bf_snapshots_fixtures.main
 ```
 
-Both scripts overwrite their own targets only; the real fixtures are never rewritten.
+Pass an output directory and fixture source directory after `--` to generate into a separate
+location. The generator writes `invalid/`, `drizzle/v9-entities-features/` and
+`drizzle/v10-entities-indexdeltas/` under the output directory. It uses the existing v10 base
+under the source directory.

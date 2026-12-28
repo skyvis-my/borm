@@ -1,0 +1,176 @@
+namespace bf_migrate
+
+pub const HISTORY_TABLE: str = "_bloodflow_migrations"
+pub const PROGRESS_TABLE: str = "_bloodflow_backfill_progress"
+
+@derive(std.Json)
+priv struct HistoryRow {
+    migration_id: str
+    checksum: str
+    status: str
+    kind: str
+    started_at: str
+    applied_at: Option<str>
+    duration_ms: Option<u64>
+    attempts: u64
+    batch: u64
+    error: Option<str>
+}
+
+@derive(std.Json)
+priv struct Progress {
+    migration_id: str
+    cursor: str
+    passes: u64
+    updated_at: str
+}
+
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let text = std.time.format_rfc3339(now)
+    let millis = now.ns / 1_000_000 % 1000
+    let fraction = if millis < 10 { "00$millis" } else if millis < 100 { "0$millis" } else { "$millis" }
+    "${text[0..19]}.$fraction+00:00"
+}
+
+priv fn has_table(mut conn: Connection, name: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let sql = if conn.postgres {
+        "SELECT 1 WHERE to_regclass(${literal(name)}) IS NOT NULL"
+    } else {
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ${literal(name)}"
+    }
+    query(mut conn, sql)? == "1"
+}
+
+priv fn tables(mut conn: Connection) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !has_table(mut conn, HISTORY_TABLE)? {
+        exec(mut conn, """
+            CREATE TABLE IF NOT EXISTS _bloodflow_migrations (
+                migration_id TEXT PRIMARY KEY,
+                checksum TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'failed')),
+                kind TEXT NOT NULL CHECK (kind IN ('versioned', 'baseline', 'resumable')),
+                started_at TEXT NOT NULL,
+                applied_at TEXT,
+                duration_ms INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                batch INTEGER NOT NULL,
+                error TEXT
+            )
+            """)?
+    }
+    if !has_table(mut conn, PROGRESS_TABLE)? {
+        exec(mut conn, """
+            CREATE TABLE IF NOT EXISTS _bloodflow_backfill_progress (
+                migration_id TEXT PRIMARY KEY,
+                cursor TEXT NOT NULL,
+                passes INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """)?
+    }
+}
+
+priv fn json_rows<T: std.Json>(raw: str) -> Vec<T> fails { Error } {
+    let rows: Vec<T> = []
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let row = std.json.decode<T>(line) catch { _ => fail Error.Database("database returned an invalid migration record: $line") }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn json_function(conn: Connection) -> str {
+    if conn.postgres { "json_build_object" } else { "json_object" }
+}
+
+priv fn history(mut conn: Connection) -> Vec<HistoryRow> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !has_table(mut conn, HISTORY_TABLE)? { return [] }
+    let func = json_function(conn)
+    json_rows(query(mut conn, """
+        SELECT $func('migration_id', migration_id, 'checksum', checksum, 'status', status,
+                     'kind', kind, 'started_at', started_at, 'applied_at', applied_at,
+                     'duration_ms', duration_ms, 'attempts', attempts, 'batch', batch, 'error', error)
+        FROM $HISTORY_TABLE ORDER BY started_at, migration_id
+        """)?)?
+}
+
+priv fn progress(mut conn: Connection) -> Vec<Progress> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !has_table(mut conn, PROGRESS_TABLE)? { return [] }
+    let func = json_function(conn)
+    json_rows(query(mut conn, """
+        SELECT $func('migration_id', migration_id, 'cursor', cursor, 'passes', passes, 'updated_at', updated_at)
+        FROM $PROGRESS_TABLE ORDER BY migration_id
+        """)?)?
+}
+
+priv fn cursor(mut conn: Connection, id: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let func = if conn.postgres { "to_json" } else { "json_quote" }
+    let raw = query(mut conn, "SELECT $func(cursor) FROM $PROGRESS_TABLE WHERE migration_id = ${literal(id)}")?
+    if raw.is_empty() { return .None }
+    .Some(std.json.decode<str>(raw) catch { _ => fail Error.Database("$id: database returned an invalid cursor") })
+}
+
+priv fn next_batch(mut conn: Connection) -> u64 needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let raw = query(mut conn, "SELECT COALESCE(MAX(batch), 0) + 1 FROM $HISTORY_TABLE")?
+    std.num.parse_u64(raw) catch { _ => fail Error.Database("database returned an invalid batch number") }
+}
+
+priv struct Attempt {
+    id: str
+    checksum: str
+    kind: str
+    started_at: str
+    batch: u64
+}
+
+priv fn record_pending(mut conn: Connection, a: Attempt) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    exec(mut conn, """
+        INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, attempts, batch)
+        VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'pending', ${literal(a.kind)}, ${literal(a.started_at)}, 1, ${a.batch})
+        ON CONFLICT(migration_id) DO UPDATE SET checksum = excluded.checksum, status = 'pending',
+          kind = excluded.kind, started_at = excluded.started_at, applied_at = NULL,
+          duration_ms = NULL, attempts = $HISTORY_TABLE.attempts + 1, batch = excluded.batch, error = NULL
+        WHERE $HISTORY_TABLE.status != 'applied'
+        """)?
+}
+
+priv fn record_applied(mut conn: Connection, a: Attempt, duration: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    exec(mut conn, """
+        UPDATE $HISTORY_TABLE SET status = 'applied', applied_at = ${literal(stamp())},
+               duration_ms = $duration, error = NULL
+        WHERE migration_id = ${literal(a.id)}
+        """)?
+}
+
+priv fn record_failed(mut conn: Connection, a: Attempt, duration: u64, reason: str, increment: bool) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let added: u64 = if increment { 1 } else { 0 }
+    exec(mut conn, """
+        INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, duration_ms, attempts, batch, error)
+        VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'failed', ${literal(a.kind)}, ${literal(a.started_at)},
+                $duration, 1, ${a.batch}, ${literal(reason)})
+        ON CONFLICT(migration_id) DO UPDATE SET checksum = excluded.checksum, status = 'failed',
+          kind = excluded.kind, started_at = excluded.started_at, applied_at = NULL, duration_ms = excluded.duration_ms,
+          attempts = $HISTORY_TABLE.attempts + $added, batch = excluded.batch, error = excluded.error
+        WHERE $HISTORY_TABLE.status != 'applied'
+        """)?
+}
+
+priv fn record_baseline(mut conn: Connection, a: Attempt) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    exec(mut conn, """
+        INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, applied_at, duration_ms, attempts, batch)
+        VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'applied', ${literal(a.kind)}, ${literal(a.started_at)},
+                ${literal(a.started_at)}, 0, 0, ${a.batch})
+        ON CONFLICT(migration_id) DO UPDATE SET checksum = excluded.checksum, status = 'applied',
+          started_at = excluded.started_at, applied_at = excluded.applied_at, duration_ms = 0, error = NULL
+        """)?
+}
+
+priv fn identity(mut conn: Connection) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.postgres {
+        return query(mut conn, "SELECT current_database() || '.' || current_schema()")?
+    }
+    let path = query(mut conn, "SELECT file FROM pragma_database_list WHERE name = 'main'")?
+    if path.is_empty() { ":memory:" } else { path }
+}

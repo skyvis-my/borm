@@ -31,7 +31,8 @@ pub fn Db.ddl_with(db: Db, dialect: Dialect, opts: DdlOptions) -> str fails { Er
     let statements: Vec<str> = []
     match dialect {
         .Postgres => pg_script(db, opts, mut statements),
-        .Sqlite => sqlite_script(db, opts, mut statements)?
+        .Sqlite => sqlite_script(db, opts, mut statements)?,
+        .Mysql => mysql_script(db, opts, mut statements)?
     }
     let body = std.text.join(statements, "\n\n")
     "$body\n"
@@ -478,6 +479,206 @@ priv fn sqlite_enum_checks(t: Table, db: Db) -> Vec<str> {
 priv fn enum_check_name(t: Table, c: Column) -> str {
     let cols: Vec<str> = [c.name.clone()]
     constraint_name(t.name, cols, "check")
+}
+
+/// MySQL 8 on InnoDB. Identifiers take backticks, a table comment is an option after the column list, and
+/// a key is a table-level `CONSTRAINT` exactly as in the other scripts. `ColumnType.mysql` owns the type
+/// spelling, so a kind MySQL has no column type for fails here rather than being written approximately.
+priv fn mysql_script(db: Db, opts: DdlOptions, mut out: Vec<str>) fails { Error } {
+    let deferred: Vec<(u64, u64)> = []
+    let created: Vec<str> = []
+    for at in db.creation_order() {
+        let t = db.tables[at]
+        let parts: Vec<str> = []
+        for c in t.columns {
+            parts.push(mysql_column(c)?)
+        }
+        if t.primary_key.is_some() {
+            parts.push(mysql_primary_key(t))
+        }
+        for u in sorted_unique(t) {
+            parts.push(mysql_unique(t, u))
+        }
+        for entry in sorted_keys(t) {
+            let f = t.foreign_keys[entry.1]
+            if f.reference_name() == t.qualified_name() || created.contains(f.reference_name()) {
+                parts.push(mysql_foreign_key(t, f))
+            } else {
+                deferred.push((at, entry.1))
+            }
+        }
+        for c in t.check_constraints {
+            parts.push(mysql_check(c))
+        }
+        let head = "CREATE TABLE ${exists(opts)}${mysql_ident(t.name)}"
+        let comment = mysql_table_comment(t)
+        push(mut out, "${block(head, parts)}$comment")
+        created.push(t.qualified_name())
+    }
+    // InnoDB has no `ADD CHECK`, so a key whose target was not created yet is the only thing that can move
+    // to an `ALTER TABLE`; a cycle is therefore emittable here, as on PostgreSQL.
+    for entry in deferred {
+        let t = db.tables[entry.0]
+        let f = t.foreign_keys[entry.1]
+        push(mut out, "ALTER TABLE ${mysql_ident(t.name)} ADD ${mysql_foreign_key(t, f)}")
+    }
+    for entry in sorted_indexes(db) {
+        push(mut out, mysql_index(db.tables[entry.0], entry.1))
+    }
+    for v in sorted_views(db.views) {
+        push(mut out, mysql_view(v))
+    }
+}
+
+priv fn mysql_ident(name: str) -> str {
+    let escaped = name.replace("`", "``")
+    "`$escaped`"
+}
+
+/// A quoted MySQL name. A schema is refused by `validate`, so a table is never qualified here.
+priv fn mysql_column_list(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for n in names {
+        out.push(mysql_ident(n))
+    }
+    std.text.join(out, ", ")
+}
+
+/// A string literal for MySQL. `Dialect.quote_literal` doubles the apostrophe and nothing else, which is
+/// only safe because validation refuses a backslash in any value that reaches here: a comment, a string
+/// default, an enum value, or a raw fragment.
+priv fn mysql_literal(value: str) -> str {
+    quote_literal(value)
+}
+
+priv fn mysql_table_comment(t: Table) -> str {
+    if t.comment.is_empty() {
+        ""
+    } else {
+        " COMMENT ${mysql_literal(t.comment)}"
+    }
+}
+
+priv fn mysql_column(c: Column) -> str fails { Error } {
+    let parts: Vec<str> = ["${mysql_ident(c.name)} ${c.type.mysql()?}"]
+    let comment = if c.comment.is_empty() {
+        ""
+    } else {
+        "COMMENT ${mysql_literal(c.comment)}"
+    }
+    if c.generated is .Some(g) {
+        // MySQL takes `NOT NULL` and `COMMENT` after the mode, and no `DEFAULT` at all, so a generated
+        // column is written in its own order and returns.
+        let expr = g.expression.clone()
+        let mode = match g.mode {
+            .Stored => "STORED",
+            .Virtual => "VIRTUAL"
+        }
+        parts.push("GENERATED ALWAYS AS ($expr) $mode")
+        if !c.nullable {
+            parts.push("NOT NULL")
+        }
+        if !comment.is_empty() {
+            parts.push(comment)
+        }
+        return joined(parts)
+    }
+    if !c.nullable {
+        parts.push("NOT NULL")
+    }
+    if c.default_value is .Some(d) {
+        let sql = d.token()
+        parts.push("DEFAULT $sql")
+    }
+    if c.auto_increment.is_some() && !c.type.carries_auto_increment() {
+        parts.push("AUTO_INCREMENT")
+    }
+    if !comment.is_empty() {
+        parts.push(comment)
+    }
+    joined(parts)
+}
+
+/// Whether the type layer already wrote `AUTO_INCREMENT` into the declared type. MySQL has no
+/// `smallserial`, and its `serial` keyword is a fixed `bigint`, so the serial kinds carry the clause with
+/// their own width instead of as a column attribute.
+priv fn ColumnType.carries_auto_increment(t: ColumnType) -> bool {
+    t.scalar == .SmallSerial || t.scalar == .Serial || t.scalar == .BigSerial
+}
+
+priv fn mysql_primary_key(t: Table) -> str {
+    let pk = match t.primary_key {
+        .Some(p) => p,
+        .None => PrimaryKey.of([])
+    }
+    let cols = mysql_column_list(pk.columns)
+    let name = mysql_ident(Table.primary_key_name(t))
+    "CONSTRAINT $name PRIMARY KEY ($cols)"
+}
+
+priv fn mysql_unique(t: Table, u: UniqueConstraint) -> str {
+    let cols = mysql_column_list(u.columns)
+    let name = mysql_ident(Table.unique_name(t, u))
+    "CONSTRAINT $name UNIQUE ($cols)"
+}
+
+priv fn mysql_foreign_key(t: Table, f: ForeignKey) -> str {
+    let parts: Vec<str> = []
+    let name = mysql_ident(Table.foreign_key_name(t, f))
+    let cols = mysql_column_list(f.columns)
+    let refs = mysql_column_list(f.ref_columns)
+    parts.push("CONSTRAINT $name FOREIGN KEY ($cols) REFERENCES ${mysql_ident(f.ref_table)} ($refs)")
+    parts.push("ON DELETE ${f.on_delete.sql()}")
+    parts.push("ON UPDATE ${f.on_update.sql()}")
+    joined(parts)
+}
+
+priv fn mysql_check(c: CheckConstraint) -> str {
+    let expr = c.expression.clone()
+    match c.name {
+        .Some(n) => "CONSTRAINT ${mysql_ident(n)} CHECK ($expr)",
+        .None => "CHECK ($expr)"
+    }
+}
+
+/// MySQL takes no `IF NOT EXISTS` on an index, so `opts.if_not_exists` guards the tables and not the
+/// indexes; re-running a guarded script still reports a duplicate key name.
+priv fn mysql_index(t: Table, i: Index) -> str {
+    let unique = if i.unique { "UNIQUE " } else { "" }
+    let cols: Vec<str> = []
+    for c in i.columns {
+        cols.push(mysql_index_element(c))
+    }
+    let list = std.text.join(cols, ", ")
+    "CREATE ${unique}INDEX ${mysql_ident(i.name)} ON ${mysql_ident(t.name)} ($list)"
+}
+
+/// One key part. `validate` refuses an expression key part, an operator class and a nulls order on MySQL,
+/// so only the name and its direction are left to write.
+priv fn mysql_index_element(c: IndexColumn) -> str {
+    let parts: Vec<str> = [mysql_ident(c.column)]
+    if c.order is .Some(o) {
+        let kw = match o {
+            .Asc => "ASC",
+            .Desc => "DESC"
+        }
+        parts.push(kw)
+    }
+    joined(parts)
+}
+
+priv fn mysql_view(v: View) -> str {
+    let cols: Vec<str> = []
+    for c in v.columns {
+        cols.push(mysql_ident(c))
+    }
+    let list = if cols.is_empty() { "" } else { " (${std.text.join(cols, ", ")})" }
+    let query = v.query.clone()
+    let check = match v.check_option {
+        .Some(c) => " WITH ${c.sql()} CHECK OPTION",
+        .None => ""
+    }
+    "CREATE OR REPLACE VIEW ${mysql_ident(v.name)}$list AS $query$check"
 }
 
 priv fn sorted_unique(t: Table) -> Vec<UniqueConstraint> {

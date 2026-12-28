@@ -1,0 +1,71 @@
+namespace bf_diff
+
+priv fn decode_steps(changes: str) -> Vec<Change> fails { Error } {
+    std.json.decode(changes) catch {
+        std.json.Bad { .. } => fail invalid("plan is not a JSON array of changes")
+    }
+}
+
+@derive(std.Json)
+priv struct ScriptStatement {
+    sql: str,
+}
+
+/// Render a plan using the same statement breakpoint convention as migration files.
+pub fn to_sql(changes: str, breakpoint: str) -> str fails { Error } {
+    let steps: Vec<ScriptStatement> = std.json.decode(changes) catch {
+        std.json.Bad { .. } => fail invalid("plan is not a JSON array of SQL statements")
+    }
+    let lines: Vec<str> = []
+    for change in steps {
+        let sql = change.sql.trim()
+        let len = sql.len()
+        while len > 0 && sql.byte(len - 1) == 59 {
+            len -= 1
+        }
+        lines.push("${sql[0..len]};")
+    }
+    "${std.text.join(lines, "\n$breakpoint\n")}\n"
+}
+
+@derive(std.Json)
+priv struct PlanSummary {
+    statements: u64,
+    destructive: u64,
+    tables_affected: Vec<str>,
+    by_phase: Map<str, u64>,
+    by_kind: Map<str, u64>,
+    destructive_statements: Vec<str>,
+}
+
+/// Count statements and report destructive operations, phases, kinds and affected tables.
+pub fn summary(changes: str) -> str fails { Error } {
+    let steps = decode_steps(changes)?
+    let count = PlanSummary {
+        statements: steps.len(),
+        destructive: 0,
+        tables_affected: [],
+        by_phase: Map.new(),
+        by_kind: Map.new(),
+        destructive_statements: [],
+    }
+    for phase in ["pre", "expand", "backfill", "contract", "post"] {
+        count.by_phase.insert(phase.clone(), 0)
+    }
+    for change in steps {
+        if !change.table.is_empty() && !count.tables_affected.contains(change.table) {
+            count.tables_affected.push(change.table.clone())
+        }
+        let by_phase = count.by_phase.lookup(change.phase) ?? 0
+        count.by_phase.insert(change.phase.clone(), by_phase + 1)
+        let by_kind = count.by_kind.lookup(change.kind) ?? 0
+        count.by_kind.insert(change.kind.clone(), by_kind + 1)
+        if change.destructive {
+            count.destructive += 1
+            let end = change.sql.find("\n") ?? change.sql.len()
+            count.destructive_statements.push(change.sql[0..end].clone())
+        }
+    }
+    count.tables_affected.sort()
+    std.json.encode(count)
+}

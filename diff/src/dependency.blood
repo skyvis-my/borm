@@ -1,0 +1,189 @@
+namespace bf_diff
+
+@derive(Copy)
+priv struct TablePair {
+    source: u64,
+    target: u64,
+}
+
+priv fn match_tables(before: Schema, after: Schema, renames: RenameMap) -> Vec<TablePair> {
+    let pairs: Vec<TablePair> = []
+    let sources: Set<u64> = Set.new()
+    let targets: Set<u64> = Set.new()
+    for source in renames.tables.keys_view() {
+        let target = table_target(renames, source)
+        if table_at(before, source) is .Some(i) {
+            if table_at(after, target) is .Some(j) {
+                pairs.push(TablePair { source: i, target: j })
+                sources.insert(i)
+                targets.insert(j)
+            }
+        }
+    }
+    for i in 0..after.tables.len() {
+        if targets.contains(i) {
+            continue
+        }
+        if table_at(before, after.tables[i].name) is .Some(j) {
+            if sources.insert(j) {
+                pairs.push(TablePair { source: j, target: i })
+            }
+        }
+    }
+    pairs
+}
+
+priv fn create_order(schema: Schema, added: Vec<u64>) -> Vec<u64> {
+    let ordered: Vec<u64> = []
+    let done: Set<u64> = Set.new()
+    let pending: Set<u64> = Set.new()
+    for i in added {
+        pending.insert(i)
+    }
+    while done.len() < added.len() {
+        let ready: Vec<u64> = []
+        let first: Option<u64> = .None
+        for i in added {
+            if done.contains(i) {
+                continue
+            }
+            if first.is_none() {
+                first = .Some(i)
+            }
+            let available = for fk in schema.tables[i].foreign {
+                if table_at(schema, fk.ref_table) is .Some(parent) {
+                    if parent != i && pending.contains(parent) && !done.contains(parent) {
+                        break false
+                    }
+                }
+            } else { true }
+            if available {
+                ready.push(i)
+            }
+        }
+        if ready.is_empty() {
+            if first is .Some(i) {
+                // PostgreSQL defers references to uncreated parents until post.
+                ready.push(i)
+            }
+        }
+        for i in ready {
+            ordered.push(i)
+            done.insert(i)
+        }
+    }
+    ordered
+}
+
+priv fn record_drop(mut sequence: Vec<u64>, mut seen: Set<u64>, schema: Schema, pending: Set<u64>, i: u64) {
+    if !seen.insert(i) {
+        return
+    }
+    let parents: Vec<str> = []
+    for fk in schema.tables[i].foreign {
+        let name = std.text.lower(fk.ref_table)
+        if !parents.contains(name) {
+            parents.push(name)
+        }
+    }
+    parents.sort()
+    for name in parents {
+        if table_at(schema, name) is .Some(parent) {
+            if pending.contains(parent) {
+                record_drop(mut sequence, mut seen, schema, pending, parent)
+            }
+        }
+    }
+    sequence.push(i)
+}
+
+priv fn drop_order(schema: Schema, dropped: Vec<u64>) -> Vec<u64> {
+    let sequence: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let pending: Set<u64> = Set.new()
+    for i in dropped {
+        pending.insert(i)
+    }
+    for i in dropped {
+        record_drop(mut sequence, mut seen, schema, pending, i)
+    }
+    let ordered: Vec<u64> = []
+    while !sequence.is_empty() {
+        ordered.push(sequence.pop() ?? 0)
+    }
+    ordered
+}
+
+priv fn emit_created_tables(mut changes: Vec<Change>, before: Schema, after: Schema, added: Vec<u64>, pairs: [TablePair]) {
+    let dialect = after.dialect
+    let existing: Set<str> = Set.new()
+    for pair in pairs {
+        existing.insert(std.text.lower(before.tables[pair.source].name))
+        existing.insert(std.text.lower(after.tables[pair.target].name))
+    }
+    for i in create_order(after, added) {
+        let table = after.tables[i].clone()
+        let inline: Vec<ForeignKey> = []
+        let late: Vec<ForeignKey> = []
+        existing.insert(std.text.lower(table.name))
+        for fk in table.foreign {
+            if dialect == .SQLite || existing.contains(std.text.lower(fk.ref_table)) {
+                inline.push(fk.clone())
+            } else {
+                late.push(fk.clone())
+            }
+        }
+        step(mut changes, "expand", "create_table", table.name, create_table_sql(dialect, table, table.name, inline), false,
+            "table '${table.name}' is new, so creating it cannot affect existing data")
+        for fk in late {
+            add_foreign(mut changes, table, fk, "the table it references is created later or lives in a dependency loop")
+        }
+        for index in table.indexes {
+            create_index(mut changes, dialect, table, index, "index '${index.name}' on the new table '${table.name}'")
+        }
+    }
+}
+
+priv fn emit_dropped_tables(mut changes: Vec<Change>, before: Schema, after: Schema, dropped: Vec<u64>, hints: Map<str, str>) {
+    let dialect = before.dialect
+    let emitted: Set<str> = Set.new()
+    for change in changes {
+        if change.kind == "drop_foreign_key" {
+            emitted.insert(change.sql.clone())
+        }
+    }
+    for i in drop_order(before, dropped) {
+        let table = before.tables[i].clone()
+        let children: Vec<str> = []
+        for j in 0..before.tables.len() {
+            let child = before.tables[j].clone()
+            if dropped.contains(j) || table_at(after, child.name).is_none() {
+                continue
+            }
+            for fk in child.foreign {
+                if !same_name(fk.ref_table, table.name) {
+                    continue
+                }
+                if !children.contains(child.name) {
+                    children.push(child.name.clone())
+                }
+                if dialect == .Postgres {
+                    let key = foreign_name(child, fk)
+                    let sql = "${alter_table(dialect, child)} DROP CONSTRAINT ${quote(dialect, key)}"
+                    if emitted.insert(sql.clone()) {
+                        step(mut changes, "contract", "drop_foreign_key", child.name, sql, true,
+                            "foreign key '$key' on ${child.name} is dropped because ${table.name}, which it points at, is being dropped; PostgreSQL refuses to drop a referenced table")
+                    }
+                }
+            }
+        }
+        children.sort()
+        let note = if !children.is_empty() && dialect == .SQLite {
+            " ${std.text.join(children, ", ")} keep a key pointing at nothing once it is gone."
+        } else { "" }
+        let hint = hints.lookup("table|${std.text.lower(table.name)}") ?? ""
+        let extra = if hint.is_empty() { "" } else { " $hint" }
+        step(mut changes, "contract", "drop_table", table.name, "DROP TABLE ${qualify(dialect, table, table.name)}",
+            true, "table '${table.name}' is gone from the schema and every row in it is deleted.$note$extra")
+    }
+}

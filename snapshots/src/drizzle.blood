@@ -1,0 +1,236 @@
+namespace bf_snapshots
+
+priv const ORIGIN_ID: str = "00000000-0000-0000-0000-000000000000"
+
+priv fn normalize_dialect(value: str) -> str fails { Error } {
+    match std.text.lower(value.trim()) {
+        "pg" | "postgres" | "postgresql" => "postgresql",
+        "sqlite" | "turso" | "libsql" | "d1" | "better-sqlite" | "bun-sqlite" => "sqlite",
+        "mysql" => "mysql",
+        "" => fail invalid("a snapshot must declare a dialect"),
+        _ => fail diagnostic("unsupported_dialect", "unsupported dialect '$value'")
+    }
+}
+
+priv fn drizzle_dialect(data: std.json.Value) -> str fails { Error } {
+    let value = get(data, "dialect")
+    if !truth(value) { return "postgresql" }
+    if !value.is_str() { fail invalid("a snapshot must declare a dialect") }
+    normalize_dialect(string(value))?
+}
+
+priv fn uses_entities(data: std.json.Value, version: i64) -> bool {
+    (version >= 8 && version <= 10) || (
+        version == 7 && field(data, "dialect") == "sqlite" &&
+        (has(data, "ddl") || has(data, "deltas") || has(data, "prevIds"))
+    )
+}
+
+priv fn drizzle_schema(data: std.json.Value, parent: Option<Vec<std.json.Value>>) -> std.json.Value fails { Error } {
+    let version = get(data, "version")
+    let .Some(number) = integer(version) else {
+        fail diagnostic("unsupported_version", "snapshot version ${version.encode()} is not a number")
+    }
+    let dialect = drizzle_dialect(data)?
+    if uses_entities(data, number) { return entity_schema(data, dialect, number, parent)? }
+    let minimum: i64 = if dialect == "sqlite" { 3 } else { 1 }
+    let maximum: i64 = match dialect { "postgresql" => 7, "sqlite" => 6, _ => 5 }
+    if number < minimum { fail diagnostic("unsupported_version", "$dialect snapshot version $number predates the $minimum nested format") }
+    if number > maximum { fail diagnostic("unsupported_version", "$dialect snapshot version $number is newer than the $maximum this tool reads") }
+    nested_schema(data, dialect)?
+}
+
+priv fn row_values(value: std.json.Value) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    for key in keys(value) { result.push(get(value, key)) }
+    result
+}
+
+priv fn fallback(a: std.json.Value, z: std.json.Value) -> std.json.Value {
+    if truth(a) { a.clone() } else { z.clone() }
+}
+
+priv fn stringify(value: std.json.Value) -> str {
+    if value.is_str() { return string(value) }
+    value.encode()
+}
+
+priv fn string_values(value: std.json.Value) -> std.json.Value {
+    let result: Vec<std.json.Value> = []
+    for item in list(value) { result.push(s(stringify(item))) }
+    arr(result)
+}
+
+priv fn numeric_option(value: std.json.Value) -> std.json.Value {
+    if integer(value) is .Some(n) { return std.json.Value.from_i64(n) }
+    let token = stringify(value).trim()
+    if token == "" || token == "-" { return .Null }
+    let start: u64 = if token.starts_with("-") { 1 } else { 0 }
+    for i in start..token.len() {
+        if token.byte(i) < 48 || token.byte(i) > 57 { return .Null }
+    }
+    parse(token) ?? .Null
+}
+
+priv fn drizzle_column(raw: std.json.Value, marker: std.json.Value, entities: bool) -> std.json.Value fails { Error } {
+    object_required(raw, "column")?
+    let name = field(raw, "name")
+    let type = field(raw, "type")
+    if name == "" { fail invalid("a column needs a name") }
+    if type == "" { fail invalid("column '$name' needs a type") }
+    let out = obj()
+    put(mut out, "name", s(name))
+    let count = type.split("[]").len() - 1
+    let dimensions = if entities {
+        integer(get(raw, "dimensions")) ?? 0
+    } else if count > 0 {
+        count.to_i64()
+    } else {
+        integer(get(marker, "dimensions")) ?? 0
+    }
+    if entities && dimensions > 1024 { fail invalid("column '$name' has too many array dimensions") }
+    if entities && dimensions > 0 {
+        for _ in 0..dimensions.to_u64() { type.push("[]") }
+    }
+    put(mut out, "type", s(type))
+    put(mut out, "nullable", b(!truth(get(raw, "notNull"))))
+    let default_value = first(get(raw, "default"), get(marker, "default"))
+    let prefix = std.text.lower(type.split("(")[0].trim())
+    let numeric: Vec<str> = ["smallint", "integer", "int", "int2", "int4", "int8", "bigint", "serial", "smallserial", "bigserial", "decimal", "numeric", "real", "float", "float4", "float8", "double precision"]
+    if entities && default_value.is_str() && numeric.contains(prefix) {
+        let number = numeric_option(default_value)
+        if !number.is_null() && number.encode() == string(default_value).trim() { default_value = move number }
+    }
+    put(mut out, "default", move default_value)
+    copy_present(mut out, raw, ["typeSchema"])
+    if dimensions != 0 { put(mut out, "dimensions", std.json.Value.from_i64(dimensions)) }
+    if !entities {
+        add_true(mut out, raw, "autoincrement")
+        let unique = get(raw, "isUnique")
+        if unique.is_bool() { put(mut out, "isUnique", move unique) }
+        copy_present(mut out, raw, ["uniqueName", "nullsNotDistinct"])
+    }
+    let generated = get(raw, "generated")
+    if generated.is_object() {
+        let definition = obj()
+        put(mut definition, "kind", s(stringify(first(get(generated, "type"), s("stored")))))
+        put(mut definition, "as", s(stringify(first(get(generated, "as"), s("")))))
+        put(mut out, "generated", move definition)
+    }
+    let identity = sorted_object(get(raw, "identity"), true)
+    if identity.len() > 0 {
+        for key in ["cache", "cacheSize", "cache_size"] {
+            let n = numeric_option(get(identity, key))
+            if !n.is_null() { put(mut identity, key, move n) }
+        }
+        put(mut out, "identity", move identity)
+    }
+    out
+}
+
+priv fn drizzle_fk(raw: std.json.Value, table: str, dialect: str, entities: bool) -> std.json.Value fails { Error } {
+    object_required(raw, "foreign key")?
+    let out = obj()
+    let target = field(raw, "tableTo")
+    if target == "" { fail invalid("foreign key '${field(raw, "name")}' needs a referenced table") }
+    let columns = if entities { get(raw, "columns") } else { fallback(get(raw, "columnsFrom"), get(raw, "columnFrom")) }
+    let referenced = if entities { get(raw, "columnsTo") } else { fallback(get(raw, "columnsTo"), get(raw, "columnTo")) }
+    if columns.is_str() { columns = arr([columns.clone()]) }
+    if referenced.is_str() { referenced = arr([referenced.clone()]) }
+    if !entities && (!columns.is_array() || !referenced.is_array()) {
+        fail invalid("foreign key '${field(raw, "name")}' needs column arrays")
+    }
+    let name = field(raw, "name")
+    if name == "" {
+        let pieces: Vec<str> = []
+        for column in list(columns) { pieces.push(stringify(column)) }
+        name = "${table}_${std.text.join(pieces, "_")}_${target}_fk"
+    }
+    put(mut out, "name", s(name))
+    put(mut out, "columns", string_values(columns))
+    put(mut out, "referencedTable", s(target))
+    put(mut out, "referencedColumns", string_values(referenced))
+    if dialect == "postgresql" {
+        put(mut out, "referencedSchema", fallback(get(raw, "schemaTo"), s("public")))
+    }
+    for key in ["onDelete", "onUpdate"] {
+        let value = get(raw, key)
+        if truth(value) { put(mut out, key, move value) }
+    }
+    out
+}
+
+priv fn drizzle_role(raw: std.json.Value) -> std.json.Value {
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    for key in ["superuser", "createDb", "createRole", "inherit", "canLogin", "replication", "bypassRls"] {
+        let value = get(raw, key)
+        if value.is_bool() { put(mut out, key, move value) }
+    }
+    put(mut out, "connLimit", numeric_option(get(raw, "connLimit")))
+    for key in ["password", "validUntil"] {
+        let value = get(raw, key)
+        if value.is_str() { put(mut out, key, move value) }
+    }
+    out
+}
+
+priv fn drizzle_sequence(raw: std.json.Value, dialect: str, entities: bool) -> std.json.Value {
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    if dialect == "postgresql" { copy_fields(mut out, raw, ["schema"]) }
+    for key in ["startWith", "minValue", "maxValue"] { put(mut out, key, numeric_option(get(raw, key))) }
+    let increment = if entities { first(get(raw, "incrementBy"), get(raw, "increment")) } else { first(get(raw, "increment"), get(raw, "incrementBy")) }
+    let cache = if entities { first(get(raw, "cacheSize"), get(raw, "cache")) } else { first(get(raw, "cache"), get(raw, "cacheSize")) }
+    put(mut out, "incrementBy", numeric_option(increment))
+    put(mut out, "cacheSize", numeric_option(cache))
+    let cycle = get(raw, "cycle")
+    if cycle.is_bool() { put(mut out, "cycle", move cycle) }
+    out
+}
+
+priv fn drizzle_view(raw: std.json.Value, dialect: str, entities: bool) -> std.json.Value fails { Error } {
+    let out = obj()
+    copy_fields(mut out, raw, ["name"])
+    if dialect == "postgresql" { copy_fields(mut out, raw, ["schema"]) }
+    for key in ["definition", "using", "tablespace"] {
+        let value = get(raw, key)
+        if truth(value) { put(mut out, key, move value) }
+    }
+    for key in ["materialized", "isExisting", "withNoData"] { put(mut out, key, b(truth(get(raw, key)))) }
+    put(mut out, "with", sorted_object(get(raw, "with"), true))
+    if !entities {
+        let columns: Vec<std.json.Value> = []
+        for column in row_values(get(raw, "columns")) { columns.push(drizzle_column(column, .Null, false)?) }
+        put(mut out, "columns", arr(columns))
+    }
+    out
+}
+
+priv fn drizzle_policy(raw: std.json.Value, table: std.json.Value) -> std.json.Value {
+    let out = obj()
+    copy_present(mut out, raw, ["name", "schema", "using", "withCheck"])
+    put(mut out, "table", fallback(get(raw, "on"), table))
+    for key in ["as", "for"] {
+        let value = get(raw, key)
+        if truth(value) { put(mut out, key, s(std.text.upper(stringify(value)))) }
+    }
+    put(mut out, "roles", string_values(fallback(get(raw, "to"), get(raw, "roles"))))
+    out
+}
+
+priv fn rename(kind: str, before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let out = obj()
+    put(mut out, "kind", s(kind))
+    put(mut out, "from", before.clone())
+    put(mut out, "to", after.clone())
+    out
+}
+
+priv fn pk(name: str, columns: std.json.Value, explicit: bool) -> std.json.Value {
+    let out = obj()
+    put(mut out, "name", s(name))
+    put(mut out, "columns", columns.clone())
+    put(mut out, "explicit", b(explicit))
+    out
+}

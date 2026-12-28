@@ -1,0 +1,58 @@
+namespace bf_cli_checks
+
+fn generated_history(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    init(p)?
+    let _ = json_run(p, 0, ["generate", "--directory", "other", "--name", "off_path", "--no-breakpoints"])?
+    expect(!exists(p, "migrations/0000_off_path.sql")?, "directory override wrote into the configured migrations directory")?
+    expect(!read(p, "other/0000_off_path.sql")?.contains("--> statement-breakpoint"), "--no-breakpoints was not honored")?
+    let _ = json_run(p, 0, ["check", "--directory", "other"])?
+    let journal_file = "other/meta/_journal.json"
+    let good_journal = read(p, journal_file)?
+    let original = std.json.Value.parse(good_journal)?
+    let entry = original.get("entries")?.at(0)?
+    expect(entry.get("breakpoints")?.as_bool() == .Some(false), "journal did not retain the --no-breakpoints choice")?
+    let original_text = entry.encode()
+    let duplicate = """
+        {"version":"7","dialect":"sqlite","entries":[$original_text,$original_text]}
+    """
+    write(p, journal_file, duplicate)?
+    let _ = json_run(p, 3, ["check", "--directory", "other"])?
+    write(p, journal_file, good_journal)?
+
+    let check_path = "other/meta/checksums.json"
+    let good_checksums = read(p, check_path)?
+    write(p, check_path, """
+        {"algorithm":"sha256","files":{"0000_off_path.sql":"deadbeef"}}
+    """)?
+    let corrupt = json_run(p, 3, ["check", "--directory", "other"])?
+    expect(corrupt.encode().contains("0000_off_path.sql"), "corrupt sidecar omitted the affected migration")?
+    write(p, check_path, good_checksums)?
+    write(p, "other/meta/0000_snapshot.json", "[1]")?
+    let _ = json_run(p, 3, ["verify", "--directory", "other", "--skip-replay"])?
+    let _ = json_run(p, 3, ["plan", "--directory", "other"])?
+}
+
+fn document_validation(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound } {
+    init(p)?
+    let _ = json_run(p, 0, ["generate", "--name", "public_model"])?
+    let file = "schema/0001_core.json"
+    let original = read(p, file)?
+    write(p, "schema/duplicate.json", original)?
+    let duplicate = json_run(p, 3, ["check"])?
+    expect(duplicate.encode().contains("duplicate") && duplicate.encode().contains("users"), "check omitted duplicate schema objects")?
+    let _ = json_run(p, 0, ["check", "--schema", file.clone()])?
+    write(p, "schema/duplicate.json", "{\"dialect\":\"postgresql\",\"tables\":[]}")?
+    let mixed = json_run(p, 3, ["check"])?
+    expect(mixed.encode().contains("dialect"), "check omitted the dialect conflict")?
+    write(p, "schema/duplicate.json", EMPTY)?
+    write(p, file, EMPTY)?
+    let blocked = json_run(p, 5, ["plan", "--fail-on-destructive", "-o", "blocked.sql"])?
+    expect(blocked.get("exitCode")?.as_u64() == .Some(5), "destructive error lost its machine-readable exit code")?
+    expect(!exists(p, "blocked.sql")?, "a refused plan wrote an artifact")?
+    let _ = json_run(p, 5, ["generate", "--name", "drop_everything", "--dry-run", "--fail-on-destructive"])?
+    expect(!exists(p, "migrations/0001_drop_everything.sql")?, "a refused generation wrote SQL")?
+    let plan = text_run(p, 0, ["--quiet", "plan", "--sql-only", "--no-breakpoints"])?
+    expect(plan.stdout.contains("DROP TABLE") && !plan.stdout.contains("statement-breakpoint"), "quiet SQL output lost the actionable plan")?
+}

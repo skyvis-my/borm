@@ -1,0 +1,184 @@
+namespace bf_reports
+
+@derive(Show)
+pub enum SummaryError {
+    InvalidManifest(str),
+    FailedSample(str),
+    InvalidCell(str),
+}
+
+@derive(std.Json)
+priv struct Workload {
+    name: str,
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    rounds: u64,
+    iterations: u64,
+    failures: u64,
+    gaps: Vec<std.json.Value>,
+    workloads: Vec<Workload>,
+}
+
+@derive(std.Json)
+priv struct Sample {
+    workload: str,
+    round: u64,
+    arm: str,
+    total_ns: u64,
+    ok: bool,
+}
+
+@derive(Eq, Hash)
+priv struct Cell {
+    workload: str,
+    round: u64,
+    arm: str,
+}
+
+@derive(Copy)
+priv struct Metrics {
+    p50: f64,
+    p95: f64,
+    p99: f64,
+    rate: f64,
+}
+
+@derive(Copy)
+priv struct Round {
+    raw_p95_us: f64,
+    flow_p95_us: f64,
+    p50_change: f64,
+    p95_change: f64,
+    p99_change: f64,
+    rate_change: f64,
+}
+
+priv fn samples_by_cell(input: str, folder: str) -> Map<Cell, Vec<u64>> fails { SummaryError, std.json.Bad } {
+    let groups: Map<Cell, Vec<u64>> = Map.new()
+    for line in input.lines() {
+        let row: Sample = std.json.decode(line)?
+        if !row.ok {
+            fail SummaryError.FailedSample("$folder: ${row.workload}, round ${row.round}, ${row.arm}")
+        }
+        if row.arm == "pg_raw_typed" || row.arm == "bf_postgres" {
+            let cell = Cell { workload: row.workload.clone(), round: row.round, arm: row.arm.clone() }
+            let times = groups.remove(cell) ?? []
+            times.push(row.total_ns)
+            groups.insert(move cell, move times)
+        }
+    }
+    groups
+}
+
+priv fn nearest_rank(times: [u64], quantile: f64) -> f64 {
+    let rank = (times.len.to_f64() * quantile).ceil().to_u64()
+    times[rank - 1].to_f64()
+}
+
+priv fn metrics(groups: Map<Cell, Vec<u64>>, cell: Cell, iterations: u64, folder: str) -> Metrics fails { SummaryError } {
+    let times = groups.get_cloned(cell) ?? []
+    times.sort_u64()
+    if times.len() != iterations || times[0] == 0 {
+        fail SummaryError.InvalidCell("$folder: ${cell.workload}, round ${cell.round}, ${cell.arm}")
+    }
+    let sum = 0.0
+    for ns in times { sum += ns.to_f64() }
+    Metrics {
+        p50: nearest_rank(times, 0.50),
+        p95: nearest_rank(times, 0.95),
+        p99: nearest_rank(times, 0.99),
+        rate: iterations.to_f64() / sum,
+    }
+}
+
+priv fn percent_change(raw: f64, flow: f64) -> f64 {
+    100.0 * (flow / raw - 1.0)
+}
+
+priv fn matched_round(raw: Metrics, flow: Metrics) -> Round {
+    Round {
+        raw_p95_us: raw.p95 / 1000.0,
+        flow_p95_us: flow.p95 / 1000.0,
+        p50_change: percent_change(raw.p50, flow.p50),
+        p95_change: percent_change(raw.p95, flow.p95),
+        p99_change: percent_change(raw.p99, flow.p99),
+        rate_change: percent_change(raw.rate, flow.rate),
+    }
+}
+
+priv fn median(move values: Vec<f64>) -> f64 {
+    std.perf.stats.sort_f64(mut values)
+    std.perf.stats.median_sorted(values)
+}
+
+priv fn interval(move changes: Vec<f64>, mut rng: std.rand.Rng) -> (f64, f64) {
+    std.perf.stats.sort_f64(mut changes)
+    let counts = Vec.filled(changes.len(), 0u64)
+    let draws: Vec<f64> = Vec.with_capacity(10000)
+    for _ in 0..10000 {
+        draws.push(std.perf.stats.resample_median(changes, mut counts, mut rng))
+    }
+    std.perf.stats.sort_f64(mut draws)
+    (draws[249], draws[9749])
+}
+
+priv fn fixed(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+priv fn signed_percent(x: f64) -> str {
+    let value = fixed(x, 2)
+    if value.starts_with("-") { "${value}%" } else { "+${value}%" }
+}
+
+priv fn markdown_row(major: u64, workload: str, rounds: Vec<Round>, mut rng: std.rand.Rng) -> str {
+    let raw = fixed(median(rounds.map { r => r.raw_p95_us }), 1)
+    let flow = fixed(median(rounds.map { r => r.flow_p95_us }), 1)
+    let p50 = signed_percent(median(rounds.map { r => r.p50_change }))
+    let p95 = signed_percent(median(rounds.map { r => r.p95_change }))
+    let p99 = signed_percent(median(rounds.map { r => r.p99_change }))
+    let rate = signed_percent(median(rounds.map { r => r.rate_change }))
+    let (lo, hi) = interval(rounds.map { r => r.p95_change }, mut rng)
+    "| $major | $workload | $raw | $flow | $p50 | $p95 | ${signed_percent(lo)} to ${signed_percent(hi)} | $p99 | $rate |\n"
+}
+
+priv fn summarize_major(folder: str, major: u64, mut report: str, mut rng: std.rand.Rng)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, SummaryError } {
+    let manifest: Manifest = std.json.decode(std.sys.Fs.read_text("$folder/manifest.json")?)?
+    if manifest.failures != 0 || !manifest.gaps.is_empty() || manifest.rounds == 0 || manifest.iterations == 0 {
+        fail SummaryError.InvalidManifest(folder.clone())
+    }
+    let groups = samples_by_cell(std.sys.Fs.read_text("$folder/samples.jsonl")?, folder)?
+    for spec in manifest.workloads {
+        let rounds: Vec<Round> = Vec.with_capacity(manifest.rounds)
+        for i in 0..manifest.rounds {
+            let raw = Cell { workload: spec.name.clone(), round: i, arm: "pg_raw_typed" }
+            let flow = Cell { workload: spec.name.clone(), round: i, arm: "bf_postgres" }
+            rounds.push(matched_round(metrics(groups, raw, manifest.iterations, folder)?,
+                metrics(groups, flow, manifest.iterations, folder)?))
+        }
+        report.push(markdown_row(major, spec.name, rounds, mut rng))
+    }
+}
+
+pub fn summary(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, SummaryError } {
+    let report = """
+# PostgreSQL workload measurements
+
+Median change from typed raw pg across matched rounds. Each arm has 420 samples
+per workload in the recorded run. The interval is a paired round bootstrap.
+With just seven rounds of 60 calls, these tails are exploratory. See the
+[measurement notes](README.md) before drawing conclusions.
+
+| PG | Workload | Raw p95 µs | Flow p95 µs | p50 Δ | p95 Δ | p95 interval | p99 Δ | Rate Δ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+"""
+    report.push("\n")
+    let rng = std.rand.seeded(271828)
+    for major in 17..=19 {
+        summarize_major(std.path.join(root, "bench-$major"), major, mut report, mut rng)?
+    }
+    report
+}

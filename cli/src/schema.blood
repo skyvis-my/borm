@@ -1,0 +1,241 @@
+namespace bf_cli
+
+pub struct SchemaSource { model: std.json.Value, source: str }
+
+priv fn snapshot_table(table: std.json.Value) -> std.json.Value {
+    let primary = get(table, "primaryKey")
+    let columns = if primary is .List { .. } { primary.clone() } else { get(primary, "columns") }
+    let pk: std.json.Value = if items(columns).is_empty() { .Null }
+        else if primary is .List { .. } { object([("columns", columns)]) } else { primary }
+    let keys: Vec<std.json.Value> = []
+    for key in items(get(table, "foreignKeys")) {
+        let refs = get(key, "references")
+        let columns = get(key, "referencedColumns")
+        let alternate = get(key, "foreignColumns")
+        let referenced = if !(columns is .Null) { columns }
+            else if !(alternate is .Null) { alternate } else { get(refs, "columns") }
+        keys.push(with_fields(key, [
+            ("referencedTable", string(txt_or(key, "referencedTable", txt_or(key, "table", txt(refs, "table"))))),
+            ("referencedColumns", referenced),
+        ]))
+    }
+    with_fields(table, [("primaryKey", pk), ("foreignKeys", array(keys))])
+}
+
+/// Studio's page and print views share the same key layout for plain and snapshot schemas.
+pub fn studio_schema(model: std.json.Value) -> std.json.Value {
+    let tables: Vec<std.json.Value> = []
+    for table in items(get(model, "tables")) {
+        let normalized = snapshot_table(table)
+        let keys: Vec<std.json.Value> = []
+        for key in items(get(normalized, "foreignKeys")) {
+            keys.push(with_fields(key, [
+                ("table", get(key, "referencedTable")),
+                ("foreignColumns", get(key, "referencedColumns")),
+            ]))
+        }
+        tables.push(with_fields(normalized, [("foreignKeys", array(keys))]))
+    }
+    with_fields(model, [("tables", array(tables))])
+}
+
+pub fn schema_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if !directory_exists(path) {
+        let plain = read_json(path)?
+        if txt(plain, "format").is_empty() && (get(plain, "tables") is .List { .. }) { return plain }
+    }
+    let source = bf_snapshots.load(path) catch { error => fail invalid("$path: ${bf_snapshots.message(error)}") }
+    document(source, path)?
+}
+
+pub fn empty_schema(dialect: str) -> std.json.Value {
+    object([("dialect", string(dialect)), ("tables", array([]))])
+}
+
+pub fn project_schema(p: Project, args: Args) -> SchemaSource needs { std.sys.Fs } fails { Error } {
+    if args.has("to") {
+        let source = args.opt("to")
+        return SchemaSource { source: source.clone(), model: schema_file(resolve(p.root, source))? }
+    }
+    let entries = schema_entries(p, args)?
+    let expanded: Vec<str> = []
+    let seen_paths = Set.new<str>()
+    for entry in entries {
+        let path = resolve(p.root, entry)
+        if directory_exists(path) {
+            let files = list(path, ".json")
+            if files.is_empty() { fail invalid("$path: no JSON schema files found") }
+            for file in files {
+                if seen_paths.insert(file.clone()) { expanded.push(file.clone()) }
+            }
+        } else if exists(path) {
+            if seen_paths.insert(path.clone()) { expanded.push(move path) }
+        } else {
+            fail invalid("$path: schema path not found")
+        }
+    }
+    if expanded.is_empty() { fail invalid("no schema files found") }
+    let combined = empty_schema(p.dialect)
+    for path in expanded {
+        let model = schema_file(path)?
+        if dialect_name(txt_or(model, "dialect", p.dialect))? != p.dialect {
+            fail invalid("$path: schema dialect differs from config dialect")
+        }
+        let updated: Vec<(str, std.json.Value)> = []
+        for key in ["tables", "enums", "sequences", "views", "policies", "roles", "schemas"] {
+            let gathered = items(get(combined, key))
+            let seen = Set.new<str>()
+            for item in gathered {
+                let _ = seen.insert(object_name(item))
+            }
+            for item in items(get(model, key)) {
+                let name = object_name(item)
+                if !name.is_empty() && !seen.insert(name.clone()) {
+                    fail invalid("$path: duplicate $key entry '$name'")
+                }
+                gathered.push(item.clone())
+            }
+            if !gathered.is_empty() { updated.push((key.clone(), array(gathered))) }
+        }
+        combined = with_fields(combined, updated)
+    }
+    SchemaSource { model: combined, source: std.text.join(entries, ", ") }
+}
+
+pub fn latest_snapshot(p: Project) -> str needs { std.sys.Fs } {
+    let paths = list(p.meta, "_snapshot.json")
+    if paths.is_empty() { "" } else { paths[paths.len() - 1].clone() }
+}
+
+pub fn base_schema(p: Project, args: Args) -> SchemaSource needs { std.sys.Fs } fails { Error } {
+    let from = args.opt("from")
+    if !from.is_empty() {
+        return SchemaSource { model: schema_file(resolve(p.root, from))?, source: from }
+    }
+    let snapshot = latest_snapshot(p)
+    if snapshot.is_empty() {
+        return SchemaSource { model: empty_schema(p.dialect), source: "empty schema" }
+    }
+    SchemaSource { model: schema_file(snapshot)?, source: snapshot }
+}
+
+pub fn object_name(item: std.json.Value) -> str {
+    let schema = txt(item, "schema")
+    let name = txt(item, "name")
+    if schema.is_empty() || schema == "public" || schema == "main" { name } else { "$schema.$name" }
+}
+
+pub fn names(model: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items(get(model, key)) { out.push(object_name(item)) }
+    out.sort()
+    out
+}
+
+pub fn set_difference(left: [str], right: [str]) -> Vec<str> {
+    let lookup = Set.new<str>()
+    for name in right { let _ = lookup.insert(name.clone()) }
+    let out: Vec<str> = []
+    for name in left {
+        if !lookup.contains(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn structural(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let original = names(before, "tables")
+    let updated = names(after, "tables")
+    let changed: Vec<std.json.Value> = []
+    let originals = items(get(before, "tables"))
+    let updates = items(get(after, "tables"))
+    for table in originals {
+        let name = object_name(table)
+        for other in updates {
+            if name != object_name(other) { continue }
+            let added = set_difference(names(other, "columns"), names(table, "columns"))
+            let removed = set_difference(names(table, "columns"), names(other, "columns"))
+            if !added.is_empty() || !removed.is_empty() {
+                changed.push(object([("table", string(name)), ("columns", object([
+                    ("added", strings(added)), ("removed", strings(removed)), ("changed", array([])),
+                ]))]))
+            }
+            break
+        }
+    }
+    let source = get(before, "dialect")
+    let target = get(after, "dialect")
+    object([
+        ("dialect", object([("before", source.clone()), ("after", target.clone()), ("changed", boolean(source != target))])),
+        ("tables", object([
+            ("added", strings(set_difference(updated, original))),
+            ("removed", strings(set_difference(original, updated))),
+            ("changed", array(changed)),
+        ])),
+    ])
+}
+
+pub fn describe_changes(changes: std.json.Value) -> Vec<str> {
+    let tables = get(changes, "tables")
+    let out: Vec<str> = []
+    let dialect = get(changes, "dialect")
+    if bool_or(dialect, "changed", false) { out.push("dialect: ${txt(dialect, "before")} -> ${txt(dialect, "after")}") }
+    for name in texts(get(tables, "added")) { out.push("+ table $name") }
+    for name in texts(get(tables, "removed")) { out.push("- table $name") }
+    for entry in items(get(tables, "changed")) {
+        let table = txt(entry, "table")
+        for name in texts(get(get(entry, "columns"), "added")) { out.push("+ column $table.$name") }
+        for name in texts(get(get(entry, "columns"), "removed")) { out.push("- column $table.$name") }
+    }
+    out
+}
+
+pub fn schema_summary(model: std.json.Value) -> std.json.Value {
+    let tables = items(get(model, "tables"))
+    let columns: u64 = 0
+    let indexes: u64 = 0
+    let foreign: u64 = 0
+    let primary: u64 = 0
+    for table in tables {
+        columns += items(get(table, "columns")).len()
+        indexes += items(get(table, "indexes")).len()
+        foreign += items(get(table, "foreignKeys")).len()
+        let pk = get(table, "primaryKey")
+        if !items(pk).is_empty() || !items(get(pk, "columns")).is_empty() { primary += 1 }
+    }
+    object([
+        ("dialect", get(model, "dialect")), ("tables", unsigned(tables.len())),
+        ("columns", unsigned(columns)), ("indexes", unsigned(indexes)),
+        ("foreignKeys", unsigned(foreign)), ("primaryKeys", unsigned(primary)),
+        ("fingerprint", string(checksum(std.json.encode(model)))),
+    ])
+}
+
+pub fn snapshot_text(model: std.json.Value) -> str fails { Error } {
+    if txt(model, "dialect") == "d1" { return pretty(model) }
+    let tables: Vec<std.json.Value> = []
+    for table in items(get(model, "tables")) { tables.push(snapshot_table(table)) }
+    let wrapped = with_fields(model, [
+        ("format", string("bloodflow.snapshot")), ("formatVersion", unsigned(1)),
+        ("tables", array(tables)),
+    ])
+    let rendered = bf_snapshots.loads(std.json.encode(wrapped)) catch { error => fail invalid(bf_snapshots.message(error)) }
+    rendered
+}
+
+pub fn live_schema(p: Project, url: str, history: bool) -> (std.json.Value, Vec<str>) needs { std.sys.Process } fails { Error } {
+    let raw = bf_introspect.pull_excluding(p.dialect, url, "", [], true) catch { error => fail failure(bf_introspect.message(error)) }
+    let doc = with_fields(document(raw, "database catalog")?, [("dialect", string(p.dialect))])
+    let excluded: Vec<str> = []
+    if history { return (doc, excluded) }
+    let ignore = texts(get(p.doc, "ignoreTables"))
+    for name in [txt_or(p.doc, "historyTable", "bloodflow_migrations"), "bloodflow_migration_backfills", "_bloodflow_migrations", "_bloodflow_backfill_progress"] {
+        ignore.push(name.clone())
+    }
+    let kept: Vec<std.json.Value> = []
+    for table in items(get(doc, "tables")) {
+        let name = txt(table, "name")
+        if ignore.contains(name) { excluded.push(move name) }
+        else { kept.push(table.clone()) }
+    }
+    (with_fields(doc, [("tables", array(kept))]), excluded)
+}

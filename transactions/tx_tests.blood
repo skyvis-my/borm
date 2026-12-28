@@ -35,6 +35,27 @@ priv fn savepoint_texts(calls: [sql.RecordedCall], want: u64) -> Vec<str> {
     out
 }
 
+/// Every statement the recorder saw, in order, whatever route carried it. Used to prove that an
+/// aborted transaction sent nothing at all after the statement that aborted it.
+priv fn stmt_texts(calls: [sql.RecordedCall], want: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in calls {
+        let text: str = match c {
+            .TxExec { tx_id: _, sql: t, params: _ } => t,
+            .Exec { sql: t, params: _ } => t,
+            .TxQuery { tx_id: _, sql: t, params: _ } => t,
+            .Query { sql: t, params: _ } => t,
+            .TxReturning { tx_id: _, sql: t, params: _ } => t,
+            .Returning { sql: t, params: _ } => t,
+            _ => "",
+        }
+        if text.len() > 0u64 { out.push(text.clone()) }
+    }
+    let n: u64 = out.len()
+    assert n == want
+    out
+}
+
 test "a transaction commits when its body returns and rolls back when it fails" {
     provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
         sql.RecorderCtrl.push_begin(1u64)
@@ -175,6 +196,168 @@ test "savepoints nest, release on success and roll back to themselves on failure
         assert texts[3] == "RELEASE SAVEPOINT \"sp_t1_1_1\""
         assert texts[4] == "RELEASE SAVEPOINT \"sp_t1_1\""
         assert calls[10] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+/// A `ROLLBACK TO SAVEPOINT` that the database itself refuses is the one savepoint failure that
+/// cannot be recovered locally: the level may still exist or may not, so what the transaction contains
+/// is unknown. The undo is not retried, the body's own failure is what propagates (replacing it with
+/// the cleanup error would hide what actually went wrong), and from that point the transaction dispatches
+/// no further savepoint and is never committed — `tx_at` rolls the whole thing back instead.
+test "a refused rollback-to aborts the transaction, refusing later savepoints and the commit" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Transaction)
+        sql.RecorderCtrl.push_rollback_ok()
+        let outcome: i64 = transaction(|mut t| {
+            let undone: i64 = t.savepoint(|mut sp| {
+                let a: Sql = tins(1i64, "ada")?
+                Scope.run(sp.scope(), move a)?
+                fail tsentinel()
+            }) catch {
+                // The cleanup error is swallowed and the caller keeps what it was already carrying.
+                bf_transactions.Error.EmptyList => -3i64
+                e => fail e,
+            }
+            assert undone == -3i64
+            assert t.is_aborted()
+            assert !t.is_open()
+            let late = Scope.exec(t.scope().prepared(7u64), tins(2i64, "bob")?) catch {
+                bf_transactions.Error.TxAborted { tx_id: id } => {
+                    assert id == 1u64
+                    -7i64
+                }
+                e => fail e,
+            }
+            assert late == -7i64
+            // Even a successful callback must now trigger a full rollback.
+            undone
+        }) catch {
+            bf_transactions.Error.TxAborted { tx_id: id } => {
+                assert id == 1u64
+                -1i64
+            }
+            e => fail e,
+        }
+        assert outcome == -1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        // Dialect, Begin, then exactly the savepoint, the insert inside it, the refused undo and the
+        // full rollback: no retry of the undo, no release, no second savepoint, no commit.
+        assert calls.len() == 6u64
+        let sent: Vec<str> = stmt_texts(calls.view_of(), 3u64)
+        assert sent[0] == "SAVEPOINT \"sp_t1_1\""
+        assert sent[1] == "INSERT INTO person(id, name) VALUES($1, $2)"
+        assert sent[2] == "ROLLBACK TO SAVEPOINT \"sp_t1_1\""
+        assert calls[5] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+        // The abort ends that transaction and nothing else: the next one on the same wiring begins,
+        // works and commits.
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_begin(2u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let after: i64 = transaction(|mut t| {
+            let c: Sql = tins(9i64, "zoe")?
+            Scope.exec(t.scope(), move c)?
+        })?
+        assert after == 1i64
+        let next: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert next[next.len() - 1u64] == sql.RecordedCall.Commit { tx_id: 2u64 }
+    }
+}
+
+test "a nested release failure aborts every enclosing level even when caught" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Transaction)
+        sql.RecorderCtrl.push_rollback_ok()
+        let outcome: i64 = transaction(|mut t| {
+            let outer: i64 = t.savepoint(|mut sp| {
+                let inner: i64 = sp.savepoint(|mut nested| {
+                    assert !nested.is_aborted()
+                    1i64
+                }) catch {
+                    sql.Error.Transaction => -1i64
+                    e => fail e,
+                }
+                assert inner == -1i64
+                assert sp.is_aborted()
+                2i64
+            }) catch {
+                bf_transactions.Error.TxAborted { tx_id: _ } => -2i64
+                e => fail e,
+            }
+            assert outer == -2i64
+            assert t.is_aborted()
+            3i64
+        }) catch {
+            bf_transactions.Error.TxAborted { tx_id: _ } => -3i64
+            e => fail e,
+        }
+        assert outcome == -3i64
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 6u64
+        assert calls[5] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+    }
+}
+
+test "a SQLite transaction whose savepoint undo fails keeps nothing and stays usable" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let s = Scope.conn()
+        let outcome: i64 = transaction(|mut t| {
+            let seed: Sql = tins(1i64, "ada")?
+            Scope.run(t.scope(), move seed)?
+            let undone: i64 = t.savepoint(|mut sp| {
+                let inside: Sql = tins(2i64, "bob")?
+                Scope.run(sp.scope(), move inside)?
+                // Release the level out from under the undo, so the `ROLLBACK TO SAVEPOINT` that a
+                // failing body triggers is the statement the database refuses.
+                let rel: str = ""
+                rel.push("RELEASE SAVEPOINT ")
+                rel.push(sp.name())
+                let rq: Sql = Sql.literal(rel)
+                Scope.run(sp.scope(), move rq)?
+                fail tsentinel()
+            }) catch {
+                bf_transactions.Error.EmptyList => -3i64
+                e => fail e,
+            }
+            assert undone == -3i64
+            let late: Sql = tins(3i64, "cid")?
+            let wrote: i64 = Scope.exec(t.scope(), move late) catch {
+                bf_transactions.Error.TxAborted { tx_id: _ } => -1i64
+                e => fail e,
+            }
+            assert wrote == -1i64
+            let retried: i64 = t.savepoint(|mut sp2| {
+                let d: Sql = tins(4i64, "dee")?
+                Scope.run(sp2.scope(), move d)?
+                0i64
+            }) catch {
+                bf_transactions.Error.TxAborted { tx_id: _ } => -1i64
+                e => fail e,
+            }
+            assert retried == -1i64
+            undone
+        }) catch {
+            bf_transactions.Error.TxAborted { tx_id: _ } => -1i64
+            e => fail e,
+        }
+        assert outcome == -1i64
+        // The full rollback also removes the row written before the savepoint.
+        assert tcount(s)? == 0i64
+        let fresh: i64 = transaction(|mut t| {
+            let e: Sql = tins(5i64, "eve")?
+            Scope.exec(t.scope(), move e)?
+        })?
+        assert fresh == 1i64
+        assert tcount(s)? == 1i64
+        let names: Vec<Person> = Scope.query_as<Person>(s, Sql.literal("SELECT id, name FROM person ORDER BY id"))?
+        assert names[0].name == "eve"
     }
 }
 

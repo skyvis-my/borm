@@ -1,0 +1,218 @@
+namespace bf_cli
+
+
+pub struct Error {
+    code: u8,
+    message: str,
+    hint: str = "",
+    data: std.json.Value = .Null,
+}
+
+pub fn invalid(message: str) -> Error {
+    Error { code: 3, message: message.clone() }
+}
+
+pub fn usage(message: str) -> Error {
+    Error { code: 2, message: message.clone() }
+}
+
+pub fn failure(message: str) -> Error {
+    Error { code: 1, message: message.clone() }
+}
+
+pub fn confirm(message: str, hint: str, data: std.json.Value) -> Error {
+    Error { code: 5, message: message.clone(), hint: hint.clone(), data: data.clone() }
+}
+
+pub fn string(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn unsigned(n: u64) -> std.json.Value {
+    .Number { value: std.json.Number { text: "$n" } }
+}
+
+pub fn boolean(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn nullable(s: str) -> std.json.Value {
+    if s.is_empty() { .Null } else { string(s) }
+}
+
+pub fn object(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    for entry in fields {
+        out.push(entry.0, entry.1)
+    }
+    out.finish()
+}
+
+pub fn array(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(item.clone())
+    }
+    .List { items: move out }
+}
+
+pub fn strings(items: [str]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(string(item))
+    }
+    .List { items: move out }
+}
+
+pub fn fields(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.push((keys[i].clone(), values[i].clone()))
+        }
+    }
+    out
+}
+
+pub fn get(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+pub fn items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for item in items.view_of() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn text(value: std.json.Value) -> str {
+    if value is .Str { value: s } { s.clone() } else { "" }
+}
+
+pub fn txt(value: std.json.Value, key: str) -> str {
+    text(get(value, key))
+}
+
+pub fn txt_or(value: std.json.Value, key: str, fallback: str) -> str {
+    let found = txt(value, key)
+    if found.is_empty() { fallback.clone() } else { found }
+}
+
+pub fn bool_or(value: std.json.Value, key: str, fallback: bool) -> bool {
+    if get(value, key) is .Bool { value: b } { b } else { fallback }
+}
+
+pub fn uint(value: std.json.Value, key: str) -> u64 {
+    if get(value, key) is .Number { value: n } {
+        std.num.parse_u64(n.text) ?? 0
+    } else {
+        0
+    }
+}
+
+pub fn texts(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items(value) {
+        out.push(text(item))
+    }
+    out
+}
+
+pub fn with_fields(base: std.json.Value, revised: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.object()
+    for entry in fields(base) {
+        let replaced = false
+        for replacement in revised {
+            if replacement.0 == entry.0 { replaced = true }
+        }
+        if !replaced { out.push(entry.0, entry.1) }
+    }
+    for entry in revised {
+        out.push(entry.0, entry.1)
+    }
+    out.finish()
+}
+
+pub fn parse(source: str, label: str) -> std.json.Value fails { Error } {
+    std.json.decode<std.json.Value>(source) catch {
+        std.json.Bad { .. } => fail invalid("$label: invalid JSON")
+    }
+}
+
+pub fn document(source: str, label: str) -> std.json.Value fails { Error } {
+    let value = parse(source, label)?
+    if value is .Object { .. } { return value }
+    fail invalid("$label: expected a JSON object")
+}
+
+pub fn pretty(value: std.json.Value) -> str {
+    "${std.json.encode_pretty(value)}\n"
+}
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail failure("$path: could not read file")
+        std.Malformed { .. } => fail invalid("$path: expected UTF-8")
+    }
+}
+
+pub fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    document(read(path)?, path)?
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn mkdir(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => fail failure("$path: could not create directory")
+    }
+}
+
+pub fn write(path: str, content: str) needs { std.sys.Fs } fails { Error } {
+    mkdir(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content)) catch {
+        std.sys.IoError { .. } => fail failure("$path: could not write file")
+    }
+}
+
+pub fn write_json(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Error } {
+    write(path, pretty(value))?
+}
+
+pub fn run(program: str, args: [str]) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail failure("could not run $program")
+        std.sys.Nonzero { output } => {
+            let message = output.stderr.trim()
+            fail failure(if message.is_empty() { "$program exited unsuccessfully" } else { message.clone() })
+        }
+    }
+    result.stdout
+}
+
+pub fn output(content: str) -> u8 needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(content)) {
+        .Ok(_) => 0,
+        .Err(_) => 1,
+    }
+}
+
+pub fn checksum(content: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str(content))
+    let hex = "0123456789abcdef"
+    let out = ""
+    for byte in hash {
+        let high = (byte / 16).to_u64()
+        let low = (byte % 16).to_u64()
+        out.push(hex[high..high + 1])
+        out.push(hex[low..low + 1])
+    }
+    out
+}

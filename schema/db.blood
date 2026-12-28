@@ -174,7 +174,15 @@ pub fn Db.problems(db: Db, dialect: Dialect) -> Vec<Error> {
             out.push(e)
         }
     }
+    // A declared namespace with nothing in it still has to be created, and a dialect with no
+    // `CREATE SCHEMA` cannot create it.
+    if !db.schemas.is_empty() && !dialect.supports_schemas() {
+        out.push(.Unsupported { feature: "standalone schemas", dialect: dialect })
+    }
     check_unique_names("schema", db.schemas, dialect, mut out)
+    if dialect == .Mysql && !db.enums.is_empty() {
+        out.push(.Unsupported { feature: "named enum types", dialect })
+    }
     check_enums(db, dialect, mut out)
     check_sequences(db, dialect, mut out)
     for i in 0..db.tables.len() {
@@ -204,16 +212,26 @@ priv fn check_enums(db: Db, dialect: Dialect, mut out: Vec<Error>) {
             if schema_problem is .Some(err) {
                 out.push(err)
             }
+            if !dialect.supports_schemas() {
+                out.push(.Unsupported { feature: "schema-qualified enum types", dialect: dialect })
+            }
         }
         if e.values.is_empty() {
             out.push(.EmptyList { what: "enum '${e.qualified_name()}' values" })
         }
         let seen: Vec<str> = []
         for v in e.values {
-            if seen.contains(v) {
+            if name_seen(seen, v, dialect) {
                 out.push(.DuplicateName { kind: "enum value", name: v.clone() })
             }
             seen.push(v.clone())
+            if dialect.literals_use_backslash_escapes() && contains_byte(v, '\\') {
+                out.push(.InvalidValue {
+                    kind: "enum value",
+                    name: v.clone(),
+                    reason: "MySQL reads a backslash in an enum value as an escape"
+                })
+            }
         }
     }
     check_unique_names("type", qualified_names_of_enums(db), dialect, mut out)
@@ -243,6 +261,9 @@ priv fn check_sequences(db: Db, dialect: Dialect, mut out: Vec<Error>) {
             let schema_problem = name_problem("schema", s.schema, dialect)
             if schema_problem is .Some(e) {
                 out.push(e)
+            }
+            if !dialect.supports_schemas() {
+                out.push(.Unsupported { feature: "schema-qualified sequences", dialect: dialect })
             }
         }
         if !s.data_type.is_integer_family() || s.data_type.is_array {
@@ -290,14 +311,14 @@ priv fn check_views(db: Db, dialect: Dialect, mut out: Vec<Error>) {
         if v.check_option.is_some() && !dialect.supports_check_option() {
             out.push(.Unsupported { feature: "views WITH CHECK OPTION", dialect: dialect })
         }
-        let sql_problem = raw_sql_error(v.query)
+        let sql_problem = raw_sql_screen(v.query, dialect)
         if sql_problem is .Some(reason) {
             out.push(.InvalidSql { context: "view '${v.qualified_name()}'", sql: v.query.clone(), reason: reason })
-        } else if view_body_error(v.query).is_some() {
+        } else if view_body_error(v.query, dialect).is_some() {
             out.push(.InvalidSql {
                 context: "view '${v.qualified_name()}'",
                 sql: v.query.clone(),
-                reason: view_body_error(v.query) ?? ""
+                reason: view_body_error(v.query, dialect) ?? ""
             })
         }
         let seen: Vec<str> = []
@@ -306,7 +327,7 @@ priv fn check_views(db: Db, dialect: Dialect, mut out: Vec<Error>) {
             if col_problem is .Some(e) {
                 out.push(e)
             }
-            if seen.contains(c) {
+            if name_seen(seen, c, dialect) {
                 out.push(.DuplicateName { kind: "view column", name: c.clone() })
             }
             seen.push(c.clone())
@@ -320,7 +341,7 @@ priv fn check_unique_names(kind: str, names: Vec<str>, dialect: Dialect, mut out
         if n.is_empty() {
             continue
         }
-        if seen.contains(n) {
+        if name_seen(seen, n, dialect) {
             out.push(.DuplicateName { kind: kind.clone(), name: n.clone() })
         }
         seen.push(n.clone())

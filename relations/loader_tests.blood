@@ -44,6 +44,75 @@ priv fn reason_names(a: Audit) -> Vec<str> {
     out
 }
 
+/// How many placeholders each statement carries, so a split can be checked one statement at a
+/// time instead of only in total.
+priv fn chunk_binds(queries: Vec<Query>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for q in queries.view_of() {
+        out.push(q.binds.len())
+    }
+    out
+}
+
+/// Every bound value across a level's statements, in statement order, so a split can be shown to
+/// cover each parent key once and only once.
+priv fn chunk_values(queries: Vec<Query>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for q in queries.view_of() {
+        for b in q.binds.view_of() {
+            out.push(b.value.clone())
+        }
+    }
+    out
+}
+
+priv fn queries_err(mut l: Loader, index: u64) -> str {
+    let outcome = try l.queries(index)
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn five_posts() -> Vec<Row> {
+    [
+        post(20, "a", Value.int(1)),
+        post(21, "b", Value.int(2)),
+        post(22, "c", Value.int(3)),
+        post(23, "d", Value.int(4)),
+        post(24, "e", Value.int(5)),
+    ]
+}
+
+priv fn five_users() -> Vec<Row> {
+    [user(1, "ada"), user(2, "bob"), user(3, "cy"), user(4, "di"), user(5, "ev")]
+}
+
+/// Two comments per post, the newer id first, so a split level still shows per-parent order.
+priv fn two_per_post() -> Vec<Row> {
+    [
+        comment(31, 20, "new", Value.int(1)), comment(30, 20, "old", Value.int(1)),
+        comment(33, 21, "new", Value.int(2)), comment(32, 21, "old", Value.int(2)),
+        comment(35, 22, "new", Value.int(3)), comment(34, 22, "old", Value.int(3)),
+        comment(37, 23, "new", Value.int(4)), comment(36, 23, "old", Value.int(4)),
+        comment(39, 24, "new", Value.int(5)), comment(38, 24, "old", Value.int(5)),
+    ]
+}
+
+priv fn tenant_plan(move opts: Eager) -> Plan fails { RelationsError } {
+    Plan.new(tenant_shop()?, "posts")?.eager(["comments"], opts)?
+}
+
+priv fn tenant_post(move id: i64, move tenant: str) -> Row {
+    Row.new("posts", ["id", "tenant", "title", "author_id"],
+        [Value.int(id), Value.text(tenant), Value.text("title"), Value.int(1)])
+}
+
+priv fn tenant_comment(move id: i64, move post_id: i64, move tenant: str) -> Row {
+    Row.new("comments", ["id", "post_id", "post_tenant", "body", "deleted"],
+        [Value.int(id), Value.int(post_id), Value.text(tenant), Value.text("body"), Value.bool(false)])
+}
+
 test "a batched plan loads every level in one statement each" {
     let ld = Loader.new(load_plan(Eager.all())?, Dialect.Postgres)
     assert ld.stage_count() == 3
@@ -181,4 +250,169 @@ test "sqlite and postgres drive the same plan to the same trees" {
     let pg_run = pg.finish()?
     assert lite_run.trees == pg_run.trees
     assert lite_run.stats == pg_run.stats
+}
+
+test "a bind budget splits a level into statements that each fit" {
+    let ld = Loader.with_bind_limit(Loader.new(load_plan(Eager.all())?, Dialect.Postgres), 4)
+    assert ld.bind_limit() == 4
+    assert ld.queries(0)?.len() == 1
+    ld.feed(0, five_posts())?
+    let authors = ld.queries(1)?
+    assert authors.len() == 2
+    assert chunk_binds(authors) == [4, 1]
+    assert chunk_values(authors) == [Value.int(1), Value.int(2), Value.int(3), Value.int(4), Value.int(5)]
+    assert authors[0].sql.ends_with("WHERE \"users\".\"id\" IN ($1, $2, $3, $4)")
+    assert authors[1].sql.ends_with("WHERE \"users\".\"id\" IN ($1)")
+    for q in authors.view_of() {
+        assert q.placeholder_count() == q.binds.len()
+    }
+    ld.feed(1, five_users())?
+    let kids = ld.queries(2)?
+    assert kids.len() == 2
+    assert chunk_binds(kids) == [4, 1]
+    assert chunk_values(kids) == [Value.int(20), Value.int(21), Value.int(22), Value.int(23), Value.int(24)]
+    ld.feed(2, two_per_post())?
+    assert ld.issued() == [1, 2, 2]
+    let a = ld.audit()
+    assert a.clean()
+    assert a.planned == 3
+    assert a.expected == 5
+    assert a.executed == 5
+    let tight = ld.finish()?
+    assert tight.clean()
+    assert tight.stats.queries == 5
+    assert tight.stats.by_stage == [1, 2, 2]
+    assert tight.stats.rows == 20
+    assert tight.trees.len() == 5
+    assert tight.trees[0].many("comments")?.len() == 2
+    assert tight.trees[4].many("comments")?.len() == 2
+
+    let plain = Loader.new(load_plan(Eager.all())?, Dialect.Postgres)
+    plain.queries(0)?
+    plain.feed(0, five_posts())?
+    plain.queries(1)?
+    plain.feed(1, five_users())?
+    plain.queries(2)?
+    plain.feed(2, two_per_post())?
+    let wide = plain.finish()?
+    assert wide.stats.queries == 3
+    assert wide.stats.by_stage == [1, 1, 1]
+    assert tight.trees == wide.trees
+}
+
+test "a filter shares the budget with the parent keys" {
+    let opts = Eager.all().with_filters([
+        Filter.Cmp { column: "author_id", op: BinOp.Gt, value: Value.int(1) },
+    ])
+    let ld = Loader.with_bind_limit(Loader.new(load_plan(opts)?, Dialect.Postgres), 4)
+    ld.queries(0)?
+    ld.feed(0, five_posts())?
+    ld.queries(1)?
+    ld.feed(1, five_users())?
+    let kids = ld.queries(2)?
+    assert kids.len() == 2
+    assert chunk_binds(kids) == [4, 3]
+    assert kids[0].values() == [Value.int(20), Value.int(21), Value.int(22), Value.int(1)]
+    assert kids[1].values() == [Value.int(23), Value.int(24), Value.int(1)]
+    assert kids[0].sql.contains("\"comments\".\"author_id\" > $4")
+    assert kids[1].sql.contains("\"comments\".\"author_id\" > $3")
+    ld.feed(2, two_per_post())?
+    assert ld.audit().clean()
+    assert ld.finish()?.clean()
+}
+
+test "a composite key chunks on the whole tuple, in both dialects" {
+    let parents: Vec<Row> = [tenant_post(1, "a"), tenant_post(2, "b"), tenant_post(3, "a"), tenant_post(4, "a")]
+    let kids: Vec<Row> = [
+        tenant_comment(50, 1, "a"), tenant_comment(51, 2, "b"),
+        tenant_comment(52, 3, "a"), tenant_comment(53, 4, "a"),
+    ]
+    let pg = Loader.with_bind_limit(Loader.new(tenant_plan(Eager.all())?, Dialect.Postgres), 5)
+    pg.queries(0)?
+    pg.feed(0, parents.clone())?
+    let chunks = pg.queries(1)?
+    assert chunks.len() == 2
+    assert chunk_binds(chunks) == [4, 4]
+    assert chunks[0].sql.ends_with("WHERE (\"comments\".\"post_id\", \"comments\".\"post_tenant\") IN (($1, $2), ($3, $4))")
+    assert chunks[1].sql == chunks[0].sql
+    assert chunk_values(chunks) == [
+        Value.int(1), Value.text("a"), Value.int(2), Value.text("b"),
+        Value.int(3), Value.text("a"), Value.int(4), Value.text("a"),
+    ]
+    pg.feed(1, kids)?
+    let run = pg.finish()?
+    assert run.clean()
+    assert run.stats.by_stage == [1, 2]
+    assert run.trees.len() == 4
+    assert run.trees[0].many("comments")?.len() == 1
+    assert run.trees[3].many("comments")?[0].value("id") == Value.int(53)
+
+    let lite = Loader.with_bind_limit(Loader.new(tenant_plan(Eager.all())?, Dialect.Sqlite), 4)
+    lite.queries(0)?
+    lite.feed(0, parents)?
+    let ors = lite.queries(1)?
+    assert ors.len() == 2
+    assert ors[0].sql.ends_with("WHERE ((\"comments\".\"post_id\" = ?1 AND \"comments\".\"post_tenant\" = ?2) OR (\"comments\".\"post_id\" = ?3 AND \"comments\".\"post_tenant\" = ?4))")
+    assert chunk_values(ors) == chunk_values(chunks)
+
+    let tiny = Loader.with_bind_limit(Loader.new(tenant_plan(Eager.all())?, Dialect.Postgres), 1)
+    tiny.queries(0)?
+    tiny.feed(0, [tenant_post(1, "a")])?
+    assert queries_err(mut tiny, 1) == "bind_budget_exceeded"
+}
+
+test "SQLite splits composite keys at the expression cap even when all binds fit" {
+    let loader = Loader.new(tenant_plan(Eager.all())?, Dialect.Sqlite)
+    let parents: Vec<Row> = []
+    for i in 0..501 {
+        parents.push(tenant_post(1, "tenant-$i"))
+    }
+    loader.queries(0)?
+    loader.feed(0, parents)?
+    let chunks = loader.queries(1)?
+    assert chunk_binds(chunks) == [1000, 2]
+}
+
+test "a capped level keeps its window and its order in every chunk" {
+    let capped = Eager.all().with_order([OrderTerm.desc("id")]).per_parent(2)
+    let ld = Loader.with_bind_limit(Loader.new(load_plan(capped)?, Dialect.Postgres), 4)
+    ld.queries(0)?
+    ld.feed(0, five_posts())?
+    ld.queries(1)?
+    ld.feed(1, five_users())?
+    let kids = ld.queries(2)?
+    assert kids.len() == 2
+    assert chunk_binds(kids) == [4, 1]
+    assert kids[0].sql.contains("ROW_NUMBER() OVER")
+    assert kids[1].sql.ends_with("LIMIT 2")
+    ld.feed(2, two_per_post())?
+    let run = ld.finish()?
+    assert run.clean()
+    assert run.stats.by_stage == [1, 2, 2]
+    let first = run.trees[0].many("comments")?
+    assert first.len() == 2
+    assert first[0].value("id") == Value.int(31)
+    assert first[1].value("id") == Value.int(30)
+    let last = run.trees[4].many("comments")?
+    assert last[0].value("id") == Value.int(39)
+    assert last[1].value("id") == Value.int(38)
+}
+
+test "a level read past its chunk budget is still an offender" {
+    let ld = Loader.with_bind_limit(Loader.new(load_plan(Eager.all())?, Dialect.Postgres), 4)
+    ld.queries(0)?
+    ld.feed(0, five_posts())?
+    ld.queries(1)?
+    ld.feed(1, five_users())?
+    ld.queries(2)?
+    ld.feed(2, two_per_post())?
+    assert ld.issued() == [1, 2, 2]
+    assert ld.audit().clean()
+    ld.queries(2)?
+    let a = ld.audit()
+    assert a.clean() == false
+    assert a.expected == 5
+    assert a.executed == 7
+    assert reason_names(a) == ["comments:repeated_level:4"]
+    assert loader_err(try ld.finish()) == "ok"
 }

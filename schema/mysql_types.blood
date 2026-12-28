@@ -1,0 +1,83 @@
+namespace bf_schema
+
+/// A refusal from this dialect, so every caller reports a missing MySQL feature the same way.
+priv fn mysql_refused(feature: str) -> Error {
+    Error.Unsupported { feature: feature.clone(), dialect: .Mysql }
+}
+
+/// The declared MySQL 8 type for this column type.
+///
+/// Only kinds MySQL can spell are emitted. A kind it has no equivalent for is refused, never
+/// approximated: `time with time zone`, `interval` and a named enum have no MySQL column type, and
+/// MySQL 8 has no `uuid` type either (that spelling is MariaDB's). Arrays are refused for the same
+/// reason PostgreSQL refuses them on SQLite.
+///
+/// Two spellings are deliberate rather than literal:
+///
+/// - MySQL 8.0 deprecated integer display widths, so `int` is emitted and not `int(11)`.
+/// - `timestamp` converts between UTC and the session time zone, which is what `timestamptz` means,
+///   while `datetime` stores the wall-clock value, which is what a bare `timestamp` means. The MySQL
+///   `timestamp` keyword therefore goes to `TimestampTz`, not to `Timestamp`.
+///
+/// The serial kinds carry `AUTO_INCREMENT` in the type itself. MySQL has no `smallserial` or
+/// `bigserial`, and its own `serial` keyword is fixed to `bigint unsigned`, so the width comes from
+/// the logical kind and only the auto-generation carries over. `AUTO_INCREMENT` makes the column
+/// implicitly `NOT NULL`, and the table's key on it is what MySQL requires, so this is emitted beside
+/// a primary key rather than on its own.
+pub fn ColumnType.mysql(t: ColumnType) -> str fails { Error } {
+    if t.is_array {
+        fail mysql_refused("array column types")
+    }
+    if t.param_error() is .Some(reason) {
+        fail mysql_refused("column type ${t.token()} ($reason)")
+    }
+    match t.scalar {
+        .SmallInt => "smallint",
+        .Integer => "int",
+        .BigInt => "bigint",
+        .SmallSerial => "smallint AUTO_INCREMENT",
+        .Serial => "int AUTO_INCREMENT",
+        .BigSerial => "bigint AUTO_INCREMENT",
+        .Real => "float",
+        .Double => "double",
+        .Numeric => mysql_decimal(t),
+        .Boolean => "boolean",
+        .Char => mysql_sized("char", t.length),
+        .Varchar => {
+            match t.length {
+                .Some(l) => "varchar($l)",
+                .None => { fail mysql_refused("varchar without a length") }
+            }
+        },
+        .Text => "text",
+        .Bytea => "blob",
+        .Date => "date",
+        .Time => mysql_sized("time", t.precision),
+        .Timestamp => mysql_sized("datetime", t.precision),
+        .TimestampTz => mysql_sized("timestamp", t.precision),
+        .Json | .Jsonb => "json",
+        .TimeTz => { fail mysql_refused("time with time zone column types") },
+        .Interval => { fail mysql_refused("interval column types") },
+        .Uuid => { fail mysql_refused("uuid column types") },
+        .Enum => { fail mysql_refused("named enum column types") }
+    }
+}
+
+priv fn mysql_sized(base: str, param: Option<u64>) -> str {
+    match param {
+        .Some(n) => "$base($n)",
+        .None => base.clone()
+    }
+}
+
+priv fn mysql_decimal(t: ColumnType) -> str {
+    match t.precision {
+        .Some(p) => {
+            match t.scale {
+                .Some(s) => "decimal($p,$s)",
+                .None => "decimal($p)"
+            }
+        },
+        .None => "decimal"
+    }
+}

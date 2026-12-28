@@ -1,0 +1,118 @@
+namespace bf_d1kit
+
+@derive(Copy, Eq)
+pub enum MigrationStatus { Committed, NotCommitted, Inconsistent }
+
+pub struct MigrationState {
+    pub name: str
+    pub state: MigrationStatus
+    pub record: Option<HistoryRecord> = .None
+    pub created_objects: Vec<SchemaObject> = []
+    pub present_objects: Vec<SchemaObject> = []
+    pub checksum_matches: bool = false
+}
+
+pub struct ReconciliationReport {
+    pub states: Vec<MigrationState>
+    pub history_table: str
+    pub target: str
+}
+
+pub fn ReconciliationReport.names(report: ReconciliationReport, state: MigrationStatus) -> Vec<str> {
+    let names: Vec<str> = []
+    for entry in report.states {
+        if entry.state == state { names.push(entry.name.clone()) }
+    }
+    names
+}
+
+pub fn ReconciliationReport.by_name(report: ReconciliationReport) -> Map<str, MigrationState> {
+    let indexed = Map.new<str, MigrationState>()
+    for state in report.states { indexed.insert(state.name.clone(), state.clone()) }
+    indexed
+}
+
+pub fn ReconciliationReport.summary(report: ReconciliationReport) -> str {
+    "${report.target} history ${report.history_table}: ${report.names(.Committed).len()} committed, ${report.names(.NotCommitted).len()} not committed, ${report.names(.Inconsistent).len()} inconsistent"
+}
+
+priv fn present_objects(wanted: [SchemaObject], existing: [SchemaObject]) -> Vec<SchemaObject> {
+    let present: Vec<SchemaObject> = []
+    for object in existing {
+        for candidate in wanted {
+            if candidate.kind == object.kind && std.text.lower(candidate.name) == std.text.lower(object.name) {
+                present.push(object.clone())
+                break
+            }
+        }
+    }
+    present
+}
+
+pub fn objects_present(objects: [SchemaObject]) -> Vec<SchemaObject> needs { Database } fails { Error } {
+    if objects.len() == 0 { return [] }
+    let existing = object_names_in_db()?
+    present_objects(objects, existing.view_of())
+}
+
+pub fn reconcile(history: MigrationHistory, migrations: [Migration]) -> ReconciliationReport
+    needs { Database } fails { Error } {
+    let records = history.by_name()?
+    let existing = object_names_in_db()?
+    let states: Vec<MigrationState> = []
+    for migration in migrations {
+        let created = object_names(migration.statements.view_of())
+        let present = present_objects(created.view_of(), existing.view_of())
+        let record = records.lookup(migration.name)
+        let checks = if record is .Some(value) { value.matches(migration) } else { false }
+        let state: MigrationStatus = if record.is_some() { .Committed } else if !present.is_empty() { .Inconsistent } else { .NotCommitted }
+        states.push(MigrationState {
+            name: migration.name.clone(), state: state, record: move record, created_objects: move created,
+            present_objects: move present, checksum_matches: checks
+        })
+    }
+    ReconciliationReport { states: move states, history_table: history.table_name.clone(), target: Database.label() }
+}
+
+pub fn reconcile_step(history: MigrationHistory, migration: Migration) -> MigrationState needs { Database } fails { Error } {
+    let results = reconcile(history, [migration.clone()])?
+    results.states[0].clone()
+}
+
+pub fn detect_inconsistencies(history: MigrationHistory, migrations: [Migration]) -> Vec<str>
+    needs { Database } fails { Error } {
+    let problems: Vec<str> = []
+    let records = history.records()?
+    let fingerprint = Map.new<str, str>()
+    let files = Set.new<str>()
+    for record in records { fingerprint.insert(record.name.clone(), record.checksum.clone()) }
+    if fingerprint.len() != records.len() { problems.push("${history.table_name} contains duplicate history rows") }
+    let object_candidates: Vec<SchemaObject> = []
+    for migration in migrations {
+        files.insert(migration.name.clone())
+        if fingerprint.lookup(migration.name) is .Some(checksum) {
+            if !checksum.is_empty() && checksum != migration.checksum {
+                problems.push("${migration.name}: history checksum $checksum differs from file checksum ${migration.checksum}")
+            }
+        } else {
+            for object in object_names(migration.statements.view_of()) { object_candidates.push(object.clone()) }
+        }
+    }
+    for name in fingerprint.keys_view() {
+        if !files.contains(name) { problems.push("$name: recorded in ${history.table_name} but no file exists") }
+    }
+    let present = objects_present(object_candidates.view_of())?
+    if !present.is_empty() {
+        let names: Vec<str> = []
+        for object in present { names.push("${object.kind} ${object.name}") }
+        problems.push("objects exist without a history row: ${std.text.join(names, ", ")}")
+    }
+    problems
+}
+
+pub fn require_consistent(report: ReconciliationReport) fails { Error } {
+    let names = report.names(.Inconsistent)
+    if !names.is_empty() {
+        fail Error.AtomicityViolation { message: "objects exist without history rows for ${std.text.join(names, ", ")}" }
+    }
+}

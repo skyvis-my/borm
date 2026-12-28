@@ -1,0 +1,69 @@
+namespace bf_d1kit
+
+test "checksum uses raw source bytes and header directives control execution" {
+    assert compute_checksum(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert compute_checksum(std.bytes.of_str("SELECT 1\r\n")) != compute_checksum(std.bytes.of_str("SELECT 1\n"))
+    let migration = Migration.from_bytes(std.bytes.of_str("-- d1kit: IDempotent=yes, group='phase-a', no-transaction=false\nCREATE TABLE a(x);\n-- d1kit: no-transaction\n"), "0001_first")?
+    assert migration.idempotent()
+    assert !migration.no_transaction()
+    assert migration.group() == .Some("phase-a")
+    assert migration.statements.len() == 1
+    assert (try Migration.from_bytes([255], "bad")) is .Err(Error.File { .. })
+    assert (try Migration.from_bytes(std.bytes.of_str("/* x */"), "empty")) is .Err(Error.File { .. })
+    assert order_from_filename("001-a.sql", 99) == 1
+    assert order_from_filename("42.sql", 99) == 42
+    assert order_from_filename("002abc.sql", 99) == 99
+    assert order_from_filename("1234567.sql", 99) == 99
+}
+
+test "journal drives filenames and records mismatches while atomic writes keep prior content" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.write_text("/m/0003_first.sql", "SELECT 3;")?
+        std.sys.write_text("/m/0001_second.sql", "SELECT 1;")?
+        let journal = Journal {}
+        journal.add("0003_first", 9, .Some("custom"))?
+        journal.add("0001_second", 12, .None, false)?
+        let path = write_journal("/m", journal)?
+        assert path == "/m/meta/_journal.json"
+        let reread = load_journal("/m")?
+        assert reread.entries[0].resolved_folder() == "custom"
+        assert reread.entries[1].sql_filename() == "0001_second.sql"
+        assert !reread.entries[1].breakpoints
+        let sourced = load_migrations("/m")?
+        assert sourced.names() == ["0003_first", "0001_second"]
+        assert sourced.max_order() == 1
+        assert sourced.by_name("0003_first").is_some()
+        let file_order = load_migrations("/m", LoadOptions { use_journal: .Some(false), require_contiguous: true })?
+        assert file_order.names() == ["0001_second", "0003_first"]
+        assert file_order.problems.len() == 1
+        std.sys.write_text("/m/0002_unlisted.sql", "SELECT 2;")?
+        let unlisted = load_migrations("/m")?
+        assert unlisted.problems[0].contains("not listed")
+        assert (try unlisted.raise_if_broken()) is .Err(Error.Source { .. })
+        assert (try journal.add("0003_first", 0)) is .Err(Error.Journal { .. })
+        let before = std.sys.Fs.read_text(path)?
+        journal.entries.push(JournalEntry { idx: 0, tag: "duplicate index" })
+        assert (try write_journal("/m", journal)) is .Err(Error.Journal { .. })
+        assert std.sys.Fs.read_text(path)? == before
+        assert std.sys.Fs.list("/m/meta")?.len() == 1
+        atomic_write_text(path, "broken")?
+        assert (try load_journal("/m")) is .Err(Error.Journal { .. })
+    }
+}
+
+test "filesystem beyond the journal rejects duplicate orders and missing files" {
+    provide { std.sys.MemFs } {
+        assert (try load_migrations("/missing")) is .Err(Error.Source { .. })
+        std.sys.Fs.make_dir_all("/m")?
+        assert (try load_migrations("/m")) is .Err(Error.Source { .. })
+        assert load_journal("/m")?.entries.is_empty()
+        std.sys.write_text("/m/z.sql", "SELECT 2;")?
+        std.sys.write_text("/m/0001_a.sql", "SELECT 1;")?
+        let source = load_migrations("/m")?
+        assert source.migrations[1].order_no == 2
+        std.sys.write_text("/m/0001_b.sql", "SELECT 3;")?
+        assert (try load_migrations("/m")) is .Err(Error.DuplicateOrder { order: 1, .. })
+        assert load_migrations("/m", LoadOptions { glob: "*_a.sql" })?.migrations.len() == 1
+    }
+}

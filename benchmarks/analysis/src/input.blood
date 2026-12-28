@@ -1,0 +1,127 @@
+namespace bf_analysis
+
+
+priv struct Samples {
+    records: Vec<Record>
+    manifest: std.json.Value
+}
+
+priv struct Record {
+    workload: str
+    round: u64
+    iteration: u64
+    arm: str
+    ok: bool
+    work: Vec<std.json.Value>
+    metrics: Vec<f64>
+}
+
+priv struct Cell {
+    workload: str
+    round: u64
+    iteration: u64
+    records: Vec<Record>
+    unstable: bool
+}
+
+priv const WORK_FIELDS: Vec<str> = ["stmts", "rows", "round_trips", "checksum", "bytes"]
+priv const METRIC_FIELDS: Vec<str> = ["total_ns", "exec_ns", "build_ns", "allocs", "copies", "heap_delta"]
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { AnalysisError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail AnalysisError { detail: "cannot read $path" },
+        std.Malformed { .. } => fail AnalysisError { detail: "$path is not valid UTF-8" },
+    }
+}
+
+priv fn parse(source: str, label: str) -> std.json.Value fails { AnalysisError } {
+    std.json.Value.parse(source) catch { e => fail AnalysisError { detail: "$label: not JSON: ${e.format()}" } }
+}
+
+priv fn load_gates(path: str) -> std.json.Value needs { std.sys.Fs } fails { AnalysisError } {
+    let gates = parse(read(path)?, path)?
+    for key in ["limits", "confidence", "inconclusive", "regression", "metrics"] {
+        if get(gates, key).is_null() {
+            fail AnalysisError { detail: "gates file is missing the '$key' section" }
+        }
+    }
+    if get(gates, "limits").len() == 0 { fail AnalysisError { detail: "gates file has no limits to enforce" } }
+    gates
+}
+
+priv fn load_records(directory: str) -> Samples needs { std.sys.Fs } fails { AnalysisError } {
+    for file in ["samples.jsonl", "manifest.json"] {
+        if !(std.sys.Fs.exists(std.path.join(directory, file)) ?? false) {
+            fail AnalysisError { detail: "no $file in '$directory' (run bf_bench bench first)" }
+        }
+    }
+    let path = std.path.join(directory, "samples.jsonl")
+    let rows = read(path)?.lines()
+    let records: Vec<Record> = []
+    for i in 0..rows.len() {
+        let line = rows[i].trim()
+        if line.is_empty() { continue }
+        let where_at = "$path:${i + 1}"
+        records.push(record(parse(line, where_at)?, where_at)?)
+    }
+    if records.is_empty() { fail AnalysisError { detail: "$path has no records" } }
+    let manifest = std.path.join(directory, "manifest.json")
+    Samples { records: move records, manifest: parse(read(manifest)?, manifest)? }
+}
+
+priv fn record(data: std.json.Value, label: str) -> Record fails { AnalysisError } {
+    let workload = get(data, "workload").as_str()
+    let round = get(data, "round").as_u64()
+    let iteration = get(data, "iter").as_u64()
+    let arm = get(data, "arm").as_str()
+    let ok = get(data, "ok").as_bool()
+    for key in ["workload", "round", "iter", "arm", "ok"] {
+        if !data.get_view(key).is_some() { fail AnalysisError { detail: "$label: record is missing '$key'" } }
+    }
+    if workload.is_none() || round.is_none() || iteration.is_none() || arm.is_none() || ok.is_none() {
+        fail AnalysisError { detail: "$label: invalid workload, round, iter, arm or ok field" }
+    }
+    let work: Vec<std.json.Value> = []
+    for key in WORK_FIELDS { work.push(get(data, key)) }
+    let metrics: Vec<f64> = []
+    for key in METRIC_FIELDS { metrics.push(number(data, key)) }
+    Record { workload: workload ?? "", round: round ?? 0, iteration: iteration ?? 0,
+             arm: arm ?? "", ok: ok ?? false, work: move work, metrics: move metrics }
+}
+
+priv fn record_order(a: Record, b: Record) -> Ordering {
+    if a.workload != b.workload { return if a.workload < b.workload { .Less } else { .Greater } }
+    if a.round != b.round { return if a.round < b.round { .Less } else { .Greater } }
+    if a.iteration != b.iteration { return if a.iteration < b.iteration { .Less } else { .Greater } }
+    if a.arm < b.arm { .Less } else if a.arm > b.arm { .Greater } else { .Equal }
+}
+
+priv fn by_cells(move records: Vec<Record>) -> Vec<Cell> fails { AnalysisError } {
+    records.sort_by(record_order)
+    let result: Vec<Cell> = []
+    let position: u64 = 0
+    while position < records.len() {
+        let first = records[position]
+        let next = position + 1
+        while next < records.len() {
+            let row = records[next]
+            if row.workload != first.workload || row.round != first.round || row.iteration != first.iteration {
+                break
+            }
+            if row.arm == records[next - 1].arm {
+                fail AnalysisError { detail: "duplicate record for ${row.workload} round ${row.round} iter ${row.iteration} arm ${row.arm}" }
+            }
+            next += 1
+        }
+        result.push(Cell { workload: first.workload.clone(), round: first.round, iteration: first.iteration,
+                           records: records.slice(position, next), unstable: false })
+        position = next
+    }
+    result
+}
+
+priv fn named(rows: Vec<std.json.Value>) -> Map<str, std.json.Value> {
+    let result: Map<str, std.json.Value> = Map.new()
+    for row in rows { result.insert(field(row, "name"), row.clone()) }
+    result
+}

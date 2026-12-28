@@ -1,0 +1,55 @@
+namespace bf_diff
+
+priv fn live_sql(step: std.json.Value) -> str fails { Error } {
+    let value = pick(step, ["plan"])
+    if value.is_null() {
+        return pick(step, ["sql"]).as_str() ?? ""
+    }
+    let before = pick(value, ["before"]).encode()
+    let after = pick(value, ["after"]).encode()
+    let renames = pick(value, ["renames"]).encode()
+    let changes = decode_steps(plan(before, after, renames)?)?
+    let sql: Vec<str> = []
+    for change in changes {
+        sql.push(change.sql.clone())
+    }
+    let prefix = pick(step, ["prefix"]).as_str() ?? ""
+    let suffix = pick(step, ["suffix"]).as_str() ?? ""
+    "$prefix${std.text.join(sql, ";\n")}$suffix"
+}
+
+test "generated PostgreSQL plans preserve data and enforce keys in a disposable database" {
+    provide { std.sys.Host } {
+        let host = std.sys.Env.var("PGHOST") ?? ""
+        if !host.starts_with("/tmp/bloodflow-pg.") || (std.sys.Env.var("PGDATA") ?? "") != "$host/data" {
+            std.test.skip("run with tools/with-postgres for the disposable PostgreSQL cluster")
+        }
+        let fixtures = std.sys.Fs.read_text("diff/fixtures/postgres.jsonl")?
+        let count: u64 = 0
+        for line in fixtures.lines() {
+            if line.is_empty() {
+                continue
+            }
+            let scenario = std.json.Value.parse(line)?
+            let name = pick(scenario, ["name"]).as_str() ?? ""
+            let steps = pick(scenario, ["steps"])
+            for i in 0..steps.len() {
+                let .Some(step) = steps.at_view(i) else { fail invalid("missing PostgreSQL test step") }
+                let cmd = std.sys.command("psql")
+                let sql = live_sql(step)?
+                for arg in ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", sql.clone()] {
+                    std.sys.arg(mut cmd, arg)
+                }
+                let result = std.sys.Process.run_status(cmd)?
+                let expected_ok = pick(step, ["success"]).as_bool() ?? false
+                let actual_ok = result.status == .Code { code: 0 }
+                let expected = pick(step, ["expect"]).as_str() ?? ""
+                if expected_ok != actual_ok || (expected_ok && result.stdout.trim() != expected) {
+                    fail invalid("PostgreSQL $name step $i: ${result.stderr}${result.stdout}")
+                }
+            }
+            count += 1
+        }
+        assert count == 8
+    }
+}

@@ -1,0 +1,245 @@
+namespace bf_analysis
+
+
+priv const QUANTILES: Vec<(str, f64)> = [("p50", 50.0), ("p95", 95.0), ("p99", 99.0)]
+
+priv fn percentile(xs: Vec<f64>, q: f64) -> f64 {
+    if xs.is_empty() { return std.f64.NAN }
+    let pos = (xs.len() - 1).to_f64() * (q / 100.0)
+    let low = pos.to_u64()
+    let high = pos.ceil().to_u64()
+    xs[low] + (xs[high] - xs[low]) * (pos - low.to_f64())
+}
+
+priv fn median(xs: Vec<f64>) -> f64 {
+    let ordered = xs.clone()
+    ordered.sort()
+    percentile(ordered, 50.0)
+}
+
+priv fn sum(xs: Vec<f64>) -> f64 {
+    let total: f64 = 0.0
+    let compensation: f64 = 0.0
+    for x in xs {
+        let corrected = x - compensation
+        let next = total + corrected
+        compensation = (next - total) - corrected
+        total = next
+    }
+    total
+}
+
+priv fn mean(xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { std.f64.NAN } else { sum(xs) / xs.len().to_f64() }
+}
+
+priv fn trimmed_mean(ordered: Vec<f64>) -> f64 {
+    let cut = (ordered.len().to_f64() * (1.0 - 0.9) / 2.0).to_u64()
+    mean(ordered.slice(cut, ordered.len() - cut))
+}
+
+priv fn mad_outliers(ordered: Vec<f64>) -> f64 {
+    if ordered.len() < 4 { return 0.0 }
+    let center = percentile(ordered, 50.0)
+    let deviations: Vec<f64> = []
+    for x in ordered { deviations.push((x - center).abs()) }
+    deviations.sort()
+    let mad = percentile(deviations, 50.0)
+    if mad <= 0.0 { return 0.0 }
+    let outliers: u64 = 0
+    for v in deviations {
+        if v > 3.0 * (1.4826 * mad) { outliers += 1 }
+    }
+    outliers.to_f64() / ordered.len().to_f64()
+}
+
+/// Keep the same seeded draw stream as the original analyzer, including rejection sampling.
+priv struct BootstrapRng {
+    state: Vec<u32>
+    index: u64
+}
+
+@overflow(wrap)
+priv fn bootstrap_rng(seed: u64) -> BootstrapRng {
+    let state = Vec.filled(624, 0u32)
+    let words: Vec<u32> = [seed.to_u32()]
+    if seed >> 32 != 0 { words.push((seed >> 32).to_u32()) }
+    state[0] = 19650218
+    for i in 1..624u64 {
+        let prev = state[i - 1]
+        state[i] = 1812433253u32 * (prev ^ (prev >> 30)) + i.to_u32()
+    }
+    let i: u64 = 1
+    let j: u64 = 0
+    for _ in 0..624u64 {
+        let prev = state[i - 1]
+        state[i] = (state[i] ^ ((prev ^ (prev >> 30)) * 1664525u32)) + words[j] + j.to_u32()
+        i += 1
+        j = (j + 1) % words.len()
+        if i == 624 {
+            state[0] = state[623]
+            i = 1
+        }
+    }
+    for _ in 0..623u64 {
+        let prev = state[i - 1]
+        state[i] = (state[i] ^ ((prev ^ (prev >> 30)) * 1566083941u32)) - i.to_u32()
+        i += 1
+        if i == 624 {
+            state[0] = state[623]
+            i = 1
+        }
+    }
+    state[0] = 0x80000000
+    BootstrapRng { state: move state, index: 624 }
+}
+
+priv fn next_word(mut rng: BootstrapRng) -> u32 {
+    if rng.index == 624 {
+        for i in 0..624u64 {
+            let y = (rng.state[i] & 0x80000000u32) | (rng.state[(i + 1) % 624] & 0x7fffffffu32)
+            let mix = if y & 1 == 1 { 0x9908b0dfu32 } else { 0u32 }
+            rng.state[i] = rng.state[(i + 397) % 624] ^ (y >> 1) ^ mix
+        }
+        rng.index = 0
+    }
+    let y = rng.state[rng.index]
+    rng.index += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680u32)
+    y = y ^ ((y << 15) & 0xefc60000u32)
+    y ^ (y >> 18)
+}
+
+priv fn interval(point: f64, low: f64, high: f64, method: str) -> std.json.Value {
+    obj([("point", real(point, 1e6)), ("ci_lo", real(low, 1e6)), ("ci_hi", real(high, 1e6)),
+         ("method", string(method))])
+}
+
+/// Each bootstrap draw feeds all three intervals. Counting indices in the sorted input avoids sorting
+/// every resample and yields the same order statistics, including repeated values.
+priv fn bootstraps(ordered: Vec<f64>, level: f64, draws: u64, seed: u64) -> std.json.Value {
+    let n = ordered.len()
+    let result = object()
+    let rng = bootstrap_rng(seed)
+    let samples: Vec<Vec<f64>> = [[], [], []]
+    let hist = Vec.filled(n, 0u64)
+    let shift: u32 = 31 - n.to_f64().log2().floor().to_u32()
+    if n >= 2 {
+        for _ in 0..draws {
+            for i in 0..n { hist[i] = 0 }
+            for _ in 0..n {
+                let index = (next_word(mut rng) >> shift).to_u64()
+                while index >= n { index = (next_word(mut rng) >> shift).to_u64() }
+                hist[index] += 1
+            }
+            let bucket: u64 = 0
+            let cumulative = hist[0]
+            for i in 0..QUANTILES.len() {
+                let (_, q) = QUANTILES[i]
+                let rank = (n - 1).to_f64() * (q / 100.0)
+                let low = rank.to_u64()
+                let high = rank.ceil().to_u64()
+                while cumulative <= low {
+                    bucket += 1
+                    cumulative += hist[bucket]
+                }
+                let a = ordered[bucket]
+                while cumulative <= high {
+                    bucket += 1
+                    cumulative += hist[bucket]
+                }
+                samples[i].push(a + (ordered[bucket] - a) * (rank - low.to_f64()))
+            }
+        }
+    }
+    let alpha = (1.0 - level) / 2.0
+    let pct = (level * 100.0).to_u64()
+    let method = if n < 2 { "bootstrap(n<2)" } else { "bootstrap($draws draws, $pct%)" }
+    for i in 0..QUANTILES.len() {
+        let (tag, q) = QUANTILES[i]
+        let point = percentile(ordered, q)
+        samples[i].sort()
+        let low = if samples[i].is_empty() { point } else { percentile(samples[i], alpha * 100.0) }
+        let high = if samples[i].is_empty() { point } else { percentile(samples[i], (1.0 - alpha) * 100.0) }
+        put(mut result, "${tag}_bootstrap", interval(point, low, high, method))
+    }
+    result
+}
+
+/// Lanczos log-gamma approximation for the positive arguments in the incomplete beta function.
+priv fn log_gamma(x: f64) -> f64 {
+    let coeffs: Vec<f64> = [676.5203681218851, -1259.1392167224028, 771.3234287776531,
+        -176.6150291621406, 12.507343278686905, -0.13857109526572012, 9.984369578019572e-6,
+        1.5056327351493116e-7]
+    let z = x - 1.0
+    let a = 0.9999999999998099
+    for i in 0..coeffs.len() { a += coeffs[i] / (z + i.to_f64() + 1.0) }
+    let t = z + 7.5
+    0.9189385332046727 + (z + 0.5) * t.ln() - t + a.ln()
+}
+
+priv fn nonzero(value: f64) -> f64 {
+    if value.abs() < 1e-300 { 1e-300 } else { value }
+}
+
+priv fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
+    let c: f64 = 1.0
+    let d = 1.0 / nonzero(1.0 - (a + b) * x / (a + 1.0))
+    let h = d
+    for i in 1..=300u64 {
+        let m = i.to_f64()
+        let twice = 2.0 * m
+        let aa = m * (b - m) * x / ((a - 1.0 + twice) * (a + twice))
+        d = 1.0 / nonzero(1.0 + aa * d)
+        c = 1.0 + aa / nonzero(c)
+        h *= d * c
+        aa = -(a + m) * (a + b + m) * x / ((a + twice) * (a + 1.0 + twice))
+        d = 1.0 / nonzero(1.0 + aa * d)
+        c = 1.0 + aa / nonzero(c)
+        let delta = d * c
+        h *= delta
+        if (delta - 1.0).abs() < 3e-14 { break }
+    }
+    h
+}
+
+priv fn t_cdf(t: f64, df: f64) -> f64 {
+    let a = df / 2.0
+    let b: f64 = 0.5
+    let x = df / (df + t * t)
+    if x >= 1.0 { return 0.5 }
+    let front = (log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (-x).log1p()).exp()
+    let beta = if x < (a + 1.0) / (a + b + 2.0) {
+        front * beta_fraction(a, b, x) / a
+    } else {
+        1.0 - front * beta_fraction(b, a, 1.0 - x) / b
+    }
+    1.0 - 0.5 * beta
+}
+
+priv fn t_critical(df: u64, level: f64) -> f64 {
+    let tail = (1.0 + level) / 2.0
+    let low: f64 = 0.0
+    let high: f64 = 5.0
+    while t_cdf(high, df.to_f64()) < tail && high <= 1e6 {
+        low = high
+        high *= 2.0
+    }
+    for _ in 0..64u64 {
+        let middle = (low + high) / 2.0
+        if t_cdf(middle, df.to_f64()) < tail { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}
+
+priv fn mean_interval(xs: Vec<f64>, level: f64) -> std.json.Value {
+    let avg = mean(xs)
+    if xs.len() < 2 { return interval(avg, avg, avg, "t(n<2)") }
+    let df = xs.len() - 1
+    let squares: Vec<f64> = []
+    for x in xs { squares.push((x - avg) * (x - avg)) }
+    let error = (sum(squares) / df.to_f64()).sqrt() / xs.len().to_f64().sqrt()
+    let margin = t_critical(df, level) * error
+    interval(avg, avg - margin, avg + margin, "t(df=$df, ${(level * 100.0).to_u64()}%)")
+}

@@ -1,24 +1,151 @@
-/// Composable typed SQL expression fragments and the rendering pipeline that produces numbered
-/// placeholders (`$1` / `?1`) with ordered, separately-held typed binds (`namespace bf_expressions`).
+/// Composable typed SQL expression fragments and the rendering pipeline that produces per-dialect
+/// placeholders (`$1` / `?1` / `?`) with ordered, separately-held typed binds
+/// (`namespace bf_expressions`).
 namespace bf_expressions
 
-/// One owned element of an `Expr`: literal SQL text, a bound value, an unresolved named parameter,
-/// or a dialect gate that claims the preceding text is legal on one `Dialect` only.
+/// One owned element of an `Expr`: literal SQL text, a deferred identifier, a bound value, an
+/// unresolved named parameter, or dialect-dependent text resolved at render time.
 @derive(Eq, Show)
 priv enum Piece {
     Text(str),
+    /// A validated dotted identifier chain, quoted with the render dialect's delimiter.
+    Name(str),
     Bind(sql.Val),
     Named(str),
-    Alt { want: Dialect, yes: str, no: Option<str> },
+    Alt(Spell),
+}
+
+/// One SQL construct spelled per dialect.
+///
+/// An absent (`Option.None`) arm means the construct does not exist on that dialect, so rendering it
+/// there records `Error.DialectMismatch` rather than emitting invalid SQL. `want` is the dialect
+/// named as `required` in that error: the dialect the construct was written for.
+@derive(Eq, Show)
+priv struct Spell {
+    priv want: Dialect,
+    priv postgres: Option<str>,
+    priv sqlite: Option<str>,
+    priv mysql: Option<str>,
+}
+
+/// A construct legal on `d` only, rejected on every other dialect.
+priv fn spell_only(d: Dialect, s: str) -> Spell {
+    match d {
+        Dialect.Postgres => Spell { want: d, postgres: Option.Some(s.clone()), sqlite: .None, mysql: .None },
+        Dialect.Sqlite => Spell { want: d, postgres: .None, sqlite: Option.Some(s.clone()), mysql: .None },
+        Dialect.Mysql => Spell { want: d, postgres: .None, sqlite: .None, mysql: Option.Some(s.clone()) },
+    }
+}
+
+/// A construct with a spelling for each of the three dialects. `Option.None` for `mysql` rejects
+/// MySQL; PostgreSQL is reported as `required` when an arm is missing. An empty arm emits nothing on
+/// that dialect, which is how a MySQL-only wrapper (`CONCAT(a, b)` versus `a || b`) is expressed.
+priv fn spell(pg: str, lite: str, move mysql: Option<str>) -> Spell {
+    Spell {
+        want: Dialect.Postgres,
+        postgres: Option.Some(pg.clone()),
+        sqlite: Option.Some(lite.clone()),
+        mysql,
+    }
+}
+
+/// Text only MySQL needs, nothing on PostgreSQL or SQLite.
+@inline
+priv fn spell_mysql(s: str) -> Spell {
+    spell("", "", Option.Some(s.clone()))
+}
+
+/// Text PostgreSQL and SQLite accept and MySQL has no equivalent for.
+@inline
+priv fn spell_no_mysql(s: str) -> Spell {
+    spell(s, s, Option.None)
+}
+
+/// Text PostgreSQL and MySQL accept and SQLite has no equivalent for.
+priv fn spell_no_sqlite(pg: str, mysql: str) -> Spell {
+    Spell {
+        want: Dialect.Postgres,
+        postgres: Option.Some(pg.clone()),
+        sqlite: Option<str>.None,
+        mysql: Option.Some(mysql.clone()),
+    }
+}
+
+/// The arm for `d`, appended to `out`, or `Error.DialectMismatch` when the construct has no arm
+/// there. Each dialect is matched separately so the chosen text stays a view of `s`.
+priv fn push_spelled(mut out: str, s: Spell, d: Dialect) fails { Error } {
+    match d {
+        Dialect.Postgres => match s.postgres {
+            Option.Some(t) => std.text.push(mut out, t),
+            Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+        },
+        Dialect.Sqlite => match s.sqlite {
+            Option.Some(t) => std.text.push(mut out, t),
+            Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+        },
+        Dialect.Mysql => match s.mysql {
+            Option.Some(t) => std.text.push(mut out, t),
+            Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+        },
+    }
+}
+
+/// Longest arm, used only as the render-time byte estimate for a `SqlBuilder` capacity hint.
+priv fn Spell.estimate(s: Spell) -> u64 {
+    let best: u64 = 0u64
+    match s.postgres {
+        Option.Some(t) => if t.len() > best { best = t.len() },
+        Option.None => {},
+    }
+    match s.sqlite {
+        Option.Some(t) => if t.len() > best { best = t.len() },
+        Option.None => {},
+    }
+    match s.mysql {
+        Option.Some(t) => if t.len() > best { best = t.len() },
+        Option.None => {},
+    }
+    best
+}
+
+/// A validated identifier chain (`^[A-Za-z_][A-Za-z0-9_]*$` segments joined by `.`), quoted with the
+/// delimiter `d` uses and appended to `out`.
+priv fn push_quoted_ident(mut out: str, chain: str, d: Dialect) {
+    let quote = if d is .Mysql { "`" } else { "\"" }
+    out.push(quote)
+    let start: u64 = 0
+    for i in 0..chain.len() {
+        if chain.byte(i) == '.' {
+            out.push(chain[start..i])
+            out.push(quote)
+            out.push(".")
+            out.push(quote)
+            start = i + 1
+        }
+    }
+    out.push(chain[start..])
+    out.push(quote)
+}
+
+/// Bytes `chain` occupies once quoted for `d`: each `.`-separated segment gains a delimiter on
+/// either side.
+priv fn quoted_len(chain: str) -> u64 {
+    let out: u64 = chain.len() + 2u64
+    let dot: u8 = '.'
+    let n: u64 = chain.len()
+    for i in 0u64..n {
+        if chain.byte(i) == dot { out += 2u64 }
+    }
+    out
 }
 
 /// A dialect-neutral, composable SQL expression.
 ///
-/// Holds an ordered sequence of `Piece` entries: literal SQL text (with identifiers already quoted
-/// by `Ident`) interleaved with bind slots, open `param` holes, and dialect-dependent text
-/// (`Piece.Alt`) chosen when the fragment is rendered. Because literal text never contains a bind
-/// value, the same `Expr` renders for either `Dialect` and splicing a fragment into a larger one
-/// cannot renumber placeholders early.
+/// Holds an ordered sequence of `Piece` entries: literal SQL text, deferred identifiers (quoted by
+/// `Ident` validation but spelled with the render dialect's delimiter), interleaved bind slots, open
+/// `param` holes, and dialect-dependent text (`Piece.Alt`) chosen when the fragment is rendered.
+/// Because literal text never contains a bind value, the same `Expr` renders for any `Dialect` and
+/// splicing a fragment into a larger one cannot renumber placeholders early.
 ///
 /// Construction is infallible. The first validation or encoding failure is recorded in `err`,
 /// turns later appends into no-ops, propagates when the fragment is spliced into another `Expr`,
@@ -113,18 +240,28 @@ priv fn push_named(mut e: Expr, name: str) {
     e.opens += 1u64
 }
 
-/// Append text whose spelling is `yes` on `want` and `no` on the other dialect, or a recorded
-/// `Error.DialectMismatch` at render time when `no` is `Option.None`.
-priv fn push_alt(mut e: Expr, want: Dialect, yes: str, move no: Option<str>) {
+/// Append a validated identifier `chain` (`.`-separated segments), quoted with the render dialect's
+/// delimiter. Contributes no binds: a name is never a parameter.
+@inline
+priv fn push_name(mut e: Expr, chain: str) {
     if e.err is Option.Some { .. } { return }
-    e.pieces.push(Piece.Alt { want, yes: yes.clone(), no })
-    e.bytes += yes.len()
+    if chain.len() == 0u64 { return }
+    e.pieces.push(Piece.Name(chain.clone()))
+    e.bytes += quoted_len(chain)
+}
+
+/// Append dialect-dependent text `s`. Rendering a dialect whose arm is `Option.None` records
+/// `Error.DialectMismatch`.
+priv fn push_spell(mut e: Expr, s: Spell) {
+    if e.err is Option.Some { .. } { return }
+    e.pieces.push(Piece.Alt(s.clone()))
+    e.bytes += s.estimate()
 }
 
 /// Append text legal on `want` only.
 @inline
 priv fn push_only(mut e: Expr, want: Dialect, yes: str) {
-    push_alt(mut e, want, yes, Option<str>.None)
+    push_spell(mut e, spell_only(want, yes))
 }
 
 /// Splice every piece of `src` onto the end of `e`, propagating its bind count, open-parameter
@@ -174,6 +311,7 @@ priv fn builder_append(mut b: SqlBuilder, e: Expr) fails { Error } {
     for i in 0u64..n {
         match e.pieces[i] {
             Piece.Text(s) => std.text.push(mut b.out, s),
+            Piece.Name(chain) => push_quoted_ident(mut b.out, chain, b.dialect),
             Piece.Bind(v) => {
                 let idx: u64 = b.binds.len() + 1u64
                 if idx > max { fail Error.TooManyBinds { count: idx, max } }
@@ -181,23 +319,14 @@ priv fn builder_append(mut b: SqlBuilder, e: Expr) fails { Error } {
                 b.binds.push(v.clone())
             },
             Piece.Named(name) => fail Error.UnboundParameter { name: name.clone() },
-            Piece.Alt { want, yes, no } => {
-                if want == b.dialect {
-                    std.text.push(mut b.out, yes)
-                } else {
-                    match no {
-                        Option.None => fail Error.DialectMismatch { required: want, actual: b.dialect },
-                        Option.Some(other) => std.text.push(mut b.out, other),
-                    }
-                }
-            },
+            Piece.Alt(s) => push_spelled(mut b.out, s, b.dialect)?,
         }
     }
 }
 
 /// Incremental, single-buffer renderer: appends fragments and values into one SQL string while
 /// collecting their ordered binds, so composing a statement costs one buffer instead of one string
-/// per fragment. Placeholder numbering follows append order.
+/// per fragment. Placeholder order follows append order, which is the only ordering MySQL reads.
 pub struct SqlBuilder {
     priv out: str,
     priv binds: Vec<sql.Val>,
@@ -238,7 +367,7 @@ pub fn SqlBuilder.text(mut b: SqlBuilder, s: str) {
     }
 }
 
-/// Append one numbered placeholder for the pre-encoded value `v`.
+/// Append one placeholder for the pre-encoded value `v`.
 pub fn SqlBuilder.bind(mut b: SqlBuilder, move v: sql.Val) fails { Error } {
     let idx: u64 = b.binds.len() + 1u64
     let max: u64 = b.dialect.max_binds()
@@ -247,7 +376,7 @@ pub fn SqlBuilder.bind(mut b: SqlBuilder, move v: sql.Val) fails { Error } {
     b.binds.push(move v)
 }
 
-/// Append one numbered placeholder for `x`, encoded through `sql.ToVal`.
+/// Append one placeholder for `x`, encoded through `sql.ToVal`.
 pub fn SqlBuilder.value<T: sql.ToVal>(mut b: SqlBuilder, x: T) fails { Error } {
     match (try sql.ToVal.to_val(x)) {
         Result.Ok { value } => b.bind(value)?,
@@ -260,11 +389,14 @@ pub fn SqlBuilder.expr(mut b: SqlBuilder, e: Expr) fails { Error } {
     builder_append(mut b, e)?
 }
 
-/// Render `e` for `d` into SQL with numbered placeholders and its ordered binds.
+/// Render `e` for `d` into SQL with its dialect's placeholders and ordered binds.
+///
+/// On `Dialect.Mysql` the placeholders are bare `?`, so `binds` binds strictly in the order the text
+/// is read; every other dialect spells the position (`$N`, `?N`) that `binds` occupies.
 ///
 /// Fails with the fragment's recorded error, `Error.UnboundParameter` for an unresolved `param`
-/// hole, `Error.DialectMismatch` for a fragment gated to the other dialect, or
-/// `Error.TooManyBinds` when the dialect parameter limit would be exceeded.
+/// hole, `Error.DialectMismatch` for a fragment with no arm for `d`, or `Error.TooManyBinds` when the
+/// dialect parameter limit would be exceeded.
 pub fn Expr.render(e: Expr, d: Dialect) -> Built fails { Error } {
     let b: SqlBuilder = SqlBuilder.with_capacity(d, e.bytes, e.binds)
     b.expr(e)?

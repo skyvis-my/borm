@@ -1,0 +1,303 @@
+namespace bf_snapshots
+
+priv fn test_root() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("snapshots/fixtures/native") ?? false { return "snapshots/fixtures" }
+    "fixtures"
+}
+
+test "native snapshots are emitted byte-for-byte and round trip" {
+    provide { std.sys.Host } {
+        let root = test_root()
+        for name in ["basic", "full", "sqlite"] {
+            let path = "$root/native/$name.snapshot.json"
+            let snapshot = load(path)?
+            assert snapshot == std.sys.Fs.read_text(path)?
+            assert snapshot == loads(snapshot)?
+            assert format_of(snapshot)? == "bloodflow"
+        }
+    }
+}
+
+priv struct HistoryFixture {
+    folder: str,
+    layout: str,
+    dialect: str,
+    entries: Vec<(str, str)>
+}
+
+// Compare the complete output of every migration with the pre-port canonical bytes.
+test "supported Drizzle histories preserve canonical bytes for every migration" {
+    provide { std.sys.Host } {
+        let root = test_root()
+        let fixtures: Vec<HistoryFixture> = [
+            HistoryFixture { folder: "mysql-v5", layout: "journal", dialect: "mysql", entries: [
+                ("0000_init", "12a8b5f912aaa8f8415223ad648cccc64679cab4b78281a926ecb013ba935eed"),
+            ] },
+            HistoryFixture { folder: "pg-v5-features", layout: "journal", dialect: "postgresql", entries: [
+                ("0000_material_franklin_richards", "180c8ae8f5fe877dc4d48da7a1ed12c39e089793b81d4e346f6a167e4af3a7b6"),
+            ] },
+            HistoryFixture { folder: "pg-v6-rename", layout: "journal", dialect: "postgresql", entries: [
+                ("0000_init", "ca7e5c7e59b6804fb86960ced33f6ee9ca118c27c9974d74c94e514bb7dd24e1"),
+                ("0001_ren", "bcd7ae2ab92765efcb60ec4198703bcc95f58eb6f9a4fc9553bd67341a0e2d68"),
+            ] },
+            HistoryFixture { folder: "pg-v7-chain", layout: "journal", dialect: "postgresql", entries: [
+                ("0000_base", "d49e56001faa4990c0428417291328d5898132de37d6873ba887100e814a328f"),
+                ("0001_rework", "949b4c742d39ca0b87bd6a27383d7cec8f8c236adac3cf9a1cb4ffb418e059a6"),
+            ] },
+            HistoryFixture { folder: "pg-v7-features", layout: "journal", dialect: "postgresql", entries: [
+                ("0000_init", "42e1d2dab7649fe688e74e566f7cb8413e21f02a76b6974eb5009f7db87bb1f5"),
+            ] },
+            HistoryFixture { folder: "pg-v7-pair", layout: "journal", dialect: "postgresql", entries: [
+                ("0000_pair", "f4a58076f0c3212789db7a68cbb349722d36b7b54db037ce090efbd608ae53fc"),
+            ] },
+            HistoryFixture { folder: "pg-v7-rename", layout: "journal", dialect: "postgresql", entries: [
+                ("0000_init", "8a8a5ddad6f5252c11c14afa1718b523998dfd33119a86955f31349c379125e2"),
+                ("0001_ren", "297391aaeabf4594b1bedbacb7691dd6dfe14c0f30654c9e89848473e5d39c91"),
+            ] },
+            HistoryFixture { folder: "sqlite-v6", layout: "journal", dialect: "sqlite", entries: [
+                ("0000_init", "6990df156c3dccecaf94411e3987a53689d2c975cde5eb2ddf50e50727a5c6d6"),
+                ("0001_alter", "6c7d7407c8badade06fba00c8c8914eda1bf20a9814e58d75c44545677f8ffd2"),
+            ] },
+            HistoryFixture { folder: "v10-entities-chain", layout: "folder", dialect: "postgresql", entries: [
+                ("20261228093619_init", "59ce54fd3da5ecb1b8e1250c3840a51de49b894613e800a51cda8b0689eed26a"),
+                ("20261228093628_more", "e762129dde49d4b7ade1138a4112af0ebb364656585e4be87a8d135989155d86"),
+                ("20261228093830_deltas", "50f5b8e525757da1ffc50a3f738e21917ccfba5ceec18dcf4756b63c8269e6fb"),
+            ] },
+            HistoryFixture { folder: "v10-entities-indexdeltas", layout: "folder", dialect: "postgresql", entries: [
+                ("20261228110100_base", "59ce54fd3da5ecb1b8e1250c3840a51de49b894613e800a51cda8b0689eed26a"),
+                ("20261228110101_indexmoves", "7f5316621b86596dfd1cab15857b655736e20f8ba06ae6a418630edb0ce64d09"),
+            ] },
+            HistoryFixture { folder: "v10-entities-pair", layout: "folder", dialect: "postgresql", entries: [
+                ("20261228094650_pair", "87e78469cfd7bf7632e68cfbbce5c125648de3e32e8c79362d7ee839371b2b9a"),
+            ] },
+            HistoryFixture { folder: "v8-entities-chain", layout: "folder", dialect: "postgresql", entries: [
+                ("20261228100200_base", "440260c641b020e6304819862ab32ff273b616419a0d30861460e15e29b0aee4"),
+                ("20261228100201_ren", "daf4768bf31d83a3552e2732bbd8d59f958ed43cc907d40eb7146cb0d4432fcc"),
+            ] },
+            HistoryFixture { folder: "v8-entities-features", layout: "folder", dialect: "postgresql", entries: [
+                ("20261228100000_init", "440260c641b020e6304819862ab32ff273b616419a0d30861460e15e29b0aee4"),
+            ] },
+            HistoryFixture { folder: "v8-entities-pair", layout: "folder", dialect: "postgresql", entries: [
+                ("20261228100100_pair", "008a5de4279bb1ec82e50deaa312800a32fa08416aa5d5a00d84145be455a581"),
+            ] },
+            HistoryFixture { folder: "v9-entities-features", layout: "folder", dialect: "postgresql", entries: [
+                ("20261228110000_init", "966e3365ddb138917baccc169fba9a5162d7b45c7faa8024cdbec7aecdac7dcc"),
+            ] },
+        ]
+        for fixture in fixtures {
+            let series = load_migrations("$root/drizzle/${fixture.folder}")?
+            assert series.layout == fixture.layout
+            assert series.dialect == fixture.dialect
+            assert series.entries.len() == fixture.entries.len()
+            for i in 0..fixture.entries.len() {
+                let (tag, digest_value) = fixture.entries[i]
+                let entry = series.entries[i]
+                assert entry.tag == tag
+                assert digest(entry.schema) == digest_value
+            }
+        }
+    }
+}
+
+test "invalid document fixtures retain their diagnostic" {
+    provide { std.sys.Host } {
+        let root = test_root()
+        let cases: Vec<(str, str, str)> = [
+            ("not-an-object.json", "malformed_snapshot", "must be a JSON object"),
+            ("bad-json.json", "malformed_snapshot", "invalid JSON"),
+            ("unknown-format.json", "format_conflict", "someone-elses.snapshot"),
+            ("unrecognized-document.json", "malformed_snapshot", "unrecognized document"),
+            ("newer-format-version.json", "unsupported_version", "formatVersion 99"),
+            ("unsupported-dialect.json", "unsupported_dialect", "mssql"),
+            ("pg-nested-version-9.json", "unsupported_version", "only read in the 1.x entity layout"),
+            ("pg-nested-version-11.json", "unsupported_version", "newer than the 7"),
+            ("pg-nested-version-0.json", "unsupported_version", "predates the 1 nested format"),
+            ("sqlite-nested-version-2.json", "unsupported_version", "predates the 3 nested format"),
+            ("mysql-nested-version-6.json", "unsupported_version", "newer than the 5"),
+            ("nested-table-no-columns.json", "malformed_snapshot", "must declare a columns map"),
+            ("nested-table-not-an-object.json", "malformed_snapshot", "must be an object"),
+            ("nested-column-no-type.json", "malformed_snapshot", "needs a type"),
+            ("nested-fk-no-target.json", "malformed_snapshot", "needs a referenced table"),
+            ("nested-bad-rename-key.json", "malformed_snapshot", "must be a quoted path"),
+            ("nested-bad-rename-arity.json", "malformed_snapshot", "has 3 parts, expected 2"),
+            ("entity-unknown-type.json", "malformed_snapshot", "unknown entity type 'widgets'"),
+            ("entity-rows-not-a-list.json", "malformed_snapshot", "must carry a ddl array"),
+            ("duplicate-table.json", "duplicate_entity", "declared more than once"),
+            ("column-missing-name.json", "malformed_snapshot", "'name' is required"),
+            ("pk-unknown-column.json", "invalid_reference", "undeclared column"),
+            ("fk-undeclared-target.json", "invalid_reference", "undeclared table 'users'"),
+            ("fk-arity-mismatch.json", "malformed_snapshot", "maps 2 column(s) onto 1"),
+            ("policy-unknown-table.json", "invalid_reference", "attached to undeclared table"),
+            ("rename-unknown-kind.json", "malformed_snapshot", "'kind' must be schema, table or column"),
+            ("rename-bad-arity.json", "malformed_snapshot", "expected 3"),
+        ]
+        for item in cases {
+            let (name, code, needle) = item
+            let path = "$root/invalid/$name"
+            let result = try load(path)
+            let .Err(error) = result else {
+                assert false
+                return
+            }
+            assert error.code == code
+            assert message(error).contains(needle)
+            assert error.path == .Some(path.clone())
+        }
+    }
+}
+
+test "invalid delta fixtures retain their diagnostic" {
+    provide { std.sys.Host } {
+        let root = test_root()
+        let cases: Vec<(str, str, str)> = [
+            ("delta-unknown-op.json", "malformed_snapshot", "unknown delta operation 'mutate'"),
+            ("delta-create-collision.json", "duplicate_entity", "which already exists"),
+            ("delta-alter-missing-key.json", "malformed_snapshot", "does not declare"),
+            ("delta-alter-no-set.json", "malformed_snapshot", "needs a set object"),
+            ("delta-not-an-object.json", "malformed_snapshot", "a delta must be an object"),
+        ]
+        for item in cases {
+            let (name, code, needle) = item
+            let path = "$root/invalid/$name"
+            let source = std.sys.Fs.read_text(path)?
+            let result = try loads_with_parent(source, snapshot_rows(source)?)
+            let .Err(error) = result else {
+                assert false
+                return
+            }
+            assert error.code == code
+            assert message(error).contains(needle)
+        }
+    }
+}
+
+test "invalid directory fixtures retain their diagnostic" {
+    provide { std.sys.Host } {
+        let root = test_root()
+        let cases: Vec<(str, str, str)> = [
+            ("chain-parent-collision", "chain_error", "both point at parent"),
+            ("chain-broken-link", "chain_error", "but the previous snapshot is"),
+            ("chain-dialect-mismatch", "chain_error", "but the series is"),
+            ("chain-journal-dialect", "chain_error", "the journal declares dialect"),
+            ("chain-missing-snapshot", "chain_error", "which is not in"),
+            ("chain-ambiguous-sql", "chain_error", "matches several SQL files"),
+            ("chain-duplicate-id", "chain_error", "used more than once"),
+            ("chain-empty-journal", "chain_error", "has no entries"),
+            ("folder-delta-orphan", "chain_error", "whose parent state(s)"),
+            ("folder-no-snapshot", "chain_error", "has neither meta/_journal.json nor"),
+        ]
+        for item in cases {
+            let (name, code, needle) = item
+            let path = "$root/invalid/$name"
+            let result = try load(path)
+            let .Err(error) = result else {
+                assert false
+                return
+            }
+            assert error.code == code
+            assert message(error).contains(needle)
+        }
+    }
+}
+
+test "freeform maps sort recursively and arrays keep their order" {
+    let first = loads("{\"format\":\"bloodflow.snapshot\",\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"a\",\"type\":\"json\",\"default\":{\"z\":[{\"type\":1,\"name\":2},3],\"a\":{\"d\":4,\"c\":5}},\"identity\":{\"z\":{\"b\":2,\"a\":1},\"a\":3}}]}]}")?
+    let reordered = loads("{\"dialect\":\"sqlite\",\"tables\":[{\"columns\":[{\"default\":{\"a\":{\"c\":5,\"d\":4},\"z\":[{\"name\":2,\"type\":1},3]},\"identity\":{\"a\":3,\"z\":{\"a\":1,\"b\":2}},\"type\":\"json\",\"name\":\"a\"}],\"name\":\"t\"}],\"format\":\"bloodflow.snapshot\"}")?
+    assert first == reordered
+    assert first == loads(first)?
+    let canonical = parse(first)?
+    let column = get(get(canonical, "tables").at(0)?, "columns").at(0)?
+    assert keys(column) == ["name", "type", "nullable", "default", "identity"]
+    assert get(column, "default").encode() == "{\"a\":{\"c\":5,\"d\":4},\"z\":[{\"name\":2,\"type\":1},3]}"
+    assert get(column, "identity").encode() == "{\"a\":3,\"z\":{\"a\":1,\"b\":2}}"
+}
+
+test "journal warnings are retained and empty histories have no latest state" {
+    provide { std.sys.Host } {
+        let root = test_root()
+        let series = load_migrations("$root/invalid/chain-stale-timestamps/meta/_journal.json")?
+        assert series.entries.len() == 3
+        assert series.entries[2].idx == 2
+        assert series.entries[2].breakpoints
+        assert series.entries[2].when == .Some(1700000600000)
+        assert series.warnings.len() == 2
+        assert series.warnings[0].contains("does not follow the previous entry's timestamp")
+        assert series.warnings[1].contains("'0002_third' has idx 3 at position 2")
+        assert load("$root/invalid/chain-stale-timestamps/meta/_journal.json")? == latest(series)?
+        let empty = load_migrations("$root/invalid/chain-empty-journal")?
+        assert empty.entries.len() == 0
+        assert empty.warnings.len() == 0
+        let result = try latest(empty)
+        assert result.is_err()
+    }
+}
+
+test "entity keys and index names keep their distinct upstream identities" {
+    let row = parse("{\"entityType\":\"indexes\",\"schema\":\"public\",\"table\":\"users\",\"name\":\"users_email_idx\"}")?
+    let key = entity_key(row)?
+    let (kind, parts) = split_entity_key(key)?
+    assert kind == "indexes"
+    assert arr(parts).encode() == "[\"public\",\"users_email_idx\"]"
+    assert is_derived_name("users_email_idx", "users", ["email"], "index", .None)
+    assert is_derived_name("posts_author_id_users_id_fkey", "posts", ["author_id"], "fk", .Some(("users", ["id"])))
+    assert !is_derived_name("manual_name", "posts", ["author_id"], "pk", .None)
+}
+
+test "an entity rename retains declaration order and a squashed delta merges every parent" {
+    let schema = parse("{\"entityType\":\"schemas\",\"name\":\"beta\"}")?
+    let key = entity_key(schema)?
+    let altered = obj()
+    put(mut altered, "op", s("rename"))
+    put(mut altered, "key", s(key))
+    put(mut altered, "set", parse("{\"name\":\"gamma\",\"entityType\":\"ignored\"}")?)
+    let applied = apply_deltas([schema.clone()], [altered])?
+    assert field(applied[0], "name") == "gamma"
+    assert field(applied[0], "entityType") == "schemas"
+    let merged = merge_states([[schema.clone()], applied])?
+    assert merged.len() == 2
+    assert field(merged[0], "name") == "beta"
+    assert field(merged[1], "name") == "gamma"
+    let conflicting = parse("{\"entityType\":\"schemas\",\"name\":\"beta\",\"other\":7}")?
+    let result = try merge_states([[schema], [conflicting]])
+    let .Err(error) = result else {
+        assert false
+        return
+    }
+    assert error.code == "duplicate_entity"
+    assert message(error).contains("merged parents disagree")
+}
+
+test "a squashed migration replays both parents and leaves provenance outside canonical JSON" {
+    provide { std.sys.MemFs } {
+        write_fixture("/snapshots", "000_base/snapshot.json", "{\"version\":\"10\",\"type\":\"base\",\"dialect\":\"postgres\",\"id\":\"base\",\"ddl\":[{\"entityType\":\"schemas\",\"name\":\"inventory\"},{\"entityType\":\"procedures\",\"schema\":\"inventory\",\"name\":\"insert_stock\"}]}")?
+        write_fixture("/snapshots", "001_beta/snapshot.json", "{\"version\":\"10\",\"type\":\"diff\",\"dialect\":\"postgres\",\"id\":\"beta\",\"prevIds\":[\"base\"],\"deltas\":[{\"op\":\"create\",\"row\":{\"entityType\":\"schemas\",\"name\":\"beta\"}}]}")?
+        write_fixture("/snapshots", "002_merge/snapshot.json", "{\"version\":\"10\",\"type\":\"diff\",\"dialect\":\"postgres\",\"id\":\"merged\",\"prevIds\":[\"beta\",\"base\"],\"deltas\":[{\"op\":\"create\",\"row\":{\"entityType\":\"schemas\",\"name\":\"gamma\"}}]}")?
+        write_fixture("/snapshots", "002_merge/migration.sql", "select 1;\n")?
+        let series = load_migrations("/snapshots")?
+        assert series.warnings == ["002_merge merges 2 parents: beta, base"]
+        assert series.entries.len() == 3
+        assert sql(series.entries[2])? == .Some("select 1;\n")
+        let schema = parse(latest(series)?)?
+        assert strings(schema, "schemas")? == ["beta", "gamma", "inventory"]
+        assert !has(schema, "provenance")
+        let meta = series.entries[2].provenance
+        assert meta.snapshot_type == .Some("diff")
+        assert meta.kind == "drizzle-entities"
+        assert meta.skipped.get("procedures")? == 1
+    }
+}
+
+test "canonical snapshots can be saved and read through the same entry points" {
+    provide { std.sys.MemFs } {
+        let source = "{\"format\":\"bloodflow.snapshot\",\"dialect\":\"sqlite\",\"tables\":[]}"
+        dump(source, "/out/sub/schema.json")?
+        assert load("/out/sub/schema.json")? == loads(source)?
+        let missing = try load("/out/sub/missing.json")
+        let .Err(error) = missing else {
+            assert false
+            return
+        }
+        assert error.path == .Some("/out/sub/missing.json")
+        assert error.code == "malformed_snapshot"
+    }
+}

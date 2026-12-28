@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Disposable MySQL 8.0 instance: temp datadir, unix socket only, destroyed on exit.
+# Never inherits an application connection.
+set -euo pipefail
+
+mysql_bin=${MYSQL_80_BIN:-/opt/homebrew/opt/mysql@8.0/bin}
+[[ $# -ge 1 ]] || { echo "usage: tools/with-mysql <command> [args...]" >&2; exit 2; }
+[[ -x "$mysql_bin/mysqld" && -x "$mysql_bin/mysql" && -x "$mysql_bin/mysqladmin" ]] || {
+  echo "MySQL 8.0 binaries not found in $mysql_bin (set MYSQL_80_BIN)" >&2
+  exit 1
+}
+case $("$mysql_bin/mysqld" --version) in
+  *" Ver 8.0."*) ;;
+  *) echo "$mysql_bin is not MySQL 8.0: $("$mysql_bin/mysqld" --version)" >&2; exit 1 ;;
+esac
+basedir=$(cd "$mysql_bin/.." && pwd)
+# Prepend so the 8.0 client wins over any MariaDB or newer MySQL formula on PATH.
+PATH="$mysql_bin:$PATH"
+
+# --no-defaults everywhere, plus a cleared config env: /opt/homebrew/etc/my.cnf is not ours.
+unset MYSQL_HOME MYSQL_DEFAULTS_FILE MYSQL_READ_DEFAULT_FILE MYSQL_READ_DEFAULT_GROUP
+unset MYSQL_PWD MYSQL_HOST MYSQL_TCP_PORT DATABASE_URL
+
+root=$(mktemp -d /tmp/bloodflow-mysql.XXXXXXXX)
+datadir="$root/data"
+export MYSQL_UNIX_PORT="$root/mysql.sock" MYSQL_DATABASE=bloodflow MYSQL_USER=root
+chmod 700 "$root"
+mkdir -m 700 "$datadir" "$root/tmp"
+
+client=(--no-defaults --protocol=SOCKET --socket="$MYSQL_UNIX_PORT" --user=root)
+
+alive() {
+  local state
+  state=$(ps -o state= -p "$1" 2>/dev/null) || return 1
+  [[ -n "$state" && "${state:0:1}" != Z ]]
+}
+server=""
+cleanup() {
+  local status=$?
+  if [[ -n "$server" ]] && alive "$server"; then
+    mysqladmin "${client[@]}" shutdown >/dev/null 2>&1 || true
+    for _ in {1..120}; do alive "$server" || break; sleep 0.25; done
+    if alive "$server"; then kill -9 "$server" 2>/dev/null || true; fi
+  fi
+  wait "${server:-0}" 2>/dev/null || true
+  [[ "$root" == /tmp/bloodflow-mysql.* ]] && rm -rf "$root"
+  return $status
+}
+trap cleanup EXIT
+
+mysqld --no-defaults --initialize-insecure --basedir="$basedir" --datadir="$datadir" \
+  --tmpdir="$root/tmp" --log-error="$root/init.log"
+
+mysqld --no-defaults --basedir="$basedir" --datadir="$datadir" --tmpdir="$root/tmp" \
+  --socket="$MYSQL_UNIX_PORT" --pid-file="$root/mysqld.pid" --log-error="$root/mysqld.log" \
+  --skip-networking --loose-mysqlx=OFF --skip-log-bin &
+server=$!
+
+ready=""
+for _ in {1..240}; do
+  if mysql "${client[@]}" -e 'SELECT 1' >/dev/null 2>&1; then ready=1; break; fi
+  alive "$server" || { cat "$root/mysqld.log" >&2; exit 1; }
+  sleep 0.25
+done
+[[ -n "$ready" ]] || { tail -40 "$root/mysqld.log" >&2; exit 1; }
+
+mysql "${client[@]}" -e "CREATE DATABASE IF NOT EXISTS \`$MYSQL_DATABASE\` CHARACTER SET utf8mb4"
+# The 8.0 client ignores MYSQL_DATABASE (it is a driver/consumer hint), so name the schema.
+read -r version socket net db <<<"$(mysql "${client[@]}" -D "$MYSQL_DATABASE" -N -s -B -e \
+  'SELECT VERSION(), @@socket, @@skip_networking, DATABASE()')"
+[[ $version == 8.0.* && $socket == "$MYSQL_UNIX_PORT" && $net == 1 && $db == "$MYSQL_DATABASE" ]] || {
+  echo "unexpected instance: version=$version socket=$socket skip_networking=$net database=$db" >&2
+  exit 1
+}
+echo "MySQL $version socket=$socket database=$db user=$MYSQL_USER (tcp disabled)" >&2
+
+"$@"

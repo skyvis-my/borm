@@ -1,0 +1,318 @@
+namespace bf_analysis
+
+priv struct Checks {
+    passed: u64 = 0
+    failed: Vec<str> = []
+}
+
+priv fn check(mut results: Checks, name: str, ok: bool) {
+    if ok { results.passed += 1 } else { results.failed.push(name.clone()) }
+}
+
+priv fn fixture_gates(gates: std.json.Value, workload: str = "select_1") -> std.json.Value {
+    let local = gates.clone()
+    put(mut local, "required_workloads", strings([workload.clone()]))
+    put(mut local, "gated", strings(["sql_pg_text", "sql_pg_prepared"]))
+    local
+}
+
+priv fn fixture_manifest(n: u64, workload: str = "select_1", stmts: u64 = 1, tx: bool = false) -> std.json.Value {
+    let arms: Vec<std.json.Value> = []
+    for name in ["pg_raw", "pg_raw_typed", "sql_pg_text", "sql_pg_prepared", "bf_postgres"] {
+        arms.push(obj([("name", string(name)), ("measured", boolean(name != "bf_postgres")),
+                       ("typed", boolean(name != "pg_raw")), ("prepare", string("none"))]))
+    }
+    let sql: Vec<str> = Vec.filled(stmts, "SELECT 1")
+    obj([("tool", string("bf_bench")), ("git_sha", string("selftest")),
+         ("arms", array(move arms)), ("workloads", array([
+             obj([("name", string(workload)), ("statements", uint(stmts)), ("tx", boolean(tx)),
+                  ("binds", uint(0)), ("bind_types", strings([])), ("sql", strings(sql))])
+         ])), ("samples", uint(n * 4)), ("failures", uint(0)), ("equal_text_checks", uint(n)),
+         ("gaps", array([obj([("arm", string("bf_postgres")), ("workload", string(workload)),
+                              ("why", string("adapter unavailable"))])]))])
+}
+
+priv fn grid(timings: Vec<u64>, floor: Vec<u64> = [], workload: str = "select_1",
+             stmts: u64 = 1, tx: bool = false) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let trips = if workload == "d1_batch" { 1u64 } else if tx { stmts + 2 } else { stmts }
+    for i in 0..timings.len() {
+        for arm in ["pg_raw", "pg_raw_typed", "sql_pg_text", "sql_pg_prepared"] {
+            let raw = arm == "pg_raw"
+            let time = if arm == "sql_pg_text" { timings[i] } else if raw && i < floor.len() { floor[i] } else { 100000u64 }
+            let checksum = if raw { 0u64 } else { 7u64 }
+            let payload = if raw { 1u64 } else { 32u64 }
+            out.push(Record {
+                workload: workload.clone(), round: 0, iteration: i, arm: arm.clone(), ok: true,
+                work: [uint(stmts), uint(1), uint(trips), uint(checksum), uint(payload)],
+                metrics: [time.to_f64(), time.to_f64(), 1000.0, 80.0, 12.0, 32000.0],
+            })
+        }
+    }
+    out
+}
+
+priv fn fixture_report(gates: std.json.Value, timings: Vec<u64>, floor: Vec<u64> = [],
+                       opts: Options = Options {}) -> std.json.Value fails { AnalysisError } {
+    analyze(grid(timings, floor), fixture_manifest(timings.len()), gates, opts)?
+}
+
+priv fn arm_block(report: std.json.Value, arm: str = "sql_pg_text") -> std.json.Value {
+    for block in items(get(report, "aggregate")) {
+        if field(block, "arm") == arm { return block.clone() }
+    }
+    .Null
+}
+
+priv fn has_note(block: std.json.Value, key: str, prefix: str) -> bool {
+    for note in names(get(block, key)) {
+        if note.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn verdict(report: std.json.Value, want: str) -> bool {
+    field(report, "verdict") == want
+}
+
+priv fn integrity_count(report: std.json.Value, area: str) -> u64 {
+    count(get(get(report, "integrity"), area), "violation_count")
+}
+
+priv fn gate_checks(mut results: Checks, gates: std.json.Value) fails { AnalysisError } {
+    let inside = Vec.filled(60, 100100u64)
+    let pass = fixture_report(gates, inside)?
+    check(mut results, "overhead inside the limits passes", verdict(pass, "PASS") && number(get(arm_block(pass), "overhead_pct"), "p50") == 0.1)
+    check(mut results, "the unmeasured arm has no fabricated timing", names(get(get(pass, "gaps"), "unmeasured_arms")) == ["bf_postgres"] && arm_block(pass, "bf_postgres").is_null())
+    check(mut results, "the undecoded floor is excluded from checksum and bytes comparisons", integrity_count(pass, "equal_work") == 0 && !flag(arm_block(pass, "pg_raw"), "gated"))
+    check(mut results, "a constant sample still has a bootstrap interval", !get(get(arm_block(pass), "intervals"), "p95_bootstrap").is_null())
+
+    let p50 = arm_block(fixture_report(gates, Vec.filled(60, 100800u64))?)
+    check(mut results, "the p50 gate independently detects +0.8%", verdict(p50, "FAIL") && has_note(p50, "breaches", "p50") && get(p50, "breaches").len() == 1)
+    let band = inside.clone()
+    for i in 50..55u64 { band[i] = 101500 }
+    let p95 = arm_block(fixture_report(gates, band)?)
+    check(mut results, "the p95 band crosses its limit alone", has_note(p95, "breaches", "p95") && !has_note(p95, "breaches", "p50") && !has_note(p95, "breaches", "p99"))
+    let tail = inside.clone()
+    tail[58] = 105000
+    tail[59] = 105000
+    let p99 = arm_block(fixture_report(gates, tail)?)
+    check(mut results, "the p99 tail crosses its limit alone", has_note(p99, "breaches", "p99") && !has_note(p99, "breaches", "p95"))
+    let slow = Vec.filled(200, 100100u64)
+    slow[199] = 4004000
+    let throughput = arm_block(fixture_report(gates, slow)?)
+    check(mut results, "throughput detects a single extreme cell that leaves p99 inside", has_note(throughput, "breaches", "throughput") && !has_note(throughput, "breaches", "p9") && get(throughput, "reasons").len() == 0)
+    let crossing = inside.clone()
+    for i in 57..60u64 { crossing[i] = 101200 }
+    let precision = arm_block(fixture_report(gates, crossing)?)
+    check(mut results, "an interval crossing with a passing point produces a warning", verdict(precision, "PASS") && get(precision, "ci_notes").len() > 0)
+
+    let floor = inside.clone()
+    for i in 50..55u64 { floor[i] = 106000 }
+    let unresolved = fixture_report(gates, inside, floor)?
+    let arm = arm_block(unresolved)
+    let resolve = get(arm, "resolvability")
+    check(mut results, "the noisy floor keeps p95 and p99 inconclusive", verdict(arm, "INCONCLUSIVE") && names(get(resolve, "unresolvable")) == ["p95", "p99"] && flag(get(get(resolve, "quantiles"), "p50"), "resolvable"))
+    check(mut results, "the floor stays context", get(arm_block(unresolved, "pg_raw"), "resolvability").is_null())
+    let mixed = arm_block(fixture_report(gates, Vec.filled(60, 102000u64), floor)?)
+    check(mut results, "unresolved breaches remain in the report and resolvable breaches still fail", verdict(mixed, "FAIL") && has_note(mixed, "breaches", "p50") && !has_note(mixed, "breaches", "p95") && has_note(get(mixed, "resolvability"), "unresolved_breaches", "p95"))
+    let slow_floor = inside.clone()
+    slow_floor[59] = 6006000
+    let floor_thr = arm_block(fixture_report(gates, inside, slow_floor)?)
+    check(mut results, "a floor throughput breach makes the gated arm inconclusive", verdict(floor_thr, "INCONCLUSIVE") && !flag(get(get(floor_thr, "resolvability"), "throughput"), "resolvable"))
+
+    let six = inside.slice(0, 6)
+    let small = fixture_report(gates, six)?
+    check(mut results, "too few pairs make the run inconclusive", verdict(small, "INCONCLUSIVE") && has_note(arm_block(small), "reasons", "only 6"))
+    check(mut results, "overriding min-cells relaxes the threshold", verdict(fixture_report(gates, six, [], Options { min_cells: .Some(4) })?, "PASS"))
+    let invalid = Vec.filled(80, 100100u64)
+    for i in 40..80u64 { invalid[i] = 0 }
+    let dropped = arm_block(fixture_report(gates, invalid)?)
+    check(mut results, "zero durations are counted and excluded", verdict(dropped, "INCONCLUSIVE") && count(get(dropped, "cells"), "dropped") == 40 && count(get(dropped, "cells"), "paired") == 40)
+    let empty = arm_block(fixture_report(gates, Vec.filled(60, 0u64))?)
+    check(mut results, "unusable durations leave overhead undefined", verdict(empty, "INCONCLUSIVE") && get(get(empty, "overhead_pct"), "p50").is_null() && get(empty, "intervals").len() == 0)
+    let noisy: Vec<u64> = []
+    for i in 0..90u64 { noisy.push(100100 + (i % 3) * 20) }
+    for _ in 0..30u64 { noisy.push(50000) }
+    let mad = arm_block(fixture_report(gates, noisy)?)
+    check(mut results, "MAD outliers are recorded and prevent a pass", verdict(mad, "INCONCLUSIVE") && number(get(mad, "noise"), "mad_outlier_fraction") > 0.2)
+
+    let local = gates.clone()
+    let limits = get(local, "limits")
+    put(mut limits, "p50_overhead_pct_max", real(1.0, 10.0))
+    put(mut local, "limits", limits.clone())
+    check(mut results, "relaxing p50 alone accepts +0.8%", verdict(fixture_report(local, Vec.filled(60, 100800u64))?, "PASS"))
+    for key in ["p50_overhead_pct_max", "p95_overhead_pct_max", "p99_overhead_pct_max", "throughput_ratio_min"] {
+        put(mut limits, key, .Null)
+    }
+    put(mut local, "limits", move limits)
+    check(mut results, "null gate limits are disabled", verdict(fixture_report(local, Vec.filled(60, 150000u64))?, "PASS"))
+
+    let overridden = fixture_report(gates, inside, [], Options { baseline: "pg_raw", level: .Some(0.90), draws: .Some(100) })?
+    check(mut results, "baseline, level and draw overrides reach the report", field(arm_block(overridden), "baseline") == "pg_raw" && field(get(get(arm_block(overridden), "intervals"), "p50_bootstrap"), "method") == "bootstrap(100 draws, 90%)")
+    let unmeasured = try fixture_report(gates, inside, [], Options { baseline: "bf_postgres" })
+    check(mut results, "an unmeasured baseline is rejected", unmeasured.is_err())
+    let text = render(unresolved)
+    check(mut results, "the rendered report includes integrity, gap, memory and noise-floor details", text.contains("$$1 ordering") && text.contains("p50 <= 0.5%") && text.contains("noise floor") && text.contains("allocs p50") && text.contains("adapter unavailable"))
+}
+
+priv fn integrity_checks(mut results: Checks, gates: std.json.Value) fails { AnalysisError } {
+    let inside = Vec.filled(60, 100100u64)
+    let records = grid(inside)
+    let manifest = fixture_manifest(60)
+    records[6].work[1] = uint(9)
+    records[10].work[3] = uint(99)
+    let divergent = analyze(move records, manifest, gates, Options {})?
+    check(mut results, "typed row and checksum divergence excludes its cells", verdict(divergent, "FAIL") && integrity_count(divergent, "equal_work") == 2 && count(get(divergent, "cells"), "unstable") == 2 && count(get(arm_block(divergent), "cells"), "paired") == 58)
+
+    let failed = grid(inside)
+    failed[2].ok = false
+    let flagged = manifest.clone()
+    put(mut flagged, "failures", uint(1))
+    let failure = analyze(move failed, flagged, gates, Options {})?
+    check(mut results, "failed records fail integrity and are excluded from ratios", verdict(failure, "FAIL") && count(get(failure, "cells"), "manifest_failures") == 1 && count(get(arm_block(failure), "cells"), "paired") == 59)
+
+    let skipped = manifest.clone()
+    put(mut skipped, "equal_text_checks", uint(3))
+    let coverage_gates = gates.clone()
+    put(mut coverage_gates, "required_workloads", strings(["select_1", "join"]))
+    let uncovered = analyze(grid(inside), skipped, coverage_gates, Options {})?
+    check(mut results, "missing required workloads and render checks fail integrity", verdict(uncovered, "FAIL") && get(get(get(uncovered, "integrity"), "coverage"), "missing").len() == 4 && !flag(get(get(uncovered, "integrity"), "harness_render_checks"), "ok"))
+    let unknown = analyze(grid(inside, [], "unknown"), manifest, gates, Options {})?
+    check(mut results, "an unknown workload violates the statement model", integrity_count(unknown, "statement_model") == 60)
+    let only: Vec<Record> = []
+    for row in grid(inside) {
+        if row.arm != "pg_raw" { only.push(row.clone()) }
+    }
+    let absent = analyze(move only, manifest, gates, Options {})?
+    check(mut results, "missing measured arms fail coverage", get(get(get(absent, "integrity"), "coverage"), "missing").len() == 1)
+
+    for (workload, tx) in [("d1_batch", false), ("tx5", true)] {
+        let records = grid(inside, [], workload, 5, tx)
+        let manifest = fixture_manifest(60, workload, 5, tx)
+        let local = fixture_gates(gates, workload)
+        let valid = analyze(records.clone(), manifest, local, Options {})?
+        check(mut results, "$workload follows its round-trip model", integrity_count(valid, "statement_model") == 0)
+        records[2].work[2] = uint(11)
+        records[2].work[0] = uint(8)
+        let invalid = analyze(move records, manifest, local, Options {})?
+        check(mut results, "$workload rejects inconsistent statement counts and round trips", integrity_count(invalid, "statement_model") == 2 && count(get(invalid, "cells"), "unstable") == 1)
+    }
+    for (sql, binds, want) in [
+        ("SELECT $$1", 1u64, 0u64), ("SELECT $$2, $$1", 2u64, 1u64), ("SELECT $$1, $$3", 2u64, 1u64),
+        ("SELECT $$1, $$1", 2u64, 1u64), ("SELECT ?", 1u64, 3u64), ("SELECT $$1", 3u64, 2u64),
+    ] {
+        let spec = obj([("name", string("query")), ("sql", strings([sql.clone()])),
+                        ("binds", uint(binds)), ("bind_types", strings(Vec.filled(binds, "int8")))])
+        let (_, violations) = placeholders([move spec])
+        check(mut results, "placeholder rules for $sql with $binds binds", violations.len() == want)
+    }
+    let duplicates = grid(inside)
+    let copy = duplicates[0].clone()
+    duplicates.push(move copy)
+    let duplicate_result = try analyze(move duplicates, manifest, gates, Options {})
+    check(mut results, "an identical cell and arm key cannot appear twice", duplicate_result.is_err())
+}
+
+priv fn stats_and_regression(mut results: Checks, gates: std.json.Value) fails { AnalysisError } {
+    let critical: Vec<(u64, f64)> = [(1, 12.706), (2, 4.303), (5, 2.571), (10, 2.228),
+                                     (30, 2.042), (60, 2.000), (120, 1.980)]
+    for (df, expected) in critical {
+        check(mut results, "Student-t critical value for $df degrees of freedom", (t_critical(df, 0.95) - expected).abs() < 0.002)
+    }
+    check(mut results, "Student-t supports 90% and 99% intervals", (t_critical(10, 0.90) - 1.812).abs() < 0.002 && (t_critical(10, 0.99) - 3.169).abs() < 0.002)
+    let values: Vec<f64> = [1.0, 2.0, 3.0, 4.0]
+    check(mut results, "percentiles interpolate across ranks", percentile(values, 50.0) == 2.5 && (percentile(values, 90.0) - 3.7).abs() < 1e-9)
+    let rng = bootstrap_rng(7)
+    check(mut results, "bootstrap uses the original seeded random stream", next_word(mut rng) == 1390851128 && next_word(mut rng) == 4071050724)
+    let series: Vec<f64> = []
+    for i in 1..=1000u64 { series.push(i.to_f64()) }
+    let ci = get(bootstraps(series, 0.95, 200, 7), "p50_bootstrap")
+    check(mut results, "the seeded bootstrap brackets the sample median", number(ci, "ci_lo") < 500.0 && number(ci, "ci_hi") > 500.0)
+    let t = mean_interval([2.0, 2.0, 2.0, 2.0, 3.0, 1.0], 0.95)
+    check(mut results, "Student-t brackets the mean", number(t, "point") == 2.0 && number(t, "ci_lo") < 2.0 && number(t, "ci_hi") > 2.0)
+    check(mut results, "MAD is zero for a constant sample", mad_outliers(Vec.filled(20, 5.0)) == 0.0)
+
+    let clean = fixture_report(gates, Vec.filled(60, 100100u64))?
+    let slow = fixture_report(gates, Vec.filled(60, 103000u64))?
+    let changed = compare(slow, clean, gates)
+    check(mut results, "slower aggregate performance fails regression", verdict(changed, "FAIL"))
+    for entry in items(get(changed, "changes")) {
+        if field(entry, "arm") == "sql_pg_text" {
+            check(mut results, "regression deltas use percentage points", number(get(entry, "deltas_pp"), "p50") > 2.0)
+        } else {
+            check(mut results, "unchanged arms have no regression flags", get(entry, "flags").len() == 0)
+        }
+    }
+    check(mut results, "identical reports pass comparison", verdict(compare(clean, clean, gates), "PASS"))
+    let ref = obj([("identity", obj([("git_sha", string("other"))])),
+                   ("aggregate", array([obj([("arm", string("sql_pg_text")), ("workload", string("missing"))])]))])
+    let orphan = compare(clean, ref, gates)
+    check(mut results, "reference drift and missing blocks are surfaced", verdict(orphan, "INCONCLUSIVE") && get(orphan, "identity_drift").len() == 1 && get(orphan, "missing").len() == 1)
+    let shown = clean.clone()
+    put(mut shown, "comparison", move changed)
+    check(mut results, "regression results render and fail the overall verdict", render(shown).contains("regression check") && worst("PASS", "FAIL") == "FAIL")
+}
+
+priv fn run_checks(mut results: Checks, gates: std.json.Value) fails { AnalysisError } {
+    let limits = get(gates, "limits")
+    check(mut results, "the shipped four limits match the performance contract",
+          number(limits, "p50_overhead_pct_max") == 0.5 && number(limits, "p95_overhead_pct_max") == 1.0 &&
+          number(limits, "p99_overhead_pct_max") == 2.0 && number(limits, "throughput_ratio_min") == 0.99)
+    check(mut results, "the shipped gates cover twelve workloads", get(gates, "required_workloads").len() == 12)
+    check(mut results, "verdicts have distinct exit statuses", exit_code("PASS") == 0 && exit_code("FAIL") == 1 && exit_code("INCONCLUSIVE") == 2)
+    check(mut results, "integrity failures outrank inconclusive performance", worst("INCONCLUSIVE", "FAIL") == "FAIL" && worst("PASS", "INCONCLUSIVE") == "INCONCLUSIVE")
+    let local = fixture_gates(gates)
+    gate_checks(mut results, local)?
+    integrity_checks(mut results, local)?
+    stats_and_regression(mut results, local)?
+}
+
+priv fn selftest(directory: str, gates: std.json.Value) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { AnalysisError } {
+    let results = Checks {}
+    run_checks(mut results, gates)?
+    if std.sys.Fs.exists(directory) ?? false {
+        let input = load_records(directory)?
+        let report = analyze(move input.records, input.manifest, gates, Options {})?
+        check(mut results, "real records agree on work across arms", integrity_count(report, "equal_work") == 0)
+        check(mut results, "real records satisfy the ordered placeholder contract", integrity_count(report, "placeholders") == 0)
+        check(mut results, "real records match the statement and round-trip model", integrity_count(report, "statement_model") == 0)
+        check(mut results, "real report renders", render(report).contains("paired overhead") && render(report).len() > 500)
+        stdout("real records: ${quiet_line(report)}\n")?
+    }
+    for failure in results.failed { stdout("  FAIL $failure\n")? }
+    stdout("${results.passed} checks passed, ${results.failed.len()} failed\n")?
+    if results.failed.is_empty() { 0u8 } else { 1u8 }
+}
+
+test "analyzer rejects unreadable and malformed artifacts before gating" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("trial")?
+        std.sys.write_text("trial/manifest.json", "{}")?
+        let missing = try load_records("trial")
+        assert missing.is_err()
+        std.sys.write_text("trial/samples.jsonl", "\n")?
+        let empty = try load_records("trial")
+        assert empty.is_err()
+        std.sys.write_text("trial/samples.jsonl", "\n{not JSON\n")?
+        let corrupt = try load_records("trial")
+        let .Some(error) = corrupt.err() else { assert false; return }
+        assert error.detail.contains("samples.jsonl:2")
+        std.sys.write_text("trial/gates.json", "{\"limits\":{},\"confidence\":{},\"inconclusive\":{},\"regression\":{},\"metrics\":{}}")?
+        let config = try load_gates("trial/gates.json")
+        let .Some(e) = config.err() else { assert false; return }
+        assert e.detail == "gates file has no limits to enforce"
+    }
+}
+
+test "analyzer parses normal command-line overrides and refuses invalid input" {
+    let opts = parse_options(["--dir=artifacts", "--level", "0.90", "--min-cells=5", "--quiet"])?
+    assert opts.directory == "artifacts"
+    assert opts.level == .Some(0.90)
+    assert opts.min_cells == .Some(5)
+    assert opts.quiet
+    let invalid = try parse_options(["--draws", "many"])
+    assert invalid.is_err()
+    let missing = try parse_options(["--compare", "--quiet"])
+    assert missing.is_err()
+}

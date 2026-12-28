@@ -1,37 +1,83 @@
 namespace bf_relations
 
-/// Which server a compiled statement targets. The two differ only in how a numbered
-/// placeholder is spelled and how a composite key list is written.
+/// Which server a compiled statement targets. They differ in three ways that reach the text:
+/// how a placeholder is spelled, which byte quotes an identifier, and whether a composite key
+/// list can be written as row values.
 @derive(Copy, Eq, Hash, Show)
 pub enum Dialect {
     Postgres
     Sqlite
+    Mysql
 }
 
 pub fn Dialect.name(d: Dialect) -> str {
     match d {
         .Postgres => "postgres",
         .Sqlite => "sqlite",
+        .Mysql => "mysql",
     }
 }
 
 /// The placeholder for bind position `n`, counting from 1.
+///
+/// MySQL 8 has no numbered form: a bare `?` stands for the next bind in the order the text is
+/// read, so `n` is carried for the caller's bookkeeping and never spelled.
 pub fn Dialect.placeholder(d: Dialect, n: u64) -> str {
     match d {
         .Postgres => "$$${n}",
         .Sqlite => "?${n}",
+        .Mysql => "?",
+    }
+}
+
+/// True when a placeholder on `d` spells its position (`$3`, `?3`) instead of appearing bare.
+pub fn Dialect.numbered_params(d: Dialect) -> bool {
+    match d {
+        .Postgres => true,
+        .Sqlite => true,
+        .Mysql => false,
+    }
+}
+
+/// The byte that starts a placeholder on `d`.
+pub fn Dialect.placeholder_lead(d: Dialect) -> u8 {
+    match d {
+        .Postgres => '$',
+        _ => '?',
     }
 }
 
 pub fn Dialect.supports_row_values(d: Dialect) -> bool {
     match d {
         .Postgres => true,
+        // SQLite has no row-value constructor to compare with an `IN` list.
         .Sqlite => false,
+        .Mysql => true,
     }
 }
 
-/// A quoted identifier. `"` inside a name is doubled, so a column called `a"b` cannot end the
-/// quoted span and reach the parser as SQL.
+/// The byte that delimits a quoted identifier on `d`. MySQL is the only one of the three that
+/// does not use the ANSI double quote.
+pub fn Dialect.quote_byte(d: Dialect) -> u8 {
+    match d {
+        .Mysql => '`',
+        _ => '"',
+    }
+}
+
+/// A quoted identifier under `d`. The delimiter inside a name is doubled, so neither `a"b` nor
+/// `` a`b `` can end the quoted span and reach the parser as SQL.
+pub fn Dialect.quote_ident(d: Dialect, name: str) -> str {
+    if d is .Mysql {
+        let escaped = name.replace("`", "``")
+        "`$escaped`"
+    } else {
+        quote_ident(name)
+    }
+}
+
+/// A quoted identifier in the ANSI spelling PostgreSQL and SQLite share. Use
+/// `Dialect.quote_ident` for rendered SQL, which has to follow the target server.
 pub fn quote_ident(name: str) -> str {
     let escaped = name.replace("\"", "\"\"")
     "\"$escaped\""
@@ -44,8 +90,9 @@ pub struct Bind {
     pub value: Value
 }
 
-/// A statement ready for the wire. `sql` carries only numbered placeholders; every value lives
-/// in `binds`, in placeholder order. Nothing is interpolated into the text.
+/// A statement ready for the wire. `sql` carries only placeholders, numbered or bare according to
+/// `dialect`; every value lives in `binds`, in placeholder order. Nothing is interpolated into
+/// the text.
 @derive(Eq, Show)
 pub struct Query {
     pub table: str
@@ -66,15 +113,40 @@ pub fn Query.values(q: Query) -> Vec<Value> {
 
 /// How many placeholders the text carries. Must always equal `q.binds.len()`.
 pub fn Query.placeholder_count(q: Query) -> u64 {
-    let marks = if q.dialect is .Postgres { "$" } else { "?" }
+    let quote = q.dialect.quote_byte()
     let count: u64 = 0
     let at: u64 = 0
     loop (at = at) {
-        let found = q.sql.find_from(marks, at) ?? q.sql.len()
-        if found >= q.sql.len() { break count }
-        let next = found + 1
-        if digit_run(q.sql, next) is .Some(_) { count += 1 }
-        continue(next)
+        if at >= q.sql.len() { break count }
+        if q.sql.byte(at) == quote { continue(skip_quoted(quote, q.sql, at)) }
+        let span = placeholder_span(q.dialect, q.sql, at)
+        if span == 0 { continue(at + 1) }
+        count += 1
+        continue(at + span)
+    }
+}
+
+/// How many bytes the placeholder starting at `at` spans, or 0 when none starts there. A numbered
+/// placeholder takes its index digits, a bare `?` is the lead byte alone.
+priv fn placeholder_span(d: Dialect, sql: str, at: u64) -> u64 {
+    if at >= sql.len() { return 0 }
+    if sql.byte(at) != d.placeholder_lead() { return 0 }
+    if !d.numbered_params() { return 1 }
+    let .Some(width) = digit_run(sql, at + 1) else { return 0 }
+    1 + width
+}
+
+/// The index just past the quoted identifier that opens at `at`, treating a doubled delimiter as
+/// one character of the name. A marker inside a name is part of the name, so a scan for bind
+/// positions has to step over the whole span rather than count it.
+priv fn skip_quoted(quote: u8, sql: str, at: u64) -> u64 {
+    let i = at + 1
+    loop (i = i) {
+        if i >= sql.len() { break sql.len() }
+        if sql.byte(i) != quote { continue(i + 1) }
+        let next = i + 1
+        if next < sql.len() && sql.byte(next) == quote { continue(next + 1) }
+        break next
     }
 }
 
@@ -93,7 +165,7 @@ priv fn digit_run(s: str, from: u64) -> Option<u64> {
     }
 }
 
-/// SQL text under construction, numbering placeholders as binds are appended.
+/// SQL text under construction, allocating a placeholder for each bind appended, in order.
 pub struct Sql {
     priv dialect: Dialect
     priv text: str

@@ -1,9 +1,14 @@
 namespace bf_select
 
-/// One keyset ordering column: the expression and the direction it is compared in.
+/// One keyset ordering column: the expression, the direction it is compared in, and where `NULL`
+/// sorts.
 pub struct SeekKey {
     pub expr: Fragment
     pub dir: OrderDir = .Asc
+    /// Where `NULL` sorts. Left empty, the database default decides — and the two databases disagree
+    /// — so a `NULL` cursor value for this key is refused. Naming a position makes the key
+    /// `NULL`-safe: the `ORDER BY` carries the clause and `Bind.Null` may stand for this key.
+    pub nulls: Option<NullsOrder> = .None
 }
 
 /// Order ascending, and seek past values below the cursor.
@@ -21,14 +26,27 @@ pub fn SeekKey.by(move expr: Fragment, dir: OrderDir) -> SeekKey {
     SeekKey { expr, dir }
 }
 
+/// Say where `NULL` sorts for this key, which is what lets a `NULL` cursor value stand for it.
+pub fn SeekKey.nulls(move k: SeekKey, n: NullsOrder) -> SeekKey {
+    SeekKey { nulls: .Some(n), ..k }
+}
+
 /// Keyset, or "seek", pagination: the page after `cursor`, ordered by `keys`.
 ///
 /// An empty `cursor` is the first page: the ordering and the limit are applied, and no comparison
 /// is added.
 ///
 /// Adds one `ORDER BY` entry per key, combines the cursor comparison into `WHERE`, and sets `LIMIT`
-/// to `page_size`. Cursor values become parameters. A `NULL` cursor value fails: a keyset
-/// comparison against `NULL` matches nothing, so it would silently end the walk.
+/// to `page_size`. Cursor values become parameters. A `NULL` cursor value fails unless its key names
+/// where `NULL` sorts: a keyset comparison against `NULL` matches nothing, so an unqualified `NULL`
+/// would silently end the walk.
+///
+/// A key that does name a position carries the `NULLS` clause into the `ORDER BY` on every page,
+/// including the first, and its comparison is spelled out per branch with `IS NULL` tests instead of
+/// a row-value comparison, whose result a `NULL` component swallows. PostgreSQL defaults to
+/// `ASC NULLS LAST` and SQLite to `ASC NULLS FIRST`, so the clause is also what makes the two
+/// engines walk the same order. Keys that leave `nulls` empty keep the plain comparison and the
+/// engine default, and must not hold `NULL`.
 ///
 /// Repeated keyset pages neither skip nor repeat rows the way `OFFSET` does when rows appear ahead
 /// of the cursor, and each comparison stays index-friendly.
@@ -44,14 +62,14 @@ pub fn Select.seek<Row>(
         fail Error.CursorLengthMismatch { keys: keys.len(), values: cursor.len() }
     }
     for i in 0..cursor.len() {
-        if cursor[i] is .Null { fail Error.NullCursorValue { index: i } }
+        if cursor[i] is .Null && keys[i].nulls.is_none() { fail Error.NullCursorValue { index: i } }
     }
     if !cursor.is_empty() {
         let predicate = seek_predicate(keys, cursor)
         s.query.filter = conjoin(s.query.filter, predicate)
     }
     for k in keys {
-        s.query.order_by.push(Order { expr: k.expr.clone(), dir: k.dir })
+        s.query.order_by.push(Order { expr: k.expr.clone(), dir: k.dir, nulls: k.nulls })
     }
     s.query.limit = .Some(page_size)
     s
@@ -59,13 +77,10 @@ pub fn Select.seek<Row>(
 
 priv fn seek_predicate(keys: Vec<SeekKey>, cursor: Vec<Bind>) -> Fragment {
     if keys.len() == 1 {
-        return keys[0]
-            .expr
-            .clone()
-            .append(Fragment.sql(" ${dir_op(keys[0].dir)} "))
-            .append(Fragment.param(cursor[0].clone()))
+        if seek_dead(keys[0], cursor[0]) { return Fragment.sql("1 = 0") }
+        return seek_after(keys[0], cursor[0].clone())
     }
-    if same_direction(keys) {
+    if same_direction(keys) && !nulls_named(keys) {
         let columns: Vec<Fragment> = []
         for k in keys {
             columns.push(k.expr.clone())
@@ -82,17 +97,54 @@ priv fn seek_predicate(keys: Vec<SeekKey>, cursor: Vec<Bind>) -> Fragment {
     }
     let branches: Vec<Fragment> = []
     for i in 0..keys.len() {
+        // A cursor at the end of a `NULLS LAST` key opens a branch no row can satisfy, so it is left
+        // out instead of written as a condition that is always false.
+        if seek_dead(keys[i], cursor[i]) { continue }
         let conjuncts: Vec<Fragment> = []
         for j in 0..i {
             conjuncts.push(cursor_equal(keys[j].expr.clone(), cursor[j].clone()))
         }
-        conjuncts.push(cursor_compare(keys[i].expr.clone(), dir_op(keys[i].dir), cursor[i].clone()))
+        conjuncts.push(seek_after(keys[i], cursor[i].clone()))
         branches.push(all_of(conjuncts))
     }
     any_of(branches)
 }
 
+/// `key` beyond the cursor value, in the order this key sorts by: the comparison flipped for
+/// `Desc`, and widened to the `NULL` block when the key puts `NULL` last.
+priv fn seek_after(key: SeekKey, move value: Bind) -> Fragment {
+    if value is .Null {
+        // Only a `NULLS FIRST` key gets here: every value that is not `NULL` follows `NULL` in it.
+        return key.expr.clone().append(Fragment.sql(" IS NOT NULL"))
+    }
+    let beyond = key.expr
+        .clone()
+        .append(Fragment.sql(" ${dir_op(key.dir)} "))
+        .append(Fragment.param(value))
+    if !nulls_last(key) { return beyond }
+    any_of([beyond, key.expr.clone().append(Fragment.sql(" IS NULL"))])
+}
+
+/// Whether a cursor value leaves nothing after it: `NULL` on a key that sorts `NULL` last.
+priv fn seek_dead(key: SeekKey, value: Bind) -> bool {
+    value is .Null && nulls_last(key)
+}
+
+priv fn nulls_last(key: SeekKey) -> bool {
+    key.nulls is .Some(.Last)
+}
+
+/// Whether any key names where `NULL` sorts. A row-value comparison turns `NULL` into no match on
+/// the whole tuple, so such a key keeps the predicate branch-by-branch.
+priv fn nulls_named(keys: Vec<SeekKey>) -> bool {
+    for k in keys {
+        if k.nulls.is_some() { return true }
+    }
+    false
+}
+
 priv fn cursor_equal(move left: Fragment, move value: Bind) -> Fragment {
+    if value is .Null { return left.append(Fragment.sql(" IS NULL")) }
     cursor_compare(left, "=", value)
 }
 

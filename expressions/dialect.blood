@@ -4,15 +4,17 @@ namespace bf_expressions
 
 /// SQL dialect an `Expr` is rendered for.
 ///
-/// Only the two dialects Bloodflow targets are representable, so placeholder syntax and dialect
+/// Only the three dialects Bloodflow targets are representable, so placeholder syntax and dialect
 /// gates are total over this type. `Dialect.to_sql` bridges to `sql.Dialect`, which carries the
 /// host-independent limits and quoting rules this package reuses.
 @derive(Copy, Eq, Show)
 pub enum Dialect {
-    /// PostgreSQL: `$1`, `$2`, ... placeholders.
+    /// PostgreSQL: `$1`, `$2`, ... placeholders, `"` identifiers.
     Postgres,
-    /// SQLite and Cloudflare D1: `?1`, `?2`, ... numbered placeholders.
+    /// SQLite and Cloudflare D1: `?1`, `?2`, ... numbered placeholders, `"` identifiers.
     Sqlite,
+    /// MySQL 8: bare `?` placeholders bound strictly left to right, backtick identifiers.
+    Mysql,
 }
 
 /// Map to `sql.Dialect` so `sql`, `sql.pg`, and `bsqlite` execution paths accept the same value.
@@ -21,15 +23,17 @@ pub fn Dialect.to_sql(d: Dialect) -> sql.Dialect {
     match d {
         Dialect.Postgres => sql.Dialect.Postgres,
         Dialect.Sqlite => sql.Dialect.Sqlite,
+        Dialect.Mysql => sql.Dialect.Mysql,
     }
 }
 
-/// Map from `sql.Dialect`, returning `Option.None` for `Mysql` and `Duckdb`, which this package
-/// does not claim to support.
+/// Map from `sql.Dialect`, returning `Option.None` for `Duckdb`, which this package does not claim
+/// to support.
 pub fn Dialect.from_sql(d: sql.Dialect) -> Option<Dialect> {
     match d {
         sql.Dialect.Postgres => Option.Some(Dialect.Postgres),
         sql.Dialect.Sqlite => Option.Some(Dialect.Sqlite),
+        sql.Dialect.Mysql => Option.Some(Dialect.Mysql),
         _ => Option.None,
     }
 }
@@ -46,7 +50,9 @@ pub fn Dialect.max_binds(d: Dialect) -> u64 {
     d.limits().max_bind_params
 }
 
-/// Byte used to quote an identifier on `d` (double quote on both supported dialects).
+/// Byte used to quote an identifier on `d`: `"` (34) on PostgreSQL and SQLite, a backtick (96) on
+/// MySQL. Read from `sql.DialectCaps.quote_byte`, so a name is never quoted in one dialect's
+/// delimiter and sent to another.
 @inline
 pub fn Dialect.quote(d: Dialect) -> u8 {
     d.limits().quote_byte
@@ -56,6 +62,14 @@ pub fn Dialect.quote(d: Dialect) -> u8 {
 @inline
 pub fn Dialect.dollar_params(d: Dialect) -> bool {
     d.limits().dollar_params
+}
+
+/// True when `d` spells the position of a placeholder (`$3`, `?3`) rather than leaving it bare.
+///
+/// MySQL 8 accepts only the bare `?`, so a placeholder there stands for the next bind in reading
+/// order and one value can never be referenced twice.
+pub fn Dialect.numbered_params(d: Dialect) -> bool {
+    d != Dialect.Mysql
 }
 
 /// True when `d` places `NULL` first for a plain `ORDER BY ... ASC`.
@@ -78,9 +92,10 @@ pub fn Dialect.has_set_default(d: Dialect) -> bool {
 
 /// Rendered SQL text with its ordered, separately-held typed binds.
 ///
-/// `sql` contains numbered placeholders (`$1`, `$2`, ... on `Dialect.Postgres` and `?1`, `?2`, ...
-/// on `Dialect.Sqlite`), and `binds[i]` is the value for placeholder `i + 1`. No bind value is ever
-/// inlined into `sql`, so the same `Built` is safe to log and safe to hand to a driver.
+/// `sql` contains one placeholder per bind in append order: `$1`, `$2`, ... on `Dialect.Postgres`,
+/// `?1`, `?2`, ... on `Dialect.Sqlite`, and a bare `?` on `Dialect.Mysql`. `binds[i]` is the value
+/// for the `(i + 1)`-th placeholder, which on MySQL is the `(i + 1)`-th `?` in the text. No bind
+/// value is ever inlined into `sql`, so the same `Built` is safe to log and safe to hand to a driver.
 @derive(Eq, Show)
 pub struct Built {
     pub sql: str,
@@ -93,7 +108,8 @@ pub fn Built.literal(move s: str) -> Built {
     Built { sql: s, binds: Vec.new<sql.Val>() }
 }
 
-/// Append one numbered placeholder for ordinal `idx` (1-based) to `out` in `d` syntax.
+/// Append one placeholder for ordinal `idx` (1-based) to `out` in `d` syntax. MySQL has no numbered
+/// form, so `idx` is unused there and the bind order in the text alone carries the position.
 priv fn push_placeholder(mut out: str, d: Dialect, idx: u64) {
     match d {
         Dialect.Postgres => {
@@ -104,6 +120,10 @@ priv fn push_placeholder(mut out: str, d: Dialect, idx: u64) {
             let q: u8 = '?'
             std.text.push_byte(mut out, q)
             std.text.push_u64(mut out, idx)
+        },
+        Dialect.Mysql => {
+            let q: u8 = '?'
+            std.text.push_byte(mut out, q)
         },
     }
 }

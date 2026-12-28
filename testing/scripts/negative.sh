@@ -17,6 +17,10 @@ cp -R testing/{src,negative,package.blood} "$sandbox/testing/"
 cp package.lock "$sandbox/"
 sed 's/^    members:.*/    members: ["testing"]/' workspace.blood > "$sandbox/workspace.blood"
 cd "$sandbox/testing"
+# Let Blood select the temporary workspace instead of the caller's store.
+unset BLOOD_DB
+# Keep the pinned versions, dropping dependencies of excluded workspace members.
+blood pkg lock --offline
 VERBOSE=0
 [ "${1:-}" = "-v" ] && VERBOSE=1
 

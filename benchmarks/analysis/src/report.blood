@@ -1,0 +1,228 @@
+namespace bf_analysis
+
+priv struct Options {
+    directory: str = "out"
+    gates: str = ""
+    baseline: str = ""
+    level: Option<f64> = .None
+    draws: Option<u64> = .None
+    min_cells: Option<u64> = .None
+    json: str = ""
+    compare: str = ""
+    quiet: bool = false
+    selftest: bool = false
+    help: bool = false
+}
+
+priv fn options_for(gates: std.json.Value, measured: Vec<str>, opts: Options) -> Settings fails { AnalysisError } {
+    let baseline = if opts.baseline.is_empty() { field(gates, "baseline") } else { opts.baseline.clone() }
+    if !measured.contains(baseline) {
+        fail AnalysisError { detail: "baseline '$baseline' is not a measured arm: ${strings(measured).encode()}" }
+    }
+    let confidence = get(gates, "confidence")
+    let level = opts.level ?? (get(confidence, "level").as_f64() ?? 0.95)
+    if !(level > 0.0 && level < 1.0) { fail AnalysisError { detail: "confidence level must be between 0 and 1" } }
+    let inconclusive = get(gates, "inconclusive")
+    if opts.min_cells is .Some(minimum) { put(mut inconclusive, "min_cells", uint(minimum)) }
+    let gated = names(get(gates, "gated"))
+    if gated.is_empty() {
+        for arm in measured {
+            if arm != baseline { gated.push(arm.clone()) }
+        }
+    }
+    let metrics = get(gates, "metrics")
+    Settings {
+        baseline: move baseline, floor: field(gates, "floor"), gated: move gated,
+        primary: field(metrics, "primary"), secondary: names(get(metrics, "secondary")),
+        limits: get(gates, "limits"), inconclusive: move inconclusive, level: level,
+        draws: opts.draws ?? (get(confidence, "bootstrap_draws").as_u64() ?? 1000),
+        seed: get(confidence, "seed").as_u64() ?? 20261228,
+    }
+}
+
+priv fn integrity(cells: Vec<Cell>, manifest: std.json.Value, required: Vec<str>,
+                  measured: Vec<str>, specs: Map<str, std.json.Value>, equal: EqualWork) -> std.json.Value {
+    let statements = statement_model(cells, specs)
+    let (checked, markers) = placeholders(items(get(manifest, "workloads")))
+    let present = coverage(cells, measured, required)
+    let checks = count(manifest, "equal_text_checks")
+    let timed = count(manifest, "samples") / std.num.max(1u64, measured.len())
+    let render_ok = checks >= timed && timed > 0
+    let failures: Vec<str> = []
+    let eq_count = equal.violations.len()
+    let miss = get(present, "missing").len()
+    let failed = count(manifest, "failures")
+    if eq_count > 0 { failures.push("$eq_count equal-work mismatch(es) between arms") }
+    if statements.len() > 0 { failures.push("${statements.len()} statement/round-trip mismatch(es) against the plan") }
+    if markers.len() > 0 { failures.push("${markers.len()} $$1 placeholder-contract violation(s)") }
+    if miss > 0 { failures.push("$miss workload/arm group(s) never produced a sample") }
+    if !render_ok { failures.push("the harness did not re-render and compare the SQL text for every timed cell") }
+    if failed > 0 { failures.push("$failed recorded cell failure(s) (see samples.jsonl ok=false)") }
+    obj([
+        ("verdict", string(if failures.is_empty() { "PASS" } else { "FAIL" })), ("failures", strings(failures)),
+        ("equal_work", obj([("comparisons", uint(equal.comparisons)), ("violation_count", uint(eq_count)),
+                            ("violations", array(equal.violations.slice(0, std.num.min(40, eq_count)))),
+                            ("unstable_cells", uint(equal.unstable))])),
+        ("statement_model", obj([("violation_count", uint(statements.len())),
+                                  ("violations", array(statements.slice(0, std.num.min(40, statements.len()))))])),
+        ("placeholders", obj([("statements", uint(checked)), ("violation_count", uint(markers.len())),
+                              ("violations", array(markers.slice(0, std.num.min(40, markers.len()))))])),
+        ("coverage", move present),
+        ("harness_render_checks", obj([("checks", uint(checks)), ("timed_cells", uint(timed)), ("ok", boolean(render_ok))])),
+    ])
+}
+
+priv fn rank(verdict: str) -> u8 {
+    match verdict {
+        "FAIL" => 3u8,
+        "INCONCLUSIVE" => 2u8,
+        "GAP" => 1u8,
+        _ => 0u8,
+    }
+}
+
+priv fn worst(a: str, b: str) -> str {
+    if rank(a) >= rank(b) { a.clone() } else { b.clone() }
+}
+
+priv fn analyze(move records: Vec<Record>, manifest: std.json.Value, gates: std.json.Value,
+                opts: Options) -> std.json.Value fails { AnalysisError } {
+    let arms = named(items(get(manifest, "arms")))
+    if arms.len() == 0 { fail AnalysisError { detail: "manifest has no arms" } }
+    let specs = named(items(get(manifest, "workloads")))
+    if specs.len() == 0 { fail AnalysisError { detail: "manifest has no workloads" } }
+    let measured: Vec<str> = []
+    let typed: Vec<str> = []
+    let unmeasured: Vec<str> = []
+    let arm_output: Vec<std.json.Value> = []
+    for arm in arms.keys_view() {
+        let .Some(spec) = arms.get_view(arm) else { continue }
+        if flag(spec, "measured") {
+            measured.push(arm.clone())
+            if flag(spec, "typed") { typed.push(arm.clone()) }
+        } else {
+            unmeasured.push(arm.clone())
+        }
+        arm_output.push(obj([("name", string(arm)), ("measured", boolean(flag(spec, "measured"))),
+                             ("typed", boolean(flag(spec, "typed"))), ("prepare", get(spec, "prepare"))]))
+    }
+    let setup = options_for(gates, measured, opts)?
+    let .Some(primary) = metric_index(setup.primary) else {
+        fail AnalysisError { detail: "unknown primary metric '${setup.primary}'" }
+    }
+    let required = names(get(gates, "required_workloads"))
+    if required.is_empty() {
+        for name in specs.keys_view() { required.push(name.clone()) }
+        required.sort()
+    }
+    let record_count = records.len()
+    let cells = by_cells(move records)?
+    let equal = equal_work(mut cells, typed, setup.baseline)
+    let integ = integrity(cells, manifest, required, measured, specs, equal)
+    let blocks: Vec<std.json.Value> = []
+    let aggregate: Vec<std.json.Value> = []
+    let memory: Vec<std.json.Value> = []
+    for workload in required {
+        for arm in measured {
+            let pairs = collect_pairs(cells, arm, setup.baseline, workload)
+            if pairs.is_empty() { continue }
+            if arm != setup.baseline { blocks.push(gate_block(workload, arm, pairs, setup, primary)) }
+            memory.push(memory_row(workload, arm, pairs))
+        }
+    }
+    let ordered = measured.clone()
+    ordered.sort()
+    for arm in ordered {
+        if arm == setup.baseline { continue }
+        let pairs = collect_pairs(cells, arm, setup.baseline, "")
+        if pairs.len() > 0 { aggregate.push(gate_block("__all_workloads__", arm, pairs, setup, primary)) }
+    }
+    resolve(mut blocks, setup, field(gates, "baseline"))
+    resolve(mut aggregate, setup, field(gates, "baseline"))
+    let verdict = field(integ, "verdict")
+    for block in blocks {
+        if flag(block, "gated") { verdict = worst(verdict, field(block, "verdict")) }
+    }
+    for block in aggregate {
+        if flag(block, "gated") { verdict = worst(verdict, field(block, "verdict")) }
+    }
+    let identity = object()
+    for key in ["tool", "git_sha", "blood", "postgres", "host", "seed", "rounds", "iterations", "warmup",
+                "pool_max_size", "users", "orders_per_user", "wide_rows", "bulk_rows", "tx_statements"] {
+        put(mut identity, key, get(manifest, key))
+    }
+    obj([
+        ("schema", uint(1)), ("verdict", string(verdict)), ("identity", move identity),
+        ("gates", obj([("baseline", string(setup.baseline)), ("floor", get(gates, "floor")),
+                       ("gated", strings(setup.gated)), ("limits", setup.limits.clone()),
+                       ("inconclusive", setup.inconclusive.clone()), ("metrics", get(gates, "metrics")),
+                       ("confidence", obj([("level", real(setup.level, 1e12)), ("draws", uint(setup.draws)), ("seed", uint(setup.seed))]))])),
+        ("arms", array(move arm_output)),
+        ("cells", obj([("records", uint(record_count)), ("groups", uint(cells.len())), ("unstable", uint(equal.unstable)),
+                       ("manifest_failures", uint(count(manifest, "failures")))])),
+        ("integrity", move integ), ("aggregate", array(move aggregate)), ("by_workload", array(move blocks)),
+        ("memory", array(move memory)),
+        ("gaps", obj([("unmeasured_arms", strings(unmeasured)),
+                      ("records", manifest.get("gaps") ?? array([]))])),
+        ("totals", obj([("samples", uint(get(manifest, "samples").as_u64() ?? record_count)),
+                        ("workloads", uint(required.len())), ("arms_measured", uint(measured.len())),
+                        ("arms_gated", uint(setup.gated.len()))])),
+    ])
+}
+
+priv fn compare(current: std.json.Value, previous: std.json.Value, gates: std.json.Value) -> std.json.Value {
+    let drift: Vec<std.json.Value> = []
+    let a = get(current, "identity")
+    let b = get(previous, "identity")
+    for key in ["git_sha", "postgres", "blood", "host", "seed", "rounds", "iterations"] {
+        let now = get(a, key)
+        let was = get(b, key)
+        if !now.is_null() && !was.is_null() && now.encode() != was.encode() {
+            drift.push(obj([("field", string(key)), ("previous", move was), ("current", move now)]))
+        }
+    }
+    let prior: Map<(str, str), std.json.Value> = Map.new()
+    for block in items(get(previous, "aggregate")) {
+        prior.insert((field(block, "arm"), field(block, "workload")), block.clone())
+    }
+    let changes: Vec<std.json.Value> = []
+    let verdict = "PASS"
+    let reg = get(gates, "regression")
+    for block in items(get(current, "aggregate")) {
+        let arm = field(block, "arm")
+        let workload = field(block, "workload")
+        let .Some(ref_block) = prior.shift_remove((arm.clone(), workload.clone())) else { continue }
+        let now = get(block, "overhead_pct")
+        let was = get(ref_block, "overhead_pct")
+        let deltas = object()
+        let flags: Vec<str> = []
+        for (q, _) in QUANTILES {
+            let delta = rounded(number(now, q) - number(was, q), 1e4)
+            if !delta.is_finite() { continue }
+            put(mut deltas, q, real(delta, 1e4))
+            let key = "${q}_delta_pp_max"
+            if delta > number(reg, key) {
+                flags.push("$q overhead +${decimal(delta, 3, false)}pp since the reference run (> ${shown(get(reg, key))}pp)")
+            }
+        }
+        let now_t = number(get(block, "throughput"), "ratio")
+        let was_t = number(get(ref_block, "throughput"), "ratio")
+        if now_t.is_finite() && was_t.is_finite() && now_t != 0.0 && was_t != 0.0 {
+            let drop = rounded((was_t - now_t) * 100.0, 1e4)
+            put(mut deltas, "throughput_pct", real(-drop, 1e4))
+            if drop > number(reg, "throughput_delta_pct_max") {
+                flags.push("throughput -${decimal(drop, 3, false)}% since the reference run (> ${shown(get(reg, "throughput_delta_pct_max"))}%)")
+            }
+        }
+        if !flags.is_empty() { verdict = "FAIL" }
+        changes.push(obj([("arm", string(arm)), ("workload", string(workload)), ("deltas_pp", move deltas),
+                          ("flags", strings(flags))]))
+    }
+    let missing: Vec<str> = []
+    for (arm, workload) in prior.keys_view() { missing.push("$arm $workload") }
+    let report = obj([("verdict", string(if changes.is_empty() { "INCONCLUSIVE" } else { verdict })),
+                      ("identity_drift", array(move drift)), ("missing", strings(missing))])
+    if changes.is_empty() { put(mut report, "reasons", strings(["no overlapping arm blocks to compare"])) }
+    put(mut report, "changes", array(move changes))
+    report
+}
