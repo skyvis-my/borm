@@ -107,3 +107,12 @@ fixtures: toolchain
 	blood build bf_testing.examples.d1_stand_in.main -o build/d1-stand-in
 	./build/d1-stand-in
 	tools/with-postgres --tcp tools/run-fixture
+
+.PHONY: compare-pg
+compare-pg: toolchain
+	mkdir -p build
+	cd comparison && bun install --frozen-lockfile --ignore-scripts
+	blood build compare_pg.main --release -o build/compare-pg
+	comparison/run
+	python3 comparison/report.py
+	cat build/comparison/results.md

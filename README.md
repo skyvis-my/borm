@@ -104,3 +104,9 @@ separate limit to each author's posts.
 Run `make host-check` to exercise [request scopes and ordered SQL](integration/README.md)
 with synthetic data. The native probe checks tenant isolation, notices,
 timeout recovery and query results against a handwritten SQL baseline.
+
+## Compare PostgreSQL clients
+
+Run `make compare-pg` for Bloodflow, raw Blood pg and Drizzle on Bun against
+the same pgbench data. See the [method and samples](comparison/README.md)
+and [recorded results](comparison/results.md).
