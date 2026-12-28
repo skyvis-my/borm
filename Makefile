@@ -74,3 +74,11 @@ host-build: toolchain
 
 host-check: host-build
 	tools/with-postgres --tcp ./build/host-probe
+
+.PHONY: d1-wasm d1-worker
+d1-wasm: toolchain
+	mkdir -p build
+	blood build bf_d1 --emit cdylib --target wasm32-unknown-unknown -o build/bf_d1.wasm
+
+d1-worker: d1-wasm
+	node d1/js/harness.mjs

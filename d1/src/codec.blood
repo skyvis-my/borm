@@ -1,0 +1,90 @@
+namespace bf_d1.codec
+
+// Fixed-width little-endian accessors. Widths are chosen so the JS host can use
+// DataView directly and so no value needs an allocation of its own.
+
+pub fn put_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(v)
+}
+
+pub fn put_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+pub fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+/// `i64` crosses as two's-complement bits; the checker proves the cast wraps.
+pub fn put_i64(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(v.to_u64())
+}
+
+pub fn put_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(v.to_bits())
+}
+
+pub fn put_len(mut out: std.bytes.Bytes, v: u64) {
+    if v > std.u32.MAX.to_u64() {
+        out.push_u32_le(std.u32.MAX)
+    } else {
+        out.push_u32_le(v.to_u32())
+    }
+}
+
+pub fn put_raw(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_bytes(b)
+}
+
+pub fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+pub fn fits(buf: [u8], at: u64, need: u64) -> bool {
+    need <= buf.len() && at <= buf.len() - need
+}
+
+pub fn u8_at(buf: [u8], at: u64) -> Option<u8> {
+    if fits(buf, at, 1) {
+        return .Some(buf[at])
+    }
+    .None
+}
+
+pub fn u32_at(buf: [u8], at: u64) -> Option<u32> {
+    if !fits(buf, at, 4) {
+        return .None
+    }
+    let v: u32 = buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at +
+    3].to_u32() << 24)
+    .Some(v)
+}
+
+pub fn u64_at(buf: [u8], at: u64) -> Option<u64> {
+    if !fits(buf, at, 8) {
+        return .None
+    }
+    let lo: u64 = u32_at(buf, at)?.to_u64()
+    let hi: u64 = u32_at(buf, at + 4)?.to_u64()
+    .Some(lo | (hi << 32))
+}
+
+pub fn i64_at(buf: [u8], at: u64) -> Option<i64> {
+    let bits: u64 = u64_at(buf, at)?
+    .Some(bits.to_i64())
+}
+
+pub fn f64_at(buf: [u8], at: u64) -> Option<f64> {
+    let bits: u64 = u64_at(buf, at)?
+    .Some(f64.from_bits(bits))
+}
+
+/// Span of a length-prefixed payload, refusing a tail that runs past the buffer.
+pub fn span_at(buf: [u8], at: u64) -> Option<(u64, u64)> {
+    let n: u64 = u32_at(buf, at)?.to_u64()
+    let start: u64 = at + 4
+    if !fits(buf, start, n) {
+        return .None
+    }
+    .Some((start, n))
+}

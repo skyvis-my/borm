@@ -1,0 +1,257 @@
+namespace bf_d1.tests.batch
+
+priv fn reject(b: bf_d1.Batch) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.Plan, bf_d1.D1Error> = try bf_d1.preflight(b)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn filled() -> bf_d1.Batch {
+    let b = bf_d1.Batch.new()
+    let ins = bf_d1.Statement.meta("INSERT INTO users (id, name, score, tags, payload) VALUES (?1, ?2, ?3, ?4, ?5)")
+    ins.bind_i64(11)
+    ins.bind_text("user-11")
+    ins.bind_f64(11.25)
+    ins.bind_text("a,b")
+    ins.bind_blob([1u8, 2, 3].to_vec())
+    b.add(ins)
+    let sel = bf_d1.Statement.new("SELECT id, name FROM users WHERE id = ?1")
+    sel.bind_i64(11)
+    b.add(sel)
+    b.continue_from("pos-1")
+    b
+}
+
+priv fn blob_text(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        b.push_byte(120)
+    }
+    b.into_vec().to_str() ?? ""
+}
+
+priv fn ascii(b: [u8]) -> str {
+    // Only used to look for name strings, which are ASCII in the fixture.
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+test "the size preflight reports is the size the encoder writes" {
+    // The host allocates one buffer from this number, so an under-count is a memory bug and an
+    // over-count is a wasted copy. Neither is acceptable, and only equality is testable.
+    let b = filled()
+    let plan = bf_d1.preflight(b)?
+    let bytes = bf_d1.encode_request_vec(b)?
+    assert plan.wire_bytes.to_u64() == bytes.len()
+    assert bf_d1.request_size(b) == bytes.len()
+    assert plan.statements == 2
+    assert plan.binds == 6
+    assert plan.max_index == 5
+    assert plan.reading == 1
+    assert plan.sql_bytes == b.stmts[0].sql.len().to_u32() + b.stmts[1].sql.len().to_u32()
+}
+
+test "the request envelope describes itself byte for byte" {
+    let b = filled()
+    let bytes = bf_d1.encode_request_vec(b)?
+    let buf = bytes.view_of()
+    assert bf_d1.codec.u32_at(buf, 0) == .Some(bf_d1.REQ_MAGIC)
+    assert bf_d1.codec.u8_at(buf, 4) == .Some(bf_d1.WIRE_VERSION)
+    assert bf_d1.codec.u8_at(buf, 5) == .Some(bf_d1.BatchMode.tag(bf_d1.BatchMode.Atomic))
+    assert bf_d1.codec.u32_at(buf, 6) == .Some(2)
+    assert bf_d1.codec.u32_at(buf, 10) == .Some(0)
+    assert bf_d1.codec.u8_at(buf, 14) == .Some(1)
+    let (off, len) = bf_d1.codec.span_at(buf, 15).unwrap_or((0, 0))
+    assert len == 5
+    assert ascii(buf[off..off + len]) == "pos-1"
+    // Statement one: sql, returns tag, bind count, then the values in index order.
+    let at: u64 = 15 + 4 + len
+    let (so, sl) = bf_d1.codec.span_at(buf, at).unwrap_or((0, 0))
+    assert ascii(buf[so..so + sl]) == b.stmts[0].sql
+    at = so + sl
+    assert bf_d1.codec.u8_at(buf, at) == .Some(bf_d1.Returns.tag(bf_d1.Returns.Meta))
+    at += 1
+    assert bf_d1.codec.u32_at(buf, at) == .Some(5)
+    at += 4
+    // Walked by tag width, not by a hardcoded offset per value: the order the encoder chose
+    // is the order the host hands to bind(), so it is the thing under test.
+    let tags = [bf_d1.TAG_INT, bf_d1.TAG_TEXT, bf_d1.TAG_REAL, bf_d1.TAG_TEXT, bf_d1.TAG_BLOB]
+    for k in 0..5 {
+        assert bf_d1.codec.u8_at(buf, at).unwrap_or(0) == tags[k]
+        at = skip_cell(buf, at)
+    }
+    // The bind list ends exactly where statement two's length prefix begins, and statement two
+    // ends exactly at the buffer: the envelope describes all of itself and nothing more.
+    assert bf_d1.codec.u32_at(buf, at) == .Some(b.stmts[1].sql.len().to_u32())
+    assert ascii(buf[so..so + sl]).contains("?5")
+    let (o2, l2) = bf_d1.codec.span_at(buf, at).unwrap_or((0, 0))
+    assert ascii(buf[o2..o2 + l2]) == b.stmts[1].sql
+    at = o2 + l2
+    assert bf_d1.codec.u8_at(buf, at) == .Some(bf_d1.Returns.tag(bf_d1.Returns.Rows))
+    at += 1
+    assert bf_d1.codec.u32_at(buf, at) == .Some(1)
+    at += 4
+    assert bf_d1.codec.u8_at(buf, at).unwrap_or(0) == bf_d1.TAG_INT
+    at += 9
+    assert at == bytes.len()
+}
+
+/// Offset just past the cell that starts at `at`, where `at` is the tag byte. Text and blob
+/// are read by their own prefix, so the walk cannot be a fixed stride.
+priv fn skip_cell(buf: [u8], at: u64) -> u64 {
+    let tag = bf_d1.codec.u8_at(buf, at).unwrap_or(0)
+    if tag == bf_d1.TAG_NULL {
+        return at + 1
+    }
+    if tag == bf_d1.TAG_INT || tag == bf_d1.TAG_REAL {
+        return at + 9
+    }
+    let (o, l) = bf_d1.codec.span_at(buf, at + 1).unwrap_or((0, 0))
+    o + l
+}
+
+test "asking for names changes one byte, not the payload" {
+    // `Returns.Rows` and `Returns.RowsNamed` encode the same binds and the same SQL. What
+    // differs is the one-byte returns tag; the host turns that into "project the row values"
+    // versus "project the row values and the key list", so no name string is ever implied by
+    // the request layout.
+    let plain = bf_d1.Batch.new()
+    plain.add(one())
+    let named = bf_d1.Batch.new()
+    let st = one()
+    st.asking_rows_named()
+    named.add(st)
+    let a = bf_d1.encode_request_vec(plain)?
+    let bb = bf_d1.encode_request_vec(named)?
+    assert a.len() == bb.len()
+    // Header is 15 bytes, then one length-prefixed sql string; the returns tag follows it.
+    let tag_at: u64 = 15 + 4 + one().sql.len()
+    assert bf_d1.codec.u8_at(a.view_of(), tag_at) == .Some(bf_d1.Returns.tag(bf_d1.Returns.Rows))
+    assert bf_d1.codec.u8_at(bb.view_of(), tag_at) == .Some(bf_d1.Returns.tag(bf_d1.Returns.RowsNamed))
+    assert a[tag_at] != bb[tag_at]
+    assert a.view_of()[0..tag_at] == bb.view_of()[0..tag_at]
+    assert a.view_of()[tag_at + 1..a.len()] == bb.view_of()[tag_at + 1..bb.len()]
+    // And the row direction is the one that actually saves bytes: a named response carries a
+    // length-prefixed text per column, a positional one carries nothing.
+    assert named.stmts[0].wants_names()
+    assert !plain.stmts[0].wants_names()
+    assert plain.stmts[0].wants_rows()
+    assert !bf_d1.Statement.meta("DELETE FROM t").wants_rows()
+}
+
+priv fn one() -> bf_d1.Statement {
+    let st = bf_d1.Statement.new("SELECT id, name FROM users WHERE id = ?1")
+    st.bind_i64(7)
+    st
+}
+
+test "preflight rejects every breach without writing a request" {
+    assert reject(bf_d1.Batch.new()) == .Some(bf_d1.Code.PreflightSql)
+    let too_many = bf_d1.Batch.new()
+    for i in 0..101 {
+        too_many.add(bf_d1.Statement.meta("DELETE FROM t WHERE id = $$i"))
+    }
+    assert reject(too_many) == .Some(bf_d1.Code.PreflightStatementCount)
+
+    let wide = bf_d1.Batch.new()
+    let st = bf_d1.Statement.new("SELECT ?1")
+    for i in 0..101 {
+        st.bind_i64(1)
+    }
+    wide.add(st)
+    assert reject(wide) == .Some(bf_d1.Code.PreflightBindCount)
+
+    // A gap in the numbering is refused by the SQL scanner before the bind list is even read.
+    let gap = bf_d1.Batch.new()
+    let holed = bf_d1.Statement.new("SELECT ?1, ?3")
+    holed.bind_i64(1)
+    gap.add(holed)
+    assert reject(gap) == .Some(bf_d1.Code.PreflightSql)
+    // Dense numbering with a missing value is the bind-count breach: ?2 is addressed, so the
+    // list has to have two entries even though the caller only bound one.
+    let short = bf_d1.Batch.new()
+    let hole = bf_d1.Statement.new("SELECT ?1, ?2")
+    hole.bind_i64(1)
+    short.add(hole)
+    assert reject(short) == .Some(bf_d1.Code.PreflightBindCount)
+
+    let long = bf_d1.Batch.new()
+    let big = bf_d1.Statement.new("SELECT ?1")
+    big.bind_text(blob_text(1_000_001))
+    long.add(big)
+    assert reject(long) == .Some(bf_d1.Code.PreflightBindSize)
+
+    let sqltext = bf_d1.Batch.new()
+    sqltext.add(bf_d1.Statement.new("SELECT 1 ${blob_text(99_999)}"))
+    assert reject(sqltext) == .Some(bf_d1.Code.PreflightStatementCount)
+
+    let compound = bf_d1.Batch.new()
+    compound.add(bf_d1.Statement.meta("INSERT INTO t VALUES (1); SELECT 2"))
+    assert reject(compound) == .Some(bf_d1.Code.PreflightSql)
+
+    let loose = bf_d1.Batch.new()
+    loose.add(bf_d1.Statement.meta("SELECT ? AS v"))
+    assert reject(loose) == .Some(bf_d1.Code.PreflightSql)
+}
+
+test "a bind the database would rewrite is refused before the call" {
+    // Observed on workerd: bind(NaN) answers null, and past 2^53-1 the low bits are gone.
+    // Neither is an error at D1, so the only place left to say so is here.
+    assert bf_d1.representable(bf_d1.Value.Real(1.0))
+    assert !bf_d1.representable(bf_d1.Value.Real(std.f64.INFINITY))
+    assert !bf_d1.representable(bf_d1.Value.Real(std.f64.NAN))
+    assert bf_d1.representable(bf_d1.Value.Int(bf_d1.SAFE_INT))
+    assert bf_d1.representable(bf_d1.Value.Int(-bf_d1.SAFE_INT))
+    assert !bf_d1.representable(bf_d1.Value.Int(std.i64.MAX))
+    assert bf_d1.representable(bf_d1.Value.Text("x"))
+    assert bf_d1.representable(bf_d1.Value.Null)
+
+    let b = bf_d1.Batch.new()
+    let st = bf_d1.Statement.meta("INSERT INTO t VALUES (?1)")
+    st.bind_f64(std.f64.NAN)
+    b.add(st)
+    assert reject(b) == .Some(bf_d1.Code.PreflightBindValue)
+}
+
+test "tighter keeps the smaller bound and treats an unset scan limit as no opinion" {
+    let a = bf_d1.Limits.default()
+    let b = bf_d1.Limits.default()
+    b.max_binds = 10
+    b.rows_read_limit = 500
+    let c = bf_d1.Limits.tighter(a, b)
+    assert c.max_binds == 10
+    assert c.max_statements == a.max_statements
+    assert c.rows_read_limit == 500
+    assert bf_d1.Limits.tighter(b, bf_d1.Limits.default()).rows_read_limit == 500
+    // A zero on both sides stays zero, which is the "disabled" encoding.
+    assert bf_d1.Limits.tighter(a, a).rows_read_limit == 0
+}
+
+test "param numbers itself and placeholders stay dense" {
+    let b = bf_d1.Batch.new()
+    let st = bf_d1.Statement.new("SELECT count(*) FROM t WHERE id IN (")
+    st.placeholders(3)
+    st.bind_i64(1)
+    st.bind_i64(2)
+    st.bind_i64(3)
+    st.sql.push(") AND name = ")
+    let n = st.param(bf_d1.Value.Text("zed"))
+    assert n == 4
+    b.add(st)
+    let plan = bf_d1.preflight(b)?
+    assert plan.max_index == 4
+    assert plan.binds == 4
+    assert b.stmts[0].index_count() == 4
+}
+
+test "independent is opt-in and says so in the envelope" {
+    let b = filled()
+    assert bf_d1.codec.u8_at(bf_d1.encode_request_vec(b)?.view_of(), 5) == .Some(0)
+    b.independent()
+    assert b.mode == bf_d1.BatchMode.Independent
+    let bytes = bf_d1.encode_request_vec(b)?
+    assert bf_d1.codec.u8_at(bytes.view_of(), 5) == .Some(bf_d1.BatchMode.tag(bf_d1.BatchMode.Independent))
+    b.scan_limit(1000)
+    assert bf_d1.codec.u32_at(bf_d1.encode_request_vec(b)?.view_of(), 10) == .Some(1000)
+}

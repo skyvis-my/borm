@@ -1,0 +1,66 @@
+namespace bf_d1
+
+/// Client-side guardrails for one D1 round trip. Every field is checked before the
+/// envelope leaves the module, so a breach costs zero round trips instead of a
+/// rejected request.
+///
+/// `default` is calibrated against the local workerd binding (2026-12-23, `--experimental`)
+/// rather than the published figures alone. `js/HARNESS.md` records which of these the
+/// engine was observed to enforce, which one differs from the docs, and which two are
+/// documented but not enforceable here at all.
+@derive(Copy)
+pub struct Limits {
+    /// Statements in a single `batch()` call.
+    pub max_statements: u32
+    /// Bind parameters in one statement. SQLite numbers `?NNN` from 1, so index 0 is unused.
+    /// Verified: workerd answers `?1..?100` and rejects `?101` with
+    /// "variable number must be between ?1 and ?100". The hosted docs say 99; callers
+    /// targeting a hosted database should narrow this rather than rely on the engine.
+    pub max_binds: u32
+    /// Rows a single statement may return.
+    pub max_rows: u32
+    /// Bytes of SQL text per statement.
+    pub max_statement_bytes: u32
+    /// Bytes of the whole encoded request envelope.
+    pub max_request_bytes: u32
+    /// Bytes of one Text or Blob bind.
+    pub max_bind_bytes: u32
+    /// Rows D1 may scan before the limit bites. 0 disables the check.
+    ///
+    /// Not a setter. This workerd build exposes neither `getRowsReadLimit()` nor a way to
+    /// configure it, so `bf_d1` reads `meta.rows_read` back and fails the call in `run`
+    /// when the budget was exceeded. The guarantee is "the caller is told", not "the
+    /// engine stopped scanning".
+    pub rows_read_limit: u32
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_statements: 100,
+        max_binds: 100,
+        max_rows: 100_000,
+        max_statement_bytes: 100_000,
+        max_request_bytes: 1_000_000,
+        max_bind_bytes: 1_000_000,
+        rows_read_limit: 0
+    }
+}
+
+/// Tightest of the two, used when a caller narrows a subset of fields.
+pub fn Limits.tighter(a: Limits, b: Limits) -> Limits {
+    Limits {
+        max_statements: std.num.min(a.max_statements, b.max_statements),
+        max_binds: std.num.min(a.max_binds, b.max_binds),
+        max_rows: std.num.min(a.max_rows, b.max_rows),
+        max_statement_bytes: std.num.min(a.max_statement_bytes, b.max_statement_bytes),
+        max_request_bytes: std.num.min(a.max_request_bytes, b.max_request_bytes),
+        max_bind_bytes: std.num.min(a.max_bind_bytes, b.max_bind_bytes),
+        rows_read_limit: if a.rows_read_limit == 0 {
+            b.rows_read_limit
+        } else if b.rows_read_limit == 0 {
+            a.rows_read_limit
+        } else {
+            std.num.min(a.rows_read_limit, b.rows_read_limit)
+        }
+    }
+}

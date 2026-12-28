@@ -12,7 +12,7 @@ Run `make check` for the library, native examples and database probes.
 | JSON derive | Compiled Notice encoder | No JSON validation claim | `make native` |
 | PostgreSQL | Default, null, bound Unicode, returning, update and delete | Duplicate key and required field, recovery via savepoint | `make oracle`, upstream SQL only |
 | SQLite | Same probes on an in-memory database | Same constraints and recovery | `make oracle`, upstream SQL only |
-| D1 | Requires a Worker binding | SQLite alone cannot establish D1 behavior | Separate adapter gate |
+| D1 | Bound parameters, atomic batches, sessions and bookmarks | Rollback and preflight rejection | `make d1-worker` on local workerd only |
 
 Blood 0.0.25 rejected inference of a fourth generic parameter for a callback
 with a polymorphic failure set in the dispatch helper. Returning an inferred

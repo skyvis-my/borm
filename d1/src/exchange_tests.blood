@@ -1,0 +1,214 @@
+namespace bf_d1.tests.exchange
+
+/// A canned transport. A test decides what D1 "returned", so the pipeline can be asserted
+/// without a host: encode, one send, decode, budget check, session advance.
+priv fn txt(mut b: std.bytes.Bytes, t: str) {
+    bf_d1.codec.put_len(mut b, t.len())
+    b.push_str(t)
+}
+
+priv layer Canned: bf_d1.Exchange {
+    fn send(move req: Vec<u8>) -> Vec<u8> fails { bf_d1.D1Error } {
+        booked(asked(req.view_of()))
+    }
+
+    fn round_trips() -> u32 {
+        1
+    }
+}
+
+priv layer Silent: bf_d1.Exchange {
+    fn send(move req: Vec<u8>) -> Vec<u8> fails { bf_d1.D1Error } {
+        bf_d1.empty_response()
+    }
+
+    fn round_trips() -> u32 {
+        1
+    }
+}
+
+/// The position the request asked to continue from. A canned host that does not echo it is a
+/// lying host, and Session.apply is supposed to catch that, so the fake has to be faithful.
+priv fn asked(req: [u8]) -> Option<str> {
+    if bf_d1.codec.u8_at(req, 14).unwrap_or(0) != 1 {
+        return .None
+    }
+    let (o, l) = bf_d1.codec.span_at(req, 15).unwrap_or((0, 0))
+    let outcome: Result<str, std.Malformed> = try std.text.from_utf8_slice(req[o..o + l])
+    match outcome {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+priv fn booked(prior: Option<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut b, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut b, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 0)
+    bf_d1.codec.put_len(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 1)
+    txt(mut b, "pos-2")
+    let flag = if prior.is_some() { 1u8 } else { 0u8 }
+    bf_d1.codec.put_u8(mut b, flag)
+    match prior {
+        .Some(t) => txt(mut b, t)
+        .None => ()
+    }
+    bf_d1.codec.put_u32(mut b, 1)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 5)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 0)
+    b.into_vec()
+}
+
+priv fn one_read() -> bf_d1.Batch {
+    let b = bf_d1.Batch.new()
+    let st = bf_d1.Statement.new("SELECT id FROM t WHERE k = ?1")
+    st.bind_i64(1)
+    b.add(st)
+    b
+}
+
+priv fn run_reject(mut b: bf_d1.Batch) -> Option<bf_d1.Code> needs { bf_d1.Exchange } {
+    let outcome: Result<bf_d1.Response, bf_d1.D1Error> = try bf_d1.run(b)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn run_code(move raw: Vec<u8>) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.Response, bf_d1.D1Error> = try bf_d1.decode_response(move raw)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+test "a batch costs one send and comes back decoded" {
+    provide { bf_d1.tests.exchange.Canned } {
+        // encode_request runs before send, so a Preflight* code here can only have come from
+        // before the boundary: the rejection is what proves the round trip was never bought.
+        let r = bf_d1.run(one_read())?
+        assert r.ok
+        assert r.result_count() == 1
+        assert r.rows_read(0) == 5
+        assert r.bookmark() == .Some("pos-2")
+        assert bf_d1.Exchange.round_trips() == 1
+    }
+}
+
+test "an oversized read is still refused after the answer arrives" {
+    provide { bf_d1.tests.exchange.Canned } {
+        // The engine cannot be given this limit on the build we verified against, so the only
+        // honest guarantee is that the caller is told. Fail loudly, not silently.
+        let loose = one_read()
+        assert run_reject(mut loose) == .None
+        let tight = one_read()
+        tight.scan_limit(2)
+        assert run_reject(mut tight) == .Some(bf_d1.Code.RowLimitExceeded)
+        let exact = one_read()
+        exact.scan_limit(5)
+        assert run_reject(mut exact) == .None
+    }
+}
+
+test "the budget predicate and the failure read the same number" {
+    let r = bf_d1.decode_response(booked(.None))?
+    assert !bf_d1.over_scan_budget(r, 0)
+    assert !bf_d1.over_scan_budget(r, 5)
+    assert bf_d1.over_scan_budget(r, 4)
+    assert r.total_rows_read() == 5
+    // limit 0 is "disabled", not "no rows allowed".
+    bf_d1.check_scan_budget(r, 0)?
+    bf_d1.check_scan_budget(r, 5)?
+    let outcome: Result<(), bf_d1.D1Error> = try bf_d1.check_scan_budget(r, 1)
+    if outcome.is_err() {
+        assert true
+    } else {
+        assert false
+    }
+}
+
+test "run_in advances the session and refuses a host with no bookmark" {
+    provide { bf_d1.tests.exchange.Canned } {
+        let s = bf_d1.Session.new(1)
+        let (next, r) = bf_d1.run_in(s, mut one_read())?
+        assert r.ok
+        assert next.round_trips == 1
+        assert next.bookmark == .Some("pos-2")
+        assert next.attached()
+        // The next batch carries it, so read-your-writes ordering survives the round trip.
+        let again = next.begin()
+        assert again.bookmark == .Some("pos-2")
+        let (moved, _) = bf_d1.run_in(next, mut one_read())?
+        assert moved.round_trips == 2
+        assert !moved.looks_stale(4)
+        assert moved.looks_stale(1)
+    }
+    provide { bf_d1.tests.exchange.Silent } {
+        let s = bf_d1.Session.new(2)
+        let outcome: Result<(bf_d1.Session, bf_d1.Response), bf_d1.D1Error> = try bf_d1.run_in(s, mut one_read())
+        if outcome.is_err() {
+            assert true
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a batch rejected before the boundary never spends a round trip" {
+    provide { bf_d1.tests.exchange.Canned } {
+        assert run_reject(mut bf_d1.Batch.new()) == .Some(bf_d1.Code.PreflightSql)
+        let compound = bf_d1.Batch.new()
+        compound.add(bf_d1.Statement.meta("DELETE FROM t; SELECT 1"))
+        assert run_reject(mut compound) == .Some(bf_d1.Code.PreflightSql)
+    }
+}
+
+test "codes map to numbers both ways, and only preflight ones promise zero cost" {
+    let all = [
+        bf_d1.Code.Ok, bf_d1.Code.PreflightSql, bf_d1.Code.PreflightBindCount, bf_d1.Code.PreflightBindSize,
+        bf_d1.Code.PreflightStatementCount, bf_d1.Code.PreflightRequestSize, bf_d1.Code.PreflightRowLimit,
+        bf_d1.Code.EnvelopeBad, bf_d1.Code.HostRejected, bf_d1.Code.HostUnavailable,
+        bf_d1.Code.DecodeTypeMismatch, bf_d1.Code.DecodeTruncated, bf_d1.Code.StaleBookmark,
+        bf_d1.Code.PreflightBindValue, bf_d1.Code.RowLimitExceeded
+    ]
+    for i in 0..all.len() {
+        let c = all[i]
+        let n = bf_d1.Code.num(c)
+        assert n == i.to_u32()
+        assert bf_d1.Code.from_num(n) == .Some(c)
+        // The accepting set is {1..6, 13}: PreflightBindValue was added after the block and
+        // still promises zero cost, so a range test would have quietly missed it.
+        let wants = n == 1 || n == 2 || n == 3 || n == 4 || n == 5 || n == 6 || n == 13
+        assert bf_d1.D1Error.preflight(c) == wants
+        assert bf_d1.D1Error.is_ok(c) == (n == 0)
+    }
+    // The host sends back a number it got from a different build: unknown is unknown.
+    assert bf_d1.Code.from_num(std.u32.MAX).is_none()
+    assert bf_d1.Code.from_num(99).is_none()
+}
+
+test "the wire refuses a frame it cannot bound" {
+    provide { bf_d1.tests.exchange.Silent } {
+        assert run_reject(mut one_read()) == .None
+    }
+    // A request whose magic is right but whose statement count lies is refused at the frame,
+    // not at the host, so the number of round trips stays zero.
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut b, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut b, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 4_000_000_000)
+    bf_d1.codec.put_u32(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 0)
+    assert run_code(b.into_vec()) == .Some(bf_d1.Code.EnvelopeBad)
+}

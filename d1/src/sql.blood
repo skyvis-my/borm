@@ -1,0 +1,277 @@
+namespace bf_d1.sql
+
+/// What a SQL string asks its caller to bind.
+///
+/// D1 forwards to SQLite, where `?NNN` binds by *index*, not by position of
+/// appearance. The `bf_d1` contract is therefore numbered SQL: placeholder `?N`
+/// takes `binds[N - 1]`, repeats reuse the same value, and rows come back
+/// positionally. `Params` records enough to refuse anything that would make the
+/// bind order ambiguous.
+@derive(Copy)
+pub struct Params {
+    /// Highest `?NNN` index seen; also the required bind count.
+    pub max_index: u32
+    /// How many distinct indexes appear. Less than `max_index` means a placeholder repeats.
+    pub distinct: u32
+    /// A bare `?` appeared, whose index SQLite assigns implicitly.
+    pub has_anonymous: bool
+    /// A `:name`, `@name` or `$name` parameter appeared.
+    pub has_named: bool
+}
+
+@derive(Copy, Eq)
+pub enum SpanKind {
+    /// `?NNN`
+    Numbered
+    /// bare `?`
+    Anonymous
+    /// `:name`, `@name`, `$name`
+    Named
+}
+
+/// One placeholder occurrence, with its byte offset so callers can rewrite in place.
+@derive(Copy)
+pub struct Span {
+    pub kind: SpanKind
+    pub at: u32
+    pub len: u32
+    /// 1-based index for `Numbered`; 0 for the forms that lack one.
+    pub index: u32
+}
+
+/// Scans placeholders, skipping string literals, quoted identifiers and comments.
+/// `?' inside a literal is data, so a scanner that counts bytes would over-bind.
+pub fn walk(sql: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            i = skip_delimited(sql, i, c)
+            continue
+        }
+        if c == '[' {
+            i = skip_bracketed(sql, i)
+            continue
+        }
+        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i = skip_line_comment(sql, i)
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i = skip_block_comment(sql, i)
+            continue
+        }
+        if c == ':' || c == '@' || c == '$' {
+            let after = i + 1
+            // `::` is PostgreSQL-style casting and never reaches D1; a bare `$`
+            // with no identifier characters is not a parameter either.
+            if after < n && is_param_char(sql.byte(after)) {
+                let j = after
+                while j < n && is_param_char(sql.byte(j)) {
+                    j += 1
+                }
+                out.push(Span { kind: .Named, at: i.to_u32(), len: (j - i).to_u32(), index: 0 })
+                i = j
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '?' {
+            let j = i + 1
+            let digits: u32 = 0
+            let acc: u32 = 0
+            while j < n && sql.byte(j) >= '0' && sql.byte(j) <= '9' {
+                acc = acc * 10 + (sql.byte(j) - '0').to_u32()
+                digits += 1
+                j += 1
+            }
+            if digits == 0 {
+                out.push(Span { kind: .Anonymous, at: i.to_u32(), len: 1, index: 0 })
+            } else {
+                out.push(Span { kind: .Numbered, at: i.to_u32(), len: 1 + digits, index: acc })
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn analyse(sql: str) -> Params {
+    let spans = walk(sql)
+    let seen: Vec<bool> = []
+    let params: Params = Params { max_index: 0, distinct: 0, has_anonymous: false, has_named: false }
+    for sp in spans {
+        match sp.kind {
+            .Anonymous => params.has_anonymous = true
+            .Named => params.has_named = true
+            .Numbered => {
+                while seen.len() <= sp.index.to_u64() {
+                    seen.push(false)
+                }
+                seen[sp.index] = true
+                if sp.index > params.max_index {
+                    params.max_index = sp.index
+                }
+            }
+        }
+    }
+    for k in 1..=params.max_index {
+        if seen[k.to_u64()] {
+            params.distinct += 1
+        }
+    }
+    params
+}
+
+/// Rewrites every placeholder to a dense `?1..?N` form in appearance order, which is
+/// how SQL reaches the bind list. Named and anonymous parameters both gain an index;
+/// an existing `?NNN` keeps its relative slot only when the numbering is already dense.
+pub fn numberize(sql: str) -> str fails { std.Malformed } {
+    let spans = walk(sql)
+    if spans.len() == 0 {
+        return sql.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    let next: u32 = 1
+    for sp in spans {
+        let at = sp.at.to_u64()
+        out.push_str(sql[cursor..at])
+        out.push_byte('?')
+        push_u32_decimal(mut out, next)
+        cursor = at + sp.len.to_u64()
+        next += 1
+    }
+    out.push_str(sql[cursor..sql.len()])
+    out.to_str()?
+}
+
+/// Rejects SQL whose bind order could not be determined, naming the reason.
+pub fn check(sql: str) -> Params fails { bf_d1.D1Error } {
+    if sql.len() == 0 {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "empty sql")
+    }
+    let params = analyse(sql)
+    if params.has_named {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "named parameters are not ordered")
+    }
+    if params.has_anonymous && params.max_index > 0 {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "mixes ? with ?NNN")
+    }
+    if params.has_anonymous {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "unnumbered ? placeholder")
+    }
+    if params.max_index > 0 && params.distinct != params.max_index {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "gap in ?NNN numbering")
+    }
+    params
+}
+
+/// How many statements the SQL contains, counted at top level.
+///
+/// A prepared statement takes one, and workerd's D1 does not say so: under 2026-12-23
+/// `prepare("SELECT 1 AS a; SELECT 2 AS b").raw()` answers `[[2]]`. The first statement
+/// runs and its rows are discarded rather than reported, so the count has to be checked
+/// here rather than left to the engine to reject.
+pub fn statement_count(sql: str) -> u32 {
+    let n = sql.len()
+    let i: u64 = 0
+    let open = false
+    while i < n {
+        let c = sql.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            i = skip_delimited(sql, i, c)
+            continue
+        }
+        if c == '[' {
+            i = skip_bracketed(sql, i)
+            continue
+        }
+        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i = skip_line_comment(sql, i)
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i = skip_block_comment(sql, i)
+            continue
+        }
+        if c == ';' {
+            open = true
+            i += 1
+            continue
+        }
+        if open && c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            return 2
+        }
+        i += 1
+    }
+    1
+}
+
+priv fn is_param_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Opens at a quote byte and returns the offset just past the closing quote.
+/// Doubling the quote is the SQL escape, so `''` inside `'...'` stays in the literal.
+priv fn skip_delimited(sql: str, start: u64, quote: u8) -> u64 {
+    let n = sql.len()
+    let i = start + 1
+    while i < n {
+        if sql.byte(i) == quote {
+            if i + 1 < n && sql.byte(i + 1) == quote {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn skip_bracketed(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start + 1
+    while i < n {
+        if sql.byte(i) == ']' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn skip_line_comment(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start + 2
+    while i < n {
+        if sql.byte(i) == '\n' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn skip_block_comment(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start + 2
+    while i < n {
+        if sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
+            return i + 2
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn push_u32_decimal(mut out: std.bytes.Bytes, v: u32) {
+    let digits = std.text.show(v)
+    out.push_str(digits)
+}

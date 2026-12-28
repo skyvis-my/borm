@@ -1,0 +1,128 @@
+namespace bf_d1.tests.wire
+
+priv fn bytes(v: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    bf_d1.codec.put_raw(mut out, v)
+    out
+}
+
+test "fixed-width writes are little-endian" {
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut b, 0x12345678)
+    bf_d1.codec.put_i64(mut b, 1)
+    assert b.view_of()[0..4] == [0x78, 0x56, 0x34, 0x12]
+    assert b.view_of()[4..12] == [1, 0, 0, 0, 0, 0, 0, 0]
+    assert b.len() == 12
+}
+
+test "a negative i64 crosses as two's-complement bits" {
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_i64(mut b, -1)
+    assert b.view_of() == [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    assert bf_d1.codec.i64_at(b.view_of(), 0) == .Some(-1)
+    let hi = std.bytes.Bytes.new()
+    bf_d1.codec.put_i64(mut hi, std.i64.MIN)
+    assert bf_d1.codec.i64_at(hi.view_of(), 0) == .Some(std.i64.MIN)
+}
+
+test "f64 crosses as bits, so the host never reparses a decimal" {
+    let b = std.bytes.Bytes.new()
+    let want: f64 = 3.5
+    bf_d1.codec.put_f64(mut b, want)
+    assert bf_d1.codec.f64_at(b.view_of(), 0).unwrap_or(0.0).to_bits() == want.to_bits()
+    // A lossless round trip, not a printed approximation.
+    assert bf_d1.codec.f64_at(b.view_of(), 0).unwrap_or(0.0) == want
+}
+
+test "lengths saturate instead of truncating" {
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_len(mut b, std.u64.MAX)
+    assert bf_d1.codec.u32_at(b.view_of(), 0) == .Some(std.u32.MAX)
+    // Clamping upward would claim a payload that does not exist; the reader must refuse it.
+    assert bf_d1.codec.span_at(b.view_of(), 0) == .None
+}
+
+test "reads outside the buffer are refused, not wrapped" {
+    let b = bytes([1, 2, 3])
+    assert bf_d1.codec.fits(b.view_of(), 0, 3)
+    assert !bf_d1.codec.fits(b.view_of(), 0, 4)
+    assert !bf_d1.codec.fits(b.view_of(), 1, 3)
+    assert bf_d1.codec.u8_at(b.view_of(), 2) == .Some(3)
+    assert bf_d1.codec.u8_at(b.view_of(), 3) == .None
+    // Every width must refuse at the last offset where it cannot complete.
+    assert bf_d1.codec.u32_at(b.view_of(), 0) == .None
+    assert bf_d1.codec.u64_at(b.view_of(), 0) == .None
+    assert bf_d1.codec.i64_at(b.view_of(), 0) == .None
+    assert bf_d1.codec.f64_at(b.view_of(), 0) == .None
+}
+
+test "span_at returns the payload, not the prefix" {
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_len(mut b, 3)
+    bf_d1.codec.put_raw(mut b, [7, 8, 9])
+    let got = bf_d1.codec.span_at(b.view_of(), 0).unwrap_or((0, 0))
+    let start = got.0
+    let len = got.1
+    assert start == 4
+    assert len == 3
+    assert b.view_of()[start..start + len] == [7, 8, 9]
+    // A prefix that claims more than the tail holds is the classic truncation. It has to read
+    // as absent, and as present the moment the missing byte arrives -- same offset, both ways.
+    let tail = b.len()
+    bf_d1.codec.put_len(mut b, 4)
+    bf_d1.codec.put_raw(mut b, [1u8, 2, 3])
+    assert bf_d1.codec.span_at(b.view_of(), tail) == .None
+    b.push_byte(4)
+    assert bf_d1.codec.span_at(b.view_of(), tail).unwrap_or((0, 0)) == (tail + 4, 4)
+    assert bf_d1.codec.u32_at(b.view_of(), 0) == .Some(3)
+}
+
+test "kind and tag agree for every value" {
+    let vals = [bf_d1.Value.Null, bf_d1.Value.Int(-5), bf_d1.Value.Real(1.5), bf_d1.Value.Text("s"), bf_d1.Value.Blob([1u8].to_vec())]
+    let kinds = [bf_d1.Kind.Null, bf_d1.Kind.Integer, bf_d1.Kind.Real, bf_d1.Kind.Text, bf_d1.Kind.Blob]
+    let tags = [bf_d1.TAG_NULL, 1, 2, 3, bf_d1.TAG_BLOB]
+    for i in 0..vals.len() {
+        assert vals[i].kind() == kinds[i]
+        assert bf_d1.Value.tag(vals[i]) == tags[i]
+        assert bf_d1.Value.is_null(vals[i]) == (i == 0)
+    }
+    // Tags are the wire contract with the JS host, so an unmapped byte is not a value.
+    assert bf_d1.Returns.from_tag(9) == .None
+    assert bf_d1.BatchMode.from_tag(9) == .None
+    assert bf_d1.Returns.from_tag(bf_d1.Returns.tag(bf_d1.Returns.RowsNamed)) == .Some(bf_d1.Returns.RowsNamed)
+    assert bf_d1.BatchMode.from_tag(bf_d1.BatchMode.tag(bf_d1.BatchMode.Independent)) == .Some(bf_d1.BatchMode.Independent)
+}
+
+test "accessors only yield the variant they were asked for" {
+    assert bf_d1.Value.as_i64(bf_d1.Value.Int(3)) == .Some(3)
+    assert bf_d1.Value.as_i64(bf_d1.Value.Real(3.0)) == .None
+    assert bf_d1.Value.as_f64(bf_d1.Value.Real(3.0)) == .Some(3.0)
+    // Int widens on request: a REAL column in D1 can arrive integer-tagged, and refusing
+    // that would make the caller guess. Nothing else coerces.
+    assert bf_d1.Value.as_f64(bf_d1.Value.Int(3)) == .Some(3.0)
+    assert bf_d1.Value.as_f64(bf_d1.Value.Text("3")) == .None
+    assert bf_d1.Value.as_i64(bf_d1.Value.Text("3")) == .None
+    assert bf_d1.Value.as_text(bf_d1.Value.Text("x")) == .Some("x")
+    assert bf_d1.Value.as_text(bf_d1.Value.Blob([120u8].to_vec())) == .None
+    assert bf_d1.Value.text_len(bf_d1.Value.Text("héllo")) == 6
+    assert bf_d1.Value.text_len(bf_d1.Value.Int(12345)) == 0
+    if bf_d1.Value.as_blob(bf_d1.Value.Blob([1u8, 2].to_vec())) is .Some(v) {
+        assert v == [1, 2]
+    } else {
+        assert false
+    }
+}
+
+test "a value survives put_value and the response decoder" {
+    // encode side is the same writer the request envelope uses, so this pins the byte layout
+    // the host has to mirror rather than the module's own reading of it.
+    let b = std.bytes.Bytes.new()
+    bf_d1.put_value(mut b, bf_d1.Value.Text("ab"))
+    assert b.view_of()[0] == bf_d1.TAG_TEXT
+    assert bf_d1.codec.u32_at(b.view_of(), 1) == .Some(2)
+    assert b.view_of()[5..7] == [97, 98]
+    assert b.len() == 7
+    let n = std.bytes.Bytes.new()
+    bf_d1.put_value(mut n, bf_d1.Value.Null)
+    assert n.view_of() == [0]
+}

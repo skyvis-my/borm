@@ -1,0 +1,101 @@
+namespace bf_d1.tests.abi
+
+// `@export` functions are callable from Blood only inside a root body -- a test, `main`, or a
+// native library root -- so every call below is written out rather than wrapped in a helper.
+// That is itself a finding: the Worker ABI has no in-package caller, and the only thing standing
+// between it and a silent contract break is a test that reads the bytes back.
+//
+// `probe` is a real empty buffer rather than the literal `[]`: the out slot is a mutable slice,
+// and a zero-sized array literal has no storage to hand out.
+
+test "the probe call reports the size without needing a buffer" {
+    let probe: Vec<u8> = []
+    // The host allocates from the first return value, so an over- or under-report is a memory bug
+    // on the far side of the boundary and cannot be caught there.
+    let need = bf_d1.wasm.case_request(2, 4242, [], mut probe.view_of_mut())
+    assert need > 0
+    let buf: Vec<u8> = Vec.filled(need.to_u64(), 0u8)
+    let written = bf_d1.wasm.case_request(2, 4242, [], mut buf.view_of_mut())
+    assert written == need
+    assert bf_d1.codec.u32_at(buf.view_of(), 0) == .Some(bf_d1.REQ_MAGIC)
+    // A full buffer must answer the same size, and a short one must report the need rather than
+    // write a partial frame the host would then hand to D1.
+    assert bf_d1.wasm.case_request(2, 4242, [], mut buf.view_of_mut()) == written
+    let short = buf.slice(0, need.to_u64() - 1)
+    assert bf_d1.wasm.case_request(2, 4242, [], mut short.view_of_mut()) == need
+}
+
+test "a rejected case reaches the host as a coded negative, not an empty buffer" {
+    let probe: Vec<u8> = []
+    // `-1 - Code.num` is the only status channel across this ABI.
+    for case in [10u32, 11, 16, 17, 18] {
+        let v = bf_d1.wasm.case_request(case, 4242, [], mut probe.view_of_mut())
+        assert v < 0
+        let code = bf_d1.wasm.rejection(v).unwrap_or(bf_d1.Code.Ok)
+        assert code != bf_d1.Code.Ok
+        assert bf_d1.D1Error.preflight(code)
+    }
+    assert bf_d1.wasm.rejection(0).is_none()
+    assert bf_d1.wasm.rejection(4096).is_none()
+    assert bf_d1.wasm.rejection(-1) == .Some(bf_d1.Code.Ok)
+    // A number the other side does not have is reported as unknown, never guessed into a code.
+    assert bf_d1.wasm.rejection(-1000).is_none()
+}
+
+test "case metadata is total over the ids the host will ask for" {
+    let probe: Vec<u8> = []
+    let n = bf_d1.wasm.case_count()
+    assert n == 19
+    // The host reads names before it knows whether an id exists; a bad id must not trap.
+    assert bf_d1.wasm.case_name(std.u32.MAX, mut probe.view_of_mut()) >= 0
+    for i in 0..n.to_u64() {
+        let len = bf_d1.wasm.case_name(i.to_u32(), mut probe.view_of_mut())
+        assert len > 0
+        let buf: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
+        assert bf_d1.wasm.case_name(i.to_u32(), mut buf.view_of_mut()) == len
+        assert (std.text.from_utf8_slice(buf.view_of()) ?? "").len() == len.to_u64()
+        let flagged = bf_d1.wasm.case_preflight_only(i.to_u32())
+        assert flagged == 0 || flagged == 1
+    }
+    for c in [10u32, 11, 16, 17, 18] {
+        assert bf_d1.wasm.case_preflight_only(c) == 1
+    }
+}
+
+test "the wire version is what the host compares against" {
+    // Packed as 0xD1 << 8 | version so no call needs a BigInt on either side.
+    let v = bf_d1.wasm.wire_version()
+    assert v == 53505
+    assert v >> 8 == 0xD1
+    assert (v & 0xff).to_u32() == bf_d1.WIRE_VERSION.to_u32()
+}
+
+test "generic sql crosses without a harness case id" {
+    let probe: Vec<u8> = []
+    // The application path: a caller-supplied statement plus one integer bind.
+    let sql = std.bytes.of_str("SELECT name FROM users WHERE id = ?1")
+    let want = bf_d1.wasm.sql_request(sql.view_of(), 4321, mut probe.view_of_mut())
+    assert want > 0
+    let buf: Vec<u8> = Vec.filled(want.to_u64(), 0u8)
+    assert bf_d1.wasm.sql_request(sql.view_of(), 4321, mut buf.view_of_mut()) == want
+    assert bf_d1.codec.u32_at(buf.view_of(), 0) == .Some(bf_d1.REQ_MAGIC)
+    assert bf_d1.codec.u32_at(buf.view_of(), 6) == .Some(1)
+    // Bytes that are not text are refused, not encoded as an empty statement.
+    let junk: Vec<u8> = [0xf0u8, 0x28, 0x8c, 0x28].to_vec()
+    let bad = bf_d1.wasm.sql_request(junk.view_of(), 1, mut probe.view_of_mut())
+    assert bf_d1.wasm.rejection(bad) == .Some(bf_d1.Code.EnvelopeBad)
+}
+
+test "verify is driven by the envelope, so a forged one fails" {
+    let probe: Vec<u8> = []
+    let size = bf_d1.wasm.case_request(3, 11, [], mut probe.view_of_mut())
+    let buf: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    bf_d1.wasm.case_request(3, 11, [], mut buf.view_of_mut())
+    // An empty response, the request echoed back, and a truncated response are all non-passing;
+    // only a well-formed answer from the host can score 0.
+    assert bf_d1.wasm.case_verify(3, 11, probe.view_of()) != 0
+    assert bf_d1.wasm.case_verify(3, 11, buf.view_of()) != 0
+    assert bf_d1.wasm.case_verify(3, 11, buf.view_of()[0..3]) != 0
+    assert bf_d1.wasm.rollback_verify([]) != 0
+    assert bf_d1.wasm.rollback_request(mut probe.view_of_mut()) > 0
+}

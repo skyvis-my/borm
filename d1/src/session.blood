@@ -1,0 +1,79 @@
+namespace bf_d1
+
+/// D1 has no interactive transaction, so a `Session` is the only way to order writes
+/// causally across round trips: each batch continues from the bookmark the previous one
+/// returned. Bookmarks are opaque to us; what this type guarantees is that they never
+/// move backwards and that a response belongs to the session that asked for it.
+pub struct Session {
+    pub id: u64
+    pub bookmark: Option<str>
+    /// Round trips this session has spent. The harness asserts this equals the number of
+    /// statements groups the caller asked for, which is host-call minimization stated as a
+    /// value the app can actually read.
+    pub round_trips: u32
+    pub statements: u32
+}
+
+pub fn Session.new(id: u64) -> Session {
+    Session { id: id, bookmark: .None, round_trips: 0, statements: 0 }
+}
+
+/// Continues a session from a bookmark captured earlier, e.g. one handed to another
+/// Worker or persisted alongside a job row.
+pub fn Session.resume(id: u64, move bookmark: str) -> Session {
+    Session { id: id, bookmark: .Some(move bookmark), round_trips: 0, statements: 0 }
+}
+
+/// Starts a batch already carrying this session's bookmark.
+pub fn Session.begin(s: Session) -> Batch {
+    let b = Batch.new()
+    match s.bookmark {
+        .Some(bm) => b.continue_from(bm.clone())
+        .None => ()
+    }
+    b
+}
+
+/// Applies a successful response's bookmark to the session.
+///
+/// The response echoes the bookmark the request carried. A mismatch means the response
+/// belongs to a different session position, so continuing would silently read stale data:
+/// this fails instead of accepting it.
+pub fn Session.apply(move s: Session, r: Response) -> Session fails { D1Error } {
+    if !r.ok {
+        match r.error() {
+            .Some(e) => fail e
+            .None => fail D1Error.new(.HostRejected)
+        }
+    }
+    let echoed = r.prior_bookmark()
+    match (s.bookmark, echoed) {
+        (.Some(have), .Some(got)) => if have != got {
+            fail D1Error.with_detail(.StaleBookmark, "response bookmark does not match session")
+        }
+        (.Some(_), .None) => fail D1Error.with_detail(.StaleBookmark, "response dropped the session bookmark")
+        (.None, _) => ()
+    }
+    let next = r.bookmark()
+    if next.is_none() && s.bookmark.is_none() {
+        fail D1Error.with_detail(.StaleBookmark, "host returned no bookmark")
+    }
+    match next {
+        .Some(bm) => s.bookmark = .Some(bm)
+        .None => ()
+    }
+    s.round_trips += 1
+    s.statements += r.result_count()
+    s
+}
+
+/// Whether a session has anything to continue from.
+pub fn Session.attached(s: Session) -> bool {
+    s.bookmark.is_some()
+}
+
+/// D1 bookmarks are only valid for a bounded window. A caller that resumes after a long
+/// gap must be told rather than reading a rewound database.
+pub fn Session.looks_stale(s: Session, max_round_trips: u32) -> bool {
+    s.round_trips > max_round_trips
+}

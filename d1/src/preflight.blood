@@ -1,0 +1,122 @@
+namespace bf_d1
+
+/// Counts recorded by preflight, so a caller can size a buffer and reason about the
+/// round trip without encoding anything.
+@derive(Copy)
+pub struct Plan {
+    pub statements: u32
+    /// Bind values across every statement, in envelope order.
+    pub binds: u32
+    /// Placeholder indexes the SQL actually references, per statement, max first.
+    pub max_index: u32
+    pub sql_bytes: u32
+    /// Exact encoded request envelope length in bytes.
+    pub wire_bytes: u32
+    /// Statements whose rows cross the boundary.
+    pub reading: u32
+}
+
+/// Validates a batch against D1 limits before any bytes are written. Every rejection is
+/// a `Preflight*` code: the operation costs no round trip, which is the point of checking
+/// here rather than letting D1 answer.
+pub fn preflight(b: Batch) -> Plan fails { D1Error } {
+    if b.stmts.len() == 0 {
+        fail D1Error.with_detail(.PreflightSql, "empty batch")
+    }
+    if b.stmt_count() > b.limits.max_statements {
+        fail D1Error.with_detail(.PreflightStatementCount, "batch too large")
+    }
+    let plan: Plan = Plan {
+        statements: b.stmt_count(),
+        binds: 0,
+        max_index: 0,
+        sql_bytes: 0,
+        wire_bytes: 0,
+        reading: 0
+    }
+    for st in b.stmts {
+        if bf_d1.sql.statement_count(st.sql) != 1 {
+            fail D1Error.with_detail(.PreflightSql, "one statement per prepare")
+        }
+        let params = bf_d1.sql.check(st.sql)?
+        if params.max_index > b.limits.max_binds {
+            fail D1Error.with_detail(.PreflightBindCount, "too many bind indexes")
+        }
+        // A numbered placeholder binds by index, so the list must cover 1..=max_index
+        // even when some indexes appear only once or not at all in source order.
+        if st.binds.len() != params.max_index.to_u64() {
+            fail D1Error.with_detail(.PreflightBindCount, "binds do not match ?NNN indexes")
+        }
+        if st.sql.len() > b.limits.max_statement_bytes.to_u64() {
+            fail D1Error.with_detail(.PreflightStatementCount, "statement too large")
+        }
+        plan.sql_bytes += st.sql.len().to_u32()
+        plan.binds += st.binds.len().to_u32()
+        if params.max_index > plan.max_index {
+            plan.max_index = params.max_index
+        }
+        if st.wants_rows() {
+            plan.reading += 1
+        }
+        for v in st.binds {
+            let span = v.text_len()
+            if span > b.limits.max_bind_bytes.to_u64() {
+                fail D1Error.with_detail(.PreflightBindSize, "bind value too large")
+            }
+            if !representable(v) {
+                fail D1Error.with_detail(.PreflightBindValue, "bind cannot round-trip through D1")
+            }
+        }
+    }
+    plan.wire_bytes = request_size(b).to_u32()
+    if plan.wire_bytes > b.limits.max_request_bytes {
+        fail D1Error.with_detail(.PreflightRequestSize, "request envelope too large")
+    }
+    plan
+}
+
+/// Whether a bind survives the JS boundary intact, rather than being rewritten.
+///
+/// Both rejections were observed on the workerd 2026-12-23 binding. `bind(NaN)` answers
+/// `[[null]]`, and `bind(9007199254740991)` is the largest integer that stays exact once it
+/// becomes a JS number; beyond that, low bits are dropped on the way in. Neither is an error
+/// at the database, so preflight is the last place that can still say so.
+pub fn representable(v: Value) -> bool {
+    match v {
+        .Real(x) => x.is_finite()
+        .Int(n) => n >= -SAFE_INT && n <= SAFE_INT
+        _ => true
+    }
+}
+
+/// 2^53 - 1: the largest integer a JS `number` holds exactly.
+pub const SAFE_INT: i64 = 9_007_199_254_740_991
+
+/// Exact byte length of the encoded request. The host allocates once from this instead
+/// of growing a buffer, so no request ever needs a second pass.
+pub fn request_size(b: Batch) -> u64 {
+    // magic + version + mode + stmt_count + rows_read_limit
+    let total: u64 = 4 + 1 + 1 + 4 + 4
+    total += 1
+    match b.bookmark {
+        .Some(s) => total += 4 + s.len()
+        .None => ()
+    }
+    for st in b.stmts {
+        total += 4 + st.sql.len() + 1 + 4
+        for v in st.binds {
+            total += bind_size(v)
+        }
+    }
+    total
+}
+
+pub fn bind_size(v: Value) -> u64 {
+    match v {
+        .Null => 1
+        .Int(_) => 9
+        .Real(_) => 9
+        .Text(s) => 5 + s.len()
+        .Blob(bb) => 5 + bb.len()
+    }
+}

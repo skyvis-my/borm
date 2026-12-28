@@ -1,0 +1,153 @@
+namespace bf_d1
+
+/// How the host should read one statement back.
+@derive(Copy, Eq)
+pub enum Returns {
+    /// Changes-only: an INSERT/UPDATE/DELETE where the caller wants `meta` and no rows.
+    Meta
+    /// Positional rows (`raw()`), the default: no name strings cross the boundary.
+    Rows
+    /// Positional rows plus the column name list, for callers that must map by name.
+    RowsNamed
+}
+
+/// One prepared statement: SQL in canonical `?1..?N` form plus binds in index order.
+pub struct Statement {
+    pub sql: str
+    /// `binds[N - 1]` is what `?N` receives, matching SQLite's index-addressed binding.
+    pub binds: Vec<Value>
+    pub returns: Returns
+}
+
+pub fn Statement.new(move sql: str) -> Statement {
+    Statement { sql: sql, binds: [], returns: .Rows }
+}
+
+/// A write whose rows nobody reads: only `changes` / `last_row_id` come back.
+pub fn Statement.meta(move sql: str) -> Statement {
+    Statement { sql: sql, binds: [], returns: .Meta }
+}
+
+pub fn Statement.asking_rows_named(mut st: Statement) {
+    st.returns = .RowsNamed
+}
+
+pub fn Statement.bind(mut st: Statement, move v: Value) {
+    st.binds.push(move v)
+}
+
+pub fn Statement.bind_i64(mut st: Statement, v: i64) {
+    st.binds.push(Value.Int(v))
+}
+
+pub fn Statement.bind_f64(mut st: Statement, v: f64) {
+    st.binds.push(Value.Real(v))
+}
+
+pub fn Statement.bind_text(mut st: Statement, move v: str) {
+    st.binds.push(Value.Text(move v))
+}
+
+pub fn Statement.bind_blob(mut st: Statement, move v: Vec<u8>) {
+    st.binds.push(Value.Blob(move v))
+}
+
+pub fn Statement.bind_null(mut st: Statement) {
+    st.binds.push(Value.Null)
+}
+
+/// Appends the `?N` for the value it also binds, so SQL text and bind list cannot drift
+/// apart. Returns the index it claimed.
+pub fn Statement.param(mut st: Statement, move v: Value) -> u32 {
+    let index = st.binds.len().to_u32() + 1
+    st.binds.push(move v)
+    st.sql.push("?")
+    st.sql.push(std.text.show(index))
+    index
+}
+
+/// Appends `n` numbered placeholders for an `IN (..)` list, assuming the caller binds the
+/// values afterwards in the same order.
+pub fn Statement.placeholders(mut st: Statement, n: u32) {
+    for k in 1..=n {
+        if k > 1 {
+            st.sql.push(", ")
+        }
+        st.sql.push("?")
+        st.sql.push(std.text.show(st.binds.len().to_u32() + k))
+    }
+}
+
+pub fn Statement.index_count(st: Statement) -> u32 {
+    bf_d1.sql.analyse(st.sql).max_index
+}
+
+/// Whether this statement's rows reach the caller, so a write can skip the row payload.
+pub fn Statement.wants_rows(st: Statement) -> bool {
+    st.returns is .Rows || st.returns is .RowsNamed
+}
+
+pub fn Statement.wants_names(st: Statement) -> bool {
+    st.returns is .RowsNamed
+}
+
+/// How a batch of statements is executed on the D1 side.
+@derive(Copy, Eq)
+pub enum BatchMode {
+    /// One `batch()` call inside D1's implicit transaction: all or nothing.
+    Atomic
+    /// One `batch()` call with statements run independently; a failure does not undo the rest.
+    Independent
+}
+
+/// A unit of work that costs exactly one D1 round trip.
+pub struct Batch {
+    pub stmts: Vec<Statement>
+    pub mode: BatchMode
+    /// Session bookmark to continue from, `.None` for a fresh read-your-writes session.
+    pub bookmark: Option<str>
+    /// D1 `getRowsReadLimit`: caps rows *scanned*, so a wide query can be bounded cheaply.
+    pub rows_read_limit: u32
+    pub limits: Limits
+}
+
+pub fn Batch.new() -> Batch {
+    Batch {
+        stmts: [],
+        mode: .Atomic,
+        bookmark: .None,
+        rows_read_limit: 0,
+        limits: Limits.default()
+    }
+}
+
+/// Independent batches sacrifice atomicity for throughput; callers must say so.
+pub fn Batch.independent(mut b: Batch) {
+    b.mode = .Independent
+}
+
+pub fn Batch.continue_from(mut b: Batch, move bookmark: str) {
+    b.bookmark = .Some(move bookmark)
+}
+
+pub fn Batch.with_limits(mut b: Batch, limit: Limits) {
+    b.limits = limit
+}
+
+pub fn Batch.scan_limit(mut b: Batch, n: u32) {
+    b.rows_read_limit = n
+}
+
+pub fn Batch.add(mut b: Batch, move st: Statement) {
+    b.stmts.push(move st)
+}
+
+pub fn Batch.add_all(mut b: Batch, stmts: [Statement]) {
+    for st in stmts {
+        b.stmts.push(st.clone())
+    }
+}
+
+pub fn Batch.stmt_count(b: Batch) -> u32 {
+    b.stmts.len().to_u32()
+}

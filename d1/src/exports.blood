@@ -1,0 +1,133 @@
+namespace bf_d1.wasm
+
+// Worker-side ABI. Kept to `i32`/`u32` throughout so no call needs a JS BigInt, and to two
+// real entry points per direction so the host stays thin.
+//
+// Buffer convention, uniform for every "write" export: the return value is the number of
+// bytes the caller must supply. The body is written only when the buffer is large enough,
+// so the host probes once with an empty view, allocates exactly, then calls again.
+//
+// Negative returns carry a rejection as `-1 - bf_d1.Code.num`, which is how a preflight
+// failure reaches the host without a status side channel.
+
+priv fn reject(code: bf_d1.Code) -> i32 {
+    0 - 1 - code.num().to_i32()
+}
+
+/// The code a negative export return carried, for host-side reporting.
+pub fn rejection(v: i32) -> Option<bf_d1.Code> {
+    if v >= 0 {
+        return .None
+    }
+    bf_d1.Code.from_num((0 - v - 1).to_u32())
+}
+
+/// Text the host handed in. Malformed bytes are an absent value here, never an empty string:
+/// an empty statement is something the module would happily send to D1.
+priv fn text(b: [u8]) -> Option<str> {
+    let outcome: Result<str, std.Malformed> = try std.text.from_utf8_slice(b)
+    outcome.ok()
+}
+
+/// Builds the request envelope for a harness case.
+@export("bf_d1_case_request")
+pub fn case_request(case: u32, a0: i32, bm: [u8], mut out: [u8]) -> i32 {
+    let b = bf_d1.harness.build(case, a0.to_i64(), bm) catch {
+        bf_d1.D1Error { code: code, .. } => return reject(code)
+    }
+    write_batch(b, mut out)
+}
+
+/// Runs a case's assertions over a response envelope. 0 means pass.
+@export("bf_d1_case_verify")
+pub fn case_verify(case: u32, a0: i32, resp: [u8]) -> i32 {
+    bf_d1.harness.verify(case, a0.to_i64(), resp).to_i32()
+}
+
+/// Reads back the rows a rolled-back atomic batch must not have written.
+@export("bf_d1_rollback_request")
+pub fn rollback_request(mut out: [u8]) -> i32 {
+    let b = bf_d1.harness.build_rollback_check()
+    write_batch(b, mut out)
+}
+
+@export("bf_d1_rollback_verify")
+pub fn rollback_verify(resp: [u8]) -> i32 {
+    bf_d1.harness.verify_rollback(resp).to_i32()
+}
+
+/// Whether a case is expected to be rejected before the host is contacted.
+@export("bf_d1_case_preflight_only")
+pub fn case_preflight_only(case: u32) -> i32 {
+    if bf_d1.harness.expects_preflight(case) {
+        return 1
+    }
+    0
+}
+
+@export("bf_d1_case_name")
+pub fn case_name(case: u32, mut out: [u8]) -> i32 {
+    write_str(bf_d1.harness.case_name(case), mut out)
+}
+
+@export("bf_d1_case_count")
+pub fn case_count() -> i32 {
+    bf_d1.harness.CASE_COUNT.to_i32()
+}
+
+/// Lets the host confirm it loaded the module it expected, and at which wire format.
+@export("bf_d1_wire_version")
+pub fn wire_version() -> i32 {
+    let tag: i32 = 0xD1
+    tag << 8 | bf_d1.WIRE_VERSION.to_i32()
+}
+
+/// Generic entry for application code: encode a caller-supplied SQL string with one
+/// integer bind. Demonstrates that a real query needs no harness case id to cross.
+@export("bf_d1_sql_request")
+pub fn sql_request(sql: [u8], a0: i32, mut out: [u8]) -> i32 {
+    let b = bf_d1.Batch.new()
+    let sql_text = text(sql).unwrap_or("")
+    if sql_text.len() == 0 && sql.len() > 0 {
+        return reject(bf_d1.Code.EnvelopeBad)
+    }
+    let st = bf_d1.Statement.new(sql_text.clone())
+    st.bind_i64(a0.to_i64())
+    b.add(move st)
+    write_batch(b, mut out)
+}
+
+priv fn write_batch(b: bf_d1.Batch, mut out: [u8]) -> i32 {
+    // Preflight before measuring. Sizing first would hand the host a positive length for a
+    // request that can never be written, so the rejection would only surface on the second call
+    // -- after an allocation for a batch that must not exist.
+    let _ = bf_d1.preflight(b) catch {
+        bf_d1.D1Error { code: code, .. } => return reject(code)
+    }
+    let need = bf_d1.request_size(b)
+    if need > 2_000_000_000 {
+        return reject(bf_d1.Code.PreflightRequestSize)
+    }
+    if out.len() < need {
+        return need.to_i32()
+    }
+    let buf = bf_d1.encode_request_vec(b) catch {
+        bf_d1.D1Error { code: code, .. } => return reject(code)
+    }
+    let src = buf.view_of()
+    let n = src.len()
+    for i in 0..n {
+        out[i] = src[i]
+    }
+    n.to_i32()
+}
+
+priv fn write_str(s: str, mut out: [u8]) -> i32 {
+    if out.len() < s.len() {
+        return s.len().to_i32()
+    }
+    for i in 0..s.len() {
+        out[i] = s.byte(i)
+    }
+    s.len().to_i32()
+}

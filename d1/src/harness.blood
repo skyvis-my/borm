@@ -1,0 +1,326 @@
+namespace bf_d1.harness
+
+// Case ids. The JS host drives these by number so the assertions stay in Blood and the
+// Worker-side code stays thin.
+pub const CASE_INIT: u32 = 0
+pub const CASE_SELECT_ONE: u32 = 1
+pub const CASE_INSERT: u32 = 2
+pub const CASE_SELECT_POS: u32 = 3
+pub const CASE_SELECT_NAMED: u32 = 4
+pub const CASE_BIND_LIMIT_OK: u32 = 5
+pub const CASE_BIND_LIMIT_OVER: u32 = 6
+pub const CASE_BATCH_ATOMIC: u32 = 7
+pub const CASE_BATCH_FAILS: u32 = 8
+pub const CASE_ROWS_READ_LIMIT: u32 = 9
+pub const CASE_ANON_PLACEHOLDER: u32 = 10
+pub const CASE_GAP_PLACEHOLDER: u32 = 11
+pub const CASE_BOOKMARK: u32 = 12
+pub const CASE_NULL_ROUNDTRIP: u32 = 13
+pub const CASE_BLOB_ROUNDTRIP: u32 = 14
+pub const CASE_INDEPENDENT: u32 = 15
+pub const CASE_MULTI_STATEMENT: u32 = 16
+pub const CASE_NAN_BIND: u32 = 17
+pub const CASE_HUGE_INT_BIND: u32 = 18
+
+pub const CASE_COUNT: u32 = 19
+
+pub const USERS_SQL: str = "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL, tags TEXT, payload BLOB)"
+
+pub const USERS_INDEX: str = "CREATE INDEX IF NOT EXISTS users_name ON users (name)"
+
+pub fn case_name(case: u32) -> str {
+    match case {
+        CASE_INIT => "init_schema"
+        CASE_SELECT_ONE => "select_one"
+        CASE_INSERT => "insert_user"
+        CASE_SELECT_POS => "select_user_positional"
+        CASE_SELECT_NAMED => "select_user_named"
+        CASE_BIND_LIMIT_OK => "bind_limit_at_100"
+        CASE_BIND_LIMIT_OVER => "bind_limit_over"
+        CASE_BATCH_ATOMIC => "batch_atomic"
+        CASE_BATCH_FAILS => "batch_fails_atomically"
+        CASE_ROWS_READ_LIMIT => "rows_read_limit"
+        CASE_ANON_PLACEHOLDER => "anonymous_placeholder_rejected"
+        CASE_GAP_PLACEHOLDER => "gap_placeholder_rejected"
+        CASE_BOOKMARK => "bookmark_continues_session"
+        CASE_NULL_ROUNDTRIP => "null_roundtrip"
+        CASE_BLOB_ROUNDTRIP => "blob_roundtrip"
+        CASE_INDEPENDENT => "batch_independent"
+        CASE_MULTI_STATEMENT => "compound_sql_rejected"
+        CASE_NAN_BIND => "nan_bind_rejected"
+        CASE_HUGE_INT_BIND => "unsafe_int_bind_rejected"
+        _ => "unknown"
+    }
+}
+
+/// Cases that must fail before the host is contacted. The harness treats a `Preflight*`
+/// return from `build` as a pass only for these ids.
+pub fn expects_preflight(case: u32) -> bool {
+    case == CASE_BIND_LIMIT_OVER || case == CASE_ANON_PLACEHOLDER || case == CASE_GAP_PLACEHOLDER
+        || case == CASE_MULTI_STATEMENT || case == CASE_NAN_BIND || case == CASE_HUGE_INT_BIND
+}
+
+/// Absent, not empty: the caller has to distinguish "no bookmark" from "bookmark the host
+/// handed us that is not text", and both are rejections rather than a fresh session.
+priv fn utf8(b: [u8]) -> Option<str> {
+    let outcome: Result<str, std.Malformed> = try std.text.from_utf8_slice(b)
+    outcome.ok()
+}
+
+priv fn users_seed(id: i64) -> bf_d1.Statement {
+    let st = bf_d1.Statement.new("INSERT INTO users (id, name, score, tags, payload) VALUES (?1, ?2, ?3, ?4, ?5)")
+    st.bind_i64(id)
+    st.bind_text("user-$id".clone())
+    st.bind_f64(id.to_f64() / 4.0)
+    st.bind_text("a,b")
+    st.bind_blob([1u8, 2, 3].to_vec())
+    st
+}
+
+/// A write that D1 will refuse. It still has to bind its placeholder: bf_d1's own preflight
+/// rejects an unbound `?1` before the request is ever worth sending.
+priv fn missing_table() -> bf_d1.Statement {
+    let st = bf_d1.Statement.meta("INSERT INTO no_such_table VALUES (?1)")
+    st.bind_i64(1)
+    st
+}
+
+pub fn build(case: u32, a0: i64, bm: [u8]) -> bf_d1.Batch fails { bf_d1.D1Error } {
+    let b = bf_d1.Batch.new()
+    match case {
+        CASE_INIT => {
+            b.add(bf_d1.Statement.meta(USERS_SQL.clone()))
+            b.add(bf_d1.Statement.meta(USERS_INDEX.clone()))
+        }
+        CASE_SELECT_ONE => {
+            let st = bf_d1.Statement.new("SELECT ?1 AS ping")
+            st.bind_i64(a0)
+            b.add(move st)
+        }
+        CASE_INSERT => {
+            b.add(users_seed(a0))
+        }
+        CASE_SELECT_POS | CASE_SELECT_NAMED => {
+            let st = bf_d1.Statement.new("SELECT id, name, score, tags, payload FROM users WHERE id = ?1")
+            st.bind_i64(a0)
+            if case == CASE_SELECT_NAMED {
+                st.asking_rows_named()
+            }
+            b.add(move st)
+        }
+        CASE_BIND_LIMIT_OK => {
+            // Exactly at the verified ceiling: workerd answers ?1..?100, so a guard set any
+            // tighter would reject a request the database accepts.
+            let st = bf_d1.Statement.new("SELECT count(*) FROM users WHERE id IN (")
+            st.placeholders(100)
+            st.sql.push(")")
+            for k in 1..=100 {
+                st.bind_i64(k.to_i64())
+            }
+            b.add(move st)
+        }
+        CASE_BIND_LIMIT_OVER => {
+            // One past it. The engine's own message is "variable number must be between
+            // ?1 and ?100", which costs a round trip to learn; preflight costs none.
+            let st = bf_d1.Statement.new("SELECT count(*) FROM users WHERE id IN (")
+            st.placeholders(101)
+            st.sql.push(")")
+            for k in 1..=101 {
+                st.bind_i64(k.to_i64())
+            }
+            b.add(move st)
+        }
+        CASE_BATCH_ATOMIC => {
+            // Distinct ids: an atomic batch that fails later must leave none of these rows.
+            for k in 0..3 {
+                b.add(users_seed(900 + k.to_i64()))
+            }
+        }
+        CASE_BATCH_FAILS => {
+            b.add(users_seed(800))
+            b.add(missing_table())
+            b.add(users_seed(801))
+        }
+        CASE_INDEPENDENT => {
+            b.add(users_seed(850))
+            b.add(missing_table())
+            b.add(users_seed(851))
+            bf_d1.Batch.independent(mut b)
+        }
+        CASE_ROWS_READ_LIMIT => {
+            b.scan_limit(1)
+            let st = bf_d1.Statement.new("SELECT id FROM users WHERE id > ?1")
+            st.bind_i64(0)
+            b.add(move st)
+        }
+        CASE_ANON_PLACEHOLDER => {
+            let st = bf_d1.Statement.new("SELECT ? AS ping")
+            st.bind_i64(a0)
+            b.add(move st)
+        }
+        CASE_GAP_PLACEHOLDER => {
+            let st = bf_d1.Statement.new("SELECT ?1 AS a, ?3 AS b")
+            st.bind_i64(1)
+            st.bind_i64(3)
+            b.add(move st)
+        }
+        CASE_BOOKMARK => {
+            let text = utf8(bm).unwrap_or("")
+            if text.len() == 0 {
+                fail bf_d1.D1Error.with_detail(.PreflightSql, "bookmark case needs a bookmark")
+            }
+            b.continue_from(move text)
+            b.add(users_seed(700))
+        }
+        CASE_NULL_ROUNDTRIP => {
+            let st = bf_d1.Statement.new("INSERT INTO users (id, name, score, tags, payload) VALUES (?1, ?2, NULL, NULL, NULL)")
+            st.bind_i64(a0)
+            st.bind_text("nully")
+            b.add(move st)
+        }
+        CASE_BLOB_ROUNDTRIP => {
+            let st = bf_d1.Statement.new("SELECT payload FROM users WHERE id = ?1")
+            st.bind_i64(a0)
+            b.add(move st)
+        }
+        CASE_MULTI_STATEMENT => {
+            // Observed: D1 runs the tail and silently discards the head's rows, so the only
+            // safe place to stop it is before the bytes leave.
+            b.add(bf_d1.Statement.meta("SELECT 1 AS a; SELECT 2 AS b"))
+        }
+        CASE_NAN_BIND => {
+            let st = bf_d1.Statement.new("SELECT ?1 AS v")
+            st.bind_f64(0.0 / 0.0)
+            b.add(move st)
+        }
+        CASE_HUGE_INT_BIND => {
+            let st = bf_d1.Statement.new("SELECT ?1 AS v")
+            st.bind_i64(bf_d1.SAFE_INT + 1)
+            b.add(move st)
+        }
+        _ => fail bf_d1.D1Error.with_detail(.PreflightSql, "unknown case")
+    }
+    b
+}
+
+/// Checks a response against what the case must have produced.
+/// bf_d1.Returns 0 on pass, otherwise the 1-based index of the first failed assertion.
+pub fn verify(case: u32, a0: i64, resp: [u8]) -> u32 {
+    let r = bf_d1.decode_response(resp.to_vec()) catch {
+        bf_d1.D1Error { .. } => return 900
+    }
+    match case {
+        CASE_INIT => {
+            if !r.ok { return 1 }
+            if r.result_count() != 2 { return 2 }
+        }
+        CASE_SELECT_ONE => {
+            if !r.ok { return 1 }
+            if r.row_count(0) != 1 { return 2 }
+            if r.col_count(0) != 1 { return 3 }
+            if r.i64(0, 0, 0).unwrap_or(-1) != a0 { return 4 }
+            // A positional read must not need the alias; names stay in D1.
+            if r.name(0, 0).is_some() { return 5 }
+        }
+        CASE_INSERT => {
+            if !r.ok { return 1 }
+            if r.changes(0) != 1 { return 2 }
+            if r.last_row_id(0) != a0 { return 3 }
+        }
+        CASE_SELECT_POS => {
+            if !r.ok { return 1 }
+            if r.row_count(0) != 1 { return 2 }
+            if r.i64(0, 0, 0).unwrap_or(-1) != a0 { return 3 }
+            if !r.text_eq(0, 0, 1, "user-$a0") { return 4 }
+            if r.f64(0, 0, 2).unwrap_or(0.0) != a0.to_f64() / 4.0 { return 5 }
+            if !r.text_eq(0, 0, 3, "a,b") { return 6 }
+            match r.blob(0, 0, 4) {
+                .Some(bb) => if bb.len() != 3 { return 7 }
+                .None => return 8
+            }
+            // Reading a text column as an integer must refuse, not coerce.
+            if r.i64(0, 0, 1).is_some() { return 9 }
+        }
+        CASE_SELECT_NAMED => {
+            if !r.ok { return 1 }
+            if r.name(0, 0).unwrap_or("") != "id" { return 2 }
+            if r.name(0, 1).unwrap_or("") != "name" { return 3 }
+            if r.name(0, 4).unwrap_or("") != "payload" { return 4 }
+        }
+        CASE_BATCH_ATOMIC => {
+            if !r.ok { return 1 }
+            if r.result_count() != 3 { return 2 }
+            for k in 0..3 {
+                if r.changes(k) != 1 { return 5 + k.to_u32() }
+            }
+        }
+        CASE_BATCH_FAILS => {
+            // Atomic batch: the host must report failure, and neither seed row may exist.
+            if r.ok { return 1 }
+            if !r.error().is_some() { return 2 }
+        }
+        CASE_INDEPENDENT => {
+            // Independent mode still surfaces the failure but leaves the others applied.
+            if r.ok { return 1 }
+        }
+        CASE_ROWS_READ_LIMIT => {
+            if !r.ok { return 1 }
+            // The budget has to be observable before it can be enforced, and the engine
+            // exposes no setter: `meta.rows_read` is the only reading available.
+            if r.rows_read(0) <= 1 { return 2 }
+            if !bf_d1.over_scan_budget(r, 1) { return 3 }
+        }
+        CASE_NULL_ROUNDTRIP => {
+            if !r.ok { return 1 }
+            if r.changes(0) != 1 { return 2 }
+        }
+        CASE_BIND_LIMIT_OK => {
+            // The point is that a hundred ordered binds survive the boundary intact, so the
+            // assertion is about the shape coming back rather than the row count.
+            if !r.ok { return 1 }
+            if r.col_count(0) != 1 { return 2 }
+            if r.row_count(0) != 1 { return 3 }
+            match r.kind(0, 0, 0) {
+                .Some(k) => if k != bf_d1.Kind.Integer { return 4 }
+                .None => return 5
+            }
+        }
+        CASE_BLOB_ROUNDTRIP => {
+            if !r.ok { return 1 }
+            match r.blob(0, 0, 0) {
+                .Some(bb) => if bb.len() != 3 || bb[0] != 1 || bb[2] != 3 { return 2 }
+                .None => return 3
+            }
+        }
+        CASE_MULTI_STATEMENT | CASE_NAN_BIND | CASE_HUGE_INT_BIND => {
+            // These never reach the host, so reaching verify at all is the failure.
+            return 1
+        }
+        CASE_BOOKMARK => {
+            if !r.ok { return 1 }
+            if !r.has_bookmark() { return 2 }
+        }
+        _ => return 999
+    }
+    0
+}
+
+/// Confirms the two rows a rolled-back atomic batch must not have written. Run as its own
+/// read after CASE_BATCH_FAILS.
+pub fn verify_rollback(resp: [u8]) -> u32 {
+    let r = bf_d1.decode_response(resp.to_vec()) catch {
+        bf_d1.D1Error { .. } => return 900
+    }
+    if !r.ok { return 1 }
+    if r.i64(0, 0, 0).unwrap_or(-1) != 0 { return 2 }
+    0
+}
+
+pub fn build_rollback_check() -> bf_d1.Batch {
+    let b = bf_d1.Batch.new()
+    let st = bf_d1.Statement.new("SELECT count(*) FROM users WHERE id IN (?1, ?2)")
+    st.bind_i64(800)
+    st.bind_i64(801)
+    b.add(move st)
+    b
+}

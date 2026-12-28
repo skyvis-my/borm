@@ -1,0 +1,121 @@
+namespace bf_d1
+
+// Wire identity. The magic is four ASCII bytes so a corrupt or mispaired buffer is
+// obvious instead of decoding into plausible garbage.
+pub const REQ_MAGIC: u32 = 0x31524642
+pub const RESP_MAGIC: u32 = 0x31534642
+pub const WIRE_VERSION: u8 = 1
+
+// Bind and column tags. D1 hands back SQLite storage classes, so these are the only
+// five shapes the decoder ever branches on.
+pub const TAG_NULL: u8 = 0
+pub const TAG_INT: u8 = 1
+pub const TAG_REAL: u8 = 2
+pub const TAG_TEXT: u8 = 3
+pub const TAG_BLOB: u8 = 4
+
+pub fn Returns.tag(r: Returns) -> u8 {
+    match r {
+        .Meta => 0
+        .Rows => 1
+        .RowsNamed => 2
+    }
+}
+
+pub fn Returns.from_tag(v: u8) -> Option<Returns> {
+    match v {
+        0 => .Some(Returns.Meta)
+        1 => .Some(Returns.Rows)
+        2 => .Some(Returns.RowsNamed)
+        _ => .None
+    }
+}
+
+pub fn BatchMode.tag(m: BatchMode) -> u8 {
+    match m {
+        .Atomic => 0
+        .Independent => 1
+    }
+}
+
+pub fn BatchMode.from_tag(v: u8) -> Option<BatchMode> {
+    match v {
+        0 => .Some(BatchMode.Atomic)
+        1 => .Some(BatchMode.Independent)
+        _ => .None
+    }
+}
+
+pub fn Value.tag(v: Value) -> u8 {
+    match v {
+        .Null => TAG_NULL
+        .Int(_) => TAG_INT
+        .Real(_) => TAG_REAL
+        .Text(_) => TAG_TEXT
+        .Blob(_) => TAG_BLOB
+    }
+}
+
+/// Writes one tagged value. Integers and reals are fixed width; text and blobs are
+/// length-prefixed spans the reader can view without copying.
+pub fn put_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_byte(TAG_NULL)
+        .Int(n) => {
+            out.push_byte(TAG_INT)
+            bf_d1.codec.put_i64(mut out, n)
+        }
+        .Real(x) => {
+            out.push_byte(TAG_REAL)
+            bf_d1.codec.put_f64(mut out, x)
+        }
+        .Text(s) => {
+            out.push_byte(TAG_TEXT)
+            bf_d1.codec.put_len(mut out, s.len())
+            out.push_str(s)
+        }
+        .Blob(bb) => {
+            out.push_byte(TAG_BLOB)
+            bf_d1.codec.put_len(mut out, bb.len())
+            out.push_bytes(bb.view_of())
+        }
+    }
+}
+
+/// Encodes a whole batch as one host request. `out` must already hold
+/// `request_size(batch)` bytes of room; the layout is written exactly once.
+pub fn encode_request(b: Batch, mut out: std.bytes.Bytes) fails { D1Error } {
+    let _ = preflight(b)?
+    bf_d1.codec.put_u32(mut out, REQ_MAGIC)
+    bf_d1.codec.put_u8(mut out, WIRE_VERSION)
+    bf_d1.codec.put_u8(mut out, b.mode.tag())
+    bf_d1.codec.put_u32(mut out, b.stmt_count())
+    bf_d1.codec.put_u32(mut out, b.rows_read_limit)
+    match b.bookmark {
+        .Some(s) => {
+            bf_d1.codec.put_u8(mut out, 1)
+            bf_d1.codec.put_len(mut out, s.len())
+            out.push_str(s)
+        }
+        .None => {
+            bf_d1.codec.put_u8(mut out, 0)
+        }
+    }
+    for st in b.stmts {
+        bf_d1.codec.put_len(mut out, st.sql.len())
+        out.push_str(st.sql)
+        bf_d1.codec.put_u8(mut out, st.returns.tag())
+        bf_d1.codec.put_u32(mut out, st.binds.len().to_u32())
+        for v in st.binds {
+            put_value(mut out, v)
+        }
+    }
+}
+
+/// Convenience wrapper for callers without a reusable buffer. The hot path encodes
+/// straight into scratch and never allocates.
+pub fn encode_request_vec(b: Batch) -> Vec<u8> fails { D1Error } {
+    let out = std.bytes.Bytes.with_capacity(request_size(b))
+    encode_request(b, mut out)?
+    out.into_vec()
+}

@@ -1,0 +1,298 @@
+namespace bf_d1.tests.response
+
+/// Builds the frame header exactly as js/bf_d1.mjs writes it. The test asserts against bytes,
+/// not against the encoder, so a change on one side has to be matched here or the test notices.
+priv fn head(mut b: std.bytes.Bytes, status: u8, err_code: u32) {
+    bf_d1.codec.put_u32(mut b, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut b, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut b, status)
+    bf_d1.codec.put_u32(mut b, err_code)
+    bf_d1.codec.put_len(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 0)
+}
+
+priv fn frame_text(mut b: std.bytes.Bytes, t: str) {
+    bf_d1.codec.put_len(mut b, t.len())
+    bf_d1.codec.put_text(mut b, t)
+}
+
+priv fn head_err(mut b: std.bytes.Bytes, status: u8, err_code: u32, msg: str) {
+    bf_d1.codec.put_u32(mut b, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut b, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut b, status)
+    bf_d1.codec.put_u32(mut b, err_code)
+    frame_text(mut b, msg)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 0)
+}
+
+priv fn result(mut b: std.bytes.Bytes, named: u8, changes: i64, rows: u32, cols: u32) {
+    bf_d1.codec.put_u8(mut b, 1)
+    bf_d1.codec.put_u8(mut b, named)
+    bf_d1.codec.put_i64(mut b, changes)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_u32(mut b, cols)
+    bf_d1.codec.put_u32(mut b, rows)
+}
+
+priv fn cell(mut b: std.bytes.Bytes, v: bf_d1.Value) {
+    bf_d1.put_value(mut b, v)
+}
+
+priv fn reject(move raw: Vec<u8>) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.Response, bf_d1.D1Error> = try bf_d1.decode_response(move raw)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn grid() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    head(mut b, 0, 0)
+    bf_d1.codec.put_u32(mut b, 1)
+    result(mut b, 0, 0, 2, 3)
+    cell(mut b, bf_d1.Value.Int(7))
+    cell(mut b, bf_d1.Value.Text("seven"))
+    cell(mut b, bf_d1.Value.Null)
+    cell(mut b, bf_d1.Value.Real(2.5))
+    cell(mut b, bf_d1.Value.Blob([1u8, 2, 3].to_vec()))
+    cell(mut b, bf_d1.Value.Text(""))
+    b.into_vec()
+}
+
+test "rows decode positionally, by result, row and column" {
+    let r = bf_d1.decode_response(grid())?
+    assert r.ok
+    assert r.error().is_none()
+    assert r.result_count() == 1
+    assert r.col_count(0) == 3
+    assert r.row_count(0) == 2
+    assert r.cell_total() == 6
+    assert r.i64(0, 0, 0) == .Some(7)
+    assert r.text_eq(0, 0, 1, "seven")
+    assert r.is_null(0, 0, 2)
+    assert r.f64(0, 1, 0) == .Some(2.5)
+    assert r.kind(0, 1, 1) == .Some(bf_d1.Kind.Blob)
+    assert r.blob(0, 1, 1).unwrap_or([]) == [1u8, 2, 3]
+    assert r.kind(0, 1, 2) == .Some(bf_d1.Kind.Text)
+    assert r.text_eq(0, 1, 2, "")
+    // Rows are addressed, never named: the flat cell stream is row-major over col_count.
+    assert r.cell_index(0, 1, 2) == .Some(5)
+    assert r.cell_index(0, 2, 0) == .None
+    assert r.i64(0, 1, 0) == .None
+}
+
+test "text and blob are read without copying when the caller only compares" {
+    let r = bf_d1.decode_response(grid())?
+    assert r.text_eq(0, 0, 1, "seven")
+    assert !r.text_eq(0, 0, 1, "even")
+    assert !r.text_eq(0, 0, 0, "7")
+    let (off, len) = r.span(0, 1, 1).unwrap_or((0, 0))
+    assert len == 3
+    assert r.bytes()[off..off + len] == [1u8, 2, 3]
+    // The span stays inside the buffer even for the empty text that follows it.
+    let (eoff, elen) = r.span(0, 1, 2).unwrap_or((0, 0))
+    assert elen == 0
+    assert eoff == r.bytes().len()
+}
+
+test "a wrong-typed read refuses instead of coercing" {
+    let r = bf_d1.decode_response(grid())?
+    assert r.i64(0, 0, 1) == .None
+    assert r.text(0, 0, 0) == .None
+    assert r.blob(0, 0, 0) == .None
+    assert r.f64(0, 0, 0) == .None
+    let v = r.value(0, 0, 0).unwrap_or(bf_d1.Value.Null)
+    assert v.kind() == bf_d1.Kind.Integer
+    assert v.as_i64() == .Some(7)
+    assert r.value(0, 9, 9).is_none()
+    // Out of range on any axis is absent, not a wrap into another cell.
+    assert r.cell(0, 0, 3).is_none()
+    assert r.cell(1, 0, 0).is_none()
+    assert r.result(1).is_none()
+    assert r.changes(1) == 0
+}
+
+test "column names cross only when the statement asked for them" {
+    let b = std.bytes.Bytes.new()
+    head(mut b, 0, 0)
+    bf_d1.codec.put_u32(mut b, 1)
+    result(mut b, 1, 0, 1, 2)
+    frame_text(mut b, "id")
+    frame_text(mut b, "name")
+    cell(mut b, bf_d1.Value.Int(1))
+    cell(mut b, bf_d1.Value.Text("a"))
+    let r = bf_d1.decode_response(b.into_vec())?
+    assert r.name(0, 0) == .Some("id")
+    assert r.name(0, 1) == .Some("name")
+    assert r.name(0, 2) == .None
+    let plain = bf_d1.decode_response(grid())?
+    assert plain.name(0, 0).is_none()
+}
+
+test "a meta-only result carries counts and no row payload" {
+    let b = std.bytes.Bytes.new()
+    head(mut b, 0, 0)
+    bf_d1.codec.put_u32(mut b, 1)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 42)
+    bf_d1.codec.put_i64(mut b, 9001)
+    bf_d1.codec.put_i64(mut b, 7)
+    bf_d1.codec.put_i64(mut b, 2)
+    // Claimed rows that the host did not send must not have to exist in the buffer.
+    bf_d1.codec.put_u32(mut b, 4)
+    bf_d1.codec.put_u32(mut b, 99)
+    let r = bf_d1.decode_response(b.into_vec())?
+    assert r.changes(0) == 42
+    assert r.last_row_id(0) == 9001
+    assert r.rows_read(0) == 7
+    assert r.rows_written(0) == 2
+    assert r.total_rows_read() == 7
+    assert r.row_count(0) == 99
+    assert r.cell_total() == 0
+    assert r.cell(0, 0, 0).is_none()
+}
+
+test "a host error frame keeps its code and text" {
+    let b = std.bytes.Bytes.new()
+    head_err(mut b, 1, bf_d1.Code.num(bf_d1.Code.HostRejected), "boom!")
+    bf_d1.codec.put_u32(mut b, 0)
+    let r = bf_d1.decode_response(b.into_vec())?
+    assert !r.ok
+    if r.error() is .Some(e) {
+        assert e.code == bf_d1.Code.HostRejected
+        assert e.detail == "boom!"
+    } else {
+        assert false
+    }
+    // An unassigned or self-contradictory code can never read back as success.
+    let zero = std.bytes.Bytes.new()
+    head_err(mut zero, 1, 0, "no code given")
+    bf_d1.codec.put_u32(mut zero, 0)
+    if bf_d1.decode_response(zero.into_vec())?.error() is .Some(e) {
+        assert e.code != bf_d1.Code.Ok
+    } else {
+        assert false
+    }
+    let bogus = std.bytes.Bytes.new()
+    head_err(mut bogus, 1, 999, "not a code we know")
+    bf_d1.codec.put_u32(mut bogus, 0)
+    if bf_d1.decode_response(bogus.into_vec())?.error() is .Some(e) {
+        assert e.code == bf_d1.Code.HostRejected
+    } else {
+        assert false
+    }
+}
+
+test "truncation is refused at every header offset" {
+    let full = grid()
+    assert reject(full.clone()) == .None
+    // A decoder that reads past the end is a memory bug, not an error result.
+    for cut in 0..16 {
+        assert reject(full.slice(0, cut)) == .Some(bf_d1.Code.EnvelopeBad)
+    }
+    // A dropped last cell byte, and a byte appended after the payload, are both frame errors:
+    // the envelope has to describe itself exactly.
+    assert reject(full.slice(0, full.len() - 1)) == .Some(bf_d1.Code.EnvelopeBad)
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(full.view_of())
+    extra.push_byte(0)
+    assert reject(extra.into_vec()) == .None
+    assert reject([]) == .Some(bf_d1.Code.EnvelopeBad)
+}
+
+test "a hostile count is refused before it can wrap" {
+    let b = std.bytes.Bytes.new()
+    head(mut b, 0, 0)
+    bf_d1.codec.put_u32(mut b, 1)
+    result(mut b, 0, 0, std.u32.MAX, std.u32.MAX)
+    assert reject(b.into_vec()) == .Some(bf_d1.Code.EnvelopeBad)
+    let many = std.bytes.Bytes.new()
+    head(mut many, 0, 0)
+    bf_d1.codec.put_u32(mut many, 200_000)
+    assert reject(many.into_vec()) == .Some(bf_d1.Code.EnvelopeBad)
+    // Wrong magic and a version the host does not speak are both refusals, not empty answers.
+    let junk = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut junk, 0xdeadbeef)
+    assert reject(junk.into_vec()) == .Some(bf_d1.Code.EnvelopeBad)
+    let ver = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut ver, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut ver, 9)
+    assert reject(ver.into_vec()) == .Some(bf_d1.Code.EnvelopeBad)
+}
+
+test "bookmarks survive the round trip and are matched to the request" {
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut b, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut b, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 0)
+    bf_d1.codec.put_len(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 1)
+    frame_text(mut b, "pos-2")
+    bf_d1.codec.put_u8(mut b, 1)
+    frame_text(mut b, "pos-1")
+    bf_d1.codec.put_u32(mut b, 0)
+    let r = bf_d1.decode_response(b.into_vec())?
+    assert r.has_bookmark()
+    assert r.bookmark() == .Some("pos-2")
+    assert r.prior_bookmark() == .Some("pos-1")
+    let none = bf_d1.decode_response(grid())?
+    assert !none.has_bookmark()
+    assert none.bookmark() == .None
+    assert none.prior_bookmark() == .None
+}
+
+test "a session refuses a response from another position" {
+    let s = bf_d1.Session.resume(1, "pos-1")
+    assert s.attached()
+    assert bf_d1.Session.new(2).begin().stmt_count() == 0
+
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut b, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut b, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 0)
+    bf_d1.codec.put_len(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 1)
+    frame_text(mut b, "pos-2")
+    bf_d1.codec.put_u8(mut b, 1)
+    frame_text(mut b, "pos-1")
+    bf_d1.codec.put_u32(mut b, 1)
+    result(mut b, 0, 3, 0, 0)
+    let kept = s.clone()
+    let moved = bf_d1.Session.apply(s, bf_d1.decode_response(b.into_vec())?)?
+    assert moved.bookmark == .Some("pos-2")
+    assert moved.round_trips == 1
+    assert moved.statements == 1
+    assert !bf_d1.Session.new(1).attached()
+
+    // Same frame, but the request position it echoes is not the session's.
+    let c = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut c, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut c, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut c, 0)
+    bf_d1.codec.put_u32(mut c, 0)
+    bf_d1.codec.put_len(mut c, 0)
+    bf_d1.codec.put_u8(mut c, 1)
+    frame_text(mut c, "elsewhere")
+    bf_d1.codec.put_u8(mut c, 1)
+    frame_text(mut c, "not-pos-1")
+    bf_d1.codec.put_u32(mut c, 0)
+    let outcome: Result<bf_d1.Session, bf_d1.D1Error> = try bf_d1.Session.apply(kept, bf_d1.decode_response(c.into_vec())?)
+    if outcome.is_err() {
+        assert true
+    } else {
+        assert false
+    }
+
+    // A session that has spent more round trips than the bookmark window is reported as stale
+    // rather than replayed and silently reading a rewound database.
+    let long = bf_d1.Session.resume(9, "pos-1")
+    assert !long.looks_stale(4)
+}

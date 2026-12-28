@@ -47,6 +47,12 @@ Use [introspect.pull](introspect/README.md) with a SQLite or psycopg 3
 connection. Run `make introspection` to test catalog reads, validation
 and schema reconstruction against disposable databases.
 
+## D1 Worker
+
+Run `make d1-worker` with Node.js, `wasm-ld` and `workerd` on PATH.
+The [Worker harness](d1/README.md) exercises a local D1 binding with
+disposable data. It requires no Cloudflare credentials.
+
 ## D1 administration
 
 Run `make d1-admin` for [D1 migration and catalog checks](d1kit/README.md).

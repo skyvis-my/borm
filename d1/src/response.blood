@@ -1,0 +1,441 @@
+namespace bf_d1
+
+/// One decoded value: a tag plus a span of the response buffer. Nothing is copied while
+/// parsing, so a 1000-row result costs one index entry per cell rather than an allocation.
+@derive(Copy)
+pub struct Cell {
+    pub tag: u8
+    pub off: u32
+    pub len: u32
+}
+
+pub fn Cell.is_null(c: Cell) -> bool {
+    c.tag == TAG_NULL
+}
+
+pub fn Cell.kind(c: Cell) -> Kind {
+    match c.tag {
+        TAG_NULL => Kind.Null
+        TAG_INT => Kind.Integer
+        TAG_REAL => Kind.Real
+        TAG_TEXT => Kind.Text
+        _ => Kind.Blob
+    }
+}
+
+/// Per-statement outcome, in request order.
+@derive(Copy)
+pub struct ResultMeta {
+    /// True when only write counts came back, with no row payload.
+    pub meta_only: bool
+    /// True when `name()` can resolve columns for this result.
+    pub names: bool
+    pub changes: i64
+    pub last_row_id: i64
+    /// `meta.rows_read`. The scan budget has no engine-side setter here, so this is the
+    /// only way the batch's `rows_read_limit` can be checked against what actually happened.
+    pub rows_read: i64
+    pub rows_written: i64
+    pub col_count: u32
+    pub row_count: u32
+    /// Index into `Response.cells` where this result's first row starts.
+    pub cell_start: u32
+    /// Index into `Response.names`.
+    pub name_start: u32
+}
+
+/// A decoded D1 response: the owned envelope plus a positional index into it.
+pub struct Response {
+    pub raw: Vec<u8>
+    pub ok: bool
+    pub err_code: u32
+    pub err_off: u32
+    pub err_len: u32
+    pub bookmark_off: u32
+    pub bookmark_len: u32
+    pub prior_bookmark_off: u32
+    pub prior_bookmark_len: u32
+    pub results: Vec<ResultMeta>
+    pub cells: Vec<Cell>
+    pub names: Vec<Cell>
+}
+
+/// The envelope bytes, handed back so a caller can slice a text or blob cell in place.
+/// Returning a view out of a field is refused by the checker, so this is the escape hatch.
+pub fn Response.bytes(r: Response) -> view Vec<u8> from { r } {
+    r.raw
+}
+
+pub fn Response.cell_total(r: Response) -> u32 {
+    r.cells.len().to_u32()
+}
+
+pub fn Response.result_count(r: Response) -> u32 {
+    r.results.len().to_u32()
+}
+
+pub fn Response.result(r: Response, i: u64) -> Option<view ResultMeta> from { r } {
+    r.results.get_view(i)
+}
+
+pub fn Response.changes(r: Response, res: u64) -> i64 {
+    match r.results.get_view(res) {
+        .Some(m) => m.changes
+        .None => 0
+    }
+}
+
+pub fn Response.last_row_id(r: Response, res: u64) -> i64 {
+    match r.results.get_view(res) {
+        .Some(m) => m.last_row_id
+        .None => 0
+    }
+}
+
+pub fn Response.col_count(r: Response, res: u64) -> u32 {
+    match r.results.get_view(res) {
+        .Some(m) => m.col_count
+        .None => 0
+    }
+}
+
+pub fn Response.rows_read(r: Response, res: u64) -> i64 {
+    match r.results.get_view(res) {
+        .Some(m) => m.rows_read
+        .None => 0
+    }
+}
+
+pub fn Response.rows_written(r: Response, res: u64) -> i64 {
+    match r.results.get_view(res) {
+        .Some(m) => m.rows_written
+        .None => 0
+    }
+}
+
+/// Rows the whole batch scanned. A budget is a batch-level number, not a per-statement one.
+pub fn Response.total_rows_read(r: Response) -> i64 {
+    let sum: i64 = 0
+    for m in r.results {
+        sum += m.rows_read
+    }
+    sum
+}
+
+pub fn Response.row_count(r: Response, res: u64) -> u32 {
+    match r.results.get_view(res) {
+        .Some(m) => m.row_count
+        .None => 0
+    }
+}
+
+/// Flattened cell index for (result, row, column). Rows are fixed-width within a result,
+/// so addressing a value is arithmetic rather than a scan.
+pub fn Response.cell_index(r: Response, res: u64, row: u64, col: u64) -> Option<u32> {
+    let m = r.results.get_view(res)?
+    if row >= m.row_count.to_u64() || col >= m.col_count.to_u64() {
+        return .None
+    }
+    .Some(m.cell_start + (row * m.col_count.to_u64() + col).to_u32())
+}
+
+pub fn Response.cell(r: Response, res: u64, row: u64, col: u64) -> Option<view Cell> from { r } {
+    let idx = cell_index(r, res, row, col)?
+    r.cells.get_view(idx.to_u64())
+}
+
+/// (offset, length) of a variable-width value, for callers that read it without copying.
+pub fn Response.span(r: Response, res: u64, row: u64, col: u64) -> Option<(u64, u64)> {
+    let c = cell(r, res, row, col)?
+    .Some((c.off.to_u64(), c.len.to_u64()))
+}
+
+pub fn Response.kind(r: Response, res: u64, row: u64, col: u64) -> Option<Kind> {
+    let c = cell(r, res, row, col)?
+    .Some(c.kind())
+}
+
+pub fn Response.is_null(r: Response, res: u64, row: u64, col: u64) -> bool {
+    match cell(r, res, row, col) {
+        .Some(c) => c.tag == TAG_NULL
+        .None => false
+    }
+}
+
+pub fn Response.i64(r: Response, res: u64, row: u64, col: u64) -> Option<i64> {
+    let c = cell(r, res, row, col)?
+    if c.tag != TAG_INT {
+        return .None
+    }
+    bf_d1.codec.i64_at(r.raw.view_of(), c.off.to_u64())
+}
+
+pub fn Response.f64(r: Response, res: u64, row: u64, col: u64) -> Option<f64> {
+    let c = cell(r, res, row, col)?
+    if c.tag != TAG_REAL {
+        return .None
+    }
+    bf_d1.codec.f64_at(r.raw.view_of(), c.off.to_u64())
+}
+
+/// Owned text. Blood 0.0.25 refuses to hand a view back out of a field, so callers that
+/// must avoid the copy use `span()` with `bytes()`, or `text_eq()` to just compare.
+pub fn Response.text(r: Response, res: u64, row: u64, col: u64) -> Option<str> {
+    let c = cell(r, res, row, col)?
+    if c.tag != TAG_TEXT {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(r.raw.view_of()[c.off.to_u64()..(c.off + c.len).to_u64()]) catch {
+        std.Malformed => return .None
+    }
+    .Some(s.clone())
+}
+
+/// Compares a text cell against an expected value without allocating.
+pub fn Response.text_eq(r: Response, res: u64, row: u64, col: u64, want: str) -> bool {
+    let c = match cell(r, res, row, col) {
+        .Some(v) => v
+        .None => return false
+    }
+    if c.tag != TAG_TEXT || c.len.to_u64() != want.len() {
+        return false
+    }
+    let got = std.text.from_utf8_slice(r.raw.view_of()[c.off.to_u64()..(c.off + c.len).to_u64()]) catch {
+        std.Malformed => return false
+    }
+    got == want
+}
+
+pub fn Response.blob(r: Response, res: u64, row: u64, col: u64) -> Option<Vec<u8>> {
+    let c = cell(r, res, row, col)?
+    if c.tag != TAG_BLOB {
+        return .None
+    }
+    .Some(r.raw.view_of()[c.off.to_u64()..(c.off + c.len).to_u64()].to_vec())
+}
+
+pub fn Response.value(r: Response, res: u64, row: u64, col: u64) -> Option<Value> {
+    let c = cell(r, res, row, col)?
+    let buf = r.raw.view_of()
+    match c.tag {
+        TAG_NULL => .Some(Value.Null)
+        TAG_INT => .Some(Value.Int(bf_d1.codec.i64_at(buf, c.off.to_u64())?))
+        TAG_REAL => .Some(Value.Real(bf_d1.codec.f64_at(buf, c.off.to_u64())?))
+        TAG_TEXT => {
+            let s = std.text.from_utf8_slice(buf[c.off.to_u64()..(c.off + c.len).to_u64()]) catch {
+                std.Malformed => return .None
+            }
+            .Some(Value.Text(s.clone()))
+        }
+        TAG_BLOB => .Some(Value.Blob(buf[c.off.to_u64()..(c.off + c.len).to_u64()].to_vec()))
+        _ => .None
+    }
+}
+
+pub fn Response.has_bookmark(r: Response) -> bool {
+    r.bookmark_len > 0
+}
+
+pub fn Response.bookmark(r: Response) -> Option<str> {
+    if r.bookmark_len == 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(r.raw.view_of()[r.bookmark_off.to_u64()..(r.bookmark_off + r
+    .bookmark_len).to_u64()]) catch {
+        std.Malformed => return .None
+    }
+    .Some(s.clone())
+}
+
+pub fn Response.prior_bookmark(r: Response) -> Option<str> {
+    if r.prior_bookmark_len == 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(r.raw.view_of()[r.prior_bookmark_off.to_u64()..(r.prior_bookmark_off + r
+    .prior_bookmark_len).to_u64()]) catch {
+        std.Malformed => return .None
+    }
+    .Some(s.clone())
+}
+
+/// The failure, keeping whichever code the host reported. A scan-budget breach and a
+/// rejected SQL statement need to be distinguishable by a caller that retries one and not
+/// the other, so the code is carried on the wire instead of being flattened.
+pub fn Response.error(r: Response) -> Option<D1Error> {
+    if r.ok {
+        return .None
+    }
+    let code = match Code.from_num(r.err_code) {
+        .Some(c) => if c is .Ok { Code.HostRejected } else { c }
+        .None => Code.HostRejected
+    }
+    if r.err_len == 0 {
+        return .Some(D1Error.new(code))
+    }
+    let text = std.text.from_utf8_slice(r.raw.view_of()[r.err_off.to_u64()..(r.err_off + r.err_len).to_u64()]) catch {
+        std.Malformed => "(undecodable error text)"
+    }
+    .Some(D1Error.with_detail(code, text))
+}
+
+pub fn Response.name(r: Response, res: u64, col: u64) -> Option<str> {
+    let m = r.results.get_view(res)?
+    if !m.names || col >= m.col_count.to_u64() {
+        return .None
+    }
+    let c = r.names.get_view((m.name_start + col.to_u32()).to_u64())?
+    let s = std.text.from_utf8_slice(r.raw.view_of()[c.off.to_u64()..(c.off + c.len).to_u64()]) catch {
+        std.Malformed => return .None
+    }
+    .Some(s.clone())
+}
+
+priv fn bad(why: str) -> D1Error {
+    D1Error.with_detail(.EnvelopeBad, why)
+}
+
+priv fn need_u8(buf: [u8], mut at: u64) -> Option<u8> {
+    let v = bf_d1.codec.u8_at(buf, at)?
+    at += 1
+    .Some(v)
+}
+
+priv fn need_u32(buf: [u8], mut at: u64) -> Option<u32> {
+    let v = bf_d1.codec.u32_at(buf, at)?
+    at += 4
+    .Some(v)
+}
+
+priv fn need_i64(buf: [u8], mut at: u64) -> Option<i64> {
+    let v = bf_d1.codec.i64_at(buf, at)?
+    at += 8
+    .Some(v)
+}
+
+/// Consumes a length-prefixed span and returns (offset, length) without copying.
+priv fn need_span(buf: [u8], mut at: u64) -> Option<(u32, u32)> {
+    let (start, n) = bf_d1.codec.span_at(buf, at)?
+    at = start + n
+    .Some((start.to_u32(), n.to_u32()))
+}
+
+/// Reads one tagged cell, advancing past its payload.
+priv fn need_cell(buf: [u8], mut at: u64, mut cells: Vec<Cell>) -> Option<()> {
+    let tag = need_u8(buf, mut at)?
+    match tag {
+        TAG_NULL => cells.push(Cell { tag: tag, off: 0, len: 0 })
+        TAG_INT => {
+            let off = at
+            let _ = need_i64(buf, mut at)?
+            cells.push(Cell { tag: tag, off: off.to_u32(), len: 8 })
+        }
+        TAG_REAL => {
+            let off = at
+            let _ = need_i64(buf, mut at)?
+            cells.push(Cell { tag: tag, off: off.to_u32(), len: 8 })
+        }
+        _ => {
+            let (off, len) = need_span(buf, mut at)?
+            cells.push(Cell { tag: tag, off: off, len: len })
+        }
+    }
+    .Some(())
+}
+
+/// Parses a host response. Every length is bounds-checked as it is consumed, so a
+/// truncated buffer fails with `EnvelopeBad` instead of reading past the allocation.
+pub fn decode_response(move raw: Vec<u8>) -> Response fails { D1Error } {
+    let buf = raw.view_of()
+    let magic = match bf_d1.codec.u32_at(buf, 0) {
+        .Some(x) => x
+        .None => fail bad("short read: magic")
+    }
+    if magic != RESP_MAGIC {
+        fail bad("response magic")
+    }
+    let at: u64 = 4
+    let version = need_u8(buf, mut at) ?? fail bad("short read: version")
+    if version != WIRE_VERSION {
+        fail bad("wire version")
+    }
+    let status = need_u8(buf, mut at) ?? fail bad("short read: status")
+    let err_code = need_u32(buf, mut at) ?? fail bad("short read: err_code")
+    let (err_off, err_len) = need_span(buf, mut at) ?? fail bad("short read: err text")
+    let bm_present = need_u8(buf, mut at) ?? fail bad("short read: bookmark flag")
+    let bm_pair: (u32, u32) = if bm_present == 1 {
+        need_span(buf, mut at) ?? fail bad("short read: bookmark")
+    } else {
+        (0, 0)
+    }
+    let bookmark_off = bm_pair.0
+    let bookmark_len = bm_pair.1
+    let pbm_present = need_u8(buf, mut at) ?? fail bad("short read: prior bookmark flag")
+    let pbm_pair: (u32, u32) = if pbm_present == 1 {
+        need_span(buf, mut at) ?? fail bad("short read: prior bookmark")
+    } else {
+        (0, 0)
+    }
+    let prior_off = pbm_pair.0
+    let prior_len = pbm_pair.1
+    let result_count = need_u32(buf, mut at) ?? fail bad("short read: result count")
+    if result_count > 100_000 {
+        fail bad("result count")
+    }
+    let results: Vec<ResultMeta> = []
+    let cells: Vec<Cell> = []
+    let names: Vec<Cell> = []
+    for _ in 0..result_count {
+        let kind = need_u8(buf, mut at) ?? fail bad("short read: result kind")
+        let named = need_u8(buf, mut at) ?? fail bad("short read: names flag")
+        let changes = need_i64(buf, mut at) ?? fail bad("short read: changes")
+        let last_row_id = need_i64(buf, mut at) ?? fail bad("short read: last_row_id")
+        let rows_read = need_i64(buf, mut at) ?? fail bad("short read: rows_read")
+        let rows_written = need_i64(buf, mut at) ?? fail bad("short read: rows_written")
+        let col_count = need_u32(buf, mut at) ?? fail bad("short read: col count")
+        let row_count = need_u32(buf, mut at) ?? fail bad("short read: row count")
+        let name_start = names.len().to_u32()
+        if named == 1 {
+            for _ in 0..col_count {
+                let (off, len) = need_span(buf, mut at) ?? fail bad("short read: column name")
+                names.push(Cell { tag: TAG_TEXT, off: off, len: len })
+            }
+        }
+        let cell_start = cells.len().to_u32()
+        let meta_only = kind == 0
+        // Reject before the product can wrap into an accepted row count.
+        if col_count != 0 && row_count.to_u64() * col_count.to_u64() > 100_000_000 {
+            fail bad("row count")
+        }
+        if !meta_only {
+            for _ in 0..(row_count.to_u64() * col_count.to_u64()) {
+                need_cell(buf, mut at, mut cells) ?? fail bad("short read: cell")
+            }
+        }
+        results.push(ResultMeta {
+            meta_only: meta_only,
+            names: named == 1,
+            changes: changes,
+            last_row_id: last_row_id,
+            rows_read: rows_read,
+            rows_written: rows_written,
+            col_count: col_count,
+            row_count: row_count,
+            cell_start: cell_start,
+            name_start: name_start
+        })
+    }
+    Response {
+        raw: move raw,
+        ok: status == 0,
+        err_code: err_code,
+        err_off: err_off,
+        err_len: err_len,
+        bookmark_off: bookmark_off,
+        bookmark_len: bookmark_len,
+        prior_bookmark_off: prior_off,
+        prior_bookmark_len: prior_len,
+        results: move results,
+        cells: move cells,
+        names: move names
+    }
+}

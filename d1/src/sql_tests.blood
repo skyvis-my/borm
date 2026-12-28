@@ -1,0 +1,104 @@
+namespace bf_d1.tests.sql
+
+/// `check` fails rather than reporting, because callers want the failure. Tests want the
+/// reason, so `try` turns it into a value without turning the test into a fallible function.
+priv fn rejection(sql: str) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.sql.Params, bf_d1.D1Error> = try bf_d1.sql.check(sql)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+test "numbered placeholders bind in index order" {
+    let st = bf_d1.Statement.new("SELECT ?2 AS b, ?1 AS a")
+    st.bind_i64(11)
+    st.bind_i64(22)
+    let params = bf_d1.sql.check(st.sql)?
+    assert params.max_index == 2
+    assert params.distinct == 2
+    assert !params.has_anonymous
+    assert !params.has_named
+    // ?NNN is addressed by index, so binds[N - 1] is what ?N receives regardless of the
+    // order the two appear in the text.
+    assert st.binds[0].as_i64().unwrap_or(0) == 11
+    assert st.binds[1].as_i64().unwrap_or(0) == 22
+}
+
+test "a repeated placeholder reuses one bind" {
+    let params = bf_d1.sql.analyse("SELECT ?1 AS a, ?1 + 1 AS b, ?2 AS c")
+    assert params.max_index == 2
+    assert params.distinct == 2
+    assert bf_d1.sql.walk("SELECT ?1 AS a, ?1 + 1 AS b, ?2 AS c").len() == 3
+}
+
+test "placeholders inside literals and comments are data" {
+    let params = bf_d1.sql.analyse("SELECT '?' AS q, \"?1\" AS c, ?1 AS real -- ?2 trailing\n/* ?3 */")
+    assert params.max_index == 1
+    assert params.distinct == 1
+    assert !params.has_named
+    assert !params.has_anonymous
+}
+
+test "an escaped quote does not end the literal early" {
+    // Doubling is the SQL escape. A scanner that stops at the first quote would resume
+    // inside the string and count the ?9 that follows it.
+    let params = bf_d1.sql.analyse("SELECT 'it''s ?9 fine' AS s, ?1 AS n")
+    assert params.max_index == 1
+}
+
+test "anonymous placeholders are rejected" {
+    assert rejection("SELECT ? AS v") == .Some(bf_d1.Code.PreflightSql)
+}
+
+test "named parameters are rejected" {
+    for form in ["SELECT :x AS v", "SELECT @x AS v", "SELECT $$x AS v"] {
+        assert rejection(form) == .Some(bf_d1.Code.PreflightSql)
+    }
+}
+
+test "a gap in the numbering is rejected" {
+    assert rejection("SELECT ?1 AS a, ?3 AS b") == .Some(bf_d1.Code.PreflightSql)
+}
+
+test "mixing numbered and anonymous is rejected" {
+    assert rejection("SELECT ? AS a, ?1 AS b") == .Some(bf_d1.Code.PreflightSql)
+    assert rejection("SELECT ?1 AS a") == .None
+}
+
+test "numberize densifies every placeholder form" {
+    let out = bf_d1.sql.numberize("SELECT ? AS a, ?2 AS b, :c AS d")?
+    assert out == "SELECT ?1 AS a, ?2 AS b, ?3 AS d"
+    // The alias after a rewritten named parameter is untouched: only the placeholder span moves.
+    assert bf_d1.sql.numberize("SELECT 1")? == "SELECT 1"
+}
+
+test "compound sql is counted, not passed through" {
+    assert bf_d1.sql.statement_count("SELECT 1") == 1
+    assert bf_d1.sql.statement_count("SELECT 1;") == 1
+    assert bf_d1.sql.statement_count("SELECT 1;   ") == 1
+    assert bf_d1.sql.statement_count("SELECT 1; SELECT 2") == 2
+    // A semicolon that is data, or a comment that looks like one, must not split.
+    assert bf_d1.sql.statement_count("SELECT ';' AS s") == 1
+    assert bf_d1.sql.statement_count("SELECT 1 -- ;\n") == 1
+    assert bf_d1.sql.statement_count("SELECT 1 /* ; */ ") == 1
+}
+
+test "param keeps sql text and bind list in step" {
+    let st = bf_d1.Statement.new("SELECT * FROM t WHERE a = ")
+    let first = st.param(bf_d1.Value.Int(1))
+    let second = st.param(bf_d1.Value.Text("x"))
+    assert first == 1
+    assert second == 2
+    assert st.sql == "SELECT * FROM t WHERE a = ?1?2"
+    assert bf_d1.sql.check(st.sql)?.max_index == 2
+}
+
+test "placeholders appends a dense IN list" {
+    let st = bf_d1.Statement.new("SELECT count(*) FROM t WHERE id IN (")
+    st.placeholders(4)
+    st.sql.push(")")
+    assert st.sql == "SELECT count(*) FROM t WHERE id IN (?1, ?2, ?3, ?4)"
+    assert bf_d1.sql.check(st.sql)?.max_index == 4
+    assert bf_d1.sql.statement_count(st.sql) == 1
+}

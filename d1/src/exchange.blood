@@ -1,0 +1,101 @@
+namespace bf_d1
+
+/// One D1 round trip, stated as bytes in and bytes out.
+///
+/// Keeping it this small is what makes the boundary provable: `round_trips()` lets a test
+/// assert that a batch cost exactly one call rather than trusting a comment. Under wasm the
+/// Worker's JS layer owns the `await` (a wasm module cannot suspend), and the same two
+/// operations appear as the `bf_d1_case_request` / `bf_d1_case_verify` exports.
+pub service Exchange {
+    fn send(move req: Vec<u8>) -> Vec<u8> fails { D1Error }
+    fn round_trips() -> u32
+}
+
+/// Encodes, exchanges once, decodes. Nothing else in this path talks to the host.
+///
+/// Exactly one `Exchange.send` per batch is the whole host-call budget, and it is what
+/// `bf_d1.session` counts. The scan budget is checked after the decode because the engine
+/// cannot be told the limit in advance; a breach still fails the call rather than handing
+/// back the oversized result as if it had succeeded.
+pub fn run(b: Batch) -> Response needs { Exchange } fails { D1Error } {
+    let req = encode_request_vec(b)?
+    let got = Exchange.send(move req)?
+    let r = decode_response(move got)?
+    check_scan_budget(r, b.rows_read_limit)?
+    r
+}
+
+/// Fails when the batch read more rows than its budget allowed.
+pub fn check_scan_budget(r: Response, limit: u32) fails { D1Error } {
+    if over_scan_budget(r, limit) {
+        fail D1Error.with_detail(.RowLimitExceeded, "batch scanned more rows than its budget")
+    }
+}
+
+/// Split out so a harness assertion and the failing call read the same number.
+pub fn over_scan_budget(r: Response, limit: u32) -> bool {
+    if limit == 0 {
+        return false
+    }
+    r.total_rows_read() > limit.to_i64()
+}
+
+/// `run` plus the bookmark bookkeeping a session needs, so a caller cannot advance one
+/// without checking that the response belonged to it.
+pub fn run_in(move s: Session, mut b: Batch) -> (Session, Response) needs { Exchange } fails { D1Error } {
+    match s.bookmark {
+        .Some(bm) => b.continue_from(bm.clone())
+        .None => ()
+    }
+    let r = run(b)?
+    (s.apply(r)?, r)
+}
+
+/// A canned transport for tests: answers each request with a prepared response envelope.
+/// `layer` state is held on the `provide` frame, so a test decides what D1 "returned".
+pub layer Exchange.Empty: Exchange {
+    fn send(move req: Vec<u8>) -> Vec<u8> fails { D1Error } {
+        empty_response()
+    }
+
+    fn round_trips() -> u32 {
+        1
+    }
+}
+
+/// Response envelope carrying a single `SELECT 1`-shaped row, for wiring tests that only
+/// need the pipeline to close.
+pub fn empty_response() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut out, RESP_MAGIC)
+    bf_d1.codec.put_u8(mut out, WIRE_VERSION)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_u32(mut out, 0)
+    bf_d1.codec.put_len(mut out, 0)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_u32(mut out, 0)
+    out.into_vec()
+}
+
+/// A one-result response with `changes` set, for tests that need a write to look accepted.
+pub fn meta_response(move changes: i64, move last_row_id: i64, move rows_read: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut out, RESP_MAGIC)
+    bf_d1.codec.put_u8(mut out, WIRE_VERSION)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_u32(mut out, 0)
+    bf_d1.codec.put_len(mut out, 0)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_u32(mut out, 1)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_u8(mut out, 0)
+    bf_d1.codec.put_i64(mut out, changes)
+    bf_d1.codec.put_i64(mut out, last_row_id)
+    bf_d1.codec.put_i64(mut out, rows_read)
+    bf_d1.codec.put_i64(mut out, changes)
+    bf_d1.codec.put_u32(mut out, 0)
+    bf_d1.codec.put_u32(mut out, 0)
+    out.into_vec()
+}
