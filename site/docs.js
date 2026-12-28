@@ -1,5 +1,15 @@
 'use strict';
 const $=s=>document.querySelector(s), all=s=>Array.from(document.querySelectorAll(s));
+applyTheme();
+$('#theme').onclick=()=>{
+ themeChoice=document.documentElement.dataset.theme==='dark'?'light':'dark';
+ try { localStorage.setItem(themeKey,themeChoice); } catch {}
+ applyTheme();
+};
+systemDark.addEventListener?.('change',applyTheme);
+window.addEventListener('storage',e=>{
+ if(e.key===themeKey||e.key===null){themeChoice=e.newValue;applyTheme()}
+});
 const pages=all('article'), guides=all('nav a[href^="#docs-"]'), first=pages[0];
 const iconPaths=[
 'M13 2 4 14h7l-1 8 10-13h-8z',
