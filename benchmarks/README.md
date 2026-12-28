@@ -38,6 +38,23 @@ tar -xzf benchmarks/samples.tar.gz -C "$recorded"
 blood run bf_reports.main -- summary "$recorded"
 ```
 
+## Separate WAL allocation from steady-state writes
+
+Run `BF_BENCH_WARM_WAL=1 make bench-matrix` to prepare reusable PostgreSQL
+write-ahead log (WAL) segments on each disposable cluster. The default
+run includes first-use segment allocation. Keep both results when diagnosing
+slow writes. The optional run measures how much of the delay persists
+after PostgreSQL has files available to recycle.
+
+Before loading fixtures, the helper sets a 512 MiB minimum WAL retention
+target, creates 24 restore points with segment switches and checkpoints
+once. Allow roughly 400 MiB of extra temporary disk space per cluster.
+The manifest records the number of preparatory switches in `wal_prepared`.
+Larger workloads can still exhaust the recycled files. WAL zeroing, fsync,
+synchronous commits, SQL, and performance limits stay unchanged. The
+cluster and its settings are discarded after the run. Pipeline, load,
+chaos and test invocations skip this preparation.
+
 ## What is timed
 
 Five arms use a shared single-connection pool. The manifest records
