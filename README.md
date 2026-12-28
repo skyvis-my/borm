@@ -52,6 +52,14 @@ Use [introspect.pull](introspect/README.md) with a SQLite or psycopg 3
 connection. Run `make introspection` to test catalog reads, validation
 and schema reconstruction against disposable databases.
 
+## Compile static queries
+
+Run `make codegen` to check the committed output, run the generator tests
+and execute the [generated email lookup](examples/generated/main.blood)
+against disposable PostgreSQL and in-memory SQLite. To change the queries,
+edit the [input groups](codegen/fixtures/codegen.json) and run the
+[offline generator](codegen/tool/README.md) before committing.
+
 ## Import Drizzle snapshots
 
 Use [`snapshots.load`](snapshots/README.md) with a snapshot file or migration

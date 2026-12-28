@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check
+check: native codegen sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check
 	tools/negative
 
 native: toolchain
@@ -28,7 +28,7 @@ catalog: toolchain ddl
 	tools/with-postgres --tcp tools/catalog $(CATALOG_FLAGS)
 
 .PHONY: pg-matrix
-pg-matrix: toolchain ddl eager-build host-build
+pg-matrix: toolchain generated-build ddl eager-build host-build
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
@@ -121,3 +121,13 @@ compare-pg: toolchain
 snapshots:
 	python3 -I -m unittest discover -s snapshots/tests -t .
 	tools/with-postgres python3 -m unittest acceptance.test_roundtrip
+
+.PHONY: codegen generated-build
+generated-build: toolchain
+	mkdir -p build
+	blood build generated_probe.main -o build/generated-probe
+
+codegen: generated-build
+	python3 codegen/tool/gen.py generate --config codegen/fixtures/codegen.json --check
+	python3 -m unittest discover -s codegen/tool/tests
+	tools/with-postgres --tcp ./build/generated-probe

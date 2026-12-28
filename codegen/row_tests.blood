@@ -1,0 +1,70 @@
+namespace bloodflow_codegen
+
+test "typed reads move payloads out and leave null behind" {
+    let row = Row.new([Value.I64 { v: 3 }, Value.Text { v: "a" }, Value.Bytes { v: [1] }])
+    let id = row.i64_at(0, "id")?
+    let name = row.text_at(1, "name")?
+    let blob = row.bytes_at(2, "avatar")?
+    assert id == 3
+    assert name == "a"
+    assert blob.len() == 1
+    assert row.view()[0] == Value.Null
+    assert row.len() == 3
+}
+
+test "reads cover every shape, optional and not" {
+    let row = Row.new([
+        Value.Bool { v: true },
+        Value.F64 { v: 2.5 },
+        Value.Null,
+        Value.Null
+    ])
+    assert row.bool_at(0, "flag")? == true
+    assert row.f64_at(1, "score")? == 2.5
+    assert row.opt_i64_at(2, "maybe")?.is_none()
+    assert row.opt_text_at(3, "also")?.is_none()
+}
+
+test "a null into a not-null read names the column instead of trapping" {
+    let row = Row.new([Value.Null])
+    assert describe(mut row, 0, "total") == "null total at 0"
+}
+
+test "a wrong shape reports the column and both tags" {
+    let row = Row.new([Value.Text { v: "no" }])
+    assert describe(mut row, 0, "age") == "mismatch age TypeTag.I64 TypeTag.Text"
+}
+
+test "a short row reports the index that was asked for and the row length" {
+    let row = Row.new([Value.I64 { v: 1 }])
+    assert describe(mut row, 4, "joined_at") == "missing joined_at at 4 of 1"
+}
+
+test "an empty row fails on the first read rather than decoding nothing" {
+    let row = Row.new([])
+    assert describe(mut row, 0, "id") == "missing id at 0 of 0"
+}
+
+test "messages read as one actionable line per failure" {
+    assert DecodeError.UnexpectedNull { index: 2, label: "bio" }.message()
+        == "column `bio` at slot 2 is NOT NULL but arrived null"
+    assert DecodeError.MissingSlot { index: 1, label: "x", row_len: 1 }.message()
+        == "column `x` at slot 1 is missing: row has 1 cells"
+    assert DecodeError.TypeMismatch {
+        at: SlotMismatch { index: 0, label: "n", expected: .I64, found: .Text }
+    }.message() == "column `n` at slot 0: expected TypeTag.I64, found TypeTag.Text"
+}
+
+// One probe for every way a row can disagree with a generated decoder, so the assertions read as the
+// message a caller would actually see rather than as a match on an opaque variant.
+priv fn describe(mut row: Row, index: u64, name: str) -> str {
+    try {
+        let kept = row.i64_at(index, name)?
+        "ok ${kept}"
+    } catch {
+        DecodeError.MissingSlot { label, index: at, row_len } =>
+            "missing ${label} at ${at} of ${row_len}"
+        DecodeError.TypeMismatch { at } => "mismatch ${at.label} ${at.expected} ${at.found}"
+        DecodeError.UnexpectedNull { label, index: at } => "null ${label} at ${at}"
+    }
+}

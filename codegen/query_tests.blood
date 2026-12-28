@@ -1,0 +1,100 @@
+namespace bloodflow_codegen
+
+test "baked sql that matches its count validates" {
+    assert pg("SELECT $1, $2", 2).validate().is_none()
+    assert lite("SELECT ?1 AND ?2", 2).validate().is_none()
+    assert pg("SELECT 1", 0).validate().is_none()
+}
+
+test "slots are reported in order of appearance, not sorted" {
+    let found = pg("WHERE a = $2 AND b = $1", 2).slots()
+    assert found.len() == 2
+    assert found[0] == 2
+    assert found[1] == 1
+}
+
+test "a parameter nobody references is a gap" {
+    let err = pg("SELECT $1, $3", 3).validate()
+    assert err == .Some(ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Postgres,
+        missing: 2,
+        param_count: 3
+    })
+    assert message_of(err) == "query `q` baked for postgres never uses slot 2 of 3 parameters"
+}
+
+test "a repeated slot is refused, because it would bind the wrong value silently" {
+    assert pg("SELECT $1, $1", 1).validate() == .Some(ShapeError.PlaceholderRepeat {
+        query: "q",
+        dialect: Dialect.Postgres,
+        slot: 1
+    })
+}
+
+test "a slot above the declared count is out of range" {
+    assert pg("SELECT $2", 1).validate() == .Some(ShapeError.PlaceholderRange {
+        query: "q",
+        dialect: Dialect.Postgres,
+        slot: 2,
+        param_count: 1
+    })
+}
+
+test "a zero slot is out of range, and says so differently" {
+    let err = pg("SELECT $0", 1).validate()
+    assert err == .Some(ShapeError.PlaceholderRange {
+        query: "q",
+        dialect: Dialect.Postgres,
+        slot: 0,
+        param_count: 1
+    })
+    assert message_of(err).starts_with("query `q` baked for postgres uses an unnumbered")
+}
+
+// The dialect filter is what makes this check useful: SQL baked for SQLite re-validated as
+// PostgreSQL reads as zero markers, so a swapped constant is a gap error, not a passing shape.
+test "sql baked for the other dialect does not validate against this one" {
+    assert lite("SELECT ?1", 1).validate().is_none()
+    let crossed = pg("SELECT ?1", 1).validate()
+    assert crossed == .Some(ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Postgres,
+        missing: 1,
+        param_count: 1
+    })
+}
+
+test "a marker in text is not a parameter, even in a baked statement" {
+    assert pg("SELECT '$1' AS s, body FROM t WHERE id = $1", 1).validate().is_none()
+    assert pg("SELECT id FROM t -- $1", 0).validate().is_none()
+}
+
+priv fn pg(sql: str, count: u64) -> StaticQuery {
+    StaticQuery {
+        name: "q",
+        sql: sql.clone(),
+        dialect: Dialect.Postgres,
+        param_count: count,
+        column_count: 1
+    }
+}
+
+priv fn lite(sql: str, count: u64) -> StaticQuery {
+    StaticQuery {
+        name: "q",
+        sql: sql.clone(),
+        dialect: Dialect.Sqlite,
+        param_count: count,
+        column_count: 1
+    }
+}
+
+// Turns an optional shape error into its message, so a test can assert on the rendered text without
+// inventing a placeholder error to unwrap against.
+priv fn message_of(err: Option<ShapeError>) -> str {
+    let .Some(found) = err else {
+        return ""
+    }
+    found.message()
+}

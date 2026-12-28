@@ -1,0 +1,242 @@
+namespace bloodflow_codegen
+
+/// Blood version of the metadata this file set was emitted against. Bumped when a generated shape
+/// changes meaning, so a stale output directory is detectable without diffing sources.
+pub const contract_version: u64 = 1
+
+/// One column as the input declared it. `default` keeps the raw default expression text rather
+/// than evaluating it, so offline metadata can answer whether a column has a default without a
+/// catalog read and without claiming a value the server has not produced.
+@derive(Eq, Show)
+pub struct ColumnMeta {
+    pub name: str
+    pub logical: LogicalType
+    pub nullable: bool = false
+    pub default: Option<str> = .None
+}
+
+pub fn ColumnMeta.tag(c: ColumnMeta) -> TypeTag {
+    tag_of_logical(c.logical)
+}
+
+pub fn ColumnMeta.has_default(c: ColumnMeta) -> bool {
+    c.default.is_some()
+}
+
+@derive(Eq, Show)
+pub struct TableMeta {
+    pub name: str
+    pub columns: Vec<ColumnMeta>
+}
+
+pub fn TableMeta.column(t: TableMeta, name: str) -> Option<ColumnMeta> {
+    loop (i: u64 = 0) {
+        if i >= t.columns.len() {
+            break .None
+        }
+        let .Some(found) = t.columns.get_view(i) else {
+            continue(i + 1)
+        }
+        if found.name == name {
+            break .Some(found.to_owned())
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn TableMeta.column_at(t: TableMeta, index: u64) -> Option<ColumnMeta> {
+    let .Some(found) = t.columns.get_view(index) else {
+        return .None
+    }
+    .Some(found.to_owned())
+}
+
+/// One bind position of a query, 0-based to match `Params` slot order.
+@derive(Eq, Show)
+pub struct ParamMeta {
+    pub name: str
+    pub slot: u64
+    pub logical: LogicalType
+}
+
+/// One projected column of a query, 0-based to match `Row` slot order. `nullable` is the statically
+/// derived nullability, so a left-joined column arrives as `Option` even where the underlying
+/// column is NOT NULL.
+@derive(Eq, Show)
+pub struct ProjectionMeta {
+    pub name: str
+    pub slot: u64
+    pub logical: LogicalType
+    pub nullable: bool = false
+}
+
+pub fn ProjectionMeta.tag(p: ProjectionMeta) -> TypeTag {
+    tag_of_logical(p.logical)
+}
+
+@derive(Eq, Show)
+pub struct QueryMeta {
+    pub name: str
+    pub postgres: StaticQuery
+    pub sqlite: StaticQuery
+    pub params: Vec<ParamMeta>
+    pub projections: Vec<ProjectionMeta>
+}
+
+/// Everything generated code knows about itself, reachable with no connection and no runtime
+/// reflection. The `validate` pass is what makes committed output self-checking under test.
+@derive(Eq, Show)
+pub struct SchemaMeta {
+    pub contract: u64
+    pub generator: str
+    pub tables: Vec<TableMeta>
+    pub queries: Vec<QueryMeta>
+}
+
+pub fn SchemaMeta.table(m: SchemaMeta, name: str) -> Option<TableMeta> {
+    loop (i: u64 = 0) {
+        if i >= m.tables.len() {
+            break .None
+        }
+        let .Some(found) = m.tables.get_view(i) else {
+            continue(i + 1)
+        }
+        if found.name == name {
+            break .Some(found.to_owned())
+        }
+        continue(i + 1)
+    }
+}
+
+pub fn SchemaMeta.query(m: SchemaMeta, name: str) -> Option<QueryMeta> {
+    loop (i: u64 = 0) {
+        if i >= m.queries.len() {
+            break .None
+        }
+        let .Some(found) = m.queries.get_view(i) else {
+            continue(i + 1)
+        }
+        if found.name == name {
+            break .Some(found.to_owned())
+        }
+        continue(i + 1)
+    }
+}
+
+/// Self-consistency of the whole metadata set. Empty means every baked query matches its declared
+/// slots, so a test can assert on `[]` and still name each failure it finds.
+pub fn SchemaMeta.validate(m: SchemaMeta) -> Vec<ShapeError> {
+    let found: Vec<ShapeError> = []
+
+    let table_names = [t.name.clone() for t in m.tables]
+    check_names(mut found, "table", "schema", table_names.view_of())
+    for table in m.tables {
+        let columns = [c.name.clone() for c in table.columns]
+        check_names(mut found, "column", table.name, columns.view_of())
+    }
+
+    let query_names = [q.name.clone() for q in m.queries]
+    check_names(mut found, "query", "schema", query_names.view_of())
+    for query in m.queries {
+        check_query(mut found, query)
+    }
+
+    found
+}
+
+priv fn check_query(mut found: Vec<ShapeError>, query: QueryMeta) {
+    let declared = query.params.len()
+
+    if query.postgres.param_count != declared {
+        found.push(ShapeError.SlotCount {
+            query: query.name.clone(),
+            expected: declared,
+            found: query.postgres.param_count
+        })
+    }
+    if query.sqlite.param_count != declared {
+        found.push(ShapeError.SlotCount {
+            query: query.name.clone(),
+            expected: declared,
+            found: query.sqlite.param_count
+        })
+    }
+
+    if query.postgres.validate() is .Some(err) {
+        found.push(err)
+    }
+    if query.sqlite.validate() is .Some(err) {
+        found.push(err)
+    }
+
+    if query.projections.len() != query.postgres.column_count {
+        found.push(ShapeError.ProjectionCount {
+            query: query.name.clone(),
+            declared: query.projections.len(),
+            baked: query.postgres.column_count
+        })
+    }
+    if query.postgres.column_count != query.sqlite.column_count {
+        found.push(ShapeError.ProjectionCount {
+            query: query.name.clone(),
+            declared: query.postgres.column_count,
+            baked: query.sqlite.column_count
+        })
+    }
+
+    let params = [p.name.clone() for p in query.params]
+    let param_slots = [p.slot for p in query.params]
+    check_names(mut found, "parameter", query.name, params.view_of())
+    check_slots(mut found, "parameter", query.name, param_slots.view_of())
+
+    let labels = [p.name.clone() for p in query.projections]
+    let project_slots = [p.slot for p in query.projections]
+    check_names(mut found, "projection", query.name, labels.view_of())
+    check_slots(mut found, "projection", query.name, project_slots.view_of())
+}
+
+/// Rejects a repeated name, pointing at the owner it was declared under.
+priv fn check_names(mut found: Vec<ShapeError>, kind: str, owner: str, names: [str]) {
+    loop (i: u64 = 0) {
+        if i >= names.len() {
+            break
+        }
+        if repeated_name(names, i) {
+            found.push(ShapeError.DuplicateName {
+                kind: "${kind} in `${owner}`",
+                name: names[i].clone()
+            })
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn repeated_name(names: [str], at: u64) -> bool {
+    loop (j: u64 = 0) {
+        if j >= at {
+            break false
+        }
+        if names[j] == names[at] {
+            break true
+        }
+        continue(j + 1)
+    }
+}
+
+/// Slots must run 0, 1, 2 in declaration order, since binders and decoders fill them positionally.
+priv fn check_slots(mut found: Vec<ShapeError>, kind: str, owner: str, slots: [u64]) {
+    loop (i: u64 = 0) {
+        if i >= slots.len() {
+            break
+        }
+        if slots[i] != i {
+            found.push(ShapeError.SlotOrder {
+                kind: kind.clone(),
+                name: owner.clone(),
+                expected: i,
+                found: slots[i]
+            })
+        }
+        continue(i + 1)
+    }
+}

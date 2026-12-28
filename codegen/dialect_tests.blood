@@ -1,0 +1,88 @@
+namespace bloodflow_codegen
+
+// The scanner is the one piece of build-time logic that also runs at test time, on the SQL the
+// generator already baked. That is deliberate: if the emitter and this scanner ever disagree about
+// what counts as a marker, a test here or a `validate` call on generated SQL fails, instead of a
+// query silently executing with the wrong number of parameters.
+
+test "placeholder text per dialect" {
+    assert placeholder(Dialect.Postgres, 1) == r"$1"
+    assert placeholder(Dialect.Postgres, 12) == r"$12"
+    assert placeholder(Dialect.Sqlite, 1) == r"?1"
+    assert placeholder(Dialect.Sqlite, 3) == r"?3"
+    assert Dialect.Postgres.name() == "postgres"
+    assert Dialect.Sqlite.name() == "sqlite"
+}
+
+test "markers are counted in code order" {
+    let found = scan_placeholders(r"SELECT $2, $1, $2", Dialect.Postgres)
+    assert found.len() == 3
+    assert found[0] == 2
+    assert found[1] == 1
+    assert found[2] == 2
+}
+
+test "a marker inside a string literal is text" {
+    let found = scan_placeholders(r"SELECT '$1', $2", Dialect.Postgres)
+    assert found.len() == 1
+    assert found[0] == 2
+}
+
+test "a marker inside a quoted identifier is text" {
+    let found = scan_placeholders(r#"SELECT "col$1", $2"#, Dialect.Postgres)
+    assert found.len() == 1
+    assert found[0] == 2
+}
+
+test "a marker past a line comment is not a marker" {
+    let found = scan_placeholders(r"SELECT $1 FROM t -- $9 and $8", Dialect.Postgres)
+    assert found.len() == 1
+    assert found[0] == 1
+}
+
+test "block comments nest, so an inner close does not expose a marker" {
+    let found = scan_placeholders(r"SELECT /* $5 /* $6 */ $7 */ x = $1", Dialect.Postgres)
+    assert found.len() == 1
+    assert found[0] == 1
+}
+
+test "dollar-quoted bodies are data" {
+    let found = scan_placeholders(r"SELECT $tag$ $1 $tag$, $2", Dialect.Postgres)
+    assert found.len() == 1
+    assert found[0] == 2
+    let empty = scan_placeholders(r"SELECT $$ ?1 $$, $2", Dialect.Postgres)
+    assert empty.len() == 1
+    assert empty[0] == 2
+}
+
+test "a bare sqlite question mark takes the next slot" {
+    let found = scan_placeholders(r"SELECT ? FROM t WHERE b = ?", Dialect.Sqlite)
+    assert found.len() == 2
+    assert found[0] == 1
+    assert found[1] == 2
+}
+
+test "a bare sqlite mark continues from the highest numbered one" {
+    let found = scan_placeholders(r"SELECT ?2, ?", Dialect.Sqlite)
+    assert found.len() == 2
+    assert found[0] == 2
+    assert found[1] == 3
+    let between = scan_placeholders(r"SELECT ?3 AND ?2 AND ?", Dialect.Sqlite)
+    assert between.len() == 3
+    assert between[2] == 4
+}
+
+test "a postgres dialect does not read question marks" {
+    let found = scan_placeholders(r"SELECT ?1 FROM t", Dialect.Postgres)
+    assert found.len() == 0
+}
+
+test "identifiers ending in digits are not markers" {
+    let found = scan_placeholders(r"SELECT col$1, x$2 FROM t", Dialect.Postgres)
+    assert found.len() == 0
+}
+
+test "quoted identifiers escape doubled quotes" {
+    assert quote_ident(Dialect.Postgres, "id") == "\"id\""
+    assert quote_ident(Dialect.Sqlite, "we\"ird") == "\"we\"\"ird\""
+}

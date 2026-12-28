@@ -1,0 +1,220 @@
+namespace bloodflow_codegen
+
+test "column metadata defaults to not null with no default" {
+    let col = ColumnMeta { name: "id", logical: LogicalType.BigInt }
+    assert col.nullable == false
+    assert col.default == .None
+    assert col.tag() == .I64
+    assert !col.has_default()
+    let opt = ColumnMeta {
+        name: "bio",
+        logical: LogicalType.Text,
+        nullable: true,
+        default: .Some("none")
+    }
+    assert opt.tag() == .Text
+    assert opt.has_default()
+}
+
+test "table lookups find by name and by position" {
+    let table = TableMeta {
+        name: "users",
+        columns: [
+            ColumnMeta { name: "id", logical: LogicalType.BigInt },
+            ColumnMeta { name: "bio", logical: LogicalType.Text, nullable: true }
+        ]
+    }
+    assert table.column("id").is_some()
+    assert table.column("missing").is_none()
+    assert table.column_at(1).is_some()
+    assert table.column_at(2).is_none()
+    let .Some(found) = table.column("bio") else {
+        return
+    }
+    assert found.nullable
+}
+
+test "a generated shape that agrees with itself validates clean" {
+    let meta = schema(query_meta(2, 2))
+    assert meta.validate().len() == 0
+    assert meta.table("nope").is_none()
+    assert meta.table("users").is_some()
+    assert meta.query("q").is_some()
+    assert meta.query("nope").is_none()
+}
+
+test "a parameter count that disagrees with both baked forms is named" {
+    let found = schema(query_meta(1, 2)).validate()
+    assert found.len() == 2
+    assert found[0] == ShapeError.SlotCount { query: "q", expected: 1, found: 2 }
+    assert found[1] == ShapeError.SlotCount { query: "q", expected: 1, found: 2 }
+}
+
+test "a projection list that disagrees with the baked column count is named" {
+    let found = schema(columns_mismatch()).validate()
+    assert found.len() == 1
+    assert found[0] == ShapeError.ProjectionCount { query: "q", declared: 1, baked: 2 }
+}
+
+test "slots must run in declaration order, because decoders read them positionally" {
+    let found = schema(misordered()).validate()
+    assert found.len() == 2
+    assert found[0] == ShapeError.SlotOrder {
+        kind: "projection",
+        name: "q",
+        expected: 0,
+        found: 1
+    }
+    assert found[1] == ShapeError.SlotOrder {
+        kind: "projection",
+        name: "q",
+        expected: 1,
+        found: 0
+    }
+}
+
+test "duplicate names are reported against the owner they were declared under" {
+    let meta = SchemaMeta {
+        contract: contract_version,
+        generator: generator_version,
+        tables: [TableMeta { name: "t", columns: [] }, TableMeta { name: "t", columns: [] }],
+        queries: []
+    }
+    let found = meta.validate()
+    assert found == [ShapeError.DuplicateName { kind: "table in `schema`", name: "t" }]
+    let inner = schema(doubled())
+    assert inner.validate() == [
+        ShapeError.DuplicateName { kind: "projection in `q`", name: "x" }
+    ]
+}
+
+test "a query whose baked sql is broken is caught through the schema, not only directly" {
+    let found = schema(gap_meta()).validate()
+    assert found.len() == 1
+    assert found[0] == ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Postgres,
+        missing: 2,
+        param_count: 2
+    }
+}
+
+test "every shape error has a message that names what to fix" {
+    assert ShapeError.SlotCount { query: "q", expected: 1, found: 2 }.message()
+        == "query `q` declares 1 parameters but binds 2"
+    assert ShapeError.ProjectionCount { query: "q", declared: 3, baked: 2 }.message()
+        == "query `q` declares 3 projected columns but its decoder reads 2"
+    assert ShapeError.DuplicateName { kind: "column", name: "id" }.message()
+        == "duplicate column name `id` in generated metadata"
+    assert ShapeError.SlotOrder { kind: "parameter", name: "q", expected: 0, found: 4 }.message()
+        == "parameter `q` is at slot 4, expected 0"
+    assert ShapeError.PlaceholderGap {
+        query: "q",
+        dialect: Dialect.Sqlite,
+        missing: 3,
+        param_count: 3
+    }.message() == "query `q` baked for sqlite never uses slot 3 of 3 parameters"
+    assert ShapeError.PlaceholderRepeat {
+        query: "q",
+        dialect: Dialect.Sqlite,
+        slot: 2
+    }.message() == "query `q` baked for sqlite repeats parameter slot 2"
+    assert ShapeError.PlaceholderRange {
+        query: "q",
+        dialect: Dialect.Sqlite,
+        slot: 5,
+        param_count: 2
+    }.message() == "query `q` baked for sqlite references parameter slot 5, above its 2 parameters"
+    assert ShapeError.PlaceholderRange {
+        query: "q",
+        dialect: Dialect.Postgres,
+        slot: 0,
+        param_count: 1
+    }.message() == "query `q` baked for postgres uses an unnumbered parameter marker that names slot 0"
+}
+
+priv fn baked(d: Dialect, sql: str, columns: u64) -> StaticQuery {
+    StaticQuery {
+        name: "q",
+        sql: sql.clone(),
+        dialect: d,
+        param_count: 2,
+        column_count: columns
+    }
+}
+
+priv fn query_meta(params: u64, columns: u64) -> QueryMeta {
+    let declared: Vec<ParamMeta> = []
+    let listed: Vec<ProjectionMeta> = []
+    loop (i: u64 = 0) {
+        if i >= params {
+            break
+        }
+        declared.push(ParamMeta { name: "p${i}", slot: i, logical: LogicalType.Integer })
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= columns {
+            break
+        }
+        listed.push(ProjectionMeta { name: "c${i}", slot: i, logical: LogicalType.Text })
+        continue(i + 1)
+    }
+    QueryMeta {
+        name: "q",
+        postgres: baked(Dialect.Postgres, "SELECT $1, $2", columns),
+        sqlite: baked(Dialect.Sqlite, "SELECT ?1, ?2", columns),
+        params: declared,
+        projections: listed
+    }
+}
+
+priv fn schema(move query: QueryMeta) -> SchemaMeta {
+    SchemaMeta {
+        contract: contract_version,
+        generator: generator_version,
+        tables: [TableMeta { name: "users", columns: [] }],
+        queries: [query]
+    }
+}
+
+priv fn columns_mismatch() -> QueryMeta {
+    QueryMeta {
+        projections: [ProjectionMeta { name: "c", slot: 0, logical: LogicalType.Text }],
+        ..query_meta(2, 2)
+    }
+}
+
+priv fn misordered() -> QueryMeta {
+    QueryMeta {
+        name: "q",
+        postgres: baked(Dialect.Postgres, "SELECT $1, $2", 2),
+        sqlite: baked(Dialect.Sqlite, "SELECT ?1, ?2", 2),
+        params: [
+            ParamMeta { name: "a", slot: 0, logical: LogicalType.Integer },
+            ParamMeta { name: "b", slot: 1, logical: LogicalType.Integer }
+        ],
+        projections: [
+            ProjectionMeta { name: "b", slot: 1, logical: LogicalType.Text },
+            ProjectionMeta { name: "a", slot: 0, logical: LogicalType.Text }
+        ]
+    }
+}
+
+priv fn doubled() -> QueryMeta {
+    QueryMeta {
+        projections: [
+            ProjectionMeta { name: "x", slot: 0, logical: LogicalType.Text },
+            ProjectionMeta { name: "x", slot: 1, logical: LogicalType.Text }
+        ],
+        ..misordered()
+    }
+}
+
+priv fn gap_meta() -> QueryMeta {
+    QueryMeta {
+        postgres: baked(Dialect.Postgres, "SELECT $1", 2),
+        sqlite: baked(Dialect.Sqlite, "SELECT ?1, ?2", 2),
+        ..query_meta(2, 2)
+    }
+}

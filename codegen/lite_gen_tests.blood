@@ -1,0 +1,75 @@
+namespace bloodflow_codegen.gen.lite
+
+// The SQLite group exists to prove slot normalization: the inputs use bare `?`, `?1`, and markers out
+// of order, and what reaches the driver is numbered, ascending, and identical between dialects apart
+// from the sigil.
+
+test "a bare question mark becomes an explicit slot" {
+    assert by_email_lite.param_count == 1
+    assert by_email_lite.sql == "SELECT id, email FROM users WHERE email = ?1"
+    assert by_email_pg.sql == "SELECT id, email FROM users WHERE email = $1"
+    let p = bloodflow_codegen.Params.new()
+    bind_by_email(mut p, "a@b")
+    assert p.view()[0] == bloodflow_codegen.Value.Text { v: "a@b" }
+    let incoming = bloodflow_codegen.Row.new([
+        bloodflow_codegen.Value.I64 { v: 2 },
+        bloodflow_codegen.Value.Text { v: "a@b" }
+    ])
+    assert decode_by_email(mut incoming)? == ByEmailRow { id: 2, email: "a@b" }
+}
+
+test "a bare marker after a numbered one continues the count" {
+    assert numbered_then_bare_pg.sql == "SELECT id, title FROM posts WHERE uid = $1 AND score > $2"
+    assert numbered_then_bare_lite.sql
+        == "SELECT id, title FROM posts WHERE uid = ?1 AND score > ?2"
+    let p = bloodflow_codegen.Params.new()
+    bind_numbered_then_bare(mut p, 9, 4.5)
+    assert p.len() == 2
+    assert p.view()[0] == bloodflow_codegen.Value.I64 { v: 9 }
+    assert p.view()[1] == bloodflow_codegen.Value.F64 { v: 4.5 }
+}
+
+// `BETWEEN ?2 AND ?1` is legal SQL and means the second parameter first in text. The binder fills
+// slots in ascending order, so the caller's argument order follows the declaration, not the text.
+test "markers out of order still bind by slot" {
+    assert id_range_lite.sql == "SELECT id FROM posts WHERE id BETWEEN ?2 AND ?1"
+    assert id_range_pg.sql == "SELECT id FROM posts WHERE id BETWEEN $2 AND $1"
+    let p = bloodflow_codegen.Params.new()
+    bind_id_range(mut p, 100, 5)
+    assert p.view()[0] == bloodflow_codegen.Value.I64 { v: 100 }
+    assert p.view()[1] == bloodflow_codegen.Value.I64 { v: 5 }
+    let incoming = bloodflow_codegen.Row.new([bloodflow_codegen.Value.I64 { v: 42 }])
+    assert decode_id_range(mut incoming)?.id == 42
+}
+
+test "an aggregate takes the declared type with nothing to bind" {
+    assert post_count_pg.param_count == 0
+    assert post_count_meta().params.len() == 0
+    assert post_count_meta().projections[0].logical == bloodflow_codegen.LogicalType.BigInt
+    let p = bloodflow_codegen.Params.new()
+    p.push_i64(1)
+    bind_post_count(mut p)
+    assert p.len() == 0
+    let incoming = bloodflow_codegen.Row.new([bloodflow_codegen.Value.I64 { v: 7 }])
+    assert decode_post_count(mut incoming)? == PostCountRow { n: 7 }
+}
+
+test "the sqlite group is self-consistent and independent of the other" {
+    let meta = schema_meta()
+    assert meta.validate() == []
+    assert meta.queries.len() == 4
+    assert meta.tables.len() == 5
+    assert meta.query("by_email").is_some()
+    assert meta.query("top_post").is_none()
+    assert users_meta().column("avatar").is_some()
+    let model = Users {
+        id: 1,
+        email: "e",
+        bio: .None,
+        age: 3,
+        type_: .None,
+        joined_at: .None,
+        avatar: .None
+    }
+    assert model.age == 3
+}

@@ -1,0 +1,101 @@
+namespace bloodflow_codegen
+
+/// A query whose SQL text and shape were fixed at build time. Placeholders are already in the
+/// target dialect's form, so executing one borrows the text and fills a `Params` buffer: no
+/// formatting, no schema lookup, and no allocation beyond the caller's own buffer.
+@derive(Eq, Show)
+pub struct StaticQuery {
+    pub name: str
+    pub sql: str
+    pub dialect: Dialect
+    pub param_count: u64
+    pub column_count: u64
+}
+
+/// Slots the baked SQL actually references, in order of appearance.
+pub fn StaticQuery.slots(q: StaticQuery) -> Vec<u64> {
+    scan_placeholders(q.sql, q.dialect)
+}
+
+/// Checks the baked SQL against the declared parameter count. Generated SQL should always pass; a
+/// failure means the emitter and this contract disagree. It is worth naming precisely, because a
+/// repeated or unused slot silently binds values to the wrong column instead of failing loudly.
+pub fn StaticQuery.validate(q: StaticQuery) -> Option<ShapeError> {
+    let slots = scan_placeholders(q.sql, q.dialect)
+    let bad = first_bad_slot(q, slots.view_of())
+    if bad is .Some(_) {
+        return bad
+    }
+    let .Some(missing) = first_gap(slots.view_of(), q.param_count) else {
+        return .None
+    }
+    .Some(ShapeError.PlaceholderGap {
+        query: q.name.clone(),
+        dialect: q.dialect,
+        missing,
+        param_count: q.param_count
+    })
+}
+
+priv fn first_bad_slot(q: StaticQuery, slots: [u64]) -> Option<ShapeError> {
+    loop (i: u64 = 0) {
+        if i >= slots.len() {
+            break .None
+        }
+        let slot = slots[i]
+        if slot == 0 || slot > q.param_count {
+            break .Some(ShapeError.PlaceholderRange {
+                query: q.name.clone(),
+                dialect: q.dialect,
+                slot,
+                param_count: q.param_count
+            })
+        }
+        if repeated_before(slots, i) {
+            break .Some(ShapeError.PlaceholderRepeat {
+                query: q.name.clone(),
+                dialect: q.dialect,
+                slot
+            })
+        }
+        continue(i + 1)
+    }
+}
+
+/// Lowest slot in 1..=param_count that the baked SQL never references. When nothing is missing and
+/// no slot is repeated or out of range, the marker count necessarily equals `param_count`.
+priv fn first_gap(slots: [u64], param_count: u64) -> Option<u64> {
+    loop (want: u64 = 1) {
+        if want > param_count {
+            break .None
+        }
+        if !occurs(slots, want) {
+            break .Some(want)
+        }
+        continue(want + 1)
+    }
+}
+
+priv fn repeated_before(slots: [u64], at: u64) -> bool {
+    loop (j: u64 = 0) {
+        if j >= at {
+            break false
+        }
+        if slots[j] == slots[at] {
+            break true
+        }
+        continue(j + 1)
+    }
+}
+
+priv fn occurs(slots: [u64], want: u64) -> bool {
+    loop (j: u64 = 0) {
+        if j >= slots.len() {
+            break false
+        }
+        if slots[j] == want {
+            break true
+        }
+        continue(j + 1)
+    }
+}

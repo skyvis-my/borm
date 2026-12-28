@@ -1,0 +1,60 @@
+namespace bloodflow_codegen
+
+test "params keep push order" {
+    let p = Params.new()
+    assert p.len() == 0
+    p.push_i64(7)
+    p.push_text("hi")
+    p.push_null()
+    assert p.len() == 3
+    let cells = p.view()
+    assert cells[0] == Value.I64 { v: 7 }
+    assert cells[1] == Value.Text { v: "hi" }
+    assert cells[2] == Value.Null
+}
+
+test "reset empties the buffer so one can serve a whole loop" {
+    let p = Params.with_capacity(2)
+    p.push_bool(true)
+    p.push_f64(1.5)
+    assert p.len() == 2
+    p.reset()
+    assert p.len() == 0
+    p.push_i64(1)
+    assert p.len() == 1
+    assert p.view()[0] == Value.I64 { v: 1 }
+}
+
+test "optional pushes write a null slot rather than skipping it" {
+    let p = Params.new()
+    p.push_opt_i64(.Some(3))
+    p.push_opt_i64(.None)
+    p.push_opt_text(.Some("a"))
+    p.push_opt_text(.None)
+    p.push_opt_bool(.None)
+    p.push_opt_f64(.Some(0.25))
+    p.push_opt_bytes(.None)
+    assert p.len() == 7
+    assert p.view()[0] == Value.I64 { v: 3 }
+    assert p.view()[1] == Value.Null
+    assert p.view()[2] == Value.Text { v: "a" }
+    assert p.view()[3] == Value.Null
+    assert p.view()[4] == Value.Null
+    assert p.view()[5] == Value.F64 { v: 0.25 }
+    assert p.view()[6] == Value.Null
+}
+
+test "bytes are carried without assuming utf8" {
+    let p = Params.new()
+    p.push_bytes([0xff, 0xfe, 0x00])
+    assert p.view()[0] == Value.Bytes { v: [0xff, 0xfe, 0x00] }
+}
+
+// A binder is generated per query, so the only reusable shape is `push`, which takes any Value.
+test "push accepts a value the driver already built" {
+    let p = Params.new()
+    p.push(Value.Bool { v: false })
+    p.push(Value.Null)
+    assert p.view().len() == 2
+    assert Params.len(p) == 2
+}

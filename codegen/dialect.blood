@@ -1,0 +1,244 @@
+namespace bloodflow_codegen
+
+/// SQL dialect a generated query was compiled for. Placeholders and quoting are resolved
+/// at build time; the runtime needs the dialect only to name which flavour a `StaticQuery`
+/// carries and to re-scan baked SQL during validation.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Postgres
+    Sqlite
+}
+
+pub fn Dialect.name(d: Dialect) -> str {
+    match d {
+        .Postgres => "postgres"
+        .Sqlite => "sqlite"
+    }
+}
+
+/// Marker for a 1-based parameter slot. Generated SQL is baked once per dialect, so this
+/// serves validation and diagnostics rather than run-time SQL assembly.
+pub fn placeholder(d: Dialect, index: u64) -> str {
+    let out = if d is .Postgres { "$" } else { "?" }
+    std.text.push_u64(mut out, index)
+    out
+}
+
+pub fn placeholder_lead(d: Dialect) -> u8 {
+    match d {
+        .Postgres => 0x24
+        .Sqlite => 0x3F
+    }
+}
+
+/// Double-quotes an identifier. Both target dialects accept `"..."`; the branch is kept so a
+/// future divergence cannot silently leak into generated SQL.
+pub fn quote_ident(d: Dialect, name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+/// 1-based parameter slots in `sql`, in order of appearance. String literals, quoted
+/// identifiers, dollar-quoted bodies and both comment forms are skipped, so a `$1` or `?2`
+/// written inside text is never counted. A bare SQLite `?` takes one more than the largest
+/// slot already seen, matching SQLite's own numbering.
+///
+/// Unlike the build-time scanner, this one is dialect-filtered: PostgreSQL treats `?` as an
+/// operator, so a baked `$n` statement re-scanned here never counts one. That is what lets
+/// `StaticQuery.validate` catch SQL baked for the other dialect.
+pub fn scan_placeholders(sql: str, d: Dialect) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let lead = placeholder_lead(d)
+    let n = sql.len()
+
+    loop (i: u64 = 0, highest: u64 = 0) {
+        if i >= n {
+            break found
+        }
+        let c = sql.byte(i)
+
+        if c == 0x2D && i + 1 < n && sql.byte(i + 1) == 0x2D {
+            continue(skip_line_comment(sql, i + 2), highest)
+        }
+        if c == 0x2F && i + 1 < n && sql.byte(i + 1) == 0x2A {
+            continue(skip_block_comment(sql, i + 2), highest)
+        }
+        if c == 0x27 || c == 0x22 {
+            continue(skip_delimited(sql, i, c), highest)
+        }
+        if c == 0x24 {
+            if inside_ident(sql, i) {
+                continue(i + 1, highest)
+            }
+            // A `$` that follows an identifier byte continues that identifier: PostgreSQL allows
+            // `$` inside names, so `col$1` is one name and not a reference to slot 1.
+            let .Some(after_body) = skip_dollar_quote(sql, i) else {
+                let .Some((value, next)) = digits_after(sql, i + 1) else {
+                    continue(i + 1, highest)
+                }
+                found.push(value)
+                continue(next, std.num.max(highest, value))
+            }
+            continue(after_body, highest)
+        }
+        if c == lead && c != 0x24 {
+            // `$` is handled above, including the identifier case, so it cannot be reached twice.
+            let .Some((value, next)) = digits_after(sql, i + 1) else {
+                let slot = highest + 1
+                found.push(slot)
+                continue(i + 1, slot)
+            }
+            found.push(value)
+            continue(next, std.num.max(highest, value))
+        }
+
+        continue(i + 1, highest)
+    }
+}
+
+priv fn inside_ident(sql: str, at: u64) -> bool {
+    at > 0 && is_ident_part(sql.byte(at - 1))
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 0x30 && c <= 0x39
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F
+}
+
+priv fn is_ident_part(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+/// Parses an unsigned decimal run starting at `at`, returning its value and the first offset
+/// past it. `.None` when `at` does not begin a digit.
+priv fn digits_after(sql: str, at: u64) -> Option<(u64, u64)> {
+    let n = sql.len()
+    if at >= n || !is_digit(sql.byte(at)) {
+        return .None
+    }
+    loop (i: u64 = at, acc: u64 = 0) {
+        if i >= n || !is_digit(sql.byte(i)) {
+            break .Some((acc, i))
+        }
+        continue(i + 1, acc * 10 + (sql.byte(i) - 0x30).to_u64())
+    }
+}
+
+priv fn skip_line_comment(sql: str, at: u64) -> u64 {
+    let n = sql.len()
+    loop (i: u64 = at) {
+        if i >= n {
+            break i
+        }
+        if sql.byte(i) == 0x0A {
+            break i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+/// `at` points just past `/*`. Block comments nest in both target dialects.
+priv fn skip_block_comment(sql: str, at: u64) -> u64 {
+    let n = sql.len()
+    loop (i: u64 = at, depth: u64 = 1) {
+        if i + 1 >= n {
+            break n
+        }
+        if sql.byte(i) == 0x2F && sql.byte(i + 1) == 0x2A {
+            continue(i + 2, depth + 1)
+        }
+        if sql.byte(i) == 0x2A && sql.byte(i + 1) == 0x2F {
+            if depth == 1 {
+                break i + 2
+            }
+            continue(i + 2, depth - 1)
+        }
+        continue(i + 1, depth)
+    }
+}
+
+/// `at` points at the opening quote; returns the offset past the closing one. A doubled
+/// delimiter is an escaped delimiter, not a terminator.
+priv fn skip_delimited(sql: str, at: u64, quote: u8) -> u64 {
+    let n = sql.len()
+    loop (i: u64 = at + 1) {
+        if i >= n {
+            break n
+        }
+        if sql.byte(i) == quote {
+            if i + 1 < n && sql.byte(i + 1) == quote {
+                continue(i + 2)
+            }
+            break i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+/// `at` points at the `$` opening a dollar quote. `.None` unless it is `$$` or `$tag$`,
+/// so `$1` falls through to placeholder handling. Otherwise returns the offset past the
+/// closing delimiter; an unterminated quote yields `.None`.
+priv fn skip_dollar_quote(sql: str, at: u64) -> Option<u64> {
+    let n = sql.len()
+    let .Some(tag_len) = dollar_tag_len(sql, at + 1) else {
+        return .None
+    }
+    let body = at + tag_len + 2
+    let close_len = tag_len + 2
+
+    loop (j: u64 = body) {
+        if j + close_len > n {
+            break .None
+        }
+        if sql.byte(j) == 0x24 && bytes_eq(sql, at + 1, j + 1, tag_len) && sql.byte(j + tag_len + 1) == 0x24 {
+            break .Some(j + close_len)
+        }
+        continue(j + 1)
+    }
+}
+
+/// Length of the dollar-quote tag beginning at `at` (the byte after the opening `$`):
+/// zero for `$$`, or the identifier before the next `$`.
+priv fn dollar_tag_len(sql: str, at: u64) -> Option<u64> {
+    let n = sql.len()
+    if at >= n {
+        return .None
+    }
+    if sql.byte(at) == 0x24 {
+        return .Some(0)
+    }
+    if !is_ident_start(sql.byte(at)) {
+        return .None
+    }
+    loop (i: u64 = at) {
+        if i >= n {
+            break .None
+        }
+        if sql.byte(i) == 0x24 {
+            break .Some(i - at)
+        }
+        if !is_ident_part(sql.byte(i)) {
+            break .None
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn bytes_eq(sql: str, a: u64, b: u64, len: u64) -> bool {
+    let n = sql.len()
+    if a + len > n || b + len > n {
+        return false
+    }
+    loop (k: u64 = 0) {
+        if k >= len {
+            break true
+        }
+        if sql.byte(a + k) != sql.byte(b + k) {
+            break false
+        }
+        continue(k + 1)
+    }
+}

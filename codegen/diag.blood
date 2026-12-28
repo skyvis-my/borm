@@ -1,0 +1,71 @@
+namespace bloodflow_codegen
+
+/// A positional cell that arrived with the wrong shape while decoding a row. `label` is the
+/// projected column name, so a failure names the column rather than only an index.
+@derive(Eq, Show)
+pub struct SlotMismatch {
+    pub index: u64
+    pub label: str
+    pub expected: TypeTag
+    pub found: TypeTag
+}
+
+/// Failure to decode one row. Generated decoders are arity-correct by construction, so these
+/// describe a driver or schema disagreement, not a caller mistake.
+@derive(Eq, Show)
+pub enum DecodeError {
+    MissingSlot { index: u64, label: str, row_len: u64 }
+    TypeMismatch { at: SlotMismatch }
+    UnexpectedNull { index: u64, label: str }
+}
+
+/// Broken promise about a baked query's shape. Reported by offline metadata validation, which
+/// runs without a connection, so a generator or contract mismatch is caught in a test rather
+/// than on first use against a database.
+@derive(Eq, Show)
+pub enum ShapeError {
+    SlotCount { query: str, expected: u64, found: u64 }
+    PlaceholderGap { query: str, dialect: Dialect, missing: u64, param_count: u64 }
+    PlaceholderRange { query: str, dialect: Dialect, slot: u64, param_count: u64 }
+    PlaceholderRepeat { query: str, dialect: Dialect, slot: u64 }
+    ProjectionCount { query: str, declared: u64, baked: u64 }
+    DuplicateName { kind: str, name: str }
+    SlotOrder { kind: str, name: str, expected: u64, found: u64 }
+}
+
+/// One-line, actionable text for a shape error. Kept next to the variants so a new code cannot
+/// ship without a message.
+pub fn ShapeError.message(err: ShapeError) -> str {
+    match err {
+        .SlotCount { query: name, expected, found } =>
+            "query `${name}` declares ${expected} parameters but binds ${found}"
+        .PlaceholderGap { query: name, dialect: d, missing, param_count } =>
+            "query `${name}` baked for ${d.name()} never uses slot ${missing} of ${param_count} parameters"
+        .PlaceholderRange { query: name, dialect: d, slot, param_count } =>
+            if slot == 0 {
+                "query `${name}` baked for ${d.name()} uses an unnumbered parameter marker that names slot 0"
+            } else {
+                "query `${name}` baked for ${d.name()} references parameter slot ${slot}, above its ${param_count} parameters"
+            }
+        .PlaceholderRepeat { query: name, dialect: d, slot } =>
+            "query `${name}` baked for ${d.name()} repeats parameter slot ${slot}"
+        .ProjectionCount { query: name, declared, baked } =>
+            "query `${name}` declares ${declared} projected columns but its decoder reads ${baked}"
+        .DuplicateName { kind: kind, name } =>
+            "duplicate ${kind} name `${name}` in generated metadata"
+        .SlotOrder { kind: kind, name, expected, found } =>
+            "${kind} `${name}` is at slot ${found}, expected ${expected}"
+    }
+}
+
+/// One-line text for a decode failure, naming the column and both shapes.
+pub fn DecodeError.message(err: DecodeError) -> str {
+    match err {
+        .MissingSlot { index, label, row_len } =>
+            "column `${label}` at slot ${index} is missing: row has ${row_len} cells"
+        .TypeMismatch { at } =>
+            "column `${at.label}` at slot ${at.index}: expected ${at.expected}, found ${at.found}"
+        .UnexpectedNull { index, label } =>
+            "column `${label}` at slot ${index} is NOT NULL but arrived null"
+    }
+}
