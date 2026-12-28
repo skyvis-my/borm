@@ -1,0 +1,169 @@
+namespace bf_mutations
+
+/// A rendered statement: SQL text with numbered placeholders, and its binds in placeholder order.
+///
+/// The two are separate so statement text can be kept, compared and reused on its own. `sql` depends
+/// only on the shape of the statement, never on the values in `binds`.
+@derive(Eq, Show)
+pub struct Query {
+    pub sql: str
+    pub binds: Vec<Value>
+}
+
+/// The reusable half of a statement, as a driver would cache it.
+@derive(Eq, Show)
+pub struct Prepared {
+    pub sql: str
+    pub params: u64
+}
+
+/// Take the static shape of an already rendered statement.
+pub fn Query.prepared(q: Query) -> Prepared {
+    Prepared { sql: q.sql.clone(), params: q.binds.len() }
+}
+
+/// Which columns `RETURNING` gives back.
+@derive(Eq, Show)
+pub enum Returning {
+    /// No `RETURNING` clause.
+    Omit
+    /// `RETURNING *`.
+    All
+    /// `RETURNING "a", "b"`, checked against the table's columns.
+    Only(Vec<str>)
+}
+
+/// Append `v` as the next bind and write its placeholder.
+priv fn push_bind(mut sql: str, mut binds: Vec<Value>, d: Dialect, move v: Value) {
+    binds.push(v)
+    sql.push(d.placeholder(binds.len()))
+}
+
+/// Append `v` from a statement the caller only borrowed.
+priv fn push_bind_cloned(mut sql: str, mut binds: Vec<Value>, d: Dialect, v: Value) {
+    push_bind(mut sql, mut binds, d, v.clone())
+}
+
+/// Write a comma separated quoted identifier list.
+priv fn push_idents(mut sql: str, d: Dialect, names: [str]) fails { BuildError } {
+    if names.len() == 0 { fail .NoColumns }
+    let first: bool = true
+    for n in names {
+        if !first { sql.push(", ") }
+        first = false
+        sql.push(d.quote(n)?)
+    }
+}
+
+/// Fail on raw SQL that contains a placeholder token.
+///
+/// Raw fragments are the escape hatch for constants and server-side functions only. Numbering a
+/// caller's `$1` against this statement's bind order would need a parse, and leaving it unnumbered
+/// would desynchronise `Query.binds`, so placeholders are refused instead.
+priv fn check_raw(sql: str) fails { BuildError } {
+    if sql.contains("$") || sql.contains("?") { fail .RawPlaceholder { sql: sql.clone() } }
+}
+
+priv fn push_returning(mut sql: str, d: Dialect, r: Returning, t: Table) fails { BuildError } {
+    match r {
+        .Omit => {}
+        .All => sql.push(" RETURNING *"),
+        .Only(cols) => {
+            check_unique(cols)?
+            for c in cols {
+                check_column(t, c)?
+            }
+            sql.push(" RETURNING ")
+            push_idents(mut sql, d, cols)?
+        }
+    }
+}
+
+/// Reject a name that appears twice in one list.
+priv fn check_unique(names: [str]) fails { BuildError } {
+    for i in 0..names.len() {
+        for j in i + 1..names.len() {
+            if names[i] == names[j] { fail .DuplicateColumn { column: names[i].clone() } }
+        }
+    }
+}
+
+/// Resolve `name` against the table, when the table declares its columns.
+priv fn check_column(t: Table, name: str) fails { BuildError } {
+    if t.columns.len() == 0 { return }
+    if t.lookup(name).is_none() { fail .UnknownColumn { table: t.qualified_name(), column: name.clone() } }
+}
+
+/// Write a validated `col = ..., col = ...` list. `.Excluded` reaches the row the statement tried to
+/// insert, which only exists inside an upsert, so `excluded_ok` gates it.
+priv fn write_sets(mut sql: str, mut binds: Vec<Value>, d: Dialect, t: Table, sets: [Assignment], excluded_ok: bool) fails { BuildError } {
+    if sets.len() == 0 { fail .NoAssignments }
+    let names = [a.column.clone() for a in sets]
+    check_unique(names)?
+    let first: bool = true
+    for a in sets {
+        if !first { sql.push(", ") }
+        first = false
+        check_column(t, a.column)?
+        sql.push(d.quote(a.column)?)
+        sql.push(" = ")
+        match a.to {
+            .Bind(v) => {
+                check_value(t, a.column, v)?
+                push_bind_cloned(mut sql, mut binds, d, v)
+            }
+            .Excluded(c) => {
+                if !excluded_ok { fail .ExcludedOutsideUpsert { column: a.column.clone() } }
+                check_column(t, c)?
+                sql.push("excluded.")
+                sql.push(d.quote(c)?)
+            }
+            .Raw(r) => {
+                check_raw(r)?
+                sql.push(r)
+            }
+        }
+    }
+}
+
+/// Binds a SET list contributes, without rendering it.
+priv fn sets_bind_count(sets: [Assignment]) -> u64 {
+    let n: u64 = 0
+    for a in sets {
+        if a.to is .Bind(_) { n += 1 }
+    }
+    n
+}
+
+/// Check one bind against its column: known name, then nullability, then kind.
+priv fn check_value(t: Table, column: str, v: Value) fails { BuildError } {
+    if t.columns.len() == 0 { return }
+    match t.lookup(column) {
+        .None => fail .UnknownColumn { table: t.qualified_name(), column: column.clone() },
+        .Some(i) => {
+            let col = t.columns[i]
+            match v.kind() {
+                .None => if !col.nullable { fail .NullInRequired { column: column.clone() } },
+                .Some(found) => if !col.kind.accepts(found) {
+                    fail .TypeMismatch { column: column.clone(), expected: col.kind, found }
+                },
+            }
+        }
+    }
+}
+
+/// AND-join the filters of an update or delete.
+priv fn write_filters(mut sql: str, mut binds: Vec<Value>, d: Dialect, t: Table, fs: [Predicate]) fails { BuildError } {
+    if fs.len() == 0 { return }
+    sql.push(" WHERE ")
+    let first: bool = true
+    for p in fs {
+        if !first { sql.push(" AND ") }
+        first = false
+        render_predicate(mut sql, mut binds, d, p, t)?
+    }
+}
+
+priv fn filters_bind_count(fs: [Predicate]) -> u64 {
+    fold_binds(fs)
+}

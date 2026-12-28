@@ -1,0 +1,282 @@
+namespace bf_mutations
+
+/// Statement prefix.
+///
+/// `.Replace` and `.Ignore` are SQLite's `INSERT OR ...` shorthands. PostgreSQL has no equivalent and
+/// needs `Conflict`, so those two modes fail to build there rather than rendering the wrong statement.
+@derive(Copy, Eq, Ord, Show)
+pub enum InsertMode {
+    Plain
+    Replace
+    Ignore
+}
+
+/// Which constraint an upsert reacts to.
+@derive(Eq, Show)
+pub enum ConflictTarget {
+    /// No arbiter named, so the clause applies to any constraint violation. PostgreSQL accepts this
+    /// only for `DO NOTHING`.
+    Any
+    /// `("a", "b")` — the unique index or constraint inferred from these columns.
+    Columns(Vec<str>)
+    /// `ON CONSTRAINT name` — PostgreSQL only.
+    Constraint(str)
+}
+
+/// What happens when the write collides with a stored row.
+@derive(Eq, Show)
+pub enum Conflict {
+    DoNothing(ConflictTarget)
+    /// `check` is the optional `WHERE` of `DO UPDATE`, not a partial-index target.
+    DoUpdate { target: ConflictTarget, sets: Vec<Assignment>, check: Option<Predicate> }
+}
+
+/// A typed INSERT.
+///
+/// `cols` is the statement's column list and every row binds against it in order, which is what lets
+/// one bulk statement stay a single round trip. A column left out of `cols` takes its default, so an
+/// insert never needs a `DEFAULT` token inside `VALUES`. No columns and no rows renders
+/// `INSERT INTO t DEFAULT VALUES`.
+pub struct Insert {
+    pub table: Table
+    pub cols: Vec<str> = []
+    pub rows: Vec<Vec<Value>> = []
+    pub mode: InsertMode = .Plain
+    pub conflict: Option<Conflict> = .None
+    pub returning: Returning = .Omit
+}
+
+/// Append already shaped rows, for a bulk write assembled at runtime.
+pub fn Insert.with_rows(move i: Insert, move rows: Vec<Vec<Value>>) -> Insert {
+    std.Vec.append_move(mut i.rows, rows)
+    i
+}
+
+/// Render one statement, splitting nothing. Fails `BindLimit` when the rows need more binds than
+/// `d` allows in one statement.
+pub fn Insert.build(i: Insert, d: Dialect) -> Query fails { BuildError } {
+    build_upto(i, d, d.params_limit())?
+}
+
+/// Render one statement against a caller's own bind ceiling, such as a rebuilt SQLite with
+/// `SQLITE_MAX_VARIABLE_NUMBER` below the default.
+pub fn Insert.build_upto(i: Insert, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    check_insert(i, d)?
+    let binds = i.cols.len() * i.rows.len() + i.conflict_bind_count()
+    if binds > limit { fail .BindLimit { binds, limit } }
+    insert_statement(i, d, i.rows)?
+}
+
+/// Render one statement per chunk, each within `d`'s bind ceiling, in row order.
+///
+/// A `RETURNING` list is repeated per statement, so the caller concatenates the row sets. Chunking an
+/// upsert keeps its `ON CONFLICT` clause in every statement, which means a later chunk cannot see a
+/// row written by an earlier one inside the same transaction only if the caller splits the
+/// transaction; one transaction over all chunks keeps that invisible.
+pub fn Insert.chunks(i: Insert, d: Dialect) -> Vec<Query> fails { BuildError } {
+    chunks_upto(i, d, d.params_limit())?
+}
+
+pub fn Insert.chunks_upto(i: Insert, d: Dialect, limit: u64) -> Vec<Query> fails { BuildError } {
+    check_insert(i, d)?
+    let per_row = i.cols.len()
+    let overhead = i.conflict_bind_count()
+    if per_row == 0 {
+        if overhead > limit { fail .BindLimit { binds: overhead, limit } }
+        return [insert_statement(i, d, [])?]
+    }
+    if overhead >= limit { fail .BindLimit { binds: overhead + per_row, limit } }
+    let fit: u64 = (limit - overhead) / per_row
+    if fit == 0 { fail .ChunkTooSmall { row_binds: per_row, limit } }
+    let out: Vec<Query> = []
+    let at: u64 = 0
+    while at < i.rows.len() {
+        let end = std.num.min(at + fit, i.rows.len())
+        out.push(insert_statement(i, d, i.rows[at..end]))?
+        at = end
+    }
+    out
+}
+
+/// Binds the conflict clause contributes to every statement.
+priv fn Insert.conflict_bind_count(i: Insert) -> u64 {
+    match i.conflict {
+        .None => 0,
+        .Some(c) => match c {
+            .DoNothing(_) => 0,
+            .DoUpdate { sets, check, .. } => {
+                let guarded = match check {
+                    .None => 0,
+                    .Some(p) => p.bind_count(),
+                }
+                sets_bind_count(sets) + guarded
+            }
+        },
+    }
+}
+
+/// What has to hold for the whole statement, independently of how its rows are chunked. The SET list,
+/// its `WHERE` and each bound value are checked where they render, so a chunk never skips them.
+priv fn check_insert(i: Insert, d: Dialect) fails { BuildError } {
+    if i.mode is .Plain == false && !d.supports(.InsertOr) {
+        fail .Unsupported { dialect: d, feature: .InsertOr }
+    }
+    check_unique(i.cols)?
+    if i.cols.len() == 0 {
+        if i.rows.len() > 0 { fail .NoColumns }
+        if i.conflict.is_some() && !d.supports(.DefaultConflict) {
+            fail .Unsupported { dialect: d, feature: .DefaultConflict }
+        }
+    } else if i.rows.len() == 0 {
+        fail .NoRows
+    }
+    // Names are resolved before coverage, so a misspelled column reads as an unknown column rather
+    // than as some other column being left out.
+    for c in i.cols {
+        check_column(i.table, c)?
+    }
+    check_covered(i)?
+    if i.cols.len() > 0 {
+        for r in 0..i.rows.len() {
+            if i.rows[r].len() != i.cols.len() {
+                fail .RowShape { row: r, expected: i.cols.len(), found: i.rows[r].len() }
+            }
+            for c in 0..i.cols.len() {
+                check_value(i.table, i.cols[c], i.rows[r][c])?
+            }
+        }
+    }
+    match i.conflict {
+        .None => {},
+        .Some(.DoNothing(t)) => check_target(t, i.table, d)?,
+        .Some(.DoUpdate { target, .. }) => {
+            check_target(target, i.table, d)?
+            if target is .Any && d is .Postgres { fail .TargetRequired { dialect: d } }
+        }
+    }
+    check_returning(i)?
+}
+
+/// A NOT NULL column with no default has to receive a value, so it has to be named in the column list.
+/// Under `DEFAULT VALUES` no column is named, which is exactly why such a column makes that statement
+/// fail here too instead of at the server.
+priv fn check_covered(i: Insert) fails { BuildError } {
+    if i.table.columns.len() == 0 { return }
+    for col in i.table.columns {
+        if col.nullable || col.has_default { continue }
+        if !i.cols.contains(col.name) { fail .MissingRequired { column: col.name.clone() } }
+    }
+}
+
+priv fn check_returning(i: Insert) fails { BuildError } {
+    match i.returning {
+        .Omit => {},
+        .All => {},
+        .Only(cols) => {
+            check_unique(cols)?
+            for c in cols {
+                check_column(i.table, c)?
+            }
+        }
+    }
+}
+
+priv fn check_target(target: ConflictTarget, t: Table, d: Dialect) fails { BuildError } {
+    match target {
+        .Any => {},
+        .Columns(cols) => {
+            if cols.len() == 0 { fail .NoColumns }
+            check_unique(cols)?
+            for c in cols {
+                check_column(t, c)?
+            }
+        }
+        .Constraint(name) => {
+            if !d.supports(.OnConstraint) { fail .Unsupported { dialect: d, feature: .OnConstraint } }
+            if name.len() == 0 { fail .EmptyIdent }
+        }
+    }
+}
+
+priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>]) -> Query fails { BuildError } {
+    let sql: str = ""
+    let binds: Vec<Value> = []
+    write_insert_header(mut sql, i, d)?
+    if i.cols.len() > 0 {
+        sql.push(" VALUES ")
+        let first_row: bool = true
+        for r in rows {
+            if !first_row { sql.push(", ") }
+            first_row = false
+            sql.push("(")
+            let first_col: bool = true
+            for c in 0..r.len() {
+                if !first_col { sql.push(", ") }
+                first_col = false
+                check_value(i.table, i.cols[c], r[c])?
+                push_bind_cloned(mut sql, mut binds, d, r[c])
+            }
+            sql.push(")")
+        }
+    } else {
+        sql.push(" DEFAULT VALUES")
+    }
+    write_conflict(mut sql, mut binds, i, d)?
+    push_returning(mut sql, d, i.returning, i.table)?
+    Query { sql, binds }
+}
+
+priv fn write_insert_header(mut sql: str, i: Insert, d: Dialect) fails { BuildError } {
+    sql.push("INSERT ")
+    match i.mode {
+        .Plain => {}
+        .Replace => sql.push("OR REPLACE ")
+        .Ignore => sql.push("OR IGNORE ")
+    }
+    sql.push("INTO ")
+    sql.push(i.table.qualified(d)?)
+    if i.cols.len() > 0 {
+        sql.push(" (")
+        push_idents(mut sql, d, i.cols)?
+        sql.push(")")
+    }
+}
+
+priv fn write_conflict(mut sql: str, mut binds: Vec<Value>, i: Insert, d: Dialect) fails { BuildError } {
+    match i.conflict {
+        .None => {},
+        .Some(c) => {
+            sql.push(" ON CONFLICT")
+            match c {
+                .DoNothing(target) => {
+                    write_target(mut sql, d, target)?
+                    sql.push(" DO NOTHING")
+                }
+                .DoUpdate { target, sets, check } => {
+                    write_target(mut sql, d, target)?
+                    sql.push(" DO UPDATE SET ")
+                    write_sets(mut sql, mut binds, d, i.table, sets, true)?
+                    if check is .Some(p) {
+                        sql.push(" WHERE ")
+                        render_predicate(mut sql, mut binds, d, p, i.table)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_target(mut sql: str, d: Dialect, target: ConflictTarget) fails { BuildError } {
+    match target {
+        .Any => {}
+        .Columns(cols) => {
+            sql.push(" (")
+            push_idents(mut sql, d, cols)?
+            sql.push(")")
+        }
+        .Constraint(name) => {
+            sql.push(" ON CONSTRAINT ")
+            sql.push(d.quote(name)?)
+        }
+    }
+}

@@ -1,0 +1,62 @@
+namespace bf_mutations
+
+/// Target SQL dialect.
+///
+/// Placeholders differ between them; identifier quoting does not, so both are rendered with
+/// double quotes and `"` doubled inside. Quoting is never optional: PostgreSQL folds an unquoted
+/// name to lower case, which silently renames a mixed-case column.
+@derive(Copy, Eq, Ord, Show)
+pub enum Dialect {
+    Postgres
+    Sqlite
+}
+
+/// A statement feature that only one of the two dialects can express.
+@derive(Copy, Eq, Ord, Show)
+pub enum Feature {
+    /// `INSERT OR REPLACE` / `INSERT OR IGNORE` — SQLite only; PostgreSQL spells the same intent as
+    /// `ON CONFLICT`.
+    InsertOr
+    /// `ON CONFLICT ON CONSTRAINT name` — PostgreSQL only; SQLite names the unique index instead.
+    OnConstraint
+    DefaultConflict
+}
+
+/// The placeholder token for the 1-based bind position `n`: `$1` for PostgreSQL, `?1` for SQLite.
+///
+/// Numbered rather than bare `?` keeps the SQL text readable against `Query.binds` and lets a
+/// placeholder appear twice without duplicating its bind.
+pub fn Dialect.placeholder(d: Dialect, n: u64) -> str {
+    match d {
+        .Postgres => "$$${n}",
+        .Sqlite => "?${n}",
+    }
+}
+
+/// The default ceiling on binds in one statement.
+///
+/// PostgreSQL counts parameters in a 16-bit field of the extended-protocol message. SQLite's default
+/// `SQLITE_MAX_VARIABLE_NUMBER` is 32766 since 3.32 (999 before it), and a build may raise it, so a
+/// caller that knows its own limit passes it to `*_upto`.
+pub fn Dialect.params_limit(d: Dialect) -> u64 {
+    match d {
+        .Postgres => 65_535,
+        .Sqlite => 32_766,
+    }
+}
+
+pub fn Dialect.supports(d: Dialect, f: Feature) -> bool {
+    match (d, f) {
+        (.Sqlite, .InsertOr) => true,
+        (.Postgres, .OnConstraint) => true,
+        (.Postgres, .DefaultConflict) => true,
+        _ => false,
+    }
+}
+
+/// `name` as a quoted identifier.
+pub fn Dialect.quote(d: Dialect, name: str) -> str fails { BuildError } {
+    if name.len() == 0 { fail .EmptyIdent }
+    let escaped = std.text.join(name.split("\""), "\"\"")
+    "\"${escaped}\""
+}

@@ -1,0 +1,175 @@
+namespace bf_mutations
+
+/// A comparison both dialects spell identically.
+@derive(Copy, Eq, Ord, Show)
+pub enum Op {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+/// A membership test over a bound value list.
+@derive(Copy, Eq, Ord, Show)
+pub enum ListOp {
+    In
+    NotIn
+}
+
+/// The filter half of an update or delete.
+///
+/// This is a deliberately closed set: the expression area owns typed predicates, safe raw
+/// interpolation and the operator surface, and will replace it at integration. Until then a write
+/// stays checkable on its own, which is what its tests and the feature matrix need.
+@derive(Eq, Show)
+pub enum Predicate {
+    /// `"col" = $n` and friends.
+    Cmp(Op, str, Value)
+    /// `"col" IN ($1, $2)`.
+    List(ListOp, str, Vec<Value>)
+    /// `"col" IS NULL`, or `IS NOT NULL` when `negated`.
+    Null { column: str, negated: bool = false }
+    And(Vec<Predicate>)
+    Or(Vec<Predicate>)
+    Not(Predicate)
+    /// Pre-rendered SQL with no placeholder tokens in it.
+    Raw(str)
+}
+
+pub fn Predicate.cmp(op: Op, column: str, move v: Value) -> Predicate {
+    .Cmp(op, column.clone(), v)
+}
+
+pub fn Predicate.list(op: ListOp, column: str, move vs: Vec<Value>) -> Predicate {
+    .List(op, column.clone(), vs)
+}
+
+pub fn Predicate.is_null(column: str) -> Predicate {
+    .Null { column: column.clone() }
+}
+
+pub fn Predicate.is_not_null(column: str) -> Predicate {
+    .Null { column: column.clone(), negated: true }
+}
+
+/// `a AND b AND ..`. An empty list is no filter at all, so it yields `.None`.
+pub fn Predicate.and(move ps: Vec<Predicate>) -> Option<Predicate> {
+    if ps.len() == 0 { .None } else { .Some(.And(ps)) }
+}
+
+/// `a OR b OR ..`. An empty list is no filter at all, so it yields `.None`.
+pub fn Predicate.or(move ps: Vec<Predicate>) -> Option<Predicate> {
+    if ps.len() == 0 { .None } else { .Some(.Or(ps)) }
+}
+
+pub fn Predicate.not(move p: Predicate) -> Predicate {
+    .Not(p)
+}
+
+pub fn Predicate.raw(sql: str) -> Predicate {
+    .Raw(sql.clone())
+}
+
+pub fn Op.text(o: Op) -> str {
+    match o {
+        .Eq => "=",
+        .Ne => "<>",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+    }
+}
+
+pub fn ListOp.text(o: ListOp) -> str {
+    match o {
+        .In => "IN",
+        .NotIn => "NOT IN",
+    }
+}
+
+/// How many binds this predicate contributes, before it is rendered.
+pub fn Predicate.bind_count(p: Predicate) -> u64 {
+    match p {
+        .Cmp(_, _, _) => 1,
+        .List(_, _, vs) => vs.len(),
+        .Null { .. } => 0,
+        .And(ps) | .Or(ps) => fold_binds(ps),
+        .Not(inner) => inner.bind_count(),
+        .Raw(_) => 0,
+    }
+}
+
+priv fn fold_binds(ps: [Predicate]) -> u64 {
+    let total: u64 = 0
+    for p in ps {
+        total += p.bind_count()
+    }
+    total
+}
+
+/// Render `p` against `t`, numbering placeholders from the binds already committed.
+priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Predicate, t: Table) fails { BuildError } {
+    match p {
+        .Cmp(op, column, v) => {
+            check_value(t, column, v)?
+            sql.push(d.quote(column)?)
+            sql.push(" ")
+            sql.push(op.text())
+            sql.push(" ")
+            push_bind_cloned(mut sql, mut binds, d, v)
+        }
+        .List(op, column, vs) => {
+            if vs.len() == 0 { fail .EmptyList { column: column.clone() } }
+            check_column(t, column)?
+            sql.push(d.quote(column)?)
+            sql.push(" ")
+            sql.push(op.text())
+            sql.push(" (")
+            let first: bool = true
+            for v in vs {
+                if !first { sql.push(", ") }
+                first = false
+                check_value(t, column, v)?
+                push_bind_cloned(mut sql, mut binds, d, v)
+            }
+            sql.push(")")
+        }
+        .Null { column, negated } => {
+            check_column(t, column)?
+            sql.push(d.quote(column)?)
+            if negated { sql.push(" IS NOT NULL") } else { sql.push(" IS NULL") }
+        }
+        .And(ps) => render_group(mut sql, mut binds, d, ps, t, " AND ")?,
+        .Or(ps) => render_group(mut sql, mut binds, d, ps, t, " OR ")?,
+        .Not(inner) => {
+            // `AND` and `OR` groups already carry their own outer parentheses, so repeating them would
+            // print `NOT ((..))`. Any other operand needs the group, because `NOT` binds looser than a
+            // comparison and a raw fragment has no known shape at all.
+            let grouped = inner is .And(_) || inner is .Or(_)
+            if grouped { sql.push("NOT ") } else { sql.push("NOT (") }
+            render_predicate(mut sql, mut binds, d, inner, t)?
+            if !grouped { sql.push(")") }
+        }
+        .Raw(raw) => {
+            check_raw(raw)?
+            sql.push(raw)
+        }
+    }
+}
+
+/// A composite group is always parenthesised, so a nested `OR` cannot reassociate with the `AND` that
+/// joins the statement's filters.
+priv fn render_group(mut sql: str, mut binds: Vec<Value>, d: Dialect, ps: [Predicate], t: Table, sep: str) fails { BuildError } {
+    if ps.len() == 0 { fail .EmptyGroup }
+    sql.push("(")
+    let first: bool = true
+    for p in ps {
+        if !first { sql.push(sep) }
+        first = false
+        render_predicate(mut sql, mut binds, d, p, t)?
+    }
+    sql.push(")")
+}

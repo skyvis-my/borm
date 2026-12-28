@@ -1,0 +1,57 @@
+namespace bf_mutations
+
+/// The declared type of a column, used to reject a mismatched bind before a driver sees it.
+///
+/// Timestamps ride on `Text` (ISO-8601) or `Int` (epoch units) until the codecs area fixes one wire
+/// form per dialect, so this set is deliberately smaller than either server's type list.
+@derive(Copy, Eq, Ord, Show)
+pub enum Kind {
+    Bool
+    Int
+    Float
+    Decimal
+    Text
+    Blob
+    Json
+}
+
+/// One statement bind value.
+///
+/// `.Null` is a variant of its own so an explicit SQL NULL stays distinct from a column the row left
+/// out, which is the difference between clearing a field and keeping its default.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Decimal(str)
+    Text(str)
+    Blob(Vec<u8>)
+    Json(str)
+}
+
+/// The kind a non-null value carries, or `.None` for `.Null`.
+pub fn Value.kind(v: Value) -> Option<Kind> {
+    match v {
+        .Null => .None,
+        .Bool(_) => .Some(.Bool),
+        .Int(_) => .Some(.Int),
+        .Float(_) => .Some(.Float),
+        .Decimal(_) => .Some(.Decimal),
+        .Text(_) => .Some(.Text),
+        .Blob(_) => .Some(.Blob),
+        .Json(_) => .Some(.Json),
+    }
+}
+
+/// True when a value of kind `from` may be bound where `k` is expected.
+pub fn Kind.accepts(k: Kind, from: Kind) -> bool {
+    k == from || widens(from, k)
+}
+
+/// The only implicit widenings are ones both dialects complete from a text parameter without
+/// guessing: an integer into a wider numeric column, and JSON text into a JSON column.
+priv fn widens(from: Kind, to: Kind) -> bool {
+    (from is .Int && (to is .Float || to is .Decimal)) || (from is .Text && to is .Json)
+}

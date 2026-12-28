@@ -1,0 +1,43 @@
+namespace bf_mutations
+
+test "a delete filters, returns, or does both" {
+    let q = Delete { table: users(), filters: [Predicate.cmp(.Lt, "score", Value.Float(0.5))] }.build(.Postgres)?
+    assert q.sql == "DELETE FROM \"app\".\"users\" WHERE \"score\" < $1"
+    assert q.binds == [Value.Float(0.5)]
+    assert Delete { table: users(), filters: [Predicate.is_null("email")], returning: .Only(["id"]) }.build(.Sqlite)?.sql == "DELETE FROM \"app\".\"users\" WHERE \"email\" IS NULL RETURNING \"id\""
+}
+
+test "no filter is a whole-table delete, not a build error" {
+    let q = Delete { table: users() }.build(.Postgres)?
+    assert q.sql == "DELETE FROM \"app\".\"users\""
+    assert q.binds.len() == 0
+}
+
+test "a delete checks the columns it names" {
+    let gone = try Delete { table: users(), filters: [Predicate.cmp(.Eq, "nope", Value.Int(1))] }.build(.Postgres)
+    assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    let wrong = try Delete { table: users(), filters: [Predicate.cmp(.Eq, "score", Value.Blob(b"x"))] }.build(.Postgres)
+    assert wrong.err() == .Some(BuildError.TypeMismatch { column: "score", expected: .Float, found: .Blob })
+    let bad_return = try Delete { table: users(), returning: .Only(["nope"]) }.build(.Sqlite)
+    assert bad_return.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+}
+
+test "a long membership list reports the bind ceiling" {
+    let ids = [Value.Int(i.to_i64()) for i in 0..4]
+    let gone = try Delete { table: users(), filters: [Predicate.list(.In, "id", ids)] }.build_upto(.Postgres, 3)
+    assert gone.err() == .Some(BuildError.BindLimit { binds: 4, limit: 3 })
+}
+
+test "a delete on an undeclared table renders what it is given" {
+    let q = Delete { table: anonymous(), filters: [Predicate.raw("rowid > 100")] }.build(.Sqlite)?
+    assert q.sql == "DELETE FROM \"audit\" WHERE rowid > 100"
+}
+
+test "chained filters land in the where clause in order" {
+    let q = (Delete { table: users() })
+        .filter(Predicate.cmp(.Eq, "id", Value.Int(7)))
+        .filter(Predicate.is_null("nick"))
+        .build(.Postgres)?
+    assert q.sql == "DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 AND \"nick\" IS NULL"
+    assert q.binds == [Value.Int(7)]
+}

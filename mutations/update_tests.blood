@@ -1,0 +1,107 @@
+namespace bf_mutations
+
+priv fn named() -> Update {
+    Update {
+        table: users()
+        sets: [Assignment.set("nick", Value.Text("ann"))]
+        filters: [Predicate.cmp(.Eq, "id", Value.Int(7))]
+    }
+}
+
+test "an update binds each assignment then its filter" {
+    let q = named().build(.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1 WHERE \"id\" = $2"
+    assert q.binds == [Value.Text("ann"), Value.Int(7)]
+    assert named().build(.Sqlite)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = ?1 WHERE \"id\" = ?2"
+}
+
+test "several assignments keep their order" {
+    let q = Update {
+        table: users()
+        sets: [Assignment.set("email", Value.Text("x@y.z")), Assignment.set("nick", Value.Null)]
+        filters: [Predicate.cmp(.Gt, "score", Value.Float(1.0))]
+    }.build(.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"users\" SET \"email\" = $1, \"nick\" = $2 WHERE \"score\" > $3"
+    assert q.binds == [Value.Text("x@y.z"), Value.Null, Value.Float(1.0)]
+}
+
+test "a patch skips absent fields and clears the ones sent as null" {
+    let changes: Vec<Change> = [
+        Change { column: "email", value: .Some(Value.Text("n@o.p")) }
+        Change { column: "nick", value: .None }
+        Change { column: "score", value: .Some(Value.Null) }
+    ]
+    let q = Update { table: users(), filters: [Predicate.is_null("nick")] }.patch(changes)
+    assert q.sets.len() == 2
+    let built = q.build(.Postgres)?
+    assert built.sql == "UPDATE \"app\".\"users\" SET \"email\" = $1, \"score\" = $2 WHERE \"nick\" IS NULL"
+    assert built.binds == [Value.Text("n@o.p"), Value.Null]
+}
+
+test "patch constructors name the three states a client can send" {
+    assert Change.keep("nick").value.is_none()
+    assert Change.clear("nick").value == .Some(Value.Null)
+    assert Change.to("nick", Value.Text("n")).value == .Some(Value.Text("n"))
+}
+
+test "an update with nothing to set is refused" {
+    let got = try Update { table: users(), filters: [Predicate.is_null("nick")] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.NoAssignments)
+    let patched = Update { table: users() }.patch([Change.keep("nick")])
+    let empty = try patched.build(.Postgres)
+    assert empty.err() == .Some(BuildError.NoAssignments)
+}
+
+test "raw assignment SQL covers server-side expressions" {
+    let q = Update { table: users(), sets: [Assignment.raw("score", "score + 1")], filters: [Predicate.cmp(.Eq, "id", Value.Int(2))] }.build(.Sqlite)?
+    assert q.sql == "UPDATE \"app\".\"users\" SET \"score\" = score + 1 WHERE \"id\" = ?1"
+    assert q.binds == [Value.Int(2)]
+}
+
+test "a placeholder inside raw assignment SQL is refused" {
+    let got = try Update { table: users(), sets: [Assignment.raw("score", "score + $1")] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.RawPlaceholder { sql: "score + $1" })
+}
+
+test "an excluded reference only exists inside an upsert" {
+    let got = try Update { table: users(), sets: [Assignment.excluded("nick")] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.ExcludedOutsideUpsert { column: "nick" })
+}
+
+test "an update checks the columns it sets" {
+    let gone = try Update { table: users(), sets: [Assignment.set("nope", Value.Int(1))] }.build(.Postgres)
+    assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    let wrong = try named().patch([Change.to("id", Value.Text("x"))]).build(.Postgres)
+    assert wrong.err() == .Some(BuildError.TypeMismatch { column: "id", expected: .Int, found: .Text })
+    let twice = try Update { table: users(), sets: [Assignment.set("nick", Value.Text("a")), Assignment.set("nick", Value.Text("b"))] }.build(.Postgres)
+    assert twice.err() == .Some(BuildError.DuplicateColumn { column: "nick" })
+}
+
+test "an update may return the stored row" {
+    let all = Update { returning: .All, ..named() }
+    assert all.build(.Postgres)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1 WHERE \"id\" = $2 RETURNING *"
+    let cols = Update { returning: .Only(["id", "email"]), ..named() }
+    assert cols.build(.Sqlite)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = ?1 WHERE \"id\" = ?2 RETURNING \"id\", \"email\""
+    let bad = try Update { returning: .Only(["nope"]), ..named() }.build(.Postgres)
+    assert bad.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+}
+
+test "filters are AND-joined and checked against the table" {
+    let q = Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], filters: [Predicate.cmp(.Eq, "id", Value.Int(1)), Predicate.list(.In, "email", [Value.Text("a"), .Text("b")])] }.build(.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1 WHERE \"id\" = $2 AND \"email\" IN ($3, $4)"
+    assert q.binds == [Value.Text("z"), Value.Int(1), Value.Text("a"), Value.Text("b")]
+    let gone = try Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], filters: [Predicate.is_null("nope")] }.build(.Postgres)
+    assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+}
+
+test "an update has no second statement to split into" {
+    let big = Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], filters: [Predicate.list(.In, "id", [Value.Int(1), .Int(2), .Int(3)])] }
+    assert big.build(.Postgres)?.binds.len() == 4
+    let got = try big.build_upto(.Postgres, 3)
+    assert got.err() == .Some(BuildError.BindLimit { binds: 4, limit: 3 })
+}
+
+test "set and filter helpers append in call order" {
+    let built = Update { table: users() }.set("nick", Value.Text("a")).set("score", Value.Float(1.0)).filter(Predicate.cmp(.Eq, "id", Value.Int(5)))
+    assert built.build(.Postgres)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1, \"score\" = $2 WHERE \"id\" = $3"
+}

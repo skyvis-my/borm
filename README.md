@@ -17,7 +17,7 @@ make catalog
 
 This builds [the native example](examples/catalog/main.blood), creates a fresh
 loopback PostgreSQL cluster with a random password, applies the Drizzle Kit
-fixture, reads one row through the Blood SQL pool and removes the cluster.
+fixture, inserts a row with the [mutation builder](mutations/README.md), reads it back through the Blood SQL pool and removes the cluster.
 Expect `{"id":42,"title":"Welcome","detail":null}`. The example exercises
 the underlying driver and derived decoder directly.
 

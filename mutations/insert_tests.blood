@@ -1,0 +1,259 @@
+namespace bf_mutations
+
+priv fn single() -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("ann@example.com")]]
+    }
+}
+
+priv fn bulk() -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("ann@example.com")], [Value.Int(2), Value.Text("bob@example.com")]]
+    }
+}
+
+test "a single row insert names its columns and binds each value" {
+    let q = single().build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2)"
+    assert q.binds == [Value.Int(1), Value.Text("ann@example.com")]
+}
+
+test "a bulk insert is one statement with one tuple per row" {
+    let q = bulk().build(.Sqlite)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES (?1, ?2), (?3, ?4)"
+    assert q.binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Int(2), Value.Text("bob@example.com")]
+}
+
+test "the column list order is the bind order" {
+    let q = Insert { table: users(), cols: ["email", "id"], rows: [[Value.Text("a@b.c"), Value.Int(9)]] }.build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"email\", \"id\") VALUES ($1, $2)"
+    assert q.binds == [Value.Text("a@b.c"), Value.Int(9)]
+}
+
+test "a nullable column takes an explicit null bind" {
+    let q = Insert { table: users(), cols: ["id", "email", "nick"], rows: [[Value.Int(3), Value.Text("c@d.e"), Value.Null]] }.build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"nick\") VALUES ($1, $2, $3)"
+    assert q.binds == [Value.Int(3), Value.Text("c@d.e"), Value.Null]
+}
+
+test "an omitted defaulted column is left out of the column list instead of binding DEFAULT" {
+    let q = Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(4), Value.Text("d@e.f")]] }.build(.Postgres)?
+    assert q.sql.contains("score") == false
+    assert q.binds.len() == 2
+}
+
+test "no columns and no rows is DEFAULT VALUES" {
+    let plain = Insert { table: anonymous() }.build(.Sqlite)?
+    assert plain.sql == "INSERT INTO \"audit\" DEFAULT VALUES"
+    assert plain.binds.len() == 0
+}
+
+test "sqlite insert-or modes render, postgres refuses them" {
+    let ignorable = Insert { table: anonymous(), cols: ["a"], rows: [[Value.Int(1)]], mode: .Ignore }
+    assert ignorable.build(.Sqlite)?.sql == "INSERT OR IGNORE INTO \"audit\" (\"a\") VALUES (?1)"
+    let replace = Insert { table: anonymous(), cols: ["a"], rows: [[Value.Int(1)]], mode: .Replace }
+    assert replace.build(.Sqlite)?.sql == "INSERT OR REPLACE INTO \"audit\" (\"a\") VALUES (?1)"
+    let got = try ignorable.build(.Postgres)
+    assert got.err() == .Some(BuildError.Unsupported { dialect: .Postgres, feature: .InsertOr })
+}
+
+test "returning renders as all, as a named list, or not at all" {
+    assert single().build(.Postgres)?.sql.contains("RETURNING") == false
+    let all = Insert { returning: .All, ..single() }
+    assert all.build(.Postgres)?.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) RETURNING *"
+    let some = Insert { returning: .Only(["id", "nick"]), ..single() }
+    assert some.build(.Sqlite)?.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES (?1, ?2) RETURNING \"id\", \"nick\""
+    let bad = try Insert { returning: .Only(["nope"]), ..single() }.build(.Postgres)
+    assert bad.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    let empty = try Insert { returning: .Only([]), ..single() }.build(.Postgres)
+    assert empty.err() == .Some(BuildError.NoColumns)
+}
+
+test "do nothing renders with and without an arbiter" {
+    let targeted = Insert { conflict: .Some(.DoNothing(.Columns(["email"]))), ..single() }
+    assert targeted.build(.Postgres)?.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT (\"email\") DO NOTHING"
+    let bare = Insert { conflict: .Some(.DoNothing(.Any)), ..single() }
+    assert bare.build(.Sqlite)?.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES (?1, ?2) ON CONFLICT DO NOTHING"
+}
+
+test "a constraint named as the arbiter is postgres only" {
+    let named = Insert { conflict: .Some(.DoNothing(.Constraint("users_email_key"))), ..single() }
+    assert named.build(.Postgres)?.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT ON CONSTRAINT \"users_email_key\" DO NOTHING"
+    let got = try named.build(.Sqlite)
+    assert got.err() == .Some(BuildError.Unsupported { dialect: .Sqlite, feature: .OnConstraint })
+}
+
+test "do update rewrites the row from the excluded one" {
+    let up = Insert {
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["email"])
+            sets: [Assignment.excluded("nick"), Assignment.set("score", Value.Float(2.5))]
+            check: .None
+        })
+        ..single()
+    }
+    let q = up.build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT (\"email\") DO UPDATE SET \"nick\" = excluded.\"nick\", \"score\" = $3"
+    assert q.binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Float(2.5)]
+}
+
+test "the do update guard binds after the assignments it filters" {
+    let up = Insert {
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["email"])
+            sets: [Assignment.set("nick", Value.Text("new"))]
+            check: .Some(Predicate.cmp(.Gt, "score", Value.Float(0.0)))
+        })
+        returning: .Only(["id"])
+        ..single()
+    }
+    let q = up.build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT (\"email\") DO UPDATE SET \"nick\" = $3 WHERE \"score\" > $4 RETURNING \"id\""
+    assert q.binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Text("new"), Value.Float(0.0)]
+}
+
+test "a bulk upsert repeats the clause in every chunk" {
+    let up = Insert {
+        conflict: .Some(.DoNothing(.Columns(["email"])))
+        ..bulk()
+    }
+    let parts = up.chunks_upto(.Sqlite, 3)?
+    assert parts.len() == 2
+    assert parts[0].sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES (?1, ?2) ON CONFLICT (\"email\") DO NOTHING"
+    assert parts[1].sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES (?1, ?2) ON CONFLICT (\"email\") DO NOTHING"
+    assert parts[1].binds == [Value.Int(2), Value.Text("bob@example.com")]
+}
+
+test "chunks stay under the bind ceiling and keep row order" {
+    let many = Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Text("a")], [Value.Int(2), Value.Text("b")], [Value.Int(3), Value.Text("c")]] }
+    let parts = many.chunks_upto(.Postgres, 5)?
+    assert parts.len() == 2
+    assert parts[0].sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2), ($3, $4)"
+    assert parts[1].sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2)"
+    let ids: Vec<i64> = []
+    for part in parts {
+        for v in part.binds {
+            if v is .Int(n) { ids.push(n) }
+        }
+    }
+    assert ids == [1, 2, 3]
+    assert many.chunks(.Postgres)?.len() == 1
+}
+
+test "one statement refuses to exceed the dialect ceiling" {
+    let got = try many_rows(3).build_upto(.Postgres, 5)
+    assert got.err() == .Some(BuildError.BindLimit { binds: 6, limit: 5 })
+    assert (try many_rows(3).build(.Postgres)).is_ok()
+}
+
+test "a row that cannot fit any chunk is reported as such" {
+    let got = try many_rows(1).chunks_upto(.Postgres, 1)
+    assert got.err() == .Some(BuildError.ChunkTooSmall { row_binds: 2, limit: 1 })
+}
+
+priv fn many_rows(n: u64) -> Insert {
+    let rows: Vec<Vec<Value>> = [[Value.Int(1), Value.Text("a")] for i in 0..n]
+    Insert { table: users(), cols: ["id", "email"], rows }
+}
+
+test "an insert with rows but no column list is refused" {
+    let got = try Insert { table: users(), rows: [[Value.Int(1)]] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.NoColumns)
+}
+
+test "an insert with a column list but no rows is refused" {
+    let got = try Insert { table: users(), cols: ["id"] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.NoRows)
+}
+
+test "a row whose length differs from the column list is refused" {
+    let got = try Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Text("a")], [Value.Int(2)]] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.RowShape { row: 1, expected: 2, found: 1 })
+}
+
+test "a column named twice in one list is refused" {
+    let got = try Insert { table: users(), cols: ["id", "id"], rows: [[Value.Int(1), Value.Int(2)]] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.DuplicateColumn { column: "id" })
+}
+
+test "an unknown or empty column name is refused" {
+    let gone = try Insert { table: users(), cols: ["nope"], rows: [[Value.Int(1)]] }.build(.Postgres)
+    assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    let blank = try Insert { table: anonymous(), cols: [""], rows: [[Value.Int(1)]] }.build(.Postgres)
+    assert blank.err() == .Some(BuildError.EmptyIdent)
+}
+
+test "a value of the wrong kind is refused with both kinds named" {
+    let got = try Insert { table: users(), cols: ["id", "email"], rows: [[Value.Text("x"), Value.Text("y")]] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.TypeMismatch { column: "id", expected: .Int, found: .Text })
+    assert (try Insert { table: users(), cols: ["id", "email", "score"], rows: [[Value.Int(1), Value.Text("a"), Value.Int(7)]] }.build(.Postgres)).is_ok()
+    let json_from_text = Insert { table: users(), cols: ["id", "email", "meta"], rows: [[Value.Int(1), Value.Text("a"), Value.Json("{}")]] }
+    assert json_from_text.build(.Postgres)?.binds.len() == 3
+}
+
+test "null is refused for a column that is neither nullable nor defaulted" {
+    let got = try Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Null]] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.NullInRequired { column: "email" })
+}
+
+test "a required column left out of every row is refused" {
+    let got = try Insert { table: users(), cols: ["id"], rows: [[Value.Int(1)]] }.build(.Postgres)
+    assert got.err() == .Some(BuildError.MissingRequired { column: "email" })
+    let defaults = try Insert { table: users() }.build(.Postgres)
+    assert defaults.err() == .Some(BuildError.MissingRequired { column: "id" })
+}
+
+test "an upsert with nothing to set is refused" {
+    let got = try Insert { conflict: .Some(.DoUpdate { target: .Columns(["email"]), sets: [], check: .None }), ..single() }.build(.Postgres)
+    assert got.err() == .Some(BuildError.NoAssignments)
+}
+
+test "postgres needs an arbiter named before it will update on conflict" {
+    let bare = Insert {
+        conflict: .Some(.DoUpdate { target: .Any, sets: [Assignment.set("nick", Value.Text("n"))], check: .None })
+        ..single()
+    }
+    let got = try bare.build(.Postgres)
+    assert got.err() == .Some(BuildError.TargetRequired { dialect: .Postgres })
+    assert bare.build(.Sqlite)?.sql.contains("ON CONFLICT DO UPDATE SET \"nick\" = ?3")
+}
+
+test "an empty arbiter column list is refused" {
+    let got = try Insert { conflict: .Some(.DoNothing(.Columns([]))), ..single() }.build(.Postgres)
+    assert got.err() == .Some(BuildError.NoColumns)
+}
+
+test "raw assignment SQL cannot smuggle a placeholder" {
+    let up = Insert {
+        conflict: .Some(.DoUpdate { target: .Columns(["email"]), sets: [Assignment.raw("score", "score + $1")], check: .None })
+        ..single()
+    }
+    let got = try up.build(.Postgres)
+    assert got.err() == .Some(BuildError.RawPlaceholder { sql: "score + $1" })
+    let ok = Insert {
+        conflict: .Some(.DoUpdate { target: .Columns(["email"]), sets: [Assignment.raw("score", "score + 1")], check: .None })
+        ..single()
+    }
+    assert ok.build(.Postgres)?.sql.ends_with("DO UPDATE SET \"score\" = score + 1")
+}
+
+test "a table with no declared columns is rendered without checks" {
+    let q = Insert { table: anonymous(), cols: ["whatever", "id"], rows: [[Value.Text("x"), Value.Text("y")]] }.build(.Sqlite)?
+    assert q.sql == "INSERT INTO \"audit\" (\"whatever\", \"id\") VALUES (?1, ?2)"
+}
+
+test "with_rows appends computed rows to a declared shape" {
+    let built = Insert { table: anonymous(), cols: ["a"] }.with_rows([[Value.Int(1)], [Value.Int(2)]])
+    assert built.build(.Postgres)?.sql == "INSERT INTO \"audit\" (\"a\") VALUES ($1), ($2)"
+}
+
+test "sqlite refuses upsert after default values" {
+    let i = Insert { table: anonymous(), conflict: .Some(.DoNothing(.Any)) }
+    let result = try i.build(.Sqlite)
+    assert result.err() == .Some(BuildError.Unsupported { dialect: .Sqlite, feature: .DefaultConflict })
+    assert i.build(.Postgres)?.sql == "INSERT INTO \"audit\" DEFAULT VALUES ON CONFLICT DO NOTHING"
+}

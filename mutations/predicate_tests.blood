@@ -1,0 +1,114 @@
+namespace bf_mutations
+
+priv fn filtered(p: Predicate, d: Dialect) -> Query fails { BuildError } {
+    (Delete { table: users(), filters: [p.clone()] }).build(d)?
+}
+
+priv fn sql_of(p: Predicate) -> str fails { BuildError } {
+    filtered(p, .Postgres)?.sql
+}
+
+priv fn binds_of(p: Predicate) -> Vec<Value> fails { BuildError } {
+    filtered(p, .Postgres)?.binds
+}
+
+test "comparison operators render in both dialects" {
+    let ops: Vec<Op> = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+    let got = [sql_of(Predicate.cmp(op, "id", Value.Int(7)))? for op in ops]
+    let want: Vec<str> = [
+        "DELETE FROM \"app\".\"users\" WHERE \"id\" = $1",
+        "DELETE FROM \"app\".\"users\" WHERE \"id\" <> $1",
+        "DELETE FROM \"app\".\"users\" WHERE \"id\" < $1",
+        "DELETE FROM \"app\".\"users\" WHERE \"id\" <= $1",
+        "DELETE FROM \"app\".\"users\" WHERE \"id\" > $1",
+        "DELETE FROM \"app\".\"users\" WHERE \"id\" >= $1",
+    ]
+    assert got == want
+    let sqlite = sql_of(Predicate.cmp(.Eq, "id", Value.Int(7)))?.replace("$", "?")
+    assert sqlite == "DELETE FROM \"app\".\"users\" WHERE \"id\" = ?1"
+}
+
+test "a membership test binds each value and keeps the list parenthesised" {
+    let in_list = Predicate.list(.In, "id", [Value.Int(1), .Int(2), .Int(3)])
+    assert sql_of(in_list)? == "DELETE FROM \"app\".\"users\" WHERE \"id\" IN ($1, $2, $3)"
+    let want_binds: Vec<Value> = [Value.Int(1), .Int(2), .Int(3)]
+    assert binds_of(in_list)? == want_binds
+    assert sql_of(Predicate.list(.NotIn, "id", [Value.Int(1), .Int(9)]))? == "DELETE FROM \"app\".\"users\" WHERE \"id\" NOT IN ($1, $2)"
+    assert in_list.bind_count() == 3
+}
+
+test "null tests bind nothing" {
+    assert sql_of(Predicate.is_null("nick"))? == "DELETE FROM \"app\".\"users\" WHERE \"nick\" IS NULL"
+    assert sql_of(Predicate.is_not_null("nick"))? == "DELETE FROM \"app\".\"users\" WHERE \"nick\" IS NOT NULL"
+    assert Predicate.is_null("nick").bind_count() == 0
+}
+
+test "conjunctions are parenthesised so a nested or cannot reassociate" {
+    let a = Predicate.cmp(.Eq, "id", Value.Int(1))
+    let b = Predicate.cmp(.Gt, "score", Value.Float(2.0))
+    let c = Predicate.is_null("nick")
+    let both = Predicate.and([a.clone(), b.clone()])
+    assert both is .Some(_)
+    if both is .Some(p) {
+        assert sql_of(p)? == "DELETE FROM \"app\".\"users\" WHERE (\"id\" = $1 AND \"score\" > $2)"
+    }
+    let either = Predicate.or([a.clone(), c.clone()])
+    if either is .Some(p) {
+        assert sql_of(p)? == "DELETE FROM \"app\".\"users\" WHERE (\"id\" = $1 OR \"nick\" IS NULL)"
+    }
+    assert sql_of(Predicate.not(Predicate.Or([a.clone(), c.clone()])))? == "DELETE FROM \"app\".\"users\" WHERE NOT (\"id\" = $1 OR \"nick\" IS NULL)"
+    let nested = Predicate.And([b.clone(), Predicate.Or([a.clone(), c.clone()])])
+    assert sql_of(nested)? == "DELETE FROM \"app\".\"users\" WHERE (\"score\" > $1 AND (\"id\" = $2 OR \"nick\" IS NULL))"
+    assert nested.bind_count() == 2
+}
+
+test "several filters on one statement are AND-joined" {
+    let q = (Delete { table: users(), filters: [Predicate.cmp(.Eq, "id", Value.Int(4)), Predicate.is_null("nick")] }).build(.Sqlite)?
+    assert q.sql == "DELETE FROM \"app\".\"users\" WHERE \"id\" = ?1 AND \"nick\" IS NULL"
+    assert q.binds == [Value.Int(4)]
+}
+
+test "combining no predicates is no filter" {
+    assert Predicate.and([]).is_none()
+    assert Predicate.or([]).is_none()
+    let q = (Delete { table: users(), filters: [] }).build(.Postgres)?
+    assert q.sql == "DELETE FROM \"app\".\"users\""
+    assert q.binds.len() == 0
+}
+
+test "raw SQL is passed through untouched" {
+    assert sql_of(Predicate.raw("id = 0"))? == "DELETE FROM \"app\".\"users\" WHERE id = 0"
+}
+
+test "raw SQL may not carry a placeholder the renderer cannot number" {
+    let got = try sql_of(Predicate.raw("id = $1"))
+    assert got.err() == .Some(BuildError.RawPlaceholder { sql: "id = $1" })
+    let sqlite = try sql_of(Predicate.raw("id = ?"))
+    assert sqlite.err() == .Some(BuildError.RawPlaceholder { sql: "id = ?" })
+}
+
+test "an empty membership list is refused instead of rendering IN ()" {
+    let got = try sql_of(Predicate.list(.In, "id", []))
+    assert got.err() == .Some(BuildError.EmptyList { column: "id" })
+}
+
+test "an empty group is refused instead of rendering AND over nothing" {
+    let got = try sql_of(Predicate.And([]))
+    assert got.err() == .Some(BuildError.EmptyGroup)
+}
+
+test "a predicate checks the column it names" {
+    let gone = try sql_of(Predicate.cmp(.Eq, "nope", Value.Int(1)))
+    assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    let wrong = try sql_of(Predicate.cmp(.Eq, "id", Value.Text("x")))
+    assert wrong.err() == .Some(BuildError.TypeMismatch { column: "id", expected: .Int, found: .Text })
+    let nulled = try sql_of(Predicate.cmp(.Eq, "email", Value.Null))
+    assert nulled.err() == .Some(BuildError.NullInRequired { column: "email" })
+    let wide = try sql_of(Predicate.cmp(.Eq, "meta", Value.Json("{}")))
+    assert wide.is_ok()
+}
+
+test "a table that declares no columns is rendered unchecked" {
+    let q = (Delete { table: anonymous(), filters: [Predicate.is_null("whatever")] }).build(.Sqlite)?
+    assert q.sql == "DELETE FROM \"audit\" WHERE \"whatever\" IS NULL"
+}

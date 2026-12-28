@@ -1,0 +1,54 @@
+namespace bf_mutations
+
+/// A typed UPDATE.
+///
+/// `sets` becomes the SET list and `filters` are AND-joined into `WHERE`. An empty `sets` is a build
+/// error rather than a statement that touches every row: a patch where the client sent no fields has
+/// nothing to do, and silently clearing columns would be the wrong reading of that.
+pub struct Update {
+    pub table: Table
+    pub sets: Vec<Assignment> = []
+    pub filters: Vec<Predicate> = []
+    pub returning: Returning = .Omit
+}
+
+/// Queue one column. Passing `.None` leaves it alone, which is the patch rule; `Assignment.set` with
+/// `Value.Null` clears it.
+pub fn Update.set(move u: Update, column: str, move v: Value) -> Update {
+    u.sets.push(Assignment.set(column, v))
+    u
+}
+
+/// Append every present field of a partial change set, in order.
+pub fn Update.patch(move u: Update, move changes: Vec<Change>) -> Update {
+    for c in changes {
+        if c.value is .Some(v) {
+            u.sets.push(Assignment { column: c.column.clone(), to: .Bind(v.clone()) })
+        }
+    }
+    u
+}
+
+/// Add one filter; several are AND-joined.
+pub fn Update.filter(move u: Update, move p: Predicate) -> Update {
+    u.filters.push(p)
+    u
+}
+
+pub fn Update.build(u: Update, d: Dialect) -> Query fails { BuildError } {
+    build_upto(u, d, d.params_limit())?
+}
+
+pub fn Update.build_upto(u: Update, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    let binds_in = sets_bind_count(u.sets) + filters_bind_count(u.filters)
+    if binds_in > limit { fail .BindLimit { binds: binds_in, limit } }
+    let sql: str = ""
+    let binds: Vec<Value> = []
+    sql.push("UPDATE ")
+    sql.push(u.table.qualified(d)?)
+    sql.push(" SET ")
+    write_sets(mut sql, mut binds, d, u.table, u.sets, false)?
+    write_filters(mut sql, mut binds, d, u.table, u.filters)?
+    push_returning(mut sql, d, u.returning, u.table)?
+    Query { sql, binds }
+}

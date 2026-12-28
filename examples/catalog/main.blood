@@ -11,12 +11,29 @@ pub fn find(id: i64) -> Notice needs { sql.Db } fails { sql.Error } {
     sql.query_one<Notice>("SELECT id, title, detail FROM notices WHERE id = $1", [sql.int(id)])?
 }
 
-pub fn main() fails { sql.Error, std.sys.IoError, NotFound } {
+pub fn main() fails { sql.Error, std.sys.IoError, NotFound, bf_mutations.BuildError } {
     provide { std.sys.Host } {
         let url = std.os.env("BLOODFLOW_TEST_URL")?
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
+            let insert = bf_mutations.Insert {
+                table: bf_mutations.Table {
+                    name: "notices"
+                    columns: [
+                        bf_mutations.Column { name: "id", kind: .Int },
+                        bf_mutations.Column { name: "title", kind: .Text },
+                        bf_mutations.Column { name: "detail", kind: .Text, nullable: true },
+                    ]
+                }
+                cols: ["id", "title"]
+                rows: [[.Int(42), .Text("Welcome")]]
+                returning: .Only(["id", "title", "detail"])
+            }
+            let q = insert.build(.Postgres)?
+            let binds = bloodflow.sql_driver.params(q)
+            let saved = sql.returning_one<Notice>(q.sql, binds.view_of())?
+            assert saved.id == 42
             let row = find(42)?
             assert row.id == 42
             assert row.detail.is_none()

@@ -1,0 +1,80 @@
+namespace bf_mutations
+
+test "statement text depends on shape, never on values" {
+    let base = Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Text("a@b.c")]] }
+    let first = base.build(.Postgres)?
+    let second = Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(9_999), Value.Text("z@y.x")]] }.build(.Postgres)?
+    assert first.sql == second.sql
+    assert first.binds != second.binds
+}
+
+test "prepared carries the reusable text and the parameter count" {
+    let q = named().build(.Postgres)?
+    let p = q.prepared()
+    assert p.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1 WHERE \"id\" = $2"
+    assert p.params == 2
+    assert p.sql == q.sql
+    let none = (Delete { table: users() }).build(.Postgres)?.prepared()
+    assert none.params == 0
+}
+
+test "the same statement shape prepares identically for every row of a bulk write" {
+    let one = Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Text("a")]] }.build(.Postgres)?.prepared()
+    let two = Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(2), Value.Text("b")], [Value.Int(3), Value.Text("c")]] }.build(.Postgres)?.prepared()
+    assert one.params == 2
+    assert two.params == 4
+    assert one.sql != two.sql
+}
+
+test "placeholders run from one to the bind count without gaps" {
+    let q = bulk_with_conflict(.Postgres)?
+    assert q.binds.len() == 4
+    for i in 1..=q.binds.len() {
+        assert q.sql.contains(Dialect.Postgres.placeholder(i))
+    }
+    assert q.sql.contains(Dialect.Postgres.placeholder(q.binds.len() + 1)) == false
+}
+
+priv fn bulk_with_conflict(d: Dialect) -> Query fails { BuildError } {
+    let i = Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a")]]
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["email"])
+            sets: [Assignment.excluded("nick"), Assignment.set("score", Value.Float(1.0))]
+            check: .Some(Predicate.cmp(.Gt, "score", Value.Float(0.0)))
+        })
+    }
+    i.build(d)?
+}
+
+test "only the placeholder syntax differs between the dialects" {
+    let pg = bulk_with_conflict(.Postgres)?
+    let lite = bulk_with_conflict(.Sqlite)?
+    assert pg.sql.replace("$", "?") == lite.sql
+    assert pg.binds == lite.binds
+}
+
+test "a rendered query compares and prints" {
+    let a = named().build(.Postgres)?
+    let b = named().build(.Postgres)?
+    assert a == b
+    let shown = std.text.show(a.prepared())
+    assert shown.contains("params: 2")
+}
+
+test "chunks never exceed the ceiling they were given" {
+    let parts = many_rows(40).chunks_upto(.Sqlite, 21)?
+    assert parts.len() == 4
+    for part in parts {
+        assert part.binds.len() <= 21
+        assert part.binds.len() > 0
+    }
+    let total: u64 = 0
+    for part in parts {
+        total += part.binds.len()
+    }
+    assert total == 80
+    assert parts[0].sql == parts[1].sql
+}
