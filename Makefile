@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native sqlite-native oracle catalog compound introspection d1-admin eager host-check
+check: native sqlite-native oracle catalog compound introspection schema-diff d1-admin eager host-check
 	tools/negative
 
 native: toolchain
@@ -90,3 +90,7 @@ sqlite-native: toolchain
 	mkdir -p build
 	blood build catalog.local.main -o build/sqlite-catalog
 	./build/sqlite-catalog
+
+.PHONY: schema-diff
+schema-diff:
+	tools/with-postgres python3 -m unittest discover -t . -s diff

@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 import unittest
 
+import diff
 import introspect
 
 
@@ -14,6 +15,9 @@ class GeneratedCatalog(unittest.TestCase):
         introspect.assert_valid(actual)
         table, = actual["tables"]
         expected, = json.loads(Path("build/notices.json").read_text())["tables"]
+        target = {"dialect": actual["dialect"], "tables": [expected]}
+        self.assertEqual(diff.plan(actual, target), [])
+        self.assertEqual(diff.plan(target, actual), [])
         self.assertEqual(table["name"], expected["name"])
         self.assertEqual(table["primaryKey"], expected["primaryKey"]["columns"])
         self.assertEqual(table["foreignKeys"], expected["foreignKeys"])

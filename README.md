@@ -52,6 +52,16 @@ Use [introspect.pull](introspect/README.md) with a SQLite or psycopg 3
 connection. Run `make introspection` to test catalog reads, validation
 and schema reconstruction against disposable databases.
 
+## Plan schema changes
+
+Use [`diff.plan`](diff/README.md) with the result of `introspect.pull` and
+a target schema. Each step includes SQL, a reason and a destructive-change
+flag. Review the plan before execution. The planner currently covers tables,
+columns, keys and indexes. It does not compare views, triggers or sequences.
+
+Run `make schema-diff` for disposable PostgreSQL and SQLite tests.
+`make pg-matrix` also checks live plans on each supported PostgreSQL major.
+
 ## Native SQLite
 
 Run `make sqlite-native` for the [SQLite adapter](sqlite/README.md) and the
