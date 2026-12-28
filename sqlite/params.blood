@@ -1,0 +1,197 @@
+namespace bf_sqlite
+
+/// The upper bound on parameter indices. SQLite refuses `?NNN` past
+/// `SQLITE_MAX_VARIABLE_NUMBER`, and the engine fails `Error.ResourceLimit` at the same
+/// point, so the scanner refuses earlier with an offset that points at the `?`.
+pub const MAX_BIND_PARAMS: u64 = 32_766u64
+
+/// One placeholder occurrence, recorded in source order.
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    /// Byte offset of the `?`.
+    pub at: u64,
+    /// Byte offset just past the placeholder in the original text.
+    pub end: u64,
+    /// 1-based bind index. `binds[slot - 1]` fills this occurrence.
+    pub slot: u64,
+    /// True when the caller wrote the index (`?2`) rather than `?`.
+    pub numbered: bool,
+}
+
+/// A scanned SQL string, with every placeholder rewritten to its explicit `?N` form.
+///
+/// Rewriting is what lets one ordered bind list serve any mix of `?` and `?N`. The
+/// engine only ever sees numbered parameters, so a repeated `?1` or a gap at `?2`
+/// binds exactly as SQLite defines it.
+@derive(Eq, Show)
+pub struct Plan {
+    /// The SQL to execute. Equal to the input when it already used only `?N`.
+    pub text: str,
+    /// Every occurrence, in source order.
+    pub slots: Vec<Slot>,
+    /// The highest slot, which is the number of binds the statement requires.
+    pub count: u64,
+    /// True when the input contained at least one anonymous `?`.
+    pub has_anonymous: bool,
+    /// True when the input contained at least one explicit `?N`.
+    pub has_numbered: bool,
+}
+
+/// The number of binds a statement with this plan needs.
+pub fn Plan.arity(p: Plan) -> u64 { p.count }
+
+/// True when the statement takes no binds at all, so its text can be cached.
+pub fn Plan.is_static(p: Plan) -> bool { p.slots.len() == 0 }
+
+pub fn Plan.get(p: Plan, i: u64) -> Option<view Slot> { p.slots.get_view(i) }
+
+/// Scan `sql` and rewrite its placeholders under the default limit.
+pub fn Plan.of(sql: str) -> Plan fails { Error } { Plan.with_limit(sql, MAX_BIND_PARAMS)? }
+
+/// Scan `sql`, refusing any index above `limit`.
+///
+/// Quoted text (`'…'`, `"…"`, `` `…` ``, `[…]`) and comments are skipped with SQLite's
+/// tokenizer rules, so a `?` inside a string literal never consumes a bind. Named
+/// parameters are refused rather than silently bound in order of first appearance,
+/// which is what the engine alone would do.
+pub fn Plan.with_limit(sql: str, limit: u64) -> Plan fails { Error } {
+    let len = sql.len()
+    if len > 1_048_576 { fail Error.ResourceLimit }
+    let out: str = ""
+    let slots: Vec<Slot> = []
+    let count: u64 = 0
+    let cut: u64 = 0
+    let has_anonymous = false
+    let has_numbered = false
+    let i: u64 = 0
+    while i < len {
+        let c = sql.byte(i)
+        if c == '?' {
+            let found = read_index(sql, i, limit)?
+            let slot = if found.named { found.index } else { count + 1 }
+            if slot == 0 { fail Error.Bind { at: i, why: BindWhy.ZeroIndex } }
+            if slot > limit { fail Error.Bind { at: i, why: BindWhy.TooLarge } }
+            if slot > count { count = slot }
+            if found.named { has_numbered = true } else { has_anonymous = true }
+            out.push(sql[cut..i])
+            out.push("?${slot}")
+            slots.push(Slot { at: i, end: found.end, slot: slot, numbered: found.named })
+            cut = found.end
+            i = found.end
+            continue
+        }
+        if c == '\'' || c == '\"' || c == '`' {
+            i = scan_delimited(sql, i, c)?
+            continue
+        }
+        if c == '[' {
+            i = scan_bracketed(sql, i)?
+            continue
+        }
+        if c == '-' && i + 1 < len && sql.byte(i + 1) == '-' {
+            i = scan_line_comment(sql, i)
+            continue
+        }
+        if c == '/' && i + 1 < len && sql.byte(i + 1) == '*' {
+            i = scan_block_comment(sql, i)?
+            continue
+        }
+        if (c == ':' || c == '@' || c == '$') && i + 1 < len && is_param_char(sql.byte(i + 1)) {
+            fail Error.Bind { at: i, why: BindWhy.Named }
+        }
+        i += 1
+    }
+    out.push(sql[cut..len])
+    Plan {
+        text: out,
+        slots: slots,
+        count: count,
+        has_anonymous: has_anonymous,
+        has_numbered: has_numbered,
+    }
+}
+
+/// A placeholder read from the source text.
+@derive(Copy)
+priv struct Found {
+    priv end: u64,
+    priv index: u64,
+    priv named: bool,
+}
+
+/// Read `?`, `?N` or `?ABC`. `named` is false for a bare `?` and for `?ABC`, which
+/// SQLite treats as a *named* parameter; this API refuses that spelling because it is
+/// neither positional nor numbered.
+priv fn read_index(sql: str, at: u64, limit: u64) -> Found fails { Error } {
+    let len = sql.len()
+    let i = at + 1
+    if i >= len || !is_digit(sql.byte(i)) {
+        if i < len && is_param_char(sql.byte(i)) { fail Error.Bind { at, why: BindWhy.MalformedIndex } }
+        return Found { end: i, index: 0, named: false }
+    }
+    let n: u64 = 0
+    let j = i
+    while j < len && is_digit(sql.byte(j)) {
+        n = n * 10 + (sql.byte(j) - '0').to_u64()
+        if n > limit { fail Error.Bind { at, why: BindWhy.TooLarge } }
+        j += 1
+    }
+    if j < len && is_param_char(sql.byte(j)) { fail Error.Bind { at, why: BindWhy.MalformedIndex } }
+    Found { end: j, index: n, named: true }
+}
+
+/// Skip a `'…'`, `"…"` or `` `…` `` run starting at `at`, honouring the doubled
+/// delimiter SQLite uses as an escape. Returns the offset just past the closer.
+priv fn scan_delimited(sql: str, at: u64, quote: u8) -> u64 fails { Error } {
+    let len = sql.len()
+    let i = at + 1
+    while i < len {
+        if sql.byte(i) == quote {
+            if i + 1 < len && sql.byte(i + 1) == quote {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    fail Error.Bind { at, why: BindWhy.UnterminatedString }
+}
+
+/// Skip a `[…]` identifier. SQLite offers no escape for `]`, so the first one closes it.
+priv fn scan_bracketed(sql: str, at: u64) -> u64 fails { Error } {
+    match std.text.find_byte_from(sql, at + 1, { b => b == ']' }) {
+        .Some(j) => j + 1,
+        .None => fail Error.Bind { at, why: BindWhy.UnterminatedString },
+    }
+}
+
+/// Skip a `--` comment to the end of the line, or of the text. The newline itself is
+/// left for the main loop so a later `?` on the next line is still seen.
+priv fn scan_line_comment(sql: str, at: u64) -> u64 {
+    match std.text.find_byte_from(sql, at + 2, { b => b == '\n' }) {
+        .Some(j) => j,
+        .None => sql.len(),
+    }
+}
+
+/// Skip a `/* … */` comment. SQLite lets an unterminated one run to the end of the
+/// text, which would silently swallow any placeholders after it, so it is refused here.
+priv fn scan_block_comment(sql: str, at: u64) -> u64 fails { Error } {
+    let len = sql.len()
+    let i = at + 2
+    while i + 1 < len {
+        if sql.byte(i) == '*' && sql.byte(i + 1) == '/' { return i + 2 }
+        i += 1
+    }
+    fail Error.Bind { at, why: BindWhy.UnterminatedComment }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// SQLite continues a parameter name with any identifier character, including bytes
+/// above 0x7F.
+priv fn is_param_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        c == '_' || c >= 0x80
+}

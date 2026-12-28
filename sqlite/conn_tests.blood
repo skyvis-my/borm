@@ -1,0 +1,291 @@
+namespace bf_sqlite
+
+test "a file-backed connection keeps its rows past close, in a disposable directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let file = "$dir/flow.db"
+
+        {
+            let c = Conn.open(file)?
+            defer Conn.close(move c)
+            Conn.script(mut c, "CREATE TABLE donor (id INTEGER PRIMARY KEY, name TEXT, grams)")?
+            let id = Conn.insert(mut c, "INSERT INTO donor (name, grams) VALUES (?1, ?2)", [Value.text("unit"), Value.int(4_821)])?
+            assert id == 1
+            Conn.run(mut c, "INSERT INTO donor (name, grams) VALUES (?1, ?2)", [Value.text("plasma"), Value.int(2_500)])?
+            assert Conn.changes(c) == 1
+            assert Conn.total_changes(c) == 2
+        }
+        {
+            let again = Conn.open(file)?
+            defer Conn.close(move again)
+            let count = Conn.scalar(mut again, "SELECT count(*) FROM donor", [])?
+            assert count == .Some(Value.int(2))
+            let top = only(Conn.first(mut again, "SELECT name, grams FROM donor WHERE id = ?1", [Value.int(2)])?)?
+            assert Row.text(top, 0)? == "plasma"
+            assert Row.int(top, 1)? == 2_500
+        }
+        {
+            let ro = Conn.open_read_only(file)?
+            defer Conn.close(move ro)
+            assert Conn.scalar(mut ro, "SELECT grams FROM donor WHERE id = ?1", [Value.int(1)])? == .Some(Value.int(4_821))
+            let denied = try Conn.run(mut ro, "DELETE FROM donor WHERE id = ?1", [Value.int(1)])
+            assert refused(denied, Error.Transaction)
+            assert Conn.scalar(mut ro, "SELECT count(*) FROM donor", [])? == .Some(Value.int(2))
+        }
+    }
+}
+
+test "run, all, first, scalar and insert are the five shapes a caller needs" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE flow (id INTEGER PRIMARY KEY, label TEXT, ok BOOLEAN)")?
+
+        let made = Conn.script(mut c, """
+            INSERT INTO flow (label, ok) VALUES ('alpha', 1);
+            INSERT INTO flow (label, ok) VALUES ('beta', 0);
+        """)?
+        assert made.changes == 1
+        assert made.total_changes == 2
+        assert made.rows == 0u64
+
+        let all = Conn.all(mut c, "SELECT id, label, ok FROM flow ORDER BY id", [])?
+        assert all.len() == 2u64
+        assert all.width() == 3u64
+        let spec = RowSpec.of([
+            FieldSpec.required("id", Kind.Int),
+            FieldSpec.required("label", Kind.Text),
+            FieldSpec.required("ok", Kind.Int),
+        ])
+        ResultSet.check(all, spec)?
+        assert Row.text(all.rows[0].clone(), 1)? == "alpha"
+        assert Row.boolean(all.rows[1].clone(), 2)? == false
+
+        let one = only(Conn.first(mut c, "SELECT label FROM flow WHERE id = ?1", [Value.int(1)])?)?
+        assert Row.text(one, 0)? == "alpha"
+        assert Conn.first(mut c, "SELECT label FROM flow WHERE id = ?1", [Value.int(99)])? == .None
+        assert Conn.scalar(mut c, "SELECT count(*) FROM flow WHERE ok = ?1", [Value.bool(true)])? == .Some(Value.int(1))
+        let row_id = Conn.insert(mut c, "INSERT INTO flow (label, ok) VALUES (?1, ?2)", [Value.text("gamma"), Value.bool(true)])?
+        assert row_id == 3
+        assert Conn.run(mut c, "UPDATE flow SET label = ?1 WHERE id = ?2", [Value.text("delta"), Value.int(3)])?.changes == 1
+        assert Conn.run(mut c, "DELETE FROM flow WHERE ok = ?1", [Value.bool(false)])?.changes == 1
+        assert refused(try Conn.run(mut c, "SELECT ?1", []), Error.Arity { expected: 1, given: 0 })
+    }
+}
+
+test "a statement scanned once can be run many times with different binds" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE once (k TEXT, n)")?
+        let stmt = Sql.of("INSERT INTO once VALUES (?1, ?2)", [Value.text("a"), Value.int(1)])?
+        assert stmt.text == "INSERT INTO once VALUES (?1, ?2)"
+        Conn.run_sql(mut c, stmt)?
+        let second = Sql.rebind(stmt, [Value.text("b"), Value.int(2)])?
+        Conn.run_sql(mut c, second)?
+        let sum = Conn.scalar(mut c, "SELECT sum(n) FROM once", [])?
+        assert sum == .Some(Value.int(3))
+        let keys = Conn.all(mut c, "SELECT k FROM once ORDER BY n", [])?
+        assert Row.text(keys.rows[0].clone(), 0)? == "a"
+        assert Row.text(keys.rows[1].clone(), 0)? == "b"
+    }
+}
+
+test "a transaction commits what the body did and rolls back what a failing body did" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE tx (v INTEGER)")?
+
+        let kept = Conn.transaction(mut c, { db => {
+            let _ = try db.exec("INSERT INTO tx VALUES (1)")
+            let _ = try db.exec("INSERT INTO tx VALUES (2)")
+            "two"
+        } })?
+        assert kept == "two"
+        assert Conn.scalar(mut c, "SELECT count(*) FROM tx", [])? == .Some(Value.int(2))
+        assert Conn.is_in_transaction(c) == false
+
+        let lost = try Conn.transaction(mut c, { db => {
+            let _ = try db.exec("INSERT INTO tx VALUES (3)")
+            fail Error.Constraint
+        } })
+        assert refused(lost, Error.Constraint)
+        assert Conn.scalar(mut c, "SELECT count(*) FROM tx", [])? == .Some(Value.int(2))
+        assert Conn.is_in_transaction(c) == false
+
+        Conn.script(mut c, "BEGIN")?
+        assert Conn.is_in_transaction(c)
+        assert refused(try Conn.transaction(mut c, { _ => "never" }), Error.Transaction)
+        assert refused(try Conn.transaction_immediate(mut c, { _ => 0u64 }), Error.Transaction)
+        Conn.script(mut c, "ROLLBACK")?
+        assert Conn.is_in_transaction(c) == false
+
+        Conn.transaction_immediate(mut c, { db => {
+            let _ = try db.exec("INSERT INTO tx VALUES (5)")
+        } })?
+        assert Conn.scalar(mut c, "SELECT count(*) FROM tx", [])? == .Some(Value.int(3))
+    }
+}
+
+test "a savepoint can be undone without losing the transaction around it" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE sp (v INTEGER)")?
+
+        Conn.script(mut c, "BEGIN")?
+        let _ = Conn.script(mut c, "INSERT INTO sp VALUES (1)")?
+        let inside = try Conn.savepoint(mut c, "inner", { db => {
+            let _ = try db.exec("INSERT INTO sp VALUES (2)")
+            fail Error.Constraint
+        } })
+        assert refused(inside, Error.Constraint)
+        assert Conn.is_in_transaction(c)
+        let _ = Conn.script(mut c, "INSERT INTO sp VALUES (3)")?
+        Conn.script(mut c, "COMMIT")?
+
+        let rows = Conn.all(mut c, "SELECT v FROM sp ORDER BY v", [])?
+        assert rows.len() == 2u64
+        assert Row.int(rows.rows[0].clone(), 0)? == 1
+        assert Row.int(rows.rows[1].clone(), 0)? == 3
+
+        let released = Conn.savepoint(mut c, "quoted name", { db => {
+            let _ = try db.exec("INSERT INTO sp VALUES (4)")
+            7u64
+        } })?
+        assert released == 7u64
+        assert Conn.scalar(mut c, "SELECT count(*) FROM sp", [])? == .Some(Value.int(3))
+    }
+}
+
+test "a typed escape hatch reaches the same connection the wrapper is holding" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE hatch (a, b, c)")?
+        let columns = Conn.with_engine(mut c, { db => Conn.probe_width(mut db, "SELECT a, b, c FROM hatch")? })?
+        assert columns == 3u64
+        let before = Conn.scalar(mut c, "SELECT count(*) FROM hatch", [])?
+        assert before == .Some(Value.int(0))
+
+        let rows_written = Conn.with_engine(mut c, { db => {
+            let _ = try db.exec("INSERT INTO hatch VALUES (7, 8, 9)")
+            db.changes()
+        } })
+        assert rows_written == 1
+
+        // The handle the body receives is the same connection the wrapper holds: a query
+        // issued on it sees the write, and its counters move with it.
+        let inside_tx = Conn.transaction(mut c, { db => {
+            let _ = try db.exec("INSERT INTO hatch VALUES (1, 2, 3)")
+            let n = Conn.count_hatch(mut db)?
+            n
+        } })?
+        assert inside_tx == 2
+        assert Conn.changes(c) == 1
+
+        let after = Conn.scalar(mut c, "SELECT count(*) FROM hatch", [])?
+        assert after == .Some(Value.int(2))
+    }
+}
+
+/// Take the value out of an Option that a test expects to be present.
+priv fn only<T>(move o: Option<T>) -> T fails { Error } {
+    match move o {
+        .Some(v) => v,
+        .None => fail Error.Column { at: 0, why: ColumnWhy.Empty },
+    }
+}
+
+/// Prepare and finish a statement by hand, the reason the hatch exists.
+priv fn Conn.probe_width(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let st = match try db.prepare(sql) {
+        .Ok(st) => st,
+        .Err(e) => fail Error.from_engine(e),
+    }
+    let width = st.column_count().to_u64()
+    match move st.finish(mut db) {
+        .Closed => width,
+        .Failed(_) => 0u64,
+        .WrongOwner(other) => {
+            let _ = bsqlite.internal.release_statement(move other)
+            0u64
+        },
+    }
+}
+
+/// Count rows straight through the engine handle, bypassing every wrapper path.
+priv fn Conn.count_hatch(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rs = match try db.query("SELECT count(*) FROM hatch") {
+        .Ok(rs) => rs,
+        .Err(e) => fail Error.from_engine(e),
+    }
+    let cell = ResultSet.scalar(result_from(rs))?
+    match cell {
+        .Some(v) => Value.as_i64(v) ?? 0,
+        .None => 0,
+    }
+}
+
+test "a D1-shaped connection refuses what a Worker binding cannot do" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory_as_d1()?
+        defer Conn.close(move c)
+        assert Conn.dialect(c).name() == "d1"
+        Conn.script(mut c, "CREATE TABLE d1 (id INTEGER PRIMARY KEY, v TEXT)")?
+
+        let bound = Conn.all(mut c, "SELECT ?1 AS v", [Value.text("still works")])?
+        assert Row.text(bound.rows[0].clone(), 0)? == "still works"
+
+        assert refused(try Conn.script(mut c, "SELECT 1; SELECT 2"), Error.Ambiguous)
+        assert refused(try Conn.transaction(mut c, { _ => "x" }), Error.Unsupported)
+        assert refused(try Conn.transaction_immediate(mut c, { _ => "x" }), Error.Unsupported)
+        assert refused(try Conn.savepoint(mut c, "sp", { _ => "x" }), Error.Unsupported)
+        assert refused(try Conn.returning(mut c, "INSERT INTO d1 VALUES (1, ?1) RETURNING id", [Value.text("a")]), Error.Unsupported)
+        let short = try Sql.of("SELECT ?", [])
+        assert refused(short, Error.Arity { expected: 1, given: 0 })
+        assert Conn.run(mut c, "SELECT 1", [])?.changes == 0
+
+        let one = Conn.script(mut c, "INSERT INTO d1 VALUES (1, 'kept')")?
+        assert one.changes == 1
+        assert Conn.last_insert_rowid(c) == 1
+    }
+}
+
+test "constraint, not-found and overflow errors survive the trip" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE u (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL)")?
+        Conn.run(mut c, "INSERT INTO u VALUES (?1, ?2)", [Value.int(1), Value.text("dup")])?
+        let clash = try Conn.run(mut c, "INSERT INTO u VALUES (?1, ?2)", [Value.int(2), Value.text("dup")])
+        assert refused(clash, Error.Constraint)
+        assert Error.Constraint.is_constraint()
+        let missing = Conn.all(mut c, "SELECT * FROM u WHERE code = ?1", [Value.text("x")])?
+        assert missing.len() == 0u64
+        let bad = try Conn.all(mut c, "SELECT * FROM absent WHERE code = ?1", [Value.text("x")])
+        assert refused(bad, Error.NotFound)
+        let long = try Conn.run(mut c, "INSERT INTO u VALUES (?1, ?2)", [Value.int(9), Value.null()])
+        assert refused(long, Error.Constraint)
+        assert Conn.scalar(mut c, "SELECT count(*) FROM u", [])? == .Some(Value.int(1))
+    }
+}
+
+test "the connection clock is pinned so a dated test repeats" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.set_clock(mut c, 1_700_000_000_000_000_000)
+        Conn.set_zone_offset(mut c, 0)
+        Conn.set_busy_timeout(mut c, std.time.seconds(5))
+        let a = Conn.scalar(mut c, "SELECT datetime('now')", [])?
+        let b = Conn.scalar(mut c, "SELECT datetime('now')", [])?
+        assert a == b
+        assert a == .Some(Value.text("2023-11-14 22:13:20"))
+        let day = Conn.scalar(mut c, "SELECT date('now', '+1 day')", [])?
+        assert day == .Some(Value.text("2023-11-15"))
+    }
+}

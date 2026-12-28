@@ -1,0 +1,217 @@
+namespace bf_sqlite
+
+/// The parts of a SQL dialect that a query builder has to know before it emits text.
+///
+/// One record, deliberately flat and comparable, so a builder can branch on it and a test
+/// can assert the whole shape. The local `bsqlite` engine and the D1 Worker binding share
+/// this dialect; `Dialect.d1()` is `Dialect.sqlite()` with the caps the Worker surface does
+/// not offer turned off, so the two never disagree by accident.
+@derive(Copy, Eq, Show)
+pub struct Caps {
+    /// Placeholders carry their index: `?1`, `?2`, …
+    pub numbered_params: bool,
+    /// A bare `?` is accepted and numbered in source order.
+    pub anonymous_params: bool,
+    /// `:a`, `@a`, `$a` reach the engine. This package refuses them either way.
+    pub named_params: bool,
+    /// Highest legal placeholder index.
+    pub max_binds: u64,
+    /// `INSERT`/`UPDATE`/`DELETE … RETURNING …`.
+    pub has_returning: bool,
+    /// `INSERT … ON CONFLICT … DO …`.
+    pub has_upsert: bool,
+    /// `WITH RECURSIVE`.
+    pub has_recursive_cte: bool,
+    /// Window functions.
+    pub has_window_functions: bool,
+    /// JSON1: `json_extract` and friends.
+    pub has_json: bool,
+    /// The `REGEXP` operator.
+    pub has_regexp: bool,
+    /// `RIGHT` or `FULL` joins.
+    pub has_right_join: bool,
+    /// `ATTACH`.
+    pub has_attach: bool,
+    /// `ANALYZE`.
+    pub has_analyze: bool,
+    /// `BEGIN`/`COMMIT`/`ROLLBACK` held open across statements.
+    pub has_transactions: bool,
+    /// `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`.
+    pub has_savepoints: bool,
+    /// Several statements in one submitted script.
+    pub has_multi_statement: bool,
+    /// `PRAGMA foreign_keys` starts on.
+    pub foreign_keys_default_on: bool,
+    /// `TRUE` and `FALSE` are the integers 1 and 0.
+    pub booleans_as_integers: bool,
+    /// Statements run in-process, with no host round trip per call.
+    pub is_local: bool,
+}
+
+/// The SQLite dialect as the native `bsqlite` engine implements it.
+///
+/// Every flag here is asserted in `dialect_tests.blood` against a live database, so the
+/// record describes this engine build rather than a remembered feature list.
+@derive(Copy, Eq, Show)
+pub struct Dialect {
+    pub flavor: Flavor,
+    pub caps: Caps,
+}
+
+pub fn Dialect.name(d: Dialect) -> str { Flavor.label(d.flavor) }
+
+/// Which SQLite a statement is aimed at. Both flavors speak the same dialect; `D1` only
+/// records the caps a Worker binding does not offer.
+@derive(Copy, Eq, Show)
+pub enum Flavor { Sqlite, D1 }
+
+pub fn Flavor.label(f: Flavor) -> str {
+    match f {
+        .Sqlite => "sqlite",
+        .D1 => "d1",
+    }
+}
+
+/// The shared SQLite baseline, measured from the linked engine.
+pub fn Dialect.sqlite() -> Dialect {
+    Dialect {
+        flavor: Flavor.Sqlite,
+        caps: Caps {
+            numbered_params: true,
+            anonymous_params: true,
+            named_params: true,
+            max_binds: MAX_BIND_PARAMS,
+            has_returning: true,
+            has_upsert: true,
+            has_recursive_cte: false,
+            has_window_functions: true,
+            has_json: true,
+            has_regexp: false,
+            has_right_join: false,
+            has_attach: false,
+            has_analyze: false,
+            has_transactions: true,
+            has_savepoints: true,
+            has_multi_statement: true,
+            foreign_keys_default_on: false,
+            booleans_as_integers: true,
+            is_local: true,
+        },
+    }
+}
+
+/// The same dialect narrowed to what a D1 Worker binding offers: no interactive
+/// transaction, no script, no savepoint, and no file-backed pragmas. See `d1.blood`.
+pub fn Dialect.d1() -> Dialect {
+    let base = Dialect.sqlite()
+    Dialect {
+        flavor: Flavor.D1,
+        caps: Caps {
+            numbered_params: true,
+            anonymous_params: true,
+            named_params: true,
+            max_binds: base.caps.max_binds,
+            has_returning: false,
+            has_upsert: base.caps.has_upsert,
+            has_recursive_cte: base.caps.has_recursive_cte,
+            has_window_functions: base.caps.has_window_functions,
+            has_json: base.caps.has_json,
+            has_regexp: base.caps.has_regexp,
+            has_right_join: base.caps.has_right_join,
+            has_attach: base.caps.has_attach,
+            has_analyze: base.caps.has_analyze,
+            has_transactions: false,
+            has_savepoints: false,
+            has_multi_statement: false,
+            foreign_keys_default_on: true,
+            booleans_as_integers: base.caps.booleans_as_integers,
+            is_local: false,
+        },
+    }
+}
+
+priv const NUL_SCALAR: u32 = 0u32
+priv const DOUBLE_QUOTE: u32 = 34u32
+priv const SINGLE_QUOTE: u32 = 39u32
+
+/// SQLite compares unquoted ASCII case-insensitively and takes `"` as an identifier
+/// quote, so `Foo` and `FOO` collide and `"a""b"` names the column `a"b`. A name holding
+/// a NUL is refused; any other scalar, including a multi-byte one, is quoted as written.
+pub fn Dialect.quote_ident(d: Dialect, name: str) -> str fails { Error } {
+    let _ = d
+    if name.len() == 0 { fail Error.Usage }
+    let out: str = "\""
+    for ch in name.chars() {
+        if ch == NUL_SCALAR { fail Error.Usage }
+        if ch == DOUBLE_QUOTE { out.push("\"\"") } else { out.push_scalar(ch) }
+    }
+    out.push("\"")
+    out
+}
+
+/// A quoted copy of `name` only when it needs it: ASCII letters, digits and `_` that do
+/// not start with a digit go out bare, which keeps generated SQL readable.
+pub fn Dialect.ident(d: Dialect, name: str) -> str fails { Error } {
+    if is_plain_ident(name) { return name.clone() }
+    Dialect.quote_ident(d, name)?
+}
+
+/// SQL text literal for `text`, doubling embedded single quotes. For DDL and defaults
+/// only; data always goes through a bind, never through this.
+pub fn Dialect.quote_literal(d: Dialect, text: str) -> str fails { Error } {
+    let _ = d
+    if text.len() == 0 { return "''" }
+    let out: str = "'"
+    for ch in text.chars() {
+        if ch == NUL_SCALAR { fail Error.Usage }
+        if ch == SINGLE_QUOTE { out.push("''") } else { out.push_scalar(ch) }
+    }
+    out.push("'")
+    out
+}
+
+/// The placeholder for bind index `n`, 1-based.
+pub fn Dialect.placeholder(d: Dialect, n: u64) -> str fails { Error } {
+    if n == 0 || n > d.caps.max_binds { fail Error.Bind { at: 0, why: BindWhy.TooLarge } }
+    if !d.caps.numbered_params { return "?" }
+    "?${n}"
+}
+
+/// `count` placeholders starting at index `from`, comma separated: `(?, ?, ?)` or
+/// `(?1, ?2, ?3)`. A row-value list for a bulk insert.
+pub fn Dialect.placeholder_list(d: Dialect, from: u64, count: u64) -> str fails { Error } {
+    if count == 0 { fail Error.Usage }
+    if from + count - 1 > d.caps.max_binds { fail Error.Bind { at: from, why: BindWhy.TooLarge } }
+    let out: str = ""
+    for k in 0..count {
+        if k > 0 { out.push(", ") }
+        out.push(Dialect.placeholder(d, from + k)?)
+    }
+    out
+}
+
+/// The DDL type keyword for a storage class.
+pub fn Dialect.type_name(d: Dialect, k: Kind) -> str {
+    let _ = d
+    k.decl()
+}
+
+/// Reject a bind list the dialect cannot carry.
+pub fn Dialect.check_binds(d: Dialect, n: u64) fails { Error } {
+    if n > d.caps.max_binds { fail Error.Arity { expected: n, given: d.caps.max_binds } }
+}
+
+/// True for an identifier SQLite would read back unchanged without quotes.
+priv fn is_plain_ident(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let first = name.byte(0)
+    if !(first == '_' || (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return false
+    }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !(c == '_' || c == '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') || c >= 0x80) { return false }
+    }
+    true
+}

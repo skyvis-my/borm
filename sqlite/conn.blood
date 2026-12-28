@@ -1,0 +1,303 @@
+namespace bf_sqlite
+
+/// The counters one write moved.
+///
+/// Mirrors what a D1 result's `meta` object carries, so the same caller code can be driven
+/// from either side. `rows` is the row count the engine itself reported; for a bound write
+/// through `Conn.run` the engine returns only the change count, so `rows` is zero there and
+/// `changes` is the number to test.
+@derive(Copy, Eq, Show)
+pub struct Exec {
+    pub changes: i64,
+    pub total_changes: i64,
+    pub last_insert_rowid: i64,
+    pub rows: u64,
+}
+
+/// A live connection to a native `bsqlite` database.
+///
+/// Linear: there is one owner, and the file is only released by `Conn.close`, so a statement
+/// cannot be issued against a closed handle and a handle cannot be dropped silently. The
+/// database is *not* copied or shared, which is why `Conn.transaction` hands the caller the
+/// engine handle rather than a second view of the connection.
+pub linear struct Conn {
+    priv db: bsqlite.Database,
+    priv dialect: Dialect,
+}
+
+/// Open for reading and writing, creating the file if it does not exist.
+pub fn Conn.open(path: str) -> Conn needs { std.sys.Fs } fails { Error } {
+    match try bsqlite.Database.open_rw(path) {
+        .Ok(db) => Conn { db: db, dialect: Dialect.sqlite() },
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+/// Open an existing database without write access.
+pub fn Conn.open_read_only(path: str) -> Conn needs { std.sys.Fs } fails { Error } {
+    match try bsqlite.Database.open(path) {
+        .Ok(db) => Conn { db: db, dialect: Dialect.sqlite() },
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+/// A database that lives only in memory and dies with `Conn.close`. Used by every test here.
+pub fn Conn.open_memory() -> Conn needs { std.sys.Fs } fails { Error } {
+    match try bsqlite.Database.open_memory_rw() {
+        .Ok(db) => Conn { db: db, dialect: Dialect.sqlite() },
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+/// A memory database with the D1 capability set, for building SQL that must survive both
+/// targets. It executes locally; only the reported dialect changes.
+pub fn Conn.open_memory_as_d1() -> Conn needs { std.sys.Fs } fails { Error } {
+    match try bsqlite.Database.open_memory_rw() {
+        .Ok(db) => Conn { db: db, dialect: Dialect.d1() },
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Fs } {
+    let Conn { db: db, dialect: _ } = move c
+    bsqlite.Database.close(move db)
+}
+
+/// Which dialect this connection emits and expects.
+pub fn Conn.dialect(c: Conn) -> Dialect { c.dialect }
+
+/// Engine version string, for pinning a behaviour claim to one build.
+pub fn Conn.engine_version(c: Conn) -> str {
+    let _ = c
+    SQLITE_VERSION
+}
+
+// ---------------------------------------------------------------- queries
+
+/// Run one statement with ordered binds and keep nothing.
+///
+/// `sql` may use `?1`, `?2`, … or plain `?`; `binds[i]` is the value for placeholder `i + 1`.
+/// The scan happens per call. Build a `Sql` once and use `Conn.run_sql` to avoid it.
+pub fn Conn.run(mut c: Conn, sql: str, binds: Vec<Value>) -> Exec needs { std.sys.Fs } fails { Error } {
+    Conn.run_sql(mut c, Sql.of(sql, binds)?)?
+}
+
+/// As `Conn.run`, on a statement whose scan is already cached.
+pub fn Conn.run_sql(mut c: Conn, s: Sql) -> Exec needs { std.sys.Fs } fails { Error } {
+    let params = owned_binds(s)
+    match try c.db.exec_params(s.text, params.view_of()) {
+        .Ok(n) => Exec {
+            changes: n,
+            total_changes: Conn.total_changes(c),
+            last_insert_rowid: Conn.last_insert_rowid(c),
+            rows: 0,
+        },
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+/// Run one statement with ordered binds and return every row, positionally.
+pub fn Conn.all(mut c: Conn, sql: str, binds: Vec<Value>) -> ResultSet needs { std.sys.Fs } fails { Error } {
+    Conn.all_sql(mut c, Sql.of(sql, binds)?)?
+}
+
+/// As `Conn.all`, on a statement whose scan is already cached.
+pub fn Conn.all_sql(mut c: Conn, s: Sql) -> ResultSet needs { std.sys.Fs } fails { Error } {
+    let params = owned_binds(s)
+    match try c.db.query_params(s.text, params.view_of()) {
+        .Ok(rs) => result_from(rs),
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+/// A write that produces rows: `INSERT … RETURNING …`, bound.
+pub fn Conn.returning(mut c: Conn, sql: str, binds: Vec<Value>) -> ResultSet needs { std.sys.Fs } fails { Error } {
+    Conn.returning_sql(mut c, Sql.of(sql, binds)?)?
+}
+
+pub fn Conn.returning_sql(mut c: Conn, s: Sql) -> ResultSet needs { std.sys.Fs } fails { Error } {
+    if !c.dialect.caps.has_returning { fail Error.Unsupported }
+    let params = owned_binds(s)
+    match try c.db.returning_params(s.text, params.view_of()) {
+        .Ok(rs) => result_from(rs),
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+/// The first row of a query, or `.None` for an empty result. Extra rows are read and dropped.
+pub fn Conn.first(mut c: Conn, sql: str, binds: Vec<Value>) -> Option<Row> needs { std.sys.Fs } fails { Error } {
+    let rs = Conn.all(mut c, sql, binds)?
+    let rows = move rs.rows
+    if rows.len() == 0 { return .None }
+    .Some(rows[0].clone())
+}
+
+/// Cell (0, 0), or `.None` for an empty result. For `SELECT count(*)` and `SELECT 1`.
+pub fn Conn.scalar(mut c: Conn, sql: str, binds: Vec<Value>) -> Option<Value> needs { std.sys.Fs } fails { Error } {
+    let rs = Conn.all(mut c, sql, binds)?
+    match rs.rows.get_view(0) {
+        .Some(row) => .Some(Row.value(row.clone(), 0)?),
+        .None => .None,
+    }
+}
+
+/// Run an insert and return its rowid.
+///
+/// Reads `last_insert_rowid()` on this connection, which is only meaningful when the caller
+/// owns the connection; that is exactly what linearity buys here.
+pub fn Conn.insert(mut c: Conn, sql: str, binds: Vec<Value>) -> i64 needs { std.sys.Fs } fails { Error } {
+    let _ = Conn.run(mut c, sql, binds)?
+    Conn.last_insert_rowid(c)
+}
+
+/// Several statements in one script, as a migration file. Takes no binds; a bound statement
+/// is a single statement, which is why the same shape works on a D1 `batch()` entry.
+pub fn Conn.script(mut c: Conn, sql: str) -> Exec needs { std.sys.Fs } fails { Error } {
+    if !c.dialect.caps.has_multi_statement && Conn.statement_count(sql)? > 1 {
+        fail Error.Ambiguous
+    }
+    match try c.db.exec(sql) {
+        .Ok(out) => Exec {
+            changes: out.changes,
+            total_changes: out.total_changes,
+            last_insert_rowid: out.last_insert_rowid,
+            rows: out.rows,
+        },
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+// ------------------------------------------------------------ connection state
+
+pub fn Conn.changes(c: Conn) -> i64 { c.db.changes() }
+
+pub fn Conn.total_changes(c: Conn) -> i64 { c.db.total_changes() }
+
+pub fn Conn.last_insert_rowid(c: Conn) -> i64 { c.db.last_insert_rowid() }
+
+pub fn Conn.is_in_transaction(c: Conn) -> bool { c.db.is_in_transaction() }
+
+/// True once a failed statement has left the connection unusable except for rollback.
+pub fn Conn.is_poisoned(c: Conn) -> bool { c.db.is_poisoned() }
+
+/// True when the last failure was a constraint violation, so a caller can branch without
+/// matching on an error payload.
+pub fn Conn.was_constraint(c: Conn) -> bool {
+    match c.db.last_constraint_kind() {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Freeze the engine's clock. Until this is called, SQL date functions see a fixed instant,
+/// which is what makes a dated test repeatable. A D1 Worker has no equivalent.
+pub fn Conn.set_clock(mut c: Conn, wall_ns: i64) {
+    c.db.set_clock_wall_ns(wall_ns)
+}
+
+pub fn Conn.set_zone_offset(mut c: Conn, offset_s: i64) {
+    c.db.set_zone_offset_s(offset_s)
+}
+
+/// How long a read or write waits on a lock held elsewhere before failing `.Busy`.
+pub fn Conn.set_busy_timeout(mut c: Conn, timeout: std.time.Duration) {
+    c.db.set_busy_timeout(timeout)
+}
+
+// -------------------------------------------------------------- transactions
+
+/// Run `body` inside one transaction: `BEGIN`, the body, then `COMMIT`, with `ROLLBACK` on any
+/// failure, including a `?` that unwinds out of `body`.
+///
+/// The closure gets the engine handle, not a `Conn`. The connection is already exclusively
+/// borrowed by the transaction, so a second `Conn` view would let a caller start a nested
+/// transaction the engine rejects. This is the typed escape hatch PLAN.md asks for: the same
+/// connection, inside the same transaction.
+pub fn Conn.transaction<T>(mut c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E,) -> T needs { std.sys.Fs } fails { Error, E } {
+    if !c.dialect.caps.has_transactions { fail Error.Unsupported }
+    Conn.gate(mut c)?
+    Conn.script(mut c, "BEGIN")?
+    errdefer Conn.undo(mut c, "ROLLBACK")
+    let v = body(mut c.db)?
+    Conn.script(mut c, "COMMIT")?
+    v
+}
+
+/// As `Conn.transaction`, but takes the write lock at `BEGIN`, so two writers cannot both
+/// commit and then have one of them retry.
+pub fn Conn.transaction_immediate<T>(mut c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E,) -> T needs { std.sys.Fs } fails { Error, E } {
+    if !c.dialect.caps.has_transactions { fail Error.Unsupported }
+    Conn.gate(mut c)?
+    Conn.script(mut c, "BEGIN IMMEDIATE")?
+    errdefer Conn.undo(mut c, "ROLLBACK")
+    let v = body(mut c.db)?
+    Conn.script(mut c, "COMMIT")?
+    v
+}
+
+/// Run `body` inside a named savepoint: `SAVEPOINT`, the body, then `RELEASE`, with
+/// `ROLLBACK TO` on any failure. Savepoints nest, inside `Conn.transaction` or on their own.
+///
+/// A D1 Worker offers neither savepoints nor an interactive transaction, so code that uses
+/// this cannot move behind a `Dialect.d1()` connection unchanged. `Error.Unsupported` is raised
+/// for a dialect whose caps say it has no savepoints.
+pub fn Conn.savepoint<T>(mut c: Conn, name: str, body: |mut bsqlite.Database| -> T from { body } fails E,) -> T needs { std.sys.Fs } fails { Error, E } {
+    if !c.dialect.caps.has_savepoints { fail Error.Unsupported }
+    let ident = Dialect.quote_ident(c.dialect, name)?
+    Conn.script(mut c, "SAVEPOINT ${ident}")?
+    errdefer Conn.undo(mut c, "ROLLBACK TO ${ident}")
+    let v = body(mut c.db)?
+    Conn.script(mut c, "RELEASE ${ident}")?
+    v
+}
+
+/// True while a transaction is open on this connection, so a caller cannot start a second one.
+priv fn Conn.gate(mut c: Conn) fails { Error } {
+    if Conn.is_in_transaction(c) { fail Error.Transaction }
+    if Conn.is_poisoned(c) { fail Error.BrokenPipe }
+}
+
+/// Issue a transaction-control statement and ignore its failure.
+///
+/// Only used from `errdefer`, where a second error would hide the one that triggered the
+/// unwind. `Conn.is_poisoned` still reports the state afterwards.
+priv fn Conn.undo(mut c: Conn, sql: str) needs { std.sys.Fs } {
+    let text = sql.clone()
+    match try c.db.exec(text) {
+        .Ok(out) => { let _ = out.rows },
+        .Err(err) => { let _ = err },
+    }
+}
+
+/// Hand the engine handle to `body` exclusively, for anything this wrapper does not cover:
+/// `prepare` and a statement stepped by hand, or a pragma the wrapper does not name.
+///
+/// Blood has no mutable return type, so the hatch is a scope rather than a borrowed field. It
+/// is the same connection throughout, so `changes()` and `last_insert_rowid()` stay meaningful,
+/// and a `body` run inside `Conn.transaction` runs inside that transaction.
+pub fn Conn.with_engine<T>(mut c: Conn, body: |mut bsqlite.Database| -> T from { body } fails E,) -> T fails { E } {
+    body(mut c.db)?
+}
+
+// -------------------------------------------------------------------- helpers
+
+/// Count the statements a script submits, ignoring semicolons inside strings, brackets,
+/// comments and the placeholder text the scanner rewrote. A trailing semicolon is still one
+/// statement.
+priv fn Conn.statement_count(sql: str) -> u64 fails { Error } {
+    let body = Plan.of(sql)?.text
+    let out = body.split(";")
+    let n: u64 = 0
+    for i in 0..out.len() {
+        if Conn.has_statement(out[i]) { n += 1 }
+    }
+    n
+}
+
+/// True when a script segment holds anything other than whitespace.
+priv fn Conn.has_statement(text: str) -> bool {
+    for ch in text.chars() {
+        if ch != 32u32 && ch != 9u32 && ch != 10u32 && ch != 13u32 { return true }
+    }
+    false
+}

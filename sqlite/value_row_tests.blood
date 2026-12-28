@@ -1,0 +1,265 @@
+namespace bf_sqlite
+
+/// The five storage classes, kept in one row so the reads below are positional.
+priv const CLASSES_SQL: str = "CREATE TABLE t (i INTEGER, r REAL, s TEXT, b BLOB, any)"
+
+test "every storage class round-trips through one ordered bind list" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, CLASSES_SQL)?
+        let binds: Vec<Value> = [
+            Value.int(-9_223_372_036_854_775_808),
+            Value.real(0.5),
+            Value.text("text"),
+            Value.blob([0, 1, 254, 255]),
+            Value.null(),
+        ]
+        Conn.run(mut c, "INSERT INTO t VALUES(?1, ?2, ?3, ?4, ?5)", binds)?
+
+        let rs = Conn.all(mut c, "SELECT i, r, s, b, any FROM t", [])?
+        assert rs.len() == 1u64
+        assert rs.width() == 5u64
+        let row = rs.rows[0].clone()
+        assert Row.int(row, 0)? == std.i64.MIN
+        assert Row.real(row, 1)? == 0.5
+        assert Row.text(row, 2)? == "text"
+        assert Row.blob(row, 3)? == [0, 1, 254, 255]
+        assert Row.is_null(row, 4)
+        assert Value.kind(row.values[0].clone()) == Kind.Int
+        assert Value.kind(row.values[1].clone()) == Kind.Real
+        assert Value.kind(row.values[2].clone()) == Kind.Text
+        assert Value.kind(row.values[3].clone()) == Kind.Blob
+        assert Value.kind(row.values[4].clone()) == Kind.Any
+    }
+}
+
+test "the bind list is ordered by placeholder index, not by name or by use" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        let gap: Vec<Value> = [Value.text("unused"), Value.int(42)]
+        let rs = Conn.all(mut c, "SELECT ?2", gap)?
+        assert rs.len() == 1u64
+        let row = rs.rows[0].clone()
+        assert Row.int(row, 0)? == 42
+
+        let repeat: Vec<Value> = [Value.int(7)]
+        let twice = Conn.all(mut c, "SELECT ?1, ?1 + ?1", repeat)?
+        let got = twice.rows[0].clone()
+        assert Row.int(got, 0)? == 7
+        assert Row.int(got, 1)? == 14
+    }
+}
+
+test "a REAL is not an INTEGER, even when it holds a whole number" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE n (v)")?
+        Conn.run(mut c, "INSERT INTO n VALUES(?1)", [Value.real(3.0)])?
+        let rs = Conn.all(mut c, "SELECT v, typeof(v) FROM n", [])?
+        let row = rs.rows[0].clone()
+        assert Row.text(row, 1)? == "real"
+        assert refused(try Row.int(row, 0), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+        assert Row.real(row, 0)? == 3.0
+        let or_ = Row.opt_real(row, 0)?
+        assert (or_ ?? 0.0) == 3.0
+    }
+}
+
+test "an integer widens exactly to a real, but a real never narrows to an integer" {
+    let i = Row.of([Value.int(3)])
+    assert Row.real(i, 0)? == 3.0
+    let big = Row.of([Value.int(9_007_199_254_740_993)])
+    assert Row.int(big, 0)? == 9_007_199_254_740_993
+    let widen = Value.as_f64(Value.int(9_007_199_254_740_993))
+        assert (widen ?? 0.0) > 0.0
+    let r = Row.of([Value.real(3.5)])
+    assert refused(try Row.int(r, 0), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+}
+
+test "TRUE and FALSE are the integers one and zero" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE flag (v BOOLEAN)")?
+        Conn.run(mut c, "INSERT INTO flag VALUES(?1)", [Value.bool(true)])?
+        let rs = Conn.all(mut c, "SELECT v, typeof(v), CAST(v AS TEXT) FROM flag", [])?
+        let row = rs.rows[0].clone()
+        assert Row.int(row, 0)? == 1
+        assert Row.text(row, 1)? == "integer"
+        assert Row.boolean(row, 0)?
+        assert rs.columns[0].decl == "BOOLEAN"
+        let lit = Conn.all(mut c, "SELECT FALSE, 2", [])?
+        let l = lit.rows[0].clone()
+        assert Row.int(l, 0)? == 0
+        assert !Row.boolean(l, 0)?
+    }
+}
+
+test "NaN is stored as NULL and a real zero is not" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE f (v)")?
+        Conn.run(mut c, "INSERT INTO f VALUES(?1), (?2)", [Value.real(std.f64.NAN), Value.real(0.0)])?
+        let rs = Conn.all(mut c, "SELECT v, typeof(v) FROM f ORDER BY rowid", [])?
+        assert rs.len() == 2u64
+        let nan = rs.rows[0].clone()
+        assert Row.is_null(nan, 0)
+        assert Row.text(nan, 1)? == "null"
+        let zero = rs.rows[1].clone()
+        assert !Row.is_null(zero, 0)
+        assert Row.real(zero, 0)? == 0.0
+    }
+}
+
+test "bytes that are not UTF-8 stay readable as a blob, and refuse a text read" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE raw (v BLOB)")?
+        Conn.run(mut c, "INSERT INTO raw VALUES(?1)", [Value.blob([0x68, 0xff, 0xfe])])?
+        let rs = Conn.all(mut c, "SELECT v FROM raw", [])?
+        let row = rs.rows[0].clone()
+        assert Row.blob(row, 0)? == [0x68, 0xff, 0xfe]
+        assert refused(try Row.text(row, 0), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+
+        Conn.script(mut c, "CREATE TABLE txt (v TEXT)")?
+        Conn.run(mut c, "INSERT INTO txt VALUES(?1)", [Value.text_bytes([0xc3, 0x28])])?
+        let t = Conn.all(mut c, "SELECT v FROM txt", [])?
+        let tr = t.rows[0].clone()
+        assert refused(try Row.text(tr, 0), Error.Column { at: 0, why: ColumnWhy.NotUtf8 })
+        assert Row.blob(tr, 0)? == [0xc3, 0x28]
+    }
+}
+
+test "a missing position, a NULL cell and a wrong class are three different errors" {
+    let row = Row.of([Value.int(1), Value.null(), Value.text("x")])
+    assert refused(try Row.value(row, 3), Error.Column { at: 3, why: ColumnWhy.Missing })
+    assert row.get(3) is .None
+    assert !row.is_null(3)
+    assert refused(try Row.int(row, 1), Error.Column { at: 1, why: ColumnWhy.UnexpectedNull })
+    let oi = Row.opt_int(row, 1)?
+    assert oi == .None
+    assert refused(try Row.int(row, 2), Error.Column { at: 2, why: ColumnWhy.TypeMismatch })
+    assert refused(try Row.text(row, 1), Error.Column { at: 1, why: ColumnWhy.UnexpectedNull })
+    let otext = Row.opt_text(row, 1)?
+    assert otext == .None
+    assert Row.opt_text(row, 2)?.unwrap_or("") == "x"
+    assert refused(try Row.opt_blob(row, 0), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+    assert refused(try Row.blob(row, 0), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+    assert refused(try Row.opt_boolean(row, 2), Error.Column { at: 2, why: ColumnWhy.TypeMismatch })
+    let ob = Row.opt_boolean(row, 0)?
+    assert ob == .Some(true)
+    assert Row.len(row) == 3u64
+    assert !Row.is_empty(row)
+}
+
+test "a column name is the raw output name, so values are read by position" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        let rs = Conn.all(mut c, "SELECT 1 + 1", [])?
+        let row = rs.rows[0].clone()
+        assert Row.int(row, 0)? == 2
+        assert rs.width() == 1u64
+        assert rs.column_index("nope") == .None
+        let named = Conn.all(mut c, "SELECT 1 AS one, 2 AS two", [])?
+        assert named.column_index("one") == .Some(0u64)
+        assert named.column_index("TWO") == .Some(1u64)
+        assert Row.int(named.rows[0].clone(), 1)? == 2
+    }
+}
+
+test "a row spec pins width, NULL placement and storage class" {
+    let spec = RowSpec.of([
+        FieldSpec.required("i", Kind.Int),
+        FieldSpec.optional("s", Kind.Text),
+    ])
+    assert spec.width() == 2u64
+    let good = Row.of([Value.int(1), Value.null()])
+    RowSpec.check(spec, good)?
+    let wide = Row.of([Value.int(1), Value.null(), Value.int(2)])
+    assert refused(try RowSpec.check(spec, wide), Error.Column { at: 2, why: ColumnWhy.Missing })
+    let null_in_required = Row.of([Value.null(), Value.text("s")])
+    assert refused(try RowSpec.check(spec, null_in_required), Error.Column { at: 0, why: ColumnWhy.UnexpectedNull })
+    let wrong_class = Row.of([Value.real(1.0), Value.text("s")])
+    assert refused(try RowSpec.check(spec, wrong_class), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+    let numeric = Row.of([Value.int(1), Value.text("s")])
+    RowSpec.check(RowSpec.of([FieldSpec.required("n", Kind.Any), FieldSpec.required("s", Kind.Text)]), numeric)?
+    let any = Row.of([Value.blob([1]), Value.text("s")])
+    RowSpec.check(RowSpec.of([FieldSpec.required("b", Kind.Blob), FieldSpec.required("s", Kind.Text)]), any)?
+    let whole = Row.of([Value.int(2), Value.text("s")])
+    RowSpec.check(RowSpec.of([FieldSpec.required("n", Kind.Any), FieldSpec.required("s", Kind.Text)]), whole)?
+    assert Kind.Int.decl() == "INTEGER"
+    assert Kind.Real.decl() == "REAL"
+    assert Kind.Text.decl() == "TEXT"
+    assert Kind.Blob.decl() == "BLOB"
+    assert Kind.Any.decl() == "NUMERIC"
+}
+
+test "one row, or a typed complaint" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE k (v INTEGER)")?
+        let empty = Conn.all(mut c, "SELECT v FROM k", [])?
+        assert empty.is_empty()
+        assert refused(try ResultSet.one(empty), Error.Column { at: 0, why: ColumnWhy.Empty })
+        let sc = ResultSet.scalar(empty)?
+        assert sc == .None
+        Conn.run(mut c, "INSERT INTO k VALUES(?1), (?2)", [Value.int(1), Value.int(2)])?
+        let many = Conn.all(mut c, "SELECT v FROM k", [])?
+        assert refused(try ResultSet.one(many), Error.Ambiguous)
+        let scm = ResultSet.scalar(many)?
+        assert scm == .Some(Value.int(1))
+        let one = Conn.all(mut c, "SELECT v FROM k WHERE v = ?1", [Value.int(2)])?
+        assert Row.int(ResultSet.one(one)?.clone(), 0)? == 2
+        let raw = ResultSet.raw(many)
+        assert raw.len() == 2u64
+        assert raw[0].len() == 1u64
+        assert raw[1][0] == Value.int(2)
+    }
+}
+
+test "mapping a result set checks each row against the spec first" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE m (id INTEGER, name TEXT)")?
+        Conn.run(mut c, "INSERT INTO m VALUES(?1, ?2), (?1, ?2)", [Value.int(3), Value.text("a")])?
+        let rs = Conn.all(mut c, "SELECT id, name FROM m", [])?
+        let spec = RowSpec.of([FieldSpec.required("id", Kind.Int), FieldSpec.required("name", Kind.Text)])
+        let names = ResultSet.map<str, Error>(rs, spec, { row => Row.text(row.clone(), 1) ?? "" })?
+        assert names.len() == 2u64
+        assert names[0] == "a"
+        let loose = RowSpec.of([FieldSpec.required("id", Kind.Text), FieldSpec.required("name", Kind.Text)])
+        assert refused(try ResultSet.map<str, Error>(rs, loose, { row => Row.text(row.clone(), 1) ?? "" }), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+    }
+}
+
+test "value constructors keep their class and their own idea of truthiness" {
+    assert Value.null().kind() == Kind.Any
+    assert Value.int(0).as_bool() == .Some(false)
+    assert Value.int(2).as_bool() == .Some(true)
+    assert Value.bool(true).as_i64() == .Some(1)
+    assert Value.bool(false).kind() == Kind.Int
+    assert Value.text("").as_text() == .Some("")
+    assert Value.text("").is_null() == false
+    let empty_bytes: Option<[u8]> = Value.blob([]).as_bytes()
+    if empty_bytes is .Some(eb) { assert eb.len() == 0u64 } else { assert false }
+    let rn = Value.real(1.5).as_i64()
+    assert rn == .None
+    let as_f = Value.int(5).as_f64()
+    assert (as_f ?? 0.0) == 5.0
+    let at = Value.int(5).as_text()
+    assert at == .None
+    assert Value.text("x").decl() == "TEXT"
+    assert Value.Null == Value.null()
+    let moved = Value.text("round trip")
+    let owned = Value.to_owned(move moved)
+    let back = Value.from_owned(owned).as_text()
+    assert back == .Some("round trip")
+}

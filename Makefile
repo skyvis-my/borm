@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native oracle catalog compound introspection d1-admin eager host-check
+check: native sqlite-native oracle catalog compound introspection d1-admin eager host-check
 	tools/negative
 
 native: toolchain
@@ -84,3 +84,9 @@ d1-wasm: toolchain
 
 d1-worker: d1-wasm
 	node d1/js/harness.mjs
+
+.PHONY: sqlite-native
+sqlite-native: toolchain
+	mkdir -p build
+	blood build catalog.local.main -o build/sqlite-catalog
+	./build/sqlite-catalog

@@ -1,0 +1,72 @@
+namespace bf_sqlite
+
+/// SQL text paired with one ordered bind list.
+///
+/// The text may use `?1`, `?2`, … directly, or plain `?`, which the scanner numbers in
+/// source order exactly as SQLite does. After construction `text` contains only
+/// explicit `?N`, and `binds[N - 1]` is the value for `?N`, so a statement can be built
+/// once and executed with any number of binds without re-scanning.
+///
+/// Named parameters (`:a`, `@a`, `$a`, `?a`) are refused. The engine would bind them by
+/// first appearance, which silently reorders a caller's list.
+@derive(Eq, Show)
+pub struct Sql {
+    /// The statement with every placeholder rewritten to `?N`.
+    pub text: str,
+    /// The ordered binds. `binds.len()` equals the highest placeholder index.
+    pub binds: Vec<Value>,
+    /// The scan of the original text, kept so `Conn.prepare` can report slot offsets.
+    pub plan: Plan,
+}
+
+/// A statement that takes no binds. Fails if the text still has placeholders.
+pub fn Sql.text(sql: str) -> Sql fails { Error } {
+    let plan = Plan.of(sql)?
+    if plan.count != 0 { fail Error.Arity { expected: plan.count, given: 0 } }
+    Sql { text: plan.text.clone(), binds: [], plan: plan }
+}
+
+/// Bind an ordered list to `sql`.
+pub fn Sql.of(sql: str, binds: Vec<Value>) -> Sql fails { Error } {
+    Sql.with_limit(sql, binds, MAX_BIND_PARAMS)?
+}
+
+/// Bind an ordered list to `sql`, capping placeholder indices at `limit`.
+pub fn Sql.with_limit(sql: str, binds: Vec<Value>, limit: u64) -> Sql fails { Error } {
+    let plan = Plan.with_limit(sql, limit)?
+    if binds.len() != plan.count {
+        fail Error.Arity { expected: plan.count, given: binds.len() }
+    }
+    Sql { text: plan.text.clone(), binds: binds.clone(), plan: plan }
+}
+
+/// The number of binds this statement requires.
+pub fn Sql.arity(s: Sql) -> u64 { s.plan.count }
+
+/// The bind for placeholder `slot`, 1-based, as the engine would see it.
+pub fn Sql.bind_at(s: Sql, slot: u64) -> Option<view Value> {
+    if slot == 0 { return .None }
+    s.binds.get_view(slot - 1)
+}
+
+/// The 1-based slot a placeholder occurrence fills.
+pub fn Sql.slots(s: Sql) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for i in 0..s.plan.slots.len() { out.push(s.plan.slots[i]) }
+    out
+}
+
+/// Rebind the same statement text with a new ordered list, re-checking the arity.
+pub fn Sql.rebind(s: Sql, binds: Vec<Value>) -> Sql fails { Error } {
+    if binds.len() != s.plan.count {
+        fail Error.Arity { expected: s.plan.count, given: binds.len() }
+    }
+    Sql { text: s.text.clone(), binds: binds.clone(), plan: s.plan.clone() }
+}
+
+/// Convert the ordered binds into the engine's owned value list, in slot order.
+priv fn owned_binds(s: Sql) -> Vec<bsqlite.OwnedVal> {
+    let out: Vec<bsqlite.OwnedVal> = []
+    for i in 0..s.binds.len() { out.push(Value.to_owned(s.binds[i].clone())) }
+    out
+}

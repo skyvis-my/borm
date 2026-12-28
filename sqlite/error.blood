@@ -1,0 +1,176 @@
+namespace bf_sqlite
+
+/// What the engine reported for one value column.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Any,
+    Int,
+    Real,
+    Text,
+    Blob,
+}
+
+/// The declared storage class name used in DDL for a `Kind`.
+pub fn Kind.decl(k: Kind) -> str {
+    match k {
+        .Any => "NUMERIC",
+        .Int => "INTEGER",
+        .Real => "REAL",
+        .Text => "TEXT",
+        .Blob => "BLOB",
+    }
+}
+
+/// Why a statement was refused before it reached the engine.
+@derive(Copy, Eq, Show)
+pub enum BindWhy {
+    /// A named parameter (`:a`, `@a`, `$a`, `?a`). This API binds by position only.
+    Named,
+    /// `?0` is not a legal parameter index.
+    ZeroIndex,
+    /// `?NNN` exceeded the dialect's parameter limit.
+    TooLarge,
+    /// A `?` was followed by characters that are not decimal digits.
+    MalformedIndex,
+    /// A quoted string or bracketed identifier was never closed.
+    UnterminatedString,
+    /// A `/* … */` comment was never closed, so anything after it would be dropped.
+    UnterminatedComment,
+}
+
+/// Why a positional row did not match the shape the caller asked for.
+@derive(Copy, Eq, Show)
+pub enum ColumnWhy {
+    /// The row has fewer values than the requested position.
+    Missing,
+    /// The result had no rows.
+    Empty,
+    /// The value is SQL NULL where a non-null column was required.
+    UnexpectedNull,
+    /// The value's storage class differs from the one declared.
+    TypeMismatch,
+    /// Text bytes are not valid UTF-8.
+    NotUtf8,
+}
+
+/// Every failure this package raises, in one closed set so `?` composes.
+///
+/// Engine variants mirror `bsqlite.Error`; dialect variants carry the byte offset
+/// into the caller's SQL text so a diagnostic can point at the placeholder.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Io,
+    Corrupt,
+    Truncated,
+    InvalidHeader,
+    Unsupported,
+    NotFound,
+    Usage,
+    Ambiguous,
+    Overflow,
+    ResourceLimit,
+    Full,
+    BrokenPipe,
+    Busy,
+    Constraint,
+    Mismatch,
+    Transaction,
+    /// A syntax error reported by the engine at a byte offset in the SQL text.
+    Sql { at: u64 },
+    /// The SQL text could not be scanned for placeholders.
+    Bind { at: u64, why: BindWhy },
+    /// The ordered bind list does not match the numbered placeholders in the statement.
+    Arity { expected: u64, given: u64 },
+    /// Positional decoding refused a row.
+    Column { at: u64, why: ColumnWhy },
+    /// The connection has been closed.
+    Closed,
+}
+
+/// Map the engine's closed error set onto this one.
+pub fn Error.from_engine(e: bsqlite.Error) -> Error {
+    match e {
+        .Io => Error.Io,
+        .Truncated => Error.Truncated,
+        .Corrupt => Error.Corrupt,
+        .InvalidHeader => Error.InvalidHeader,
+        .Unsupported => Error.Unsupported,
+        .Sql { at } => Error.Sql { at: at },
+        .NotFound => Error.NotFound,
+        .Usage => Error.Usage,
+        .Ambiguous => Error.Ambiguous,
+        .IntegerOverflow => Error.Overflow,
+        .ResourceLimit => Error.ResourceLimit,
+        .Full => Error.Full,
+        .BrokenPipe => Error.BrokenPipe,
+        .Busy => Error.Busy,
+        .Constraint => Error.Constraint,
+        .Mismatch => Error.Mismatch,
+        .Transaction => Error.Transaction,
+    }
+}
+
+/// True for the retryable engine states. Callers that wrap a connection in a pool
+/// should retry these rather than surfacing them.
+pub fn Error.is_retryable(e: Error) -> bool {
+    match e {
+        .Busy => true,
+        _ => false,
+    }
+}
+
+/// True for any unique, primary-key, check, not-null or foreign-key violation.
+pub fn Error.is_constraint(e: Error) -> bool {
+    match e {
+        .Constraint => true,
+        _ => false,
+    }
+}
+
+/// A short human-readable reason. Never contains the SQL text or any bound value.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io => "input or output failure",
+        .Corrupt => "database is corrupt",
+        .Truncated => "database is truncated",
+        .InvalidHeader => "invalid database header",
+        .Unsupported => "the engine does not support this SQL or pragma",
+        .NotFound => "no such table, column or object",
+        .Usage => "the statement was used incorrectly",
+        .Ambiguous => "column reference is ambiguous",
+        .Overflow => "integer overflow",
+        .ResourceLimit => "an engine resource limit was reached",
+        .Full => "database or disk is full",
+        .BrokenPipe => "output stream closed early",
+        .Busy => "database is locked; retry",
+        .Constraint => "constraint violation",
+        .Mismatch => "datatype mismatch",
+        .Transaction => "transaction state is invalid",
+        .Sql { at } => "syntax error at byte ${at}",
+        .Bind { at, why } => "parameter error at byte ${at}: ${BindWhy.label(why)}",
+        .Arity { expected, given } => "statement needs ${expected} binds, got ${given}",
+        .Column { at, why } => "row decode error at position ${at}: ${ColumnWhy.label(why)}",
+        .Closed => "connection is closed",
+    }
+}
+
+pub fn BindWhy.label(w: BindWhy) -> str {
+    match w {
+        .Named => "named parameters are not accepted; bind by position",
+        .ZeroIndex => "parameter index 0 is not valid",
+        .TooLarge => "parameter index exceeds the dialect limit",
+        .MalformedIndex => "expected decimal digits after ?",
+        .UnterminatedString => "unterminated quoted text",
+        .UnterminatedComment => "unterminated block comment",
+    }
+}
+
+pub fn ColumnWhy.label(w: ColumnWhy) -> str {
+    match w {
+        .Missing => "position is past the end of the row",
+        .Empty => "the result set is empty",
+        .UnexpectedNull => "unexpected NULL",
+        .TypeMismatch => "storage class does not match the declared type",
+        .NotUtf8 => "text is not valid UTF-8",
+    }
+}

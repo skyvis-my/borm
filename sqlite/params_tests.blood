@@ -1,0 +1,192 @@
+namespace bf_sqlite
+
+/// Assert that a call failed with exactly `want`. Used by every test file here.
+priv fn refused<T>(r: Result<T, Error>, want: Error) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+test "a statement with no placeholders is static text" {
+    let p = Plan.of("SELECT id FROM t WHERE live = 1")?
+    assert p.count == 0u64
+    assert p.is_static()
+    assert p.slots.len() == 0u64
+    assert p.text == "SELECT id FROM t WHERE live = 1"
+}
+
+test "?1 keeps its index and ? is numbered in source order" {
+    let numbered = Plan.of("SELECT * FROM t WHERE a = ?1 AND b = ?2")?
+    assert numbered.count == 2u64
+    assert numbered.has_numbered
+    assert !numbered.has_anonymous
+    assert numbered.text == "SELECT * FROM t WHERE a = ?1 AND b = ?2"
+    assert numbered.arity() == 2u64
+
+    let anon = Plan.of("SELECT * FROM t WHERE a = ? AND b = ?")?
+    // numbered records how the author wrote it, not what the engine receives.
+    assert anon.count == 2u64
+    assert anon.has_anonymous
+    assert anon.slots.len() == 2u64
+    assert anon.text == "SELECT * FROM t WHERE a = ?1 AND b = ?2"
+    match anon.get(0) {
+        .Some(s) => assert s.slot == 1u64 && !s.numbered
+        .None => assert false
+    }
+}
+
+test "a bare ? takes the highest index used so far, plus one" {
+    let p = Plan.of("? AND ?2 AND ?")?
+    assert p.count == 3u64
+    assert p.text == "?1 AND ?2 AND ?3"
+    let first = p.get(0)
+    let last = p.get(2)
+    match first {
+        .Some(s) => assert s.slot == 1u64 && !s.numbered
+        .None => assert false
+    }
+    match last {
+        .Some(s) => assert s.slot == 3u64 && !s.numbered
+        .None => assert false
+    }
+}
+
+test "a slot may repeat, and a gap still needs the full ordered list" {
+    let repeat = Plan.of("SELECT ?1 + ?1")?
+    assert repeat.count == 1u64
+    assert repeat.slots.len() == 2u64
+    assert repeat.text == "SELECT ?1 + ?1"
+
+    let gap = Plan.of("SELECT ?2 - ?2")?
+    assert gap.count == 2u64
+    assert gap.slots.len() == 2u64
+    match gap.get(0) {
+        .Some(s) => assert s.slot == 2u64
+        .None => assert false
+    }
+
+    let binds: Vec<Value> = [Value.null(), Value.int(9)]
+    let s = Sql.of("SELECT ?2 - ?2", binds)?
+    assert s.arity() == 2u64
+    assert s.binds.len() == 2u64
+    match s.bind_at(2) {
+        .Some(v) => assert Value.as_i64(v) is .Some(9)
+        .None => assert false
+    }
+    match s.bind_at(1) {
+        .Some(v) => assert Value.is_null(v)
+        .None => assert false
+    }
+    assert s.bind_at(0) is .None
+    assert s.bind_at(3) is .None
+}
+
+test "the recorded offset points at the placeholder in the original text" {
+    let p = Plan.of("SELECT x WHERE a = ? AND b = ?2")?
+    assert p.slots.len() == 2u64
+    match p.get(0) {
+        .Some(s) => {
+            assert s.at == 19u64
+            assert s.end == 20u64
+            assert s.slot == 1u64
+        }
+        .None => assert false
+    }
+    match p.get(1) {
+        .Some(s) => assert s.at == 29u64 && s.end == 31u64 && s.slot == 2u64
+        .None => assert false
+    }
+    assert p.slots.len() == 2u64
+    assert p.slots[1].at == 29u64
+}
+
+test "placeholders inside quoted text, brackets and comments are not binds" {
+    assert Plan.of("SELECT '?' , ?")?.text == "SELECT '?' , ?1"
+    assert Plan.of("SELECT \"?\", ?")?.text == "SELECT \"?\", ?1"
+    assert Plan.of("SELECT `?`, ?")?.text == "SELECT `?`, ?1"
+    assert Plan.of("SELECT [a?b], ?")?.text == "SELECT [a?b], ?1"
+    assert Plan.of("SELECT 'it''s', ?")?.text == "SELECT 'it''s', ?1"
+    assert Plan.of("SELECT ? -- trailing ? here")?.text == "SELECT ?1 -- trailing ? here"
+    assert Plan.of("SELECT ? /* ? inside */")?.text == "SELECT ?1 /* ? inside */"
+    assert Plan.of("SELECT ?1")?.count == 1u64
+    assert Plan.of("SELECT 'a' || \"b\" || [c] -- ?\n, ?")?.count == 1u64
+}
+
+test "a doubled quote ends the string, not the escape" {
+    let p = Plan.of("SELECT 'a''?b', ?")?
+    assert p.count == 1u64
+    assert p.text == "SELECT 'a''?b', ?1"
+}
+
+test "named parameters are refused with the byte offset that names them" {
+    assert refused(try Plan.of("WHERE a = :x"), Error.Bind { at: 10, why: BindWhy.Named })
+    assert refused(try Plan.of("WHERE a = @x"), Error.Bind { at: 10, why: BindWhy.Named })
+    assert refused(try Plan.of("WHERE a = $$x"), Error.Bind { at: 10, why: BindWhy.Named })
+    assert refused(try Plan.of("WHERE a = ?x"), Error.Bind { at: 10, why: BindWhy.MalformedIndex })
+    assert refused(try Plan.of("SELECT a$$b"), Error.Bind { at: 8, why: BindWhy.Named })
+}
+
+test "a malformed index is refused rather than renumbered" {
+    assert refused(try Plan.of("?0"), Error.Bind { at: 0, why: BindWhy.ZeroIndex })
+    assert refused(try Plan.of("SELECT ?0"), Error.Bind { at: 7, why: BindWhy.ZeroIndex })
+    assert refused(try Plan.of("SELECT ?1x"), Error.Bind { at: 7, why: BindWhy.MalformedIndex })
+    assert refused(try Plan.of("SELECT ?99999999999999999999"), Error.Bind { at: 7, why: BindWhy.TooLarge })
+    assert refused(try Plan.of("SELECT ?32767"), Error.Bind { at: 7, why: BindWhy.TooLarge })
+    let ok = Plan.with_limit("SELECT ?9999", 10_000u64)?
+    assert ok.count == 9999u64
+    assert refused(try Plan.with_limit("SELECT ?3", 2u64), Error.Bind { at: 7, why: BindWhy.TooLarge })
+}
+
+test "an unterminated string or comment is refused" {
+    assert refused(try Plan.of("SELECT 'oops"), Error.Bind { at: 7, why: BindWhy.UnterminatedString })
+    assert refused(try Plan.of("SELECT \"oops"), Error.Bind { at: 7, why: BindWhy.UnterminatedString })
+    assert refused(try Plan.of("SELECT `oops"), Error.Bind { at: 7, why: BindWhy.UnterminatedString })
+    assert refused(try Plan.of("SELECT [oops"), Error.Bind { at: 7, why: BindWhy.UnterminatedString })
+    assert refused(try Plan.of("SELECT /* open"), Error.Bind { at: 7, why: BindWhy.UnterminatedComment })
+}
+
+test "the placeholder limit is the SQLite bind limit" {
+    assert MAX_BIND_PARAMS == 32_766u64
+    assert Plan.of("SELECT ?32766")?.count == 32_766u64
+    assert refused(try Plan.of("SELECT ?32767"), Error.Bind { at: 7, why: BindWhy.TooLarge })
+}
+
+test "an ordered bind list must match the highest index exactly" {
+    let two: Vec<Value> = [Value.int(1)]
+    assert refused(try Sql.of("SELECT ?1, ?2", two), Error.Arity { expected: 2, given: 1 })
+    let none: Vec<Value> = []
+    assert refused(try Sql.of("SELECT ?", none), Error.Arity { expected: 1, given: 0 })
+    let three: Vec<Value> = [Value.int(1), Value.int(2), Value.int(3)]
+    assert refused(try Sql.of("SELECT ?1", three), Error.Arity { expected: 1, given: 3 })
+    assert refused(try Sql.text("SELECT ?1"), Error.Arity { expected: 1, given: 0 })
+    let empty: Vec<Value> = []
+    assert Sql.text("SELECT 1")?.binds.len() == 0u64
+    assert Sql.of("SELECT 1", empty)?.text == "SELECT 1"
+}
+
+test "a statement can be scanned once and rebound many times" {
+    let first: Vec<Value> = [Value.text("a"), Value.int(1)]
+    let s = Sql.of("INSERT INTO t(name, n) VALUES(?1, ?2)", first)?
+    assert s.text == "INSERT INTO t(name, n) VALUES(?1, ?2)"
+    let second: Vec<Value> = [Value.text("b"), Value.int(2)]
+    let r = Sql.rebind(s, second)?
+    assert r.text == s.text
+    assert r.arity() == 2u64
+    match r.bind_at(1) {
+        .Some(v) => assert Value.as_text(v) is .Some("b")
+        .None => assert false
+    }
+    let short: Vec<Value> = [Value.text("c")]
+    assert refused(try Sql.rebind(s, short), Error.Arity { expected: 2, given: 1 })
+    let keep: Vec<Value> = [Value.text("d"), Value.int(4)]
+    assert Sql.rebind(s, keep)?.binds.len() == 2u64
+}
+
+test "bind errors say what they mean" {
+    assert BindWhy.Named.label().contains("named parameters")
+    assert BindWhy.ZeroIndex.label().contains("index 0")
+    assert Error.Bind { at: 3, why: BindWhy.Named }.message().contains("named parameter")
+    assert Error.Arity { expected: 2, given: 1 }.message().contains("2")
+    assert Error.ResourceLimit.message().contains("limit")
+}

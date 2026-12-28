@@ -1,0 +1,117 @@
+namespace bf_sqlite
+
+/// One SQLite value, as stored rather than as declared.
+///
+/// SQLite has no boolean storage class, so `Value.bool` encodes `1`/`0` on the way
+/// in and `Value.as_bool` follows SQLite truthiness on the way out. `Text` keeps raw
+/// bytes because a SQLite TEXT column can hold bytes that are not valid UTF-8.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+pub fn Value.null() -> Value { Value.Null }
+
+pub fn Value.int(i: i64) -> Value { Value.Int(i) }
+
+pub fn Value.real(f: f64) -> Value { Value.Real(f) }
+
+/// Construct a TEXT value copying the UTF-8 bytes of `s`.
+pub fn Value.text(s: str) -> Value { Value.Text(own_bytes(std.bytes.of_str(s).view_of())) }
+
+/// Construct a TEXT value from raw bytes, with no UTF-8 check.
+pub fn Value.text_bytes(b: [u8]) -> Value { Value.Text(own_bytes(b)) }
+
+pub fn Value.blob(b: [u8]) -> Value { Value.Blob(own_bytes(b)) }
+
+/// SQLite has no boolean; `TRUE` and `FALSE` are the integers 1 and 0.
+pub fn Value.bool(b: bool) -> Value { Value.Int(if b { 1 } else { 0 }) }
+
+/// The storage class a value carries, matching what `typeof()` reports.
+pub fn Value.kind(v: Value) -> Kind {
+    match v {
+        .Null => .Any,
+        .Int(_) => .Int,
+        .Real(_) => .Real,
+        .Text(_) => .Text,
+        .Blob(_) => .Blob,
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// Exact integer read. A `REAL` holding a whole number is still not an `INTEGER`
+/// in SQLite's storage model, so it is not silently narrowed here.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        _ => .None,
+    }
+}
+
+/// Numeric read. Integers widen exactly; TEXT is not coerced.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Real(f) => .Some(f),
+        .Int(i) => .Some(i.to_f64()),
+        _ => .None,
+    }
+}
+
+/// TEXT read. Only the TEXT storage class qualifies, and it must be valid UTF-8.
+pub fn Value.as_text(v: Value) -> Option<str> {
+    match v {
+        .Text(b) => (try std.bytes.to_str(b.view_of())).ok(),
+        _ => .None,
+    }
+}
+
+/// Raw bytes of a TEXT or BLOB value, without a UTF-8 check. Borrows `v`.
+pub fn Value.as_bytes(v: Value) -> Option<[u8]> {
+    match v {
+        .Text(b) => .Some(b.view_of()),
+        .Blob(b) => .Some(b.view_of()),
+        _ => .None,
+    }
+}
+
+/// Boolean read under SQLite truthiness: any nonzero integer.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Int(i) => .Some(i != 0),
+        _ => .None,
+    }
+}
+
+pub fn Value.to_owned(move v: Value) -> bsqlite.OwnedVal {
+    match v {
+        .Null => bsqlite.OwnedVal.Null,
+        .Int(i) => bsqlite.OwnedVal.Int(i),
+        .Real(f) => bsqlite.OwnedVal.Real(f),
+        .Text(b) => bsqlite.OwnedVal.Text(b),
+        .Blob(b) => bsqlite.OwnedVal.Blob(b),
+    }
+}
+
+pub fn Value.from_owned(move v: bsqlite.OwnedVal) -> Value {
+    match v {
+        .Null => Value.Null,
+        .Int(i) => Value.Int(i),
+        .Real(f) => Value.Real(f),
+        .Text(b) => Value.Text(b),
+        .Blob(b) => Value.Blob(b),
+    }
+}
+
+/// The DDL storage-class keyword a value would round-trip through.
+pub fn Value.decl(v: Value) -> str { Value.kind(v).decl() }
+
+priv fn own_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(bytes)
+    out
+}

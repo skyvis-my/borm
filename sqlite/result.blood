@@ -1,0 +1,108 @@
+namespace bf_sqlite
+
+/// A complete query result: column metadata, positional rows, and the write counters
+/// the statement moved.
+///
+/// Rows are independent of the connection. The engine hands back owned values, so a
+/// `ResultSet` stays valid after `Conn.close`.
+@derive(Eq, Show)
+pub struct ResultSet {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Row>,
+    /// Rows the statement changed, as `changes()` reports it after the statement.
+    pub changes: i64,
+    pub total_changes: i64,
+    pub last_insert_rowid: i64,
+}
+
+pub fn ResultSet.len(r: ResultSet) -> u64 { r.rows.len() }
+
+pub fn ResultSet.is_empty(r: ResultSet) -> bool { r.rows.len() == 0 }
+
+pub fn ResultSet.width(r: ResultSet) -> u64 { r.columns.len() }
+
+pub fn ResultSet.get(r: ResultSet, i: u64) -> Option<view Row> { r.rows.get_view(i) }
+
+/// The first row, or `.None` for an empty result.
+pub fn ResultSet.first(r: ResultSet) -> Option<view Row> { r.rows.get_view(0) }
+
+/// Exactly one row, or a typed failure. `.Empty` for none, `.Ambiguous` for more.
+pub fn ResultSet.one(r: ResultSet) -> view Row from { r } fails { Error } {
+    match r.rows.get_view(0) {
+        .Some(row) => {
+            if r.rows.len() > 1 { fail Error.Ambiguous }
+            row
+        }
+        .None => fail Error.Column { at: 0, why: ColumnWhy.Empty },
+    }
+}
+
+/// Cell (0, `column`) as a positional read of the first row.
+pub fn ResultSet.value(r: ResultSet, column: u64) -> Option<Value> fails { Error } {
+    match r.rows.get_view(0) {
+        .Some(row) => .Some(Row.value(row.clone(), column)?),
+        .None => .None,
+    }
+}
+
+/// The first row's first value. Handy for `SELECT count(*)` and `SELECT 1`.
+pub fn ResultSet.scalar(r: ResultSet) -> Option<Value> fails { Error } {
+    ResultSet.value(r, 0)?
+}
+
+/// Column positions by name. `.None` when no column carries the name, which is why
+/// positional reads are the default here.
+pub fn ResultSet.column_index(r: ResultSet, name: str) -> Option<u64> {
+    Column.index_of(r.columns.view_of(), name)
+}
+
+/// Every row, checked against the expected positional shape.
+pub fn ResultSet.check(r: ResultSet, spec: RowSpec) fails { Error } {
+    for i in 0..r.rows.len() {
+        RowSpec.check(spec, r.rows[i].clone())?
+    }
+}
+
+/// Rows as bare positional arrays, the shape D1's `raw()` returns. Copies the values.
+pub fn ResultSet.raw(r: ResultSet) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []
+    for i in 0..r.rows.len() {
+        let cells: Vec<Value> = []
+        for j in 0..r.rows[i].values.len() {
+            cells.push(r.rows[i].values[j].clone())
+        }
+        out.push(cells)
+    }
+    out
+}
+
+/// Turn each row into a decoded value, failing on the first row the spec rejects.
+pub fn ResultSet.map<T, E>(r: ResultSet, spec: RowSpec, f: |view Row| -> T from { f } fails E) -> Vec<T> fails { Error, E } {
+    let out: Vec<T> = []
+    for i in 0..r.rows.len() {
+        let row = r.rows.get_view(i)
+        match row {
+            .Some(v) => {
+                RowSpec.check(spec, v.clone())?
+                out.push(f(v)?)
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Build a `ResultSet` from the engine's owned row set.
+priv fn result_from(rs: bsqlite.RowSet) -> ResultSet {
+    let rows: Vec<Row> = []
+    for i in 0..rs.rows.len() {
+        rows.push(row_from(rs.rows[i].clone()))
+    }
+    ResultSet {
+        columns: columns_from(rs.columns.view_of()),
+        rows: rows,
+        changes: rs.outcome.changes,
+        total_changes: rs.outcome.total_changes,
+        last_insert_rowid: rs.outcome.last_insert_rowid,
+    }
+}

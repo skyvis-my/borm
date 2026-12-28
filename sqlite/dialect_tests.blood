@@ -1,0 +1,241 @@
+namespace bf_sqlite
+
+/// Did the live engine accept this statement? Used to measure the dialect instead of
+/// asserting it from memory.
+priv fn probe(mut c: Conn, sql: str) -> bool needs { std.sys.Fs } {
+    match try c.db.exec(sql) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+test "the reported SQLite version is the one the dialect was measured against" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        let got = Conn.all(mut c, "SELECT sqlite_version()", [])?
+        assert got.rows[0].values[0].as_text() == .Some(SQLITE_VERSION)
+        assert Conn.engine_version(c) == "3.55.0"
+    }
+}
+
+test "every capability the builder branches on is measured, not assumed" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE d (id INTEGER PRIMARY KEY, v TEXT)")?
+        Conn.script(mut c, "INSERT INTO d VALUES (1, 'a'), (2, 'b')")?
+        let caps = Dialect.sqlite().caps
+
+        assert caps.numbered_params
+        assert probe(mut c, "SELECT 1 WHERE 1 = ?1") == false
+        assert probe(mut c, "INSERT INTO d VALUES (9, 'z') RETURNING id") == caps.has_returning
+        assert probe(mut c, "INSERT INTO d VALUES (1, 'x') ON CONFLICT(id) DO UPDATE SET v = 'y'") == caps.has_upsert
+        assert probe(mut c, "SELECT row_number() OVER (ORDER BY id) FROM d") == caps.has_window_functions
+        assert probe(mut c, "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 3) SELECT n FROM cnt") == caps.has_recursive_cte
+        let path = "$$"
+        let json_sql = "SELECT json_extract('{\"a\": 1}', '${path}.a')"
+        assert probe(mut c, json_sql) == caps.has_json
+        assert probe(mut c, "SELECT 'a' REGEXP 'a'") == caps.has_regexp
+        assert probe(mut c, "SELECT * FROM d RIGHT JOIN d AS e ON d.id = e.id") == caps.has_right_join
+        assert probe(mut c, "SELECT * FROM d FULL JOIN d AS e ON d.id = e.id") == caps.has_right_join
+        assert probe(mut c, "ANALYZE") == caps.has_analyze
+        let attach = "$$mem"
+        assert probe(mut c, "ATTACH '${attach}' AS other2") == caps.has_attach
+
+        assert probe(mut c, "BEGIN") == caps.has_transactions
+        assert probe(mut c, "SAVEPOINT sp") == caps.has_savepoints
+        let after = Conn.all(mut c, "SELECT 1", [])?
+        assert after.len() == 1u64
+        let _ = Conn.script(mut c, "ROLLBACK")?
+    }
+}
+
+test "foreign keys start off and booleans are integers, like SQLite" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        let fk = Conn.all(mut c, "PRAGMA foreign_keys", [])?
+        assert Row.int(fk.rows[0].clone(), 0)? == 0
+        assert !Dialect.sqlite().caps.foreign_keys_default_on
+        let booleans = Conn.all(mut c, "SELECT TRUE, typeof(TRUE)", [])?
+        assert Row.int(booleans.rows[0].clone(), 0)? == 1
+        assert Row.text(booleans.rows[0].clone(), 1)? == "integer"
+        assert Dialect.sqlite().caps.booleans_as_integers
+    }
+}
+
+test "the D1 view of the same dialect is the local one with the Worker caps off" {
+    let local = Dialect.sqlite()
+    let remote = Dialect.d1()
+    assert local.name() == "sqlite"
+    assert remote.name() == "d1"
+    assert local.flavor != remote.flavor
+    assert local.caps.numbered_params == remote.caps.numbered_params
+    assert local.caps.max_binds == remote.caps.max_binds
+    assert remote.caps.has_returning == false
+    assert local.caps.has_returning
+    assert remote.caps.has_transactions == false
+    assert remote.caps.has_savepoints == false
+    assert remote.caps.has_multi_statement == false
+    assert remote.caps.foreign_keys_default_on == true
+    assert remote.caps.is_local == false
+    assert local.caps.is_local
+}
+
+test "identifiers and literals are quoted the SQLite way" {
+    let d = Dialect.sqlite()
+    assert d.quote_ident("users")? == "\"users\""
+    assert d.quote_ident("a\"b")? == "\"a\"\"b\""
+    assert d.ident("users")? == "users"
+    assert d.ident("User Id")? == "\"User Id\""
+    assert d.ident("1st")? == "\"1st\""
+    assert refused(try d.ident(""), Error.Usage)
+    assert refused(try d.quote_ident(""), Error.Usage)
+    assert refused(try d.quote_ident("a\0b"), Error.Usage)
+    assert d.quote_ident("数据")? == "\"数据\""
+    assert d.ident("数据 point")? == "\"数据 point\""
+    assert d.quote_literal("naïve d'été")? == "'naïve d''été'"
+    assert d.quote_literal("o'clock")? == "'o''clock'"
+    assert d.quote_literal("")? == "''"
+    assert refused(try d.quote_literal("nul\0here"), Error.Usage)
+    assert d.type_name(Kind.Int) == "INTEGER"
+    assert d.type_name(Kind.Blob) == "BLOB"
+}
+
+test "placeholders follow the dialect, from one to a list" {
+    let d = Dialect.sqlite()
+    assert d.placeholder(1)? == "?1"
+    assert d.placeholder(MAX_BIND_PARAMS)? == "?32766"
+    assert refused(try d.placeholder(0), Error.Bind { at: 0, why: BindWhy.TooLarge })
+    assert refused(try d.placeholder(MAX_BIND_PARAMS + 1), Error.Bind { at: 0, why: BindWhy.TooLarge })
+    assert d.placeholder_list(1, 3)? == "?1, ?2, ?3"
+    assert d.placeholder_list(4, 1)? == "?4"
+    assert refused(try d.placeholder_list(1, 0), Error.Usage)
+    assert refused(try d.placeholder_list(MAX_BIND_PARAMS, 2), Error.Bind { at: MAX_BIND_PARAMS, why: BindWhy.TooLarge })
+    let d1 = Dialect.d1()
+    assert d1.placeholder(2)? == "?2"
+    assert d1.placeholder_list(1, 2)? == "?1, ?2"
+    assert refused(try d.check_binds(MAX_BIND_PARAMS + 1), Error.Arity { expected: MAX_BIND_PARAMS + 1, given: MAX_BIND_PARAMS })
+    d.check_binds(MAX_BIND_PARAMS)?
+}
+
+test "engine errors map onto one closed set with a usable message" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE e (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?
+        let missing = try Conn.run(mut c, "INSERT INTO e VALUES (1, NULL)", [])
+        assert refused(missing, Error.Constraint)
+        assert Error.Constraint.is_constraint()
+        assert Error.Constraint.message().contains("constraint")
+        assert !Error.Constraint.is_retryable()
+        assert Error.Busy.is_retryable()
+        assert Conn.was_constraint(c)
+
+        let no_such = try Conn.all(mut c, "SELECT * FROM nope", [])
+        assert refused(no_such, Error.NotFound)
+        let syntax = try Conn.script(mut c, "SELCT 1")
+        assert refused(syntax, Error.Sql { at: 0 })
+        assert Error.Sql { at: 5 }.message().contains("byte 5")
+        assert Error.Column { at: 1, why: ColumnWhy.Missing }.message().contains("past the end")
+        assert ColumnWhy.Empty.label().contains("empty")
+        assert !Conn.is_poisoned(c)
+        assert Conn.is_in_transaction(c) == false
+    }
+}
+
+test "the D1 difference table is complete, keyed and honest about its evidence" {
+    let all = D1Difference.list()
+    assert all.len() == 15u64
+    let tested = 0u64
+    for i in 0..all.len() {
+        let d = all[i].clone()
+        assert d.area.len() > 0u64
+        assert d.native.len() > 0u64
+        assert d.d1.len() > 0u64
+        for j in 0..all.len() {
+            if i != j { assert all[j].area != d.area }
+        }
+        if d.evidence == Evidence.NativeTested { tested += 1 }
+    }
+    assert tested > 0u64
+    assert all.len() > D1Difference.gating().len()
+    match D1Difference.find("row-shape") {
+        .Some(item) => {
+            assert item.area == "row-shape"
+            assert item.evidence == Evidence.NativeTested
+        }
+        .None => assert false,
+    }
+    assert D1Difference.find("no-such-area") is .None
+    let gated = D1Difference.gating()
+    for k in 0..gated.len() {
+        assert gated[k].gates_api
+        match D1Difference.find(gated[k].area) {
+            .Some(item) => assert item == gated[k],
+            .None => assert false,
+        }
+    }
+}
+
+test "the native-tested D1 differences hold against the live engine" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE g (id INTEGER PRIMARY KEY, v)")?
+
+        let bound = Conn.all(mut c, "SELECT ?1", [Value.text("ordered")])?
+        assert Row.text(bound.rows[0].clone(), 0)? == "ordered"
+        assert refused(try Plan.of("SELECT :named"), Error.Bind { at: 7, why: BindWhy.Named })
+
+        let dup = Conn.all(mut c, "SELECT 1 AS a, 2 AS a", [])?
+        assert dup.columns.len() == 2u64
+        assert Row.int(dup.rows[0].clone(), 1)? == 2
+
+        assert Conn.is_in_transaction(c) == false
+        Conn.script(mut c, "BEGIN")?
+        assert Conn.is_in_transaction(c)
+        Conn.script(mut c, "COMMIT")?
+        assert Conn.is_in_transaction(c) == false
+
+        assert probe(mut c, "SELECT 1; SELECT 2") == Dialect.sqlite().caps.has_multi_statement
+        let multi = try Conn.all(mut c, "SELECT 1; SELECT 2", [])
+        assert multi.is_ok() == false
+        Conn.script(mut c, "CREATE TABLE h (x); CREATE TABLE i2 (x)")?
+
+        assert !Dialect.sqlite().caps.foreign_keys_default_on
+        assert Row.int(Conn.all(mut c, "PRAGMA foreign_keys", [])?.rows[0].clone(), 0)? == 0
+
+        assert probe(mut c, "SELECT 1 ORDER BY 1 LIMIT 1 OFFSET 0")
+        assert Conn.run(mut c, "INSERT INTO g VALUES (?1, ?2)", [Value.int(1), Value.blob([0, 1, 2])])?.changes == 1
+        assert Conn.total_changes(c) >= 1
+        assert Conn.last_insert_rowid(c) == 1
+        let blob = Conn.all(mut c, "SELECT v, typeof(v) FROM g", [])?
+        assert Row.blob(blob.rows[0].clone(), 0)? == [0, 1, 2]
+        assert Row.text(blob.rows[0].clone(), 1)? == "blob"
+
+        let unpinned = Conn.all(mut c, "SELECT datetime('now')", [])?
+        let before = Row.text(unpinned.rows[0].clone(), 0)?
+        Conn.set_clock(mut c, 1_700_000_000_000_000_000)
+        let pinned = Conn.all(mut c, "SELECT datetime('now')", [])?
+        let after = Row.text(pinned.rows[0].clone(), 0)?
+        assert after == "2023-11-14 22:13:20"
+        assert before != after
+    }
+}
+
+test "a quoted non-ASCII identifier reaches the engine and comes back" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        let d = Dialect.sqlite()
+        let name = d.ident("数据 point")?
+        Conn.script(mut c, "CREATE TABLE ${name} (id INTEGER, 备注 TEXT)")?
+        Conn.run(mut c, "INSERT INTO ${name} (id, 备注) VALUES (?1, ?2)", [Value.int(7), Value.text("naïve d'été")])?
+        let back = Conn.all(mut c, "SELECT id, 备注 FROM ${name} WHERE id = ?1", [Value.int(7)])?
+        assert Row.int(back.rows[0].clone(), 0)? == 7
+        assert Row.text(back.rows[0].clone(), 1)? == "naïve d'été"
+        assert back.columns.len() == 2u64
+    }
+}

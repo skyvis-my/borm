@@ -1,0 +1,258 @@
+namespace bf_sqlite
+
+/// One result column, as the engine reported it.
+///
+/// `name` is the raw output name and is not reliable as a key: SQLite derives it from
+/// the source expression, so an unaliased column keeps its bare name while an
+/// expression keeps its text. Address values by position.
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str,
+    pub decl: str,
+}
+
+/// Position of a result column by name, comparing ASCII case-insensitively the way
+/// SQLite compares unquoted names. `.None` when no column has that name.
+pub fn Column.index_of(columns: [Column], name: str) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    for i in 0..columns.len() {
+        if ascii_eq_ignore_case(columns[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.text.ascii_upper(a.byte(i)) != std.text.ascii_upper(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// One result row, addressed by position.
+///
+/// Every reader separates the three things a positional read can mean: the position is
+/// past the end of the row (`Error.Column { why: .Missing }`), the cell is SQL NULL
+/// (`.None` from an `opt_` reader, `ColumnWhy.UnexpectedNull` from a strict one), and
+/// the storage class is not the one asked for (`.TypeMismatch`).
+@derive(Eq, Show)
+pub struct Row {
+    pub values: Vec<Value>,
+}
+
+pub fn Row.of(move values: Vec<Value>) -> Row { Row { values: move values } }
+
+pub fn Row.len(r: Row) -> u64 { r.values.len() }
+
+pub fn Row.is_empty(r: Row) -> bool { r.values.len() == 0 }
+
+/// Borrowed cell, or `.None` past the end. Does not distinguish NULL from out-of-range;
+/// use the readers below, which do.
+pub fn Row.get(r: Row, i: u64) -> Option<view Value> { r.values.get_view(i) }
+
+/// True only for a cell that exists and holds SQL NULL.
+pub fn Row.is_null(r: Row, i: u64) -> bool {
+    match r.values.get_view(i) {
+        .Some(v) => Value.is_null(v),
+        .None => false,
+    }
+}
+
+/// The cell at `i`, copied. Fails `.Missing` past the end of the row.
+pub fn Row.value(r: Row, i: u64) -> Value fails { Error } {
+    match r.values.get_view(i) {
+        .Some(v) => owned(v),
+        .None => fail Error.Column { at: i, why: ColumnWhy.Missing },
+    }
+}
+
+/// Strict INTEGER read. A REAL holding a whole number is not the INTEGER storage class.
+pub fn Row.int(r: Row, i: u64) -> i64 fails { Error } {
+    let v = Row.value(r, i)?
+    match Value.as_i64(v) {
+        .Some(x) => x,
+        .None => fail strict_failure(i, v),
+    }
+}
+
+/// Nullable INTEGER read. `.None` means SQL NULL.
+pub fn Row.opt_int(r: Row, i: u64) -> Option<i64> fails { Error } {
+    let v = Row.value(r, i)?
+    match Value.as_i64(v) {
+        .Some(x) => .Some(x),
+        .None => if Value.is_null(v) { .None } else { fail Error.Column { at: i, why: ColumnWhy.TypeMismatch } },
+    }
+}
+
+/// Strict numeric read. Integers widen exactly.
+pub fn Row.real(r: Row, i: u64) -> f64 fails { Error } {
+    let v = Row.value(r, i)?
+    match Value.as_f64(v) {
+        .Some(x) => x,
+        .None => fail strict_failure(i, v),
+    }
+}
+
+pub fn Row.opt_real(r: Row, i: u64) -> Option<f64> fails { Error } {
+    let v = Row.value(r, i)?
+    match Value.as_f64(v) {
+        .Some(x) => .Some(x),
+        .None => if Value.is_null(v) { .None } else { fail Error.Column { at: i, why: ColumnWhy.TypeMismatch } },
+    }
+}
+
+/// Strict TEXT read, copied into an owned string. Rejects BLOB and non-UTF-8 TEXT.
+pub fn Row.text(r: Row, i: u64) -> str fails { Error } {
+    let v = Row.value(r, i)?
+    match v {
+        .Text(_) => match Value.as_text(v) {
+            .Some(s) => s,
+            .None => fail Error.Column { at: i, why: ColumnWhy.NotUtf8 },
+        },
+        _ => fail strict_failure(i, v),
+    }
+}
+
+pub fn Row.opt_text(r: Row, i: u64) -> Option<str> fails { Error } {
+    let v = Row.value(r, i)?
+    match v {
+        .Null => .None,
+        .Text(_) => match Value.as_text(v) {
+            .Some(s) => .Some(s),
+            .None => fail Error.Column { at: i, why: ColumnWhy.NotUtf8 },
+        },
+        _ => fail Error.Column { at: i, why: ColumnWhy.TypeMismatch },
+    }
+}
+
+/// Bytes of a TEXT or BLOB cell, keeping bytes that are not valid UTF-8.
+pub fn Row.blob(r: Row, i: u64) -> Vec<u8> fails { Error } {
+    let v = Row.value(r, i)?
+    match v {
+        .Text(b) => b.clone(),
+        .Blob(b) => b.clone(),
+        _ => fail strict_failure(i, v),
+    }
+}
+
+pub fn Row.opt_blob(r: Row, i: u64) -> Option<Vec<u8>> fails { Error } {
+    let v = Row.value(r, i)?
+    match v {
+        .Null => .None,
+        .Text(b) => .Some(b.clone()),
+        .Blob(b) => .Some(b.clone()),
+        _ => fail Error.Column { at: i, why: ColumnWhy.TypeMismatch },
+    }
+}
+
+/// Boolean read under SQLite truthiness: any nonzero integer is true.
+pub fn Row.boolean(r: Row, i: u64) -> bool fails { Error } {
+    let v = Row.value(r, i)?
+    match Value.as_bool(v) {
+        .Some(x) => x,
+        .None => fail strict_failure(i, v),
+    }
+}
+
+pub fn Row.opt_boolean(r: Row, i: u64) -> Option<bool> fails { Error } {
+    let v = Row.value(r, i)?
+    match Value.as_bool(v) {
+        .Some(x) => .Some(x),
+        .None => if Value.is_null(v) { .None } else { fail Error.Column { at: i, why: ColumnWhy.TypeMismatch } },
+    }
+}
+
+/// The expected shape of one row: a width, plus a storage class and NULL rule per
+/// position. Checked before a row is handed to a decoder, so a schema drift surfaces as
+/// one `Error.Column` naming the position rather than a wrong value further along.
+@derive(Eq, Show)
+pub struct RowSpec {
+    pub fields: Vec<FieldSpec>,
+}
+
+/// One position inside a `RowSpec`.
+@derive(Eq, Show)
+pub struct FieldSpec {
+    pub name: str,
+    pub kind: Kind,
+    pub nullable: bool,
+}
+
+pub fn FieldSpec.required(name: str, kind: Kind) -> FieldSpec {
+    FieldSpec { name: name.clone(), kind: kind, nullable: false }
+}
+
+pub fn FieldSpec.optional(name: str, kind: Kind) -> FieldSpec {
+    FieldSpec { name: name.clone(), kind: kind, nullable: true }
+}
+
+pub fn RowSpec.of(fields: [FieldSpec]) -> RowSpec {
+    let out: Vec<FieldSpec> = []
+    for f in fields { out.push(f.clone()) }
+    RowSpec { fields: out }
+}
+
+pub fn RowSpec.width(s: RowSpec) -> u64 { s.fields.len() }
+
+/// Reject a row whose width, NULL placement or storage class does not match.
+pub fn RowSpec.check(s: RowSpec, r: Row) fails { Error } {
+    let want = s.fields.len()
+    if Row.len(r) != want { fail Error.Column { at: want, why: ColumnWhy.Missing } }
+    for i in 0..want {
+        let f = s.fields[i]
+        let v = r.values[i]
+        if Value.is_null(v) {
+            if !f.nullable { fail Error.Column { at: i, why: ColumnWhy.UnexpectedNull } }
+            continue
+        }
+        if !kind_accepts(f.kind, Value.kind(v)) {
+            fail Error.Column { at: i, why: ColumnWhy.TypeMismatch }
+        }
+    }
+}
+
+/// A `Kind` names the storage class a position must hold, so `Kind.Any` accepts TEXT and
+/// BLOB alike and `Kind.Real` also accepts INTEGER, which a NUMERIC or REAL affinity
+/// column can return for a whole number.
+priv fn kind_accepts(want: Kind, got: Kind) -> bool {
+    if want == got { return true }
+    match want {
+        .Real => got == Kind.Int,
+        .Any => got == Kind.Int || got == Kind.Real,
+        _ => false,
+    }
+}
+
+priv fn strict_failure(i: u64, v: Value) -> Error {
+    if Value.is_null(v) { Error.Column { at: i, why: ColumnWhy.UnexpectedNull } }
+    else { Error.Column { at: i, why: ColumnWhy.TypeMismatch } }
+}
+
+/// Copy a borrowed cell into an owned one.
+priv fn owned(v: view Value) -> Value {
+    match v {
+        .Null => Value.Null,
+        .Int(i) => Value.Int(i),
+        .Real(f) => Value.Real(f),
+        .Text(b) => Value.Text(b.clone()),
+        .Blob(b) => Value.Blob(b.clone()),
+    }
+}
+
+/// A `bsqlite` output row, copied into positional values.
+priv fn row_from(move src: bsqlite.OutRow) -> Row {
+    let vals: Vec<Value> = []
+    for i in 0..src.vals.len() {
+        vals.push(Value.from_owned(src.vals[i].clone()))
+    }
+    Row { values: vals }
+}
+
+/// Column metadata, copied out of the engine's catalog representation.
+priv fn columns_from(src: [bsqlite.ColSpec]) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for c in src {
+        out.push(Column { name: c.name.clone(), decl: c.decl.clone() })
+    }
+    out
+}

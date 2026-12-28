@@ -1,0 +1,184 @@
+namespace bf_sqlite
+
+/// Whether a difference was exercised here or only read up.
+///
+/// The plan forbids claiming untested compatibility, so every D1 statement in this package
+/// carries its evidence. `NativeTested` means a test in this package asserted the described
+/// behaviour against the live `bsqlite` engine. `UpstreamDocumented` means only the D1 side
+/// is described, from published D1 behaviour, and nothing here verified it.
+@derive(Copy, Eq, Show)
+pub enum Evidence {
+    NativeTested,
+    UpstreamDocumented,
+}
+
+/// One place where running SQLite locally through `bsqlite` is not the same as running it
+/// through a Cloudflare D1 binding.
+@derive(Eq, Show)
+pub struct D1Difference {
+    /// Short key, stable enough to switch on in codegen and docs.
+    pub area: str,
+    /// What this package does, locally.
+    pub native: str,
+    /// What a D1 Worker does instead.
+    pub d1: str,
+    pub evidence: Evidence,
+    /// True when the difference changes what this package's API accepts or returns,
+    /// rather than only what SQL text is legal.
+    pub gates_api: bool,
+}
+
+priv fn diff(move area: str, move native: str, move d1: str, evidence: Evidence, gates: bool) -> D1Difference {
+    D1Difference {
+        area: move area,
+        native: move native,
+        d1: move d1,
+        evidence: evidence,
+        gates_api: gates,
+    }
+}
+
+/// The differences a caller must design around when the same SQL has to run on both paths.
+///
+/// Read this list before writing a migration that targets both. `Dialect.d1()` encodes the
+/// subset of it that a builder can branch on mechanically.
+pub fn D1Difference.list() -> Vec<D1Difference> {
+    let out: Vec<D1Difference> = []
+    out.push(diff(
+        "bind-placeholders",
+        "SQL uses ?1-style indexes with one ordered bind list; named parameters are refused before the engine sees them.",
+        "The Bloodflow D1 adapter requires consecutive numbered ?1 placeholders and rejects named binds.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "row-shape",
+        "Rows are positional arrays of the five SQLite storage classes; column names are the raw output name and are not a key.",
+        "all() and first() return objects keyed by column name, and raw() returns arrays; a duplicate output name collapses in the object form.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "round-trips",
+        "Every call executes in-process. A loop of statements costs no host boundary.",
+        "Each statement is a host call, so a multi-statement write must go through batch() to avoid one call per statement.",
+        Evidence.UpstreamDocumented,
+        true,
+    ))
+    out.push(diff(
+        "transactions",
+        "BEGIN, COMMIT, ROLLBACK and SAVEPOINT are supported on an open connection, so a transaction can span several statements.",
+        "There is no interactive transaction. Only batch() is atomic, and it is one call with every statement already rendered.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "multi-statement",
+        "A script may hold several statements separated by semicolons; a bound query takes exactly one.",
+        "prepare() takes one statement, and batch() takes one statement per entry.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "foreign-keys",
+        "PRAGMA foreign_keys starts off, matching SQLite, so enforcement must be turned on per connection.",
+        "D1 runs with foreign key enforcement on, so the same script that passes locally can fail remotely.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "booleans",
+        "There is no boolean storage class: TRUE and FALSE are the integers 1 and 0, and a column declared BOOLEAN holds INTEGER.",
+        "The JS layer surfaces those integers as numbers, and callers commonly coerce them to booleans themselves.",
+        Evidence.NativeTested,
+        false,
+    ))
+    out.push(diff(
+        "not-a-number",
+        "Binding a REAL that is NaN stores SQL NULL, and typeof() reports null.",
+        "The local Worker binding returns NULL for NaN. The D1 adapter rejects it before binding.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "large-integers",
+        "INTEGER is always a 64-bit signed value and never changes width on read.",
+        "The D1 adapter rejects integers outside the exact JavaScript range before binding.",
+        Evidence.UpstreamDocumented,
+        true,
+    ))
+    out.push(diff(
+        "blobs",
+        "BLOB round-trips as raw bytes with no encoding step.",
+        "Local workerd returns byte arrays. The D1 adapter also accepts ArrayBuffer and Uint8Array.",
+        Evidence.NativeTested,
+        false,
+    ))
+    out.push(diff(
+        "clock",
+        "The engine's clock is stopped at a fixed instant until the caller sets it, so SQL dates are reproducible.",
+        "A Worker always sees the real wall clock, so CURRENT_TIMESTAMP cannot be pinned from application code.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "file-access",
+        "Opening takes a filesystem path; a read-only open refuses writes on the transaction error, and WAL, journal and locking mode are real pragmas.",
+        "There is no filesystem, no WAL control and no ATTACH; the binding owns storage.",
+        Evidence.UpstreamDocumented,
+        false,
+    ))
+    out.push(diff(
+        "write-counters",
+        "changes(), total_changes() and last_insert_rowid() are readable on the same connection right after the statement, and a multi-statement script reports changes() for its last statement only.",
+        "The same numbers arrive in the result's meta object, one per statement, after the host call returns.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out.push(diff(
+        "returning",
+        "RETURNING is supported on writes, including through a bind list.",
+        "RETURNING is not available on every D1 release line, so a portable write cannot rely on it.",
+        Evidence.UpstreamDocumented,
+        true,
+    ))
+    out.push(diff(
+        "sql-support",
+        "WITH RECURSIVE, RIGHT and FULL joins, REGEXP, ANALYZE and EXPLAIN are refused by the local engine.",
+        "A real SQLite build accepts most of them, so a query can be valid remotely and rejected locally.",
+        Evidence.NativeTested,
+        true,
+    ))
+    out
+}
+
+/// Look one up by `area`.
+pub fn D1Difference.find(area: str) -> Option<D1Difference> {
+    let all = D1Difference.list()
+    for i in 0..all.len() {
+        match all.get_view(i) {
+            .Some(d) => if d.area == area { return all.get_cloned(i) },
+            .None => break,
+        }
+    }
+    .None
+}
+
+/// Differences that carry a mechanical consequence for this package's API, as opposed to
+/// differences you only see in the SQL text.
+pub fn D1Difference.gating() -> Vec<D1Difference> {
+    let out: Vec<D1Difference> = []
+    let all = D1Difference.list()
+    for i in 0..all.len() {
+        match all.get_view(i) {
+            .Some(d) => if d.gates_api {
+                match all.get_cloned(i) {
+                    .Some(v) => out.push(v),
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
