@@ -181,8 +181,9 @@ parity-tests: toolchain
 site: toolchain
 	mkdir -p build/site
 	blood build flow_site.main -o build/flow-site
-	./build/flow-site >build/site/index.html.tmp
-	mv build/site/index.html.tmp build/site/index.html
+	./build/flow-site >build/site/guides.html
+	cp site/home.html build/site/index.html
+	cp site/home.css site/home.js build/site/
 	./build/flow-site overview >build/site/overview.html
 	cp site/docs.css site/docs.js site/highlight.js site/search.js site/query.js site/blood-compiler.js site/examples.js build/site/
 	blood build flow_play --emit cdylib --target wasm32-unknown-unknown -o build/site/query.wasm
