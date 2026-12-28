@@ -4,7 +4,7 @@ check: native oracle catalog compound introspection d1-admin eager host-check
 	tools/negative
 
 native: toolchain
-	blood test
+	tools/with-postgres --tcp tools/test-native
 	blood check
 	blood lint
 	mkdir -p build
