@@ -1,5 +1,6 @@
 .PHONY: check native toolchain
-check: native oracle catalog compound
+check: CATALOG_FLAGS = --inspect
+check: native oracle catalog compound introspection
 	tools/negative
 
 native: toolchain
@@ -24,7 +25,7 @@ oracle:
 catalog: toolchain ddl
 	mkdir -p build
 	blood build catalog.main -o build/catalog
-	tools/with-postgres --tcp tools/catalog
+	tools/with-postgres --tcp tools/catalog $(CATALOG_FLAGS)
 
 .PHONY: pg-matrix
 pg-matrix: toolchain ddl
@@ -46,3 +47,7 @@ ddl: toolchain
 	BLOODFLOW_FORMAT=postgres ./build/ddl >build/notices.pg.sql
 	BLOODFLOW_FORMAT=sqlite ./build/ddl >build/notices.sqlite.sql
 	BLOODFLOW_FORMAT=json ./build/ddl >build/notices.json
+
+.PHONY: introspection
+introspection:
+	tools/with-postgres python3 -m unittest discover -t . -s introspect/tests

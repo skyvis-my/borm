@@ -40,3 +40,9 @@ Homebrew and Debian installations or accepts `PG17_BIN`, `PG18_BIN` and
 `PG19_BIN`. Each variable names the directory containing that major's
 server and client binaries. See [version-aware queries](docs/postgres.md)
 for the native API, fallback behavior and concurrency limits.
+
+## Inspect a schema
+
+Use [introspect.pull](introspect/README.md) with a SQLite or psycopg 3
+connection. Run `make introspection` to test catalog reads, validation
+and schema reconstruction against disposable databases.
