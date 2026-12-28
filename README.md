@@ -38,7 +38,9 @@ both Drizzle versions. No Cloudflare credentials are required for those tests.
 
 ## PostgreSQL versions
 
-Run `make pg-matrix` to test PostgreSQL 17, 18 and 19. The runner finds
+Run `make pg-matrix` to test PostgreSQL 17, 18 and 19. Each major runs
+the [native driver tests](postgres/README.md) against a fresh database with
+test verdict caching disabled. The runner finds
 Homebrew and Debian installations or accepts `PG17_BIN`, `PG18_BIN` and
 `PG19_BIN`. Each variable names the directory containing that major's
 server and client binaries. See [version-aware queries](docs/postgres.md)

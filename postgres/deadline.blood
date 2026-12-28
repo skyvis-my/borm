@@ -1,0 +1,71 @@
+/// Deadlines: bounding how long the server may spend on the work a call site hands it.
+///
+/// PostgreSQL enforces timeouts on the server, and `pg` only carries a client-side timeout for the
+/// handshake, so a deadline here is a `statement_timeout` written into the same round trip as the work
+/// it bounds. Inside a transaction block it applies to every statement in the block, which is the
+/// behaviour a call site wants from a deadline.
+namespace bf_postgres
+
+/// Wall-clock deadline in nanoseconds, on the same clock as `std.perf.now_ns`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Deadline {
+    pub at_ns: u64,
+}
+
+/// A deadline `ms` milliseconds from now.
+pub fn Deadline.after(ms: u64) -> Deadline {
+    Deadline { at_ns: std.perf.now_ns() + ms * 1_000_000u64 }
+}
+
+/// Milliseconds left before the deadline, saturating at `0` once it has passed.
+pub fn Deadline.remaining_ms(d: Deadline) -> u64 {
+    let now: u64 = std.perf.now_ns()
+    if now >= d.at_ns { return 0 }
+    (d.at_ns - now + 999_999u64) / 1_000_000u64
+}
+
+/// True once the deadline has passed.
+pub fn Deadline.passed(d: Deadline) -> bool { std.perf.now_ns() >= d.at_ns }
+
+/// Sets the session-wide statement timeout in milliseconds; `0` removes the limit.
+pub fn set_timeout(mut conn: pg.Conn, ms: u64) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = raw(mut conn, "SET statement_timeout = ${ms}")?
+}
+
+/// Runs `body` in a transaction bounded by `ms`, in one extra round trip for the whole block.
+///
+/// Requires an idle connection: `BEGIN; SET LOCAL statement_timeout` travels as a single simple query,
+/// and the limit is dropped by the matching `COMMIT`/`ROLLBACK`, so no clean-up statement is needed.
+/// A statement the server cuts off fails with SQLSTATE 57014, which `query_cancelled` recognises.
+pub fn with_timeout<T, E>(mut conn: pg.Conn, ms: u64, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    bounded<T, E>(mut conn, ms, body)?
+}
+
+/// Runs `body` in a transaction bounded by the time left to `deadline`. See `with_timeout`.
+pub fn with_deadline<T, E>(mut conn: pg.Conn, deadline: Deadline, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    bounded<T, E>(mut conn, deadline.remaining_ms(), body)?
+}
+
+/// The bounded transaction block both entry points run: one trip opens it, one closes it.
+priv fn bounded<T, E>(mut conn: pg.Conn, ms: u64, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    if ms == 0 { fail pg.Error.Protocol("bf_postgres: a deadline of 0 ms means no limit") }
+    if !is_usable(conn) { fail pg.Error.Protocol("bf_postgres: deadlines need an idle connection") }
+    let _ = raw(mut conn, "BEGIN; SET LOCAL statement_timeout = ${ms}")?
+    let committed: bool = false
+    defer {
+        if !committed { quiet(mut conn, "ROLLBACK") }
+    }
+    let value: T = body(mut conn)?
+    let _ = raw(mut conn, "COMMIT")?
+    committed = true
+    value
+}
+
+/// Issues `sql` and discards the outcome, used for clean-up that must not mask the original error.
+priv fn quiet(mut conn: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll } {
+    let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut conn, sql)
+    match move outcome {
+        .Ok(_) => (),
+        .Err(_) => ()
+    }
+}

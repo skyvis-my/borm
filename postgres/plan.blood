@@ -1,0 +1,335 @@
+/// `$n` placeholder scanning, prepared-cache keys and statement plans (`namespace bf_postgres`).
+///
+/// PostgreSQL already speaks positional placeholders, so nothing here rewrites SQL: a plan records
+/// how many binds a statement expects and the hash `pg` uses to look it up in its prepared cache.
+/// The scanner exists so dynamic callers get a client-side diagnostic instead of a server error, and
+/// so a static plan can be built once and then run with no per-execution analysis at all.
+namespace bf_postgres
+
+/// Highest placeholder index `Plan.of` validates. Statements beyond this still run through
+/// `Stmt.stamped`, which skips scanning by design.
+pub const MAX_TRACKED_PARAMS: u64 = 1024u64
+
+priv const WORDS: u64 = 16
+
+/// Prepared-cache key for a statement: the `stmt_id` lookup hash handed to `pg`.
+///
+/// `hash` is never `0`, because `pg` treats `stmt_id == 0` as "do not consult the cache".
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StmtId {
+    pub hash: u64,
+}
+
+/// FNV-1a over the statement text, mapped away from `0`.
+pub fn StmtId.of(sql: str) -> StmtId {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..sql.len() {
+        h ^= sql.byte(i).to_u64()
+        h = h.wrapping_mul(0x0000_0100_0000_01b3)
+    }
+    StmtId { hash: if h == 0 { 1 } else { h } }
+}
+
+/// Diagnostics for a malformed `$n` placeholder layout.
+@derive(Copy, Eq, Show)
+pub enum PlanError {
+    /// The statement references `$1..$n` but the caller supplied a different number of binds.
+    Arity { placeholders: u64, binds: u64 },
+    /// Placeholder `$missing` is never referenced, so ordered binds cannot map onto it.
+    Sparse { missing: u64 },
+    /// `$0` is not a valid PostgreSQL placeholder.
+    Zero { at: u64 },
+    /// A placeholder index above `MAX_TRACKED_PARAMS` cannot be validated.
+    Untrackable { index: u64, limit: u64 },
+    /// A string literal, quoted identifier, block comment or dollar-quoted body never closed.
+    Unterminated { at: u64 },
+}
+
+/// Result of scanning one statement for positional placeholders. Built by `Plan.of`, then read or
+/// passed to `Plan.check`; the bitmap keeps it too wide to copy implicitly.
+@derive(Eq)
+pub struct Plan {
+    /// Highest placeholder index found (`0` for a statement that takes no binds).
+    pub params: u64,
+    /// True when every index in `1..=params` appears at least once.
+    pub dense: bool,
+    priv seen: [u64; 16]
+}
+
+/// Placeholder `$index` appears in the scanned statement (`false` above `MAX_TRACKED_PARAMS`).
+pub fn Plan.uses(p: Plan, index: u64) -> bool {
+    if index < 1 || index > MAX_TRACKED_PARAMS {
+        return false
+    }
+    let word: u64 = (index - 1) / 64
+    let bit: u64 = (index - 1) % 64
+    (p.seen[word] >> bit) & 1 == 1
+}
+
+/// Scans `sql` once, skipping string literals, quoted identifiers, comments and dollar-quoted bodies.
+///
+/// Fails when the statement is truncated, uses `$0`, leaves a gap in the numbering, or names a
+/// placeholder above `MAX_TRACKED_PARAMS`.
+pub fn Plan.of(sql: str) -> Plan fails { PlanError } {
+    let seen: [u64; 16] = [0u64; 16]
+    let n: u64 = sql.len()
+    let top: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = sql.byte(i)
+        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i = skip_line_comment(sql, i, n)
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i = skip_block_comment(sql, i, n)?
+            continue
+        }
+        if c == '"' {
+            i = skip_delimited(sql, i, n, '"')?
+            continue
+        }
+        if c == '\'' {
+            i = skip_literal(sql, i, n, is_escape_prefix(sql, i))?
+            continue
+        }
+        if c == '$' {
+            match dollar_tag_end(sql, i, n) {
+                .Some(open) => {
+                    i = skip_dollar_quoted(sql, i, open, n)?
+                    continue
+                },
+                .None => (),
+            }
+            let found: Placeholder = read_placeholder(sql, i, n)?
+            if found.found {
+                if found.index > MAX_TRACKED_PARAMS {
+                    fail PlanError.Untrackable { index: found.index, limit: MAX_TRACKED_PARAMS }
+                }
+                mark(mut seen, found.index)
+                if found.index > top { top = found.index }
+            }
+            i = found.next
+            continue
+        }
+        i += 1
+    }
+    Plan { params: top, dense: is_dense(seen, top), seen }
+}
+
+/// First placeholder in `1..=params` that the statement never references.
+pub fn Plan.missing(p: Plan) -> Option<u64> {
+    let index: u64 = 1
+    while index <= p.params {
+        if !p.uses(index) { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+/// Confirms `binds` matches the plan: the same count, and no gap below the highest placeholder.
+pub fn Plan.check(p: Plan, binds: u64) fails { PlanError } {
+    if p.params != binds {
+        fail PlanError.Arity { placeholders: p.params, binds }
+    }
+    if !p.dense {
+        let missing: u64 = 1
+        while missing <= p.params {
+            if !p.uses(missing) { fail PlanError.Sparse { missing } }
+            missing += 1
+        }
+    }
+}
+
+/// Statement plan: SQL text, prepared-cache key and expected bind count, built once per statement.
+pub struct Stmt {
+    pub sql: str,
+    pub id: StmtId,
+    pub arity: u64,
+}
+
+/// Scans and keys `sql`, keeping one owned copy of the text. Call once per distinct statement.
+///
+/// Fails when the numbering is not dense, because ordered binds cannot skip a placeholder.
+pub fn Stmt.of(sql: str) -> Stmt fails { PlanError } {
+    let plan: Plan = Plan.of(sql)?
+    match plan.missing() {
+        .Some(gap) => fail PlanError.Sparse { missing: gap },
+        .None => (),
+    }
+    Stmt { sql: sql.clone(), id: StmtId.of(sql), arity: plan.params }
+}
+
+/// Wraps a statement whose text, key and arity are already known: no scan, no hash, no allocation.
+/// This is the shape a static call site holds as constants.
+pub fn Stmt.stamped(sql: str, id: StmtId, arity: u64) -> Stmt {
+    Stmt { sql: sql.clone(), id, arity }
+}
+
+@derive(Copy)
+struct Placeholder {
+    found: bool,
+    index: u64,
+    next: u64,
+}
+
+/// Reads the decimal index of a `$n` placeholder at `at`. `$0` fails; a `$` that is not a
+/// placeholder (an operator, or a dollar quote the caller already handled) reports `found: false`.
+priv fn read_placeholder(sql: str, at: u64, n: u64) -> Placeholder fails { PlanError } {
+    let start: u64 = at + 1
+    if start >= n || sql.byte(start) < '0' || sql.byte(start) > '9' {
+        return Placeholder { found: false, index: 0, next: start }
+    }
+    let value: u64 = 0
+    let j: u64 = start
+    let digits: u64 = 0
+    while j < n {
+        let c: u8 = sql.byte(j)
+        if c < '0' || c > '9' { break }
+        let digit: u64 = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            fail PlanError.Untrackable { index: std.u64.MAX, limit: MAX_TRACKED_PARAMS }
+        }
+        value = value * 10 + digit
+        j += 1
+        digits += 1
+    }
+    if value == 0 {
+        fail PlanError.Zero { at }
+    }
+    let _ = digits
+    Placeholder { found: true, index: value, next: j }
+}
+
+/// Returns the byte index just past an opening `$tag$` delimiter, or `.None` when `$` starts a
+/// placeholder rather than a dollar-quoted body.
+priv fn dollar_tag_end(sql: str, at: u64, n: u64) -> Option<u64> {
+    let i: u64 = at + 1
+    while i < n {
+        let c: u8 = sql.byte(i)
+        if c == '$' { return .Some(i + 1) }
+        let word_char: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+            || (i > at + 1 && c >= '0' && c <= '9')
+        if !word_char {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Returns the byte index just past the delimiter closing the `$tag$` that starts at `tag`.
+priv fn skip_dollar_quoted(sql: str, tag: u64, open: u64, n: u64) -> u64 fails { PlanError } {
+    let tag_len: u64 = open - tag
+    let i: u64 = open
+    while i + tag_len <= n {
+        if sql.byte(i) == '$' && span_eq(sql, i, tag, tag_len) {
+            return i + tag_len
+        }
+        i += 1
+    }
+    fail PlanError.Unterminated { at: tag }
+}
+
+/// True when the `len` bytes at `at` equal the `len` bytes at `src`.
+priv fn span_eq(sql: str, at: u64, src: u64, len: u64) -> bool {
+    for k in 0..len {
+        if sql.byte(at + k) != sql.byte(src + k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the next byte index after a `--` comment starting at `at`.
+priv fn skip_line_comment(sql: str, at: u64, n: u64) -> u64 {
+    let i: u64 = at
+    while i < n && sql.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+/// Returns the next byte index after a `/* */` comment, following PostgreSQL's nesting rule.
+priv fn skip_block_comment(sql: str, at: u64, n: u64) -> u64 fails { PlanError } {
+    let depth: u64 = 1
+    let i: u64 = at + 2
+    while i < n {
+        if sql.byte(i) == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+            continue
+        }
+        i += 1
+    }
+    fail PlanError.Unterminated { at }
+}
+
+/// Returns the next byte index after a `"..."` identifier, honouring doubled quotes.
+priv fn skip_delimited(sql: str, at: u64, n: u64, quote: u8) -> u64 fails { PlanError } {
+    let i: u64 = at + 1
+    while i < n {
+        let c: u8 = sql.byte(i)
+        if c == quote {
+            if i + 1 < n && sql.byte(i + 1) == quote {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    fail PlanError.Unterminated { at }
+}
+
+/// Returns the next byte index after a `'...'` literal, honouring doubled quotes and, for an
+/// `E'...'` prefix, backslash escapes.
+priv fn skip_literal(sql: str, at: u64, n: u64, escaped: bool) -> u64 fails { PlanError } {
+    let i: u64 = at + 1
+    while i < n {
+        let c: u8 = sql.byte(i)
+        if escaped && c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '\'' {
+            if i + 1 < n && sql.byte(i + 1) == '\'' {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    fail PlanError.Unterminated { at }
+}
+
+/// True when the `'` literal at `at` carries an `E`/`e` escape prefix.
+priv fn is_escape_prefix(sql: str, at: u64) -> bool {
+    at > 0 && (sql.byte(at - 1) == 'E' || sql.byte(at - 1) == 'e')
+}
+
+priv fn mark(mut seen: [u64; 16], index: u64) {
+    let word: u64 = (index - 1) / 64
+    let bit: u64 = (index - 1) % 64
+    seen[word] |= 1 << bit
+}
+
+priv fn is_dense(seen: [u64; 16], top: u64) -> bool {
+    let index: u64 = 1
+    while index <= top {
+        let word: u64 = (index - 1) / 64
+        let bit: u64 = (index - 1) % 64
+        if (seen[word] >> bit) & 1 == 0 {
+            return false
+        }
+        index += 1
+    }
+    true
+}

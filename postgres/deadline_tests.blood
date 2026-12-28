@@ -1,0 +1,126 @@
+namespace bf_postgres
+
+test "a deadline counts down and expires" {
+    let far: Deadline = Deadline.after(60_000)
+    assert !far.passed()
+    let left: u64 = far.remaining_ms()
+    assert left > 59_000
+    assert left <= 60_000
+    let gone: Deadline = Deadline.after(0)
+    assert gone.passed()
+    assert gone.remaining_ms() == 0
+    assert gone < far
+    assert Deadline { at_ns: 7 }.remaining_ms() == 0
+}
+
+test "a statement that outlives its deadline is cut off" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "deadline")?
+        let slow: Stmt = Stmt.of("SELECT pg_sleep(5)")?
+        let cut_attempt: Result<u64, pg.Error> = try with_timeout<u64, pg.Error>(mut conn, 150, |mut c: pg.Conn| -> u64 {
+            query(mut c, slow, [])?
+            0
+        })
+        let cut: bool = match move cut_attempt {
+            .Ok(v) => { let _ = v; false },
+            .Err(_) => true
+        }
+        let usable: bool = is_usable(conn)
+        let later: i64 = i64_cell(query_sql(mut conn, "SELECT v FROM bf_kv_deadline WHERE k = $1", [bind.text("a")])?, 0, 0)?
+        assert cut
+        assert usable
+        assert later == 1
+    }
+}
+
+test "the cancelled statement keeps sqlstate 57014" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "deadlineb")?
+        let slow: Stmt = Stmt.of("SELECT pg_sleep(5)")?
+        let made: Result<pg.QueryResult, pg.Error> = try {
+            .Ok(with_timeout<pg.QueryResult, pg.Error>(mut conn, 120, |mut c: pg.Conn| -> pg.QueryResult {
+                query(mut c, slow, [])?
+            })?)
+        } catch { err => .Err(err) }
+        let code: bool = match move made {
+            .Err(err) => query_cancelled(err) && sqlstate_of(err) is .Some(_),
+            .Ok(_) => false
+        }
+        assert code
+        assert is_usable(conn)
+    }
+}
+
+test "a deadline applies inside the block and not after it" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "deadlinec")?
+        let show: Stmt = Stmt.of("SHOW statement_timeout")?
+        let inside: str = with_timeout<str, pg.Error>(mut conn, 4500, |mut c: pg.Conn| -> str {
+            cell(query(mut c, show, [])?, 0, 0)?
+        })?
+        let outside: str = cell(query(mut conn, show, [])?, 0, 0)?
+        assert inside != outside
+        assert outside == "0"
+        assert i64_cell(query_sql(mut conn, "SELECT 40 + 2", [])?, 0, 0)? == 42
+    }
+}
+
+test "work inside a deadline commits once at the end" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "deadlined")?
+        let bump: Stmt = Stmt.of("UPDATE bf_kv_deadlined SET v = v + $1")?
+        let read: Stmt = Stmt.of("SELECT sum(v) FROM bf_kv_deadlined")?
+        let done: u64 = with_timeout<u64, pg.Error>(mut conn, 5000, |mut c: pg.Conn| -> u64 {
+            exec(mut c, bump, [bind.i64(2)])?
+            exec(mut c, bump, [bind.i64(3)])?
+            i64_cell(query(mut c, read, [])?, 0, 0)?.to_u64()
+        })?
+        assert done == 21
+        assert i64_cell(query(mut conn, read, [])?, 0, 0)? == 21
+        assert is_usable(conn)
+    }
+}
+
+test "a deadline refuses a connection that is already busy" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "deadlines")?
+        let _ = raw(mut conn, "BEGIN")?
+        let busy: Stmt = Stmt.of("SELECT v FROM bf_kv_deadlines WHERE k = $1")?
+        let busy_attempt: Result<u64, pg.Error> = try with_timeout<u64, pg.Error>(mut conn, 100, |mut c: pg.Conn| -> u64 {
+            query(mut c, busy, [bind.text("a")])?.rows.len()
+        })
+        let refused: bool = match move busy_attempt {
+            .Ok(v) => { let _ = v; false },
+            .Err(_) => true
+        }
+        let _ = raw(mut conn, "ROLLBACK")?
+        assert refused
+        assert is_usable(conn)
+        // A spent deadline would mean `statement_timeout = 0`, which is no limit, so it is refused
+        // rather than sent.
+        let spent: Result<u64, pg.Error> = try with_deadline<u64, pg.Error>(mut conn, Deadline.after(0), |mut c: pg.Conn| -> u64 {
+            query(mut c, busy, [bind.text("a")])?.rows.len()
+        })
+        let expired: bool = match move spent {
+            .Ok(v) => { let _ = v; false },
+            .Err(_) => true
+        }
+        assert expired
+        assert is_usable(conn)
+    }
+}

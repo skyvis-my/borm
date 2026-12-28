@@ -1,0 +1,105 @@
+namespace bf_postgres
+
+/// One `pg.Conn.query` round trip, written directly against the driver.
+///
+/// `17` is the measured floor: `max_heap_allocs: 16` traps with `heap_budget_exceeded` inside this
+/// function, `17` runs. The three wrappers in this file take their binds from the caller so the count
+/// covers the round trip alone, and all three measure `17` — the bf_postgres paths add no allocation.
+@budget(max_heap_allocs: 17)
+priv fn direct_run(mut conn: pg.Conn, sql: str, id: u64, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let rows: u64 = pg.Conn.query(mut conn, sql, params, id, .Auto)?.rows.len()
+    rows
+}
+
+/// The same call through `query` on a planned `Stmt`, under the driver's own floor.
+@budget(max_heap_allocs: 17)
+priv fn static_run(mut conn: pg.Conn, stmt: Stmt, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    query(mut conn, stmt, params)?.rows.len()
+}
+
+/// The same call through the one-shot path, which scans and keys the text on every execution.
+@budget(max_heap_allocs: 17)
+priv fn dynamic_run(mut conn: pg.Conn, sql: str, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    query_sql(mut conn, sql, params)?.rows.len()
+}
+
+/// Scanning and hashing are pure CPU: a plan, a statement id and a stamped `Stmt` reach the wire with
+/// no heap growth at all, which is what makes the static path's per-call cost zero.
+@budget(max_heap_allocs: 0)
+priv fn plan_only(sql: str, binds: u64) -> u64 fails { PlanError } {
+    let total: u64 = 0
+    for i in 0..8 {
+        let stmt: Stmt = plan(sql, binds)?
+        total += stmt.arity
+        let _ = StmtId.of(sql)
+        let _ = Stmt.stamped(sql, StmtId { hash: 5 }, 1)
+    }
+    total
+}
+
+test "the static path costs no more than the driver call it forwards to" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let bare_conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move bare_conn)
+        setup(mut bare_conn, "perfa")?
+        let bare_sql: str = "SELECT v FROM bf_kv_perfa WHERE k = $1"
+        let keyed: Stmt = Stmt.of(bare_sql)?
+        let bare: u64 = direct_run(mut bare_conn, bare_sql, keyed.id.hash, [bind.text("a")])?
+        let held_stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_perfb WHERE k = $1")?
+        let held_conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move held_conn)
+        setup(mut held_conn, "perfb")?
+        let wrapped: u64 = static_run(mut held_conn, held_stmt, [bind.text("a")])?
+        let again: u64 = static_run(mut held_conn, held_stmt, [bind.text("b")])?
+        assert bare == 1
+        assert wrapped == 1
+        assert again == 1
+    }
+}
+
+test "the one-shot path pays for planning on every call" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "perfc")?
+        let once: u64 = dynamic_run(mut conn, "SELECT v FROM bf_kv_perfc WHERE k = $1", [bind.text("c")])?
+        let twice: u64 = dynamic_run(mut conn, "SELECT v FROM bf_kv_perfc WHERE k = $1", [bind.text("a")])?
+        assert once == 1
+        assert twice == 1
+    }
+}
+
+test "planning is cpu only and the static path repeats it for free" {
+    let long: str = "SELECT v, note FROM bf_kv_perfd WHERE k = $1 AND v > $2 ORDER BY note"
+    let scored: u64 = plan_only(long, 2)?
+    let cold: Stmt = Stmt.of(long)?
+    let warm: Stmt = Stmt.of(long)?
+    assert scored == 16
+    assert cold.id == warm.id
+    assert cold.arity == 2
+    assert cold.sql == long
+    let stamped: Stmt = Stmt.stamped(long, cold.id, 2)
+    assert stamped.id == cold.id
+}
+
+test "replanning the same statement is what the static path avoids" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "perfd")?
+        let sql: str = "SELECT v FROM bf_kv_perfd WHERE k = $1"
+        let first: Stmt = Stmt.of(sql)?
+        assert cached_stmts(conn) == 0
+        let rows: u64 = static_run(mut conn, first, [bind.text("a")])?
+        let cached: u64 = cached_stmts(conn)
+        let reused: u64 = static_run(mut conn, first, [bind.text("b")])?
+        let still: u64 = cached_stmts(conn)
+        assert rows == 1
+        assert cached == 1
+        assert reused == 1
+        assert still == 1
+    }
+}

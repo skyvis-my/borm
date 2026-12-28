@@ -1,0 +1,132 @@
+namespace bf_postgres
+
+test "statement without placeholders plans zero arity" {
+    let p: Plan = Plan.of(r"SELECT 1")?
+    assert p.params == 0
+    assert p.dense
+    Plan.check(p, 0)?
+}
+
+test "dense placeholders report the highest index" {
+    let p: Plan = Plan.of(r"SELECT $1, $2 FROM kv WHERE k = $1 AND v > $2")?
+    assert p.params == 2
+    assert p.dense
+    assert p.uses(1) && p.uses(2) && !p.uses(3)
+    Plan.check(p, 2)?
+}
+
+test "repeated placeholder counts once" {
+    let p: Plan = Plan.of(r"SELECT greatest($1, $1), $2")?
+    assert p.params == 2
+    assert p.dense
+}
+
+test "gap in numbering is sparse" {
+    let p: Plan = Plan.of(r"SELECT $1, $3")?
+    assert p.params == 3
+    assert !p.dense
+    assert !p.uses(2)
+    let p: Plan = Plan.of(r"SELECT $1, $3")?
+    let outcome: Result<(), PlanError> = try {
+        p.check(3)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match move outcome {
+        .Err(err) => assert err == PlanError.Sparse { missing: 2 },
+        .Ok(()) => assert false
+    }
+}
+
+test "bind count must match placeholder count" {
+    let dense: Plan = Plan.of(r"SELECT $1, $2")?
+    let outcome: Result<(), PlanError> = try {
+        dense.check(1)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match move outcome {
+        .Err(err) => assert err == PlanError.Arity { placeholders: 2, binds: 1 },
+        .Ok(()) => assert false
+    }
+}
+
+test "dollar zero is not a placeholder" {
+    expect_plan_error(r"SELECT $0", PlanError.Zero { at: 7 })
+}
+
+test "placeholders inside text literals are data" {
+    let p: Plan = Plan.of(r"SELECT 'costs $9 and $8', v FROM kv WHERE k = $1")?
+    assert p.params == 1
+    assert p.dense
+    assert !p.uses(8) && !p.uses(9)
+}
+
+test "doubled quotes keep a literal closed" {
+    let p: Plan = Plan.of(r"SELECT 'it''s $1 fine', $2")?
+    assert p.params == 2
+}
+
+test "escape strings honour backslashes" {
+    let p: Plan = Plan.of(r"SELECT E'\' still inside $1', $2")?
+    assert p.params == 2
+    let closed: Plan = Plan.of(r"SELECT E'\\' , $1")?
+    assert closed.params == 1
+}
+
+test "dollar-quoted bodies hide their placeholders" {
+    let p: Plan = Plan.of(r"SELECT $$ body says $1 and $tag$ $2 $tag$ $$, $3")?
+    assert p.params == 3
+    let named: Plan = Plan.of(r"SELECT $fn$ $5 $fn$")?
+    assert named.params == 0
+}
+
+test "quoted identifiers hide their placeholders" {
+    let p: Plan = Plan.of(r#"SELECT "odd""$1 name", $2"#)?
+    assert p.params == 2
+}
+
+test "comments hide their placeholders" {
+    let p: Plan = Plan.of("SELECT $1 -- $2 never\n, $3")?
+    assert p.params == 3
+    assert !p.uses(2)
+    let nested: Plan = Plan.of(r"SELECT /* outer /* $1 */ still comment */ $2")?
+    assert nested.params == 2
+    assert !nested.uses(1)
+}
+
+test "truncated literal reports the offset" {
+    expect_plan_error(r"SELECT 'unterminated $1", PlanError.Unterminated { at: 7 })
+    expect_plan_error(r"SELECT /* $1", PlanError.Unterminated { at: 7 })
+    expect_plan_error(r"SELECT $$ $1", PlanError.Unterminated { at: 7 })
+    expect_plan_error(r#"SELECT "$1"#, PlanError.Unterminated { at: 7 })
+}
+
+test "placeholder beyond the tracked limit is reported" {
+    let big: str = "SELECT $$${MAX_TRACKED_PARAMS + 1} FROM t"
+    assert big == r"SELECT $1025 FROM t"
+    expect_plan_error(big, PlanError.Untrackable { index: 1025, limit: 1024 })
+}
+
+test "statement ids are stable, non-zero and text-sensitive" {
+    let a: StmtId = StmtId.of(r"SELECT $1")
+    assert a == StmtId.of(r"SELECT $1")
+    assert a.hash != 0
+    assert a != StmtId.of(r"SELECT $2")
+    assert a != StmtId.of(r"select $1")
+    let prepared: Stmt = Stmt.of(r"SELECT $1, $2")?
+    assert prepared.arity == 2
+    assert prepared.id == StmtId.of(r"SELECT $1, $2")
+    assert prepared.sql == r"SELECT $1, $2"
+    let stamped: Stmt = Stmt.stamped(r"SELECT $1", StmtId { hash: 777 }, 1)
+    assert stamped.id.hash == 777
+    assert stamped.arity == 1
+}
+
+priv fn expect_plan_error(sql: str, want: PlanError) {
+    let outcome: Result<Plan, PlanError> = try {
+        .Ok(Plan.of(sql)?)
+    } catch { err => .Err(err) }
+    match move outcome {
+        .Err(err) => assert err == want,
+        .Ok(_) => assert false
+    }
+}

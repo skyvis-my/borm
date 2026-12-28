@@ -5,9 +5,9 @@ priv fn cell(r: pg.QueryResult, index: u64, expected: str) {
     assert r.rows[0][index] == .Some(std.bytes.of_str(expected))
 }
 
-pub fn main() fails { pg.Error, NotFound, bf_mutations.BuildError } {
+pub fn main() fails { pg.Error, bf_postgres.PlanError, NotFound, bf_mutations.BuildError } {
     provide { std.sys.Host } {
-        let conn = pg.connect(pg.Config.from_url(std.os.env("BLOODFLOW_TEST_URL")?)?)?
+        let conn = bf_postgres.connect(std.os.env("BLOODFLOW_TEST_URL")?)?
         defer conn.close()
         let p = bf_pg_versions.detect(conn)
         assert p == bf_pg_versions.profile(std.os.env("EXPECTED_VERSION")?)
@@ -17,14 +17,17 @@ pub fn main() fails { pg.Error, NotFound, bf_mutations.BuildError } {
         cell(first, 0, "first")
         let existing = bf_pg_versions.get_or_insert(mut conn, plan, [id.clone(), pg.Param.text("ignored")])?
         cell(existing, 0, "first")
-        let change = conn.query(plan.change, [id.clone(), pg.Param.text("second")], 0, .None)?
+        let change_stmt = bf_postgres.plan(plan.change, 2)?
+        let change = bf_postgres.query(mut conn, change_stmt, [id.clone(), pg.Param.text("second")])?
         cell(change, 0, "first")
         cell(change, 1, "second")
         if plan.merge_action is .Some(stmt) {
-            let updated = conn.query(stmt, [id.clone(), pg.Param.text("third")], 0, .None)?
+            let merge = bf_postgres.plan(stmt, 2)?
+            let updated = bf_postgres.query(mut conn, merge, [id.clone(), pg.Param.text("third")])?
             cell(updated, 0, "UPDATE")
             cell(updated, 1, "third")
-            let created = conn.query(stmt, [pg.Param.text("101"), pg.Param.text("fourth")], 0, .None)?
+            let created = bf_postgres.query(mut conn, merge, [pg.Param.text("101"), pg.Param.text("fourth")])?
+            assert bf_postgres.cached_stmts(conn) == 2
             cell(created, 0, "INSERT")
             cell(created, 1, "fourth")
         }

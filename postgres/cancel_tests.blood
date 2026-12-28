@@ -1,0 +1,93 @@
+namespace bf_postgres
+
+test "an observer cancels the backend it watches" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let target: pg.Conn = test_conn()?
+        defer pg.Conn.close(move target)
+        setup(mut target, "cancela")?
+        let observer: pg.Conn = test_conn()?
+        defer pg.Conn.close(move observer)
+        let pid: u32 = target.backend_pid()
+        let signalled: bool = cancel_on(mut observer, target)?
+        let alive: bool = is_usable(target)
+        let back: i64 = i64_cell(query_sql(mut target, "SELECT v FROM bf_kv_cancela WHERE k = $1", [bind.text("b")])?, 0, 0)?
+        assert pid > 0
+        assert signalled
+        assert alive
+        assert back == 2
+    }
+}
+
+test "a cancelled statement reports sqlstate 57014 on its own backend" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "cancelb")?
+        let made: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut conn, "SELECT pg_cancel_backend(pg_backend_pid())")
+        let code: bool = match move made {
+            .Err(err) => query_cancelled(err) && !unique_violation(err),
+            .Ok(_) => false
+        }
+        let usable: bool = is_usable(conn)
+        assert code
+        assert usable
+    }
+}
+
+test "terminating a backend closes the connection it watched" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let victim: pg.Conn = test_conn()?
+        defer pg.Conn.close(move victim)
+        setup(mut victim, "cancelc")?
+        let observer: pg.Conn = test_conn()?
+        defer pg.Conn.close(move observer)
+        let pid: u32 = victim.backend_pid()
+        let signalled: bool = terminate_on(mut observer, victim)?
+        // The close reaches the client asynchronously, so the death is read from the next call rather
+        // than from one non-blocking `check_idle` poll.
+        let dead: bool = query_sql_error(mut victim, "SELECT 1", []).is_some()
+        assert pid > 0
+        assert signalled
+        assert dead
+        assert !check_idle(mut victim)
+    }
+}
+
+test "cancel and terminate open their own observer connection" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "canceld")?
+        let signalled: bool = cancel(url, conn.backend_pid())?
+        let usable: bool = is_usable(conn)
+        assert signalled
+        assert usable
+        let spare: pg.Conn = test_conn()?
+        let dead_pid: u32 = spare.backend_pid()
+        pg.Conn.close(move spare)
+        let gone: bool = terminate(url, dead_pid)?
+        assert !gone
+    }
+}
+
+test "sqlstate helpers read a server error without a round trip" {
+    let not_an_error: bool = !query_cancelled(pg.Error.Closed)
+    let io: bool = !is_sqlstate(pg.Error.Io("socket"), QUERY_CANCELED)
+    let dup: pg.Error = pg.Error.Server(pg.ServerError { code: UNIQUE_VIOLATION, message: "dup key" })
+    let carried: bool = match sqlstate_of(dup) {
+        .Some(code) => code == UNIQUE_VIOLATION,
+        .None => false
+    }
+    assert not_an_error
+    assert io
+    assert carried
+    assert unique_violation(dup)
+    assert !foreign_key_violation(dup)
+    assert !deadlock(dup)
+    assert sqlstate_of(pg.Error.Closed).is_none()
+}

@@ -1,0 +1,99 @@
+/// Opening a connection and running statements through it (`namespace bf_postgres`).
+namespace bf_postgres
+
+/// Connects to `url` (`postgres://` / `postgresql://`); intended for a disposable database.
+pub fn connect(url: str) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    pg.connect(pg.Config.from_url(url)?)?
+}
+
+/// Connects with an explicit driver `pg.Config`.
+pub fn open(config: pg.Config) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    pg.connect(config)?
+}
+
+/// Runs a statement over the extended protocol and returns rows affected.
+///
+/// One call is one driver call: the plan's `sql` and prepared-cache key go straight to `pg`, so a
+/// reused `Stmt` costs no scan, no hash and no allocation per execution. `params` are positional and
+/// bind to the statement's `$1..$n` in order. An arity mismatch is reported by the server, which
+/// never sees a partially bound statement; `plan` checks it client-side when that is preferable.
+pub fn exec(mut conn: pg.Conn, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let affected: i64 = pg.Conn.exec(mut conn, stmt.sql, params, stmt.id.hash, .Auto)?
+    if affected < 0 { 0 } else { affected.to_u64() }
+}
+
+/// Runs a query over the extended protocol and returns its result set. See `exec`.
+pub fn query(mut conn: pg.Conn, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    pg.Conn.query(mut conn, stmt.sql, params, stmt.id.hash, .Auto)?
+}
+
+/// Scans, keys and runs a statement in one step, for SQL that is not reused.
+///
+/// The cost is safety: `sql` is scanned for `$n` placeholders and hashed on every call. Reused SQL
+/// should be planned once into a `Stmt`.
+pub fn exec_sql(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    exec(mut conn, checked(sql, params.len())?, params)?
+}
+
+/// Scans, keys and queries in one step. See `exec_sql`.
+pub fn query_sql(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    query(mut conn, checked(sql, params.len())?, params)?
+}
+
+/// Plans `sql` for `binds`, folding the diagnostic into the driver's protocol error so one-shot
+/// calls keep a single failure type. `plan` reports the same fault as a typed `PlanError`.
+priv fn checked(sql: str, binds: u64) -> Stmt fails { pg.Error } {
+    plan(sql, binds) catch { err => fail pg.Error.Protocol("bf_postgres: ${std.text.show(err)}") }
+}
+
+/// Plans `sql` and checks it against `binds`, turning a mismatch into a client-side `PlanError`
+/// instead of a wasted round trip.
+pub fn plan(sql: str, binds: u64) -> Stmt fails { PlanError } {
+    let stmt: Stmt = Stmt.of(sql)?
+    stmt.check(binds)?
+    stmt
+}
+
+/// Checks the bind count against a statement plan and returns the plan.
+pub fn Stmt.check(stmt: Stmt, binds: u64) fails { PlanError } {
+    if stmt.arity != binds {
+        fail PlanError.Arity { placeholders: stmt.arity, binds }
+    }
+}
+
+/// Typed escape hatch: the simple query protocol, on this connection and inside this transaction.
+///
+/// No binds travel, so the text must already be trusted. Several statements separated by `;` run in
+/// one round trip and yield one `pg.QueryResult` each.
+pub fn raw(mut conn: pg.Conn, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    pg.Conn.simple_query(mut conn, sql)?
+}
+
+/// True while the connection is usable: not failed, and holding no unfinished transaction.
+pub fn is_usable(conn: pg.Conn) -> bool {
+    !conn.is_closed() && pg.Conn.tx_status(conn) is .Idle
+}
+
+/// Prepared statements this connection is holding right now.
+pub fn cached_stmts(conn: pg.Conn) -> u64 { pg.Conn.cached_stmt_count(conn) }
+
+/// Drops every prepared statement this connection was caching.
+pub fn clear_cache(mut conn: pg.Conn) {
+    pg.Conn.clear_stmt_cache(mut conn)
+}
+
+/// Polls for a server-side close without sending anything; false once the connection is dead.
+pub fn check_idle(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    pg.Conn.check_idle(mut conn)
+}
+
+/// Runs a statement without consulting or populating the prepared cache.
+pub fn exec_once(mut conn: pg.Conn, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let affected: i64 = pg.Conn.exec(mut conn, stmt.sql, params, 0, .None)?
+    if affected < 0 { 0 } else { affected.to_u64() }
+}
+
+/// Queries without consulting or populating the prepared cache.
+pub fn query_once(mut conn: pg.Conn, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    pg.Conn.query(mut conn, stmt.sql, params, 0, .None)?
+}

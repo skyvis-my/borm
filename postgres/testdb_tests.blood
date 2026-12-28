@@ -1,0 +1,147 @@
+/// Shared harness for the PostgreSQL integration tests.
+///
+/// Every integration test takes its database from `BF_PG_TEST_URL`, which must point at a synthetic,
+/// disposable schema: the suite creates, drops and rewrites objects in it. When the variable is unset
+/// the integration bodies return early and the gating test below fails, so a run without a database can
+/// never be read as a pass.
+namespace bf_postgres
+
+/// Connection string for the disposable database, or `.None` when it is not configured.
+priv fn test_url() -> Option<str> needs { std.sys.Env } {
+    let url = std.sys.Env.var("BF_PG_TEST_URL")
+    if url is .Some(value) {
+        if value.starts_with("postgres://bloodflow:") && value.contains("@127.0.0.1:") && value.ends_with("/bf_fixture_driver?sslmode=disable") {
+            return url
+        }
+    }
+    .None
+}
+
+/// True when a disposable database is configured.
+priv fn configured() -> bool needs { std.sys.Env } {
+    test_url().is_some()
+}
+
+/// Opens a connection to the disposable database.
+priv fn test_conn() -> pg.Conn needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    match test_url() {
+        .Some(url) => connect(url)?,
+        .None => fail pg.Error.Config("BF_PG_TEST_URL is not set")
+    }
+}
+
+/// Connection string, for the tests that hand one to `Pool.open` or `cancel`.
+priv fn url_or_fail() -> str needs { std.sys.Env } fails { pg.Error } {
+    match test_url() {
+        .Some(u) => u,
+        .None => fail pg.Error.Config("BF_PG_TEST_URL is not set")
+    }
+}
+
+/// Creates the two fixture tables this test owns. `who` is a short lowercase tag, so tests that the
+/// runner executes in parallel cannot collide on a table name.
+priv fn setup(mut conn: pg.Conn, who: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    assert safe_tag(who)
+    let results: Vec<pg.QueryResult> = raw(mut conn, "drop table if exists bf_kv_${who}; create table bf_kv_${who} (k text primary key, v bigint not null, note text); insert into bf_kv_${who} (k, v, note) values ('a', 1, 'first'), ('b', 2, null), ('c', 3, 'third'); drop table if exists bf_types_${who}; create table bf_types_${who} (id bigint primary key, label text, flag boolean, score bigint);")?
+    assert results.len() == 5
+}
+
+/// True when `who` is a lowercase identifier tag, safe to interpolate into fixture DDL.
+priv fn safe_tag(who: str) -> bool {
+    if who.len() == 0 || who.len() > 24 { return false }
+    for i in 0..who.len() {
+        let c: u8 = who.byte(i)
+        let word: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !word { return false }
+        if i == 0 && c >= '0' && c <= '9' { return false }
+    }
+    true
+}
+
+test "integration tests have a disposable database" {
+    provide { std.sys.Host } {
+        assert configured()
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "harness")?
+        assert pg.Conn.server_param(conn, "server_version").is_some()
+        assert is_usable(conn)
+        assert conn.backend_pid() > 0
+    }
+}
+
+/// Owned text of one cell, failing when the cell is absent or `NULL`.
+priv fn cell(res: pg.QueryResult, row: u64, col: u64) -> str fails { pg.Error } {
+    match res.rows.get_view(row) {
+        .Some(cells) => match cells.get_view(col) {
+            .Some(.Some(bytes)) => text_of(bytes)?,
+            .Some(.None) => fail pg.Error.Codec("cell ${row},${col} is null"),
+            .None => fail pg.Error.Codec("no column ${col}")
+        },
+        .None => fail pg.Error.Codec("no row ${row}")
+    }
+}
+
+/// `.None` when the cell is SQL `NULL` or absent.
+priv fn cell_opt(res: pg.QueryResult, row: u64, col: u64) -> Option<str> fails { pg.Error } {
+    match res.rows.get_view(row) {
+        .Some(cells) => match cells.get_view(col) {
+            .Some(.Some(bytes)) => .Some(text_of(bytes)?),
+            .Some(.None) => .None,
+            .None => fail pg.Error.Codec("no column ${col}")
+        },
+        .None => fail pg.Error.Codec("no row ${row}")
+    }
+}
+
+/// A cell decoded by the driver's text codec.
+priv fn i64_cell(res: pg.QueryResult, row: u64, col: u64) -> i64 fails { pg.Error } {
+    pg.decode_i64(cell(res, row, col))?
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { pg.Error } {
+    let made: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    match move made {
+        .Ok(text) => text.clone(),
+        .Err(_) => fail pg.Error.Codec("cell is not utf8")
+    }
+}
+
+/// Rows in a result set.
+priv fn nrows(res: pg.QueryResult) -> u64 { res.rows.len() }
+
+/// The `PlanError` planning `sql` reports, if any.
+priv fn plan_error(sql: str, binds: u64) -> Option<PlanError> {
+    let made: Result<Stmt, PlanError> = try plan(sql, binds)
+    match move made {
+        .Ok(stmt) => {
+            let _ = stmt
+            .None
+        },
+        .Err(err) => .Some(err)
+    }
+}
+
+/// The `pg.Error` a one-shot query reports, if it reported one.
+priv fn query_sql_error(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> Option<pg.Error> needs { std.sys.Net, std.sys.Poll } {
+    let made: Result<pg.QueryResult, pg.Error> = try query_sql(mut conn, sql, params)
+    match move made {
+        .Ok(res) => {
+            let _ = res.rows.len()
+            .None
+        },
+        .Err(err) => .Some(err)
+    }
+}
+
+/// The `pg.Error` an `exec` reported, if it reported one.
+priv fn exec_sql_error(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> Option<pg.Error> needs { std.sys.Net, std.sys.Poll } {
+    let made: Result<u64, pg.Error> = try exec_sql(mut conn, sql, params)
+    match move made {
+        .Ok(rows) => {
+            let _ = rows
+            .None
+        },
+        .Err(err) => .Some(err)
+    }
+}

@@ -1,0 +1,87 @@
+/// Pipelining: many statements in one round trip, with the prepared cache still in play.
+///
+/// `pg`'s pipeline holds the statements until `run`, so a batch is built from already-planned `Stmt`s
+/// and each entry keeps the same `$n` bind order the single-statement path uses. The server still
+/// answers them in order, on one connection, inside one transaction when the caller opens one.
+namespace bf_postgres
+
+/// Statements queued for one `pg.Conn.run_pipeline` call.
+pub linear struct Batch {
+    priv ops: pg.Pipeline,
+}
+
+/// An empty batch.
+pub fn Batch.new() -> Batch {
+    Batch { ops: pg.Pipeline.new() }
+}
+
+/// Queues a statement that returns no rows. `params` are moved in and bound to `$1..$n` in order.
+pub fn Batch.add_exec(mut b: Batch, stmt: Stmt, move params: Vec<pg.Param>) {
+    b.ops.add_exec_stmt(stmt.sql, move params, stmt.id.hash, .Auto)
+}
+
+/// Queues a query. See `Batch.add_exec`.
+pub fn Batch.add_query(mut b: Batch, stmt: Stmt, move params: Vec<pg.Param>) {
+    b.ops.add_query_stmt(stmt.sql, move params, stmt.id.hash, .Auto)
+}
+
+/// Queues SQL that has not been planned, scanning and keying it now.
+pub fn Batch.add_exec_sql(mut b: Batch, sql: str, move params: Vec<pg.Param>) fails { PlanError } {
+    let stmt: Stmt = plan(sql, params.len())?
+    b.add_exec(stmt, move params)
+}
+
+/// Queues an un-planned query. See `Batch.add_query`.
+pub fn Batch.add_query_sql(mut b: Batch, sql: str, move params: Vec<pg.Param>) fails { PlanError } {
+    let stmt: Stmt = plan(sql, params.len())?
+    b.add_query(stmt, move params)
+}
+
+/// Queues a simple-protocol statement, which carries no binds.
+pub fn Batch.add_raw(mut b: Batch, sql: str) fails { PlanError } {
+    let stmt: Stmt = Stmt.of(sql)?
+    b.add_exec(stmt, [])
+}
+
+/// Statements queued.
+pub fn Batch.len(b: Batch) -> u64 { b.ops.len() }
+
+/// True when nothing is queued.
+pub fn Batch.is_empty(b: Batch) -> bool { b.ops.is_empty() }
+
+/// Sends the whole batch and returns one result per queued statement, in submission order.
+pub fn Batch.run(move b: Batch, mut conn: pg.Conn) -> Vec<pg.PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let Batch { ops } = move b
+    pg.Conn.run_pipeline(mut conn, move ops)?
+}
+
+/// Throws the batch away without touching the wire.
+pub fn Batch.discard(move b: Batch) {
+    let Batch { ops } = move b
+    pg.Pipeline.discard(move ops)
+}
+
+/// Total rows affected across the batch's `Exec` results.
+pub fn affected(results: [pg.PipelineResult]) -> u64 {
+    let total: u64 = 0
+    for i in 0..results.len() {
+        match results[i] {
+            .Exec{ rows_affected } => {
+                if rows_affected > 0 { total += rows_affected.to_u64() }
+            },
+            _ => ()
+        }
+    }
+    total
+}
+
+/// True when any queued statement failed or the pipeline aborted.
+pub fn failed(results: [pg.PipelineResult]) -> bool {
+    for i in 0..results.len() {
+        match results[i] {
+            .Error(_) | .Aborted => return true,
+            _ => ()
+        }
+    }
+    false
+}

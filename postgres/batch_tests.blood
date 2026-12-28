@@ -1,0 +1,211 @@
+namespace bf_postgres
+
+test "a batch answers every statement in submission order" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "batcha")?
+        let bump: Stmt = Stmt.of("UPDATE bf_kv_batcha SET v = v + $1 WHERE k = $2")?
+        let read: Stmt = Stmt.of("SELECT v FROM bf_kv_batcha WHERE k = $1")?
+        let big: Stmt = Stmt.of("SELECT count(*) FROM bf_kv_batcha WHERE v > $1")?
+        let b: Batch = Batch.new()
+        assert b.is_empty()
+        assert b.len() == 0
+        b.add_exec(bump, [bind.i64(4), bind.text("a")])
+        b.add_query(read, [bind.text("a")])
+        let b1: Batch = queue(move b, big, [bind.i64(4)])?
+        let b2: Batch = queue_raw(move b1, "SELECT 1")?
+        let queued: u64 = b2.len()
+        let results: Vec<pg.PipelineResult> = move b2.run(mut conn)?
+        let clean: bool = !failed(results)
+        let total: u64 = affected(results)
+        let report: Scan = scan(move results)?
+        let back: i64 = i64_cell(query_sql(mut conn, "SELECT v FROM bf_kv_batcha WHERE k = $1", [bind.text("a")])?, 0, 0)?
+        assert queued == 4
+        assert report.answers == 4
+        assert clean
+        // The queued `SELECT 1` goes out as an exec, so it contributes one affected row alongside
+        // the update; only the two `add_query` entries come back as result sets.
+        assert total == 2
+        assert report.query_rows == [1, 1]
+        assert report.cells[0] == "5"
+        assert report.cells[1] == "1"
+        assert report.codes.len() == 0
+        assert back == 5
+    }
+}
+
+test "one failing statement is reported per entry, not as a call error" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "batchb")?
+        let insert: Stmt = Stmt.of("INSERT INTO bf_kv_batchb (k, v) VALUES ($1, $2)")?
+        let read: Stmt = Stmt.of("SELECT v FROM bf_kv_batchb WHERE k = $1")?
+        let _ = raw(mut conn, "BEGIN")?
+        let b: Batch = Batch.new()
+        b.add_exec(insert, [bind.text("d"), bind.i64(4)])
+        b.add_exec(insert, [bind.text("d"), bind.i64(5)])
+        b.add_query(read, [bind.text("d")])
+        let results: Vec<pg.PipelineResult> = move b.run(mut conn)?
+        let any_failed: bool = failed(results)
+        let clean: bool = !failed(results)
+        let report: Scan = scan(move results)?
+        let usable: bool = is_usable(conn)
+        let _ = raw(mut conn, "ROLLBACK")?
+        let restored: bool = is_usable(conn)
+        assert any_failed
+        assert !clean
+        assert report.answers == 3
+        assert report.errored
+        assert report.codes.len() == 2
+        assert report.codes[0] == UNIQUE_VIOLATION
+        assert !usable
+        assert restored
+    }
+}
+
+test "a batch keeps using the prepared cache" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "batchc")?
+        let read: Stmt = Stmt.of("SELECT v FROM bf_kv_batchc WHERE k = $1")?
+        let note: Stmt = Stmt.of("SELECT note FROM bf_kv_batchc WHERE k = $1")?
+        assert cached_stmts(conn) == 0
+        let b: Batch = Batch.new()
+        b.add_query(read, [bind.text("a")])
+        b.add_query(read, [bind.text("b")])
+        b.add_query(note, [bind.text("c")])
+        let results: Vec<pg.PipelineResult> = move b.run(mut conn)?
+        let held: u64 = cached_stmts(conn)
+        let report: Scan = scan(move results)?
+        clear_cache(mut conn)
+        let emptied: u64 = cached_stmts(conn)
+        assert held == 2
+        assert report.cells[1] == "2"
+        assert report.cells[2] == "third"
+        assert emptied == 0
+    }
+}
+
+test "an unplanned batch entry is refused before it reaches the wire" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "batche")?
+        let pair: Stmt = Stmt.of("SELECT v FROM bf_kv_batche WHERE k = $1 AND v > $2")?
+        let b: Batch = Batch.new()
+        let made: Result<Batch, PlanError> = try {
+            .Ok(queue(move b, pair, [bind.text("a")])?)
+        } catch { err => .Err(err) }
+        let seen: bool = match move made {
+            .Ok(back) => {
+                move back.discard()
+                false
+            },
+            .Err(err) => err == PlanError.Arity { placeholders: 2, binds: 1 }
+        }
+        let cached: u64 = cached_stmts(conn)
+        assert seen
+        assert cached == 0
+        assert is_usable(conn)
+    }
+}
+
+test "a discarded batch never touches the wire" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "batchd")?
+        let wipe: Stmt = Stmt.of("DELETE FROM bf_kv_batchd")?
+        let b: Batch = Batch.new()
+        b.add_exec(wipe, [])
+        assert b.len() == 1
+        let kept: Batch = queue(move b, wipe, [])?
+        move kept.discard()
+        let left: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_batchd", [])?, 0, 0)?
+        assert left == 3
+    }
+}
+
+/// What a pipeline answered, read out of the results in order.
+priv struct Scan {
+    answers: u64,
+    query_rows: Vec<u64>,
+    cells: Vec<str>,
+    codes: Vec<str>,
+    errored: bool,
+    affected: u64,
+}
+
+/// Walks the pipeline answers by move, so each result set is read without copying it out of the vector.
+priv fn scan(move results: Vec<pg.PipelineResult>) -> Scan fails { pg.Error } {
+    let out: Scan = Scan { answers: 0, query_rows: [], cells: [], codes: [], errored: false, affected: 0 }
+    for item in move results {
+        out.answers += 1
+        match move item {
+            .Exec{ rows_affected } => {
+                if rows_affected > 0 { out.affected += rows_affected.to_u64() }
+            },
+            .Query(res) => {
+                out.query_rows.push(res.rows.len())
+                out.cells.push(first_cell_text(res)?)
+            },
+            .Error(se) => {
+                out.codes.push(se.code.clone())
+                out.errored = true
+            },
+            .Aborted => {
+                out.codes.push("ABORTED")
+                out.errored = true
+            }
+        }
+    }
+    out
+}
+
+/// Text of the top-left cell, or an empty string when the answer has no rows.
+priv fn first_cell_text(res: pg.QueryResult) -> str fails { pg.Error } {
+    match res.rows.get_view(0) {
+        .Some(cells) => match cells.get_view(0) {
+            .Some(.Some(bytes)) => text_of(bytes)?,
+            _ => ""
+        },
+        .None => ""
+    }
+}
+
+/// Queues a planned statement through the scan-and-plan path, returning the batch so a linear handle is
+/// never left behind on a failure path.
+priv fn queue(move b: Batch, stmt: Stmt, move params: Vec<pg.Param>) -> Batch fails { PlanError } {
+    let made: Result<(), PlanError> = try {
+        .Ok(b.add_query_sql(stmt.sql, move params)?)
+    } catch { err => .Err(err) }
+    match move made {
+        .Ok(_) => b,
+        .Err(err) => {
+            move b.discard()
+            fail err
+        }
+    }
+}
+
+/// Queues a simple-protocol statement, same linear-safe shape as `queue`.
+priv fn queue_raw(move b: Batch, sql: str) -> Batch fails { PlanError } {
+    let made: Result<(), PlanError> = try {
+        .Ok(b.add_raw(sql)?)
+    } catch { err => .Err(err) }
+    match move made {
+        .Ok(_) => b,
+        .Err(err) => {
+            move b.discard()
+            fail err
+        }
+    }
+}

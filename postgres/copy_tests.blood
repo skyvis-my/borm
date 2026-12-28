@@ -1,0 +1,125 @@
+namespace bf_postgres
+
+test "copy rows loads a table in one statement" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "copya")?
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let rows: Vec<Vec<pg.Param>> = [
+            [bind.i64(1), bind.text("one"), bind.flag(true), bind.i64(10)],
+            [bind.i64(2), bind.text("two"), bind.flag(false), bind.null()],
+            [bind.i64(3), bind.opt_text(.None), bind.flag(true), bind.opt_i64(.None)]
+        ]
+        let loaded: u64 = copy_rows(mut conn, "bf_types_copya", cols.view_of(), move rows)?
+        assert loaded == 3
+        let out: Vec<Vec<u8>> = copy_out(mut conn, "COPY (SELECT id, label, flag, score FROM bf_types_copya ORDER BY id) TO STDOUT WITH (FORMAT text)")?
+        let body: str = join_chunks(move out)?
+        let lines: Vec<str> = body.split("\n")
+        assert lines.len() == 4
+        assert lines[0] == "1\tone\tt\t10"
+        assert lines[1] == "2\ttwo\tf\t\\N"
+        assert lines[2] == "3\t\\N\tt\t\\N"
+        assert i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_types_copya", [])?, 0, 0)? == 3
+    }
+}
+
+test "copy table round-trips the columns it names" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "copyb")?
+        let cols: Vec<str> = ["k", "v", "note"]
+        let loaded: u64 = copy_rows(mut conn, "bf_kv_copyb", cols.view_of(), [
+            [bind.text("x"), bind.i64(7), bind.text("chunk one")],
+            [bind.text("y"), bind.i64(8), bind.opt_text(.None)]
+        ])?
+        assert loaded == 2
+        let out: Vec<Vec<u8>> = copy_table(mut conn, "bf_kv_copyb", cols.view_of())?
+        let body: str = join_chunks(move out)?
+        let keys: Vec<str> = ["k", "v"]
+        let pair: Vec<Vec<u8>> = copy_table(mut conn, "bf_kv_copyb", keys.view_of())?
+        let pair_body: str = join_chunks(move pair)?
+        assert body.split("\n").len() == 6
+        assert body.contains("x\t7\tchunk one")
+        assert body.contains("y\t8\t\\N")
+        assert pair_body.split("\n").len() == 6
+        assert pair_body.contains("x\t7")
+        assert !pair_body.contains("chunk one")
+    }
+}
+
+test "copy in streams the chunks it is handed" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "copyc")?
+        let head: Vec<u8> = std.bytes.of_str("p\t1\tfirst\n")
+        let tail: Vec<u8> = std.bytes.of_str("q\t2\t")
+        let rest: Vec<u8> = std.bytes.of_str("second\nr\t3\tthird\n")
+        let loaded: u64 = copy_in(mut conn, "COPY bf_kv_copyc (k, v, note) FROM STDIN WITH (FORMAT text)", [head, tail, rest])?
+        let note: str = cell(query_sql(mut conn, "SELECT note FROM bf_kv_copyc WHERE k = $1", [bind.text("q")])?, 0, 0)?
+        let total: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_copyc", [])?, 0, 0)?
+        assert loaded == 3
+        assert note == "second"
+        assert total == 6
+    }
+}
+
+test "the text copy path refuses cells it cannot render" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "copyd")?
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let binary: Vec<pg.Param> = [bind.i64(1), bind.raw(pg.UNSPECIFIED, true, .Some(std.bytes.of_str("raw"))), bind.flag(true), bind.null()]
+        let nulled: Vec<pg.Param> = [bind.i64(2), bind.raw(pg.UNSPECIFIED, false, .Some([0u8])), bind.flag(true), bind.null()]
+        let refused: Vec<bool> = []
+        let first: Result<u64, pg.Error> = try copy_rows(mut conn, "bf_types_copyd", cols.view_of(), [move binary])
+        let second: Result<u64, pg.Error> = try copy_rows(mut conn, "bf_types_copyd", cols.view_of(), [move nulled])
+        refused.push(match move first {
+            .Err(err) => err is .Unsupported(_),
+            .Ok(_) => false
+        })
+        refused.push(match move second {
+            .Err(err) => err is .Unsupported(_),
+            .Ok(_) => false
+        })
+        let loaded: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_types_copyd", [])?, 0, 0)?
+        let usable: bool = is_usable(conn)
+        assert refused[0]
+        assert refused[1]
+        assert loaded == 0
+        assert usable
+    }
+}
+
+test "escapes survive a copy round trip" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "copye")?
+        let tricky: str = "tab\there\nnewline\\backslash\"quote'and"
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let loaded: u64 = copy_rows(mut conn, "bf_types_copye", cols.view_of(), [
+            [bind.i64(9), bind.text(tricky), bind.flag(false), bind.opt_i64(.None)]
+        ])?
+        assert loaded == 1
+        let back: str = cell(query_sql(mut conn, "SELECT label FROM bf_types_copye WHERE id = $1", [bind.i64(9)])?, 0, 0)?
+        assert back == tricky
+    }
+}
+
+/// Concatenates the wire chunks a `COPY TO` produced, so the test reads rows rather than segments.
+priv fn join_chunks(move chunks: Vec<Vec<u8>>) -> str fails { pg.Error } {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..chunks.len() {
+        all.push_bytes(chunks[i])
+    }
+    all.to_str() catch { err => fail pg.Error.Codec("bf_postgres: copy output is not utf8") }
+}

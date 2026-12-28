@@ -1,0 +1,83 @@
+/// Ordered native binds: Blood values turned into `pg.Param` in placeholder order.
+///
+/// Binds are positional, exactly like PostgreSQL's `$n` placeholders, so the normal call site is an
+/// array literal that borrows as `[pg.Param]`: `[bind.i64(7), bind.text("a")]`. Integer binds render
+/// in one allocation straight into the parameter buffer; `null` costs none.
+namespace bf_postgres.bind
+
+/// A SQL `NULL` bind.
+pub fn null() -> pg.Param {
+    pg.Param.null()
+}
+
+/// Text bind, sent as text with an unspecified OID so the server infers the target type.
+pub fn text(s: str) -> pg.Param {
+    pg.Param.text(s)
+}
+
+/// `bytea` bind in the driver's hex form (`\x...`), which also binds to `text` columns.
+pub fn bytea(data: [u8]) -> pg.Param {
+    pg.Param.text(pg.encode_bytea_hex(data))
+}
+
+/// Signed 64-bit integer bind rendered as decimal text.
+pub fn i64(value: i64) -> pg.Param {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20)
+    buf.push_i64(value)
+    pg.Param.ext(pg.UNSPECIFIED, false, .Some(move buf.into_vec()))
+}
+
+/// Unsigned 64-bit integer bind rendered as decimal text.
+pub fn u64(value: u64) -> pg.Param {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20)
+    buf.push_u64(value)
+    pg.Param.ext(pg.UNSPECIFIED, false, .Some(move buf.into_vec()))
+}
+
+/// Signed 32-bit integer bind, widened through the same decimal path as `i64`.
+pub fn i32(value: i32) -> pg.Param {
+    i64(value.to_i64())
+}
+
+/// Signed 16-bit integer bind.
+pub fn i16(value: i16) -> pg.Param {
+    i64(value.to_i64())
+}
+
+/// `true`/`false` bind in PostgreSQL's single-letter text form.
+pub fn flag(value: bool) -> pg.Param {
+    pg.Param.text(if value { "t" } else { "f" })
+}
+
+/// Optional text bind: `.None` becomes `NULL`.
+pub fn opt_text(value: Option<str>) -> pg.Param {
+    match value {
+        .Some(s) => text(s),
+        .None => null(),
+    }
+}
+
+/// Optional integer bind: `.None` becomes `NULL`.
+pub fn opt_i64(value: Option<i64>) -> pg.Param {
+    match value {
+        .Some(v) => i64(v),
+        .None => null(),
+    }
+}
+
+/// Optional `bytea` bind: `.None` becomes `NULL`.
+pub fn opt_bytea(value: Option<[u8]>) -> pg.Param {
+    match value {
+        .Some(data) => bytea(data),
+        .None => null(),
+    }
+}
+
+/// Explicit wire bind: an exact type OID, format flag, and the already-encoded payload.
+///
+/// Use this for the driver's rich types (`pg.Uuid.to_param`, `pg.Numeric.to_param`, `pg.Jsonb`,
+/// `pg.IntArray`, `pg.TextArray`, `pg.Timestamptz`, `pg.Date`, `pg.Range`) or to force a type the
+/// server cannot infer from context.
+pub fn raw(oid: u32, binary: bool, move bytes: Option<Vec<u8>>) -> pg.Param {
+    pg.Param.ext(oid, binary, move bytes)
+}

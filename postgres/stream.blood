@@ -1,0 +1,150 @@
+/// Streaming: bounded batches off a server-side cursor, on a connection the caller owns.
+///
+/// `pg` delivers a whole result set per query, so a large read streams with `DECLARE`/`FETCH` instead.
+/// The cursor is a linear handle that holds the connection: `open` takes it, `finish` or `abort` gives
+/// it back, so a half-read cursor cannot be dropped with a transaction still open.
+namespace bf_postgres
+
+/// A live cursor: an open transaction block plus the `FETCH` statement that reads it.
+pub linear struct Cursor {
+    priv conn: pg.Conn,
+    priv name: str,
+    priv fetch_sql: str,
+    priv columns: Vec<str>,
+    priv rows: u64,
+    priv drained: bool,
+    pub batch: u64,
+}
+
+/// Outcome of opening a cursor: the handle, or the connection back along with the reason it failed.
+pub enum CursorOpen {
+    Opened(Cursor),
+    Failed { conn: pg.Conn, error: pg.Error },
+}
+
+/// Declares `stmt` as a cursor reading `batch` rows per `fetch`.
+///
+/// `BEGIN` goes out as one simple-protocol message and `DECLARE` as one extended-protocol statement,
+/// which is what lets the cursor read `$n` binds: PostgreSQL refuses several commands in one prepared
+/// statement. The declaration is cached like any other statement, and each `fetch` costs one message.
+pub fn Cursor.open(move conn: pg.Conn, stmt: Stmt, params: [pg.Param], batch: u64) -> CursorOpen needs { std.sys.Net, std.sys.Poll } {
+    let held: pg.Conn = move conn
+    let arity: Result<(), PlanError> = try stmt.check(params.len())
+    match move arity {
+        .Err(err) => return .Failed { conn: move held, error: pg.Error.Protocol("bf_postgres: ${std.text.show(err)}") },
+        .Ok(_) => ()
+    }
+    if batch == 0 {
+        return .Failed { conn: move held, error: pg.Error.Protocol("bf_postgres: fetch batch must be at least 1") }
+    }
+    let named: Result<str, pg.Error> = try pg.quote_ident("bf_cur_${std.perf.now_ns()}")
+    let quoted: str = match move named {
+        .Ok(name) => name,
+        .Err(err) => return .Failed { conn: move held, error: err }
+    }
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_str("DECLARE ")
+    head.push_str(quoted)
+    head.push_str(" CURSOR FOR ")
+    head.push_str(stmt.sql)
+    let declared: Result<str, std.Malformed> = try head.to_str()
+    let declare_sql: str = match move declared {
+        .Ok(text) => text,
+        .Err(_) => return .Failed { conn: move held, error: pg.Error.Codec("bf_postgres: cursor statement is not utf8") }
+    }
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail.push_str("FETCH FORWARD ${batch} FROM ")
+    tail.push_str(quoted)
+    let fetched: Result<str, std.Malformed> = try tail.to_str()
+    let fetch_sql: str = match move fetched {
+        .Ok(text) => text,
+        .Err(_) => return .Failed { conn: move held, error: pg.Error.Codec("bf_postgres: fetch statement is not utf8") }
+    }
+    let began: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut held, "BEGIN")
+    match move began {
+        .Err(err) => {
+            quiet(mut held, "ROLLBACK")
+            return .Failed { conn: move held, error: err }
+        },
+        .Ok(_) => ()
+    }
+    let keyed: StmtId = StmtId.of(declare_sql)
+    let started: Result<i64, pg.Error> = try pg.Conn.exec(mut held, declare_sql, params, keyed.hash, .Auto)
+    match move started {
+        .Err(err) => {
+            quiet(mut held, "ROLLBACK")
+            .Failed { conn: move held, error: err }
+        },
+        .Ok(_) => .Opened(Cursor {
+            conn: move held,
+            name: quoted,
+            fetch_sql,
+            columns: [],
+            rows: 0,
+            drained: false,
+            batch
+        })
+    }
+}
+
+/// Reads the next batch. Empty `rows` means the cursor is exhausted, which `is_drained` also reports.
+pub fn Cursor.fetch(mut c: Cursor) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if c.drained { return empty_result() }
+    let results: Vec<pg.QueryResult> = pg.Conn.simple_query(mut c.conn, c.fetch_sql)?
+    let next: Result<pg.QueryResult, std.NotFound> = try results.pop()
+    let batch: pg.QueryResult = match move next {
+        .Ok(res) => res,
+        .Err(_) => {
+            c.drained = true
+            empty_result()
+        }
+    }
+    if c.columns.len() == 0 {
+        for i in 0..batch.fields.len() {
+            c.columns.push(batch.fields[i].name.clone())
+        }
+    }
+    c.rows += batch.rows.len()
+    if batch.rows.len() < c.batch { c.drained = true }
+    batch
+}
+
+/// Column names, taken from the first batch.
+pub fn Cursor.columns(c: Cursor) -> [str] { c.columns.view_of() }
+
+/// Rows read so far.
+pub fn Cursor.rows(c: Cursor) -> u64 { c.rows }
+
+/// True once a fetch came back short or empty.
+pub fn Cursor.is_drained(c: Cursor) -> bool { c.drained }
+
+/// Closes the cursor and commits, handing the connection back for further use.
+pub fn Cursor.finish(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let Cursor { conn, name, fetch_sql, columns, rows, drained, batch } = move c
+    let held: pg.Conn = move conn
+    let closed: str = "CLOSE ${name}"
+    quiet(mut held, closed)
+    let _ = (fetch_sql, columns, rows, drained, batch)
+    let ended: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut held, "COMMIT")
+    match move ended {
+        .Err(err) => {
+            pg.Conn.close(move held)
+            fail err
+        },
+        .Ok(_) => held
+    }
+}
+
+/// Rolls the cursor's transaction back and hands the connection back, ignoring clean-up failures.
+pub fn Cursor.abort(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Poll } {
+    let Cursor { conn, name, fetch_sql, columns, rows, drained, batch } = move c
+    let held: pg.Conn = move conn
+    let _ = (name, fetch_sql, columns, rows, drained, batch)
+    quiet(mut held, "ROLLBACK")
+    held
+}
+
+/// An empty result set, for a fetch with nothing left to return.
+priv fn empty_result() -> pg.QueryResult {
+    pg.QueryResult { fields: [], rows: [], rows_affected: 0, command_tag: "" }
+}

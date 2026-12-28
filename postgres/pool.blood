@@ -1,0 +1,154 @@
+/// Connection pooling over `pool.Pool<pg.Conn>`, with caller-owned connections kept first-class.
+///
+/// Every execution entry point (`exec`, `query`, `raw`, and the `*_sql` pair) takes a plain
+/// `pg.Conn`, so a call site either borrows a connection it already owns or leases one from a `Pool`.
+/// A lease carries the pool slot with it, so a connection cannot escape without being returned.
+namespace bf_postgres
+
+/// Lease over one pooled connection and the `pool` slot it must return to.
+pub linear struct Lease {
+    priv conn: pg.Conn,
+    priv ticket: pool.LeaseTicket,
+}
+
+/// Pool of connections to one database URL.
+pub linear struct Pool {
+    priv inner: pool.Pool<pg.Conn>,
+    priv url: str,
+    /// Connections this pool opened, as opposed to reused.
+    pub created: u64,
+    /// Connections retired rather than returned to the idle set.
+    pub broken: u64,
+}
+
+/// Builds a pool for `url`. Connections open lazily, on an acquire that finds no idle one.
+pub fn Pool.open(url: str, config: pool.Config) -> Pool fails { pool.Error } {
+    let inner: pool.Pool<pg.Conn> = pool.Pool.new(config)?
+    Pool { inner, url: url.clone(), created: 0, broken: 0 }
+}
+
+/// Checks out a connection, opening one when the idle set is empty.
+///
+/// Fails with `pool.Error.Full` at capacity and `pool.Error.Closed` once the pool is closed.
+pub fn Pool.acquire(mut p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+    match move p.inner.acquire(std.perf.now_ns())? {
+        .Reused{ value, ticket } => Lease { conn: move value, ticket: move ticket },
+        .Create{ ticket } => {
+            let made: Result<pg.Conn, pg.Error> = try connect(p.url)
+            match move made {
+                .Ok(conn) => {
+                    p.created += 1
+                    Lease { conn: move conn, ticket: move ticket }
+                },
+                .Err(err) => {
+                    p.inner.discard(move ticket)
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+/// Runs `body` on a leased connection and returns it, retiring the connection if `body` failed.
+pub fn Pool.with<T, E>(mut p: Pool, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error, E } {
+    let lease: Lease = p.acquire()?
+    let healthy: bool = false
+    defer {
+        p.ret(move lease, healthy)
+    }
+    let value: T = body(mut lease.conn)?
+    healthy = true
+    value
+}
+
+/// Hands a lease back, keeping the connection for reuse while it is usable.
+pub fn Pool.release(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll } {
+    p.ret(move lease, true)
+}
+
+/// Hands a lease back and retires its connection, so nothing further runs on it.
+pub fn Pool.discard(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll } {
+    p.ret(move lease, false)
+}
+
+/// Returns the pool slot, closing the connection when it is unhealthy or when the pool has no room
+/// left for it.
+priv fn Pool.ret(mut p: Pool, move lease: Lease, healthy: bool) needs { std.sys.Net, std.sys.Poll } {
+    let Lease { conn, ticket } = move lease
+    let usable: bool = healthy && !conn.is_closed() && pg.Conn.tx_status(conn) is .Idle
+    if !usable { p.broken += 1 }
+    let spill: Option<pg.Conn> = p.inner.release_if_healthy(move ticket, move conn, usable, std.perf.now_ns())
+    match move spill {
+        .Some(spilled) => pg.Conn.close(move spilled),
+        .None => ()
+    }
+}
+
+/// Closes every connection in `conns`, draining the vector as it goes.
+priv fn close_all(move conns: Vec<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
+    for conn in move conns {
+        pg.Conn.close(move conn)
+    }
+}
+
+/// Idle, in-use and lifetime counters for this pool.
+pub fn Pool.stats(p: Pool) -> pool.Stats { p.inner.stats() }
+
+/// Closes the connections whose idle time or age has expired and returns how many were retired.
+pub fn Pool.evict(mut p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let stale: Vec<pg.Conn> = p.inner.evict_expired(std.perf.now_ns())
+    let retired: u64 = stale.len()
+    close_all(move stale)
+    retired
+}
+
+/// Closes the pool and every connection it still holds.
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { inner, url, created, broken } = move p
+    let summary: str = "${url} opened=${created} retired=${broken}"
+    let _ = summary
+    close_all(move inner.close())
+    close_all(move inner.into_idle())
+}
+
+/// True while the pool still accepts acquires.
+pub fn Pool.is_open(p: Pool) -> bool { !p.inner.is_closed() }
+
+/// Runs a statement on a leased connection and returns rows affected.
+pub fn Pool.exec(mut p: Pool, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+    p.with<u64, pg.Error>(|mut conn: pg.Conn| -> u64 { exec(mut conn, stmt, params)? })?
+}
+
+/// Queries on a leased connection. See `Pool.exec`.
+pub fn Pool.query(mut p: Pool, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+    p.with<pg.QueryResult, pg.Error>(|mut conn: pg.Conn| -> pg.QueryResult { query(mut conn, stmt, params)? })?
+}
+
+/// Runs statements on a leased connection, then hands it back with `Pool.release`.
+pub fn Lease.exec(mut l: Lease, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    exec(mut l.conn, stmt, params)?
+}
+
+/// Queries through a leased connection.
+pub fn Lease.query(mut l: Lease, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    query(mut l.conn, stmt, params)?
+}
+
+/// Scan-and-run in one step through a leased connection.
+pub fn Lease.query_sql(mut l: Lease, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    query_sql(mut l.conn, sql, params)?
+}
+
+/// The simple query protocol through a leased connection.
+pub fn Lease.raw(mut l: Lease, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    raw(mut l.conn, sql)?
+}
+
+/// Server process id behind the lease, for `cancel` and `terminate`.
+pub fn Lease.pid(l: Lease) -> u32 { pg.Conn.backend_pid(l.conn) }
+
+/// Prepared statements the leased connection is holding.
+pub fn Lease.cached(l: Lease) -> u64 { pg.Conn.cached_stmt_count(l.conn) }
+
+/// True while the leased connection is still worth pooling.
+pub fn Lease.is_sane(l: Lease) -> bool { is_usable(l.conn) }

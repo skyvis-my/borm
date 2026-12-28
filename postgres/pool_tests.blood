@@ -1,0 +1,172 @@
+namespace bf_postgres
+
+test "a pool reuses one connection across leases" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 2 })?
+        defer move pool.close()
+        let seeded: u64 = pool.with<u64, pg.Error>(|mut c: pg.Conn| -> u64 {
+            setup(mut c, "poola")?
+            1
+        })?
+        assert seeded == 1
+        assert pool.created == 1
+        assert pool.broken == 0
+        assert pool.stats().idle == 1
+        assert pool.stats().in_use == 0
+        // Nothing between the acquire and the release may `?`, or the lease would escape the failure.
+        let keyed: Stmt = Stmt.of(r"SELECT v FROM bf_kv_poola WHERE k = $1")?
+        let first: Lease = pool.acquire()?
+        let pid: u32 = first.pid()
+        let sane: bool = first.is_sane()
+        let before: u64 = first.cached()
+        let simple: Result<Vec<pg.QueryResult>, pg.Error> = try first.raw("SELECT 1")
+        let probe: Result<pg.QueryResult, pg.Error> = try first.query(keyed, [bind.text("c")])
+        let after: u64 = first.cached()
+        pool.release(move first)
+        assert pid > 0
+        assert sane
+        assert simple?.len() == 1
+        assert before == 0
+        assert after == 1
+        match move probe {
+            .Ok(res) => assert i64_cell(res, 0, 0)? == 3,
+            .Err(err) => fail err
+        }
+        assert pool.stats().idle == 1
+        let second: Lease = pool.acquire()?
+        let reused: u32 = second.pid()
+        let kept: u64 = second.cached()
+        pool.release(move second)
+        assert reused == pid
+        assert kept == 1
+        assert pool.stats().hits == 2
+        assert pool.stats().misses == 1
+        assert pool.stats().idle == 1
+        assert pool.created == 1
+        assert pool.is_open()
+    }
+}
+
+test "pool exec and query run on a leased connection" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 3 })?
+        defer move pool.close()
+        setup_via(mut pool, "poolb")?
+        let read: Stmt = Stmt.of(r"SELECT v FROM bf_kv_poolb WHERE k = $1")?
+        let res: pg.QueryResult = pool.query(read, [bind.text("b")])?
+        assert i64_cell(res, 0, 0)? == 2
+        let write: Stmt = Stmt.of("UPDATE bf_kv_poolb SET v = v + $1 WHERE k = $2")?
+        assert pool.exec(write, [bind.i64(5), bind.text("b")])? == 1
+        assert i64_cell(pool.query(read, [bind.text("b")])?, 0, 0)? == 7
+        assert pool.stats().in_use == 0
+        assert pool.stats().idle == 1
+        assert pool.created == 1
+        assert pool.broken == 0
+    }
+}
+
+test "with hands a failing connection back retired" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 2 })?
+        defer move pool.close()
+        setup_via(mut pool, "poolc")?
+        // `with` names two failure rows, which no catch site can tell apart, so the value is read as
+        // an `Option` and the retirement itself comes from the pool's counters.
+        let got: Option<u64> = try pool.with<u64, pg.Error>(|mut c: pg.Conn| -> u64 {
+            query_sql(mut c, "SELECT v FROM bf_no_such_table", [])?
+            0
+        })
+        let retired: bool = got.is_none()
+        assert retired
+        assert pool.broken == 1
+        assert pool.stats().invalidated == 1
+        assert pool.stats().idle == 0
+        let left: u64 = pool.query(Stmt.of(r"SELECT count(*) FROM bf_kv_poolc")?, [])?.rows.len()
+        assert left == 1
+        assert pool.created == 2
+    }
+}
+
+test "a lease retired on discard never returns to the idle set" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 2 })?
+        defer move pool.close()
+        setup_via(mut pool, "poolf")?
+        let lease: Lease = pool.acquire()?
+        let bad: Result<pg.QueryResult, pg.Error> = try lease.query_sql("SELECT v FROM bf_no_such_table", [])
+        let server_error: bool = match move bad {
+            .Err(err) => err is .Server(_),
+            .Ok(_) => false
+        }
+        let sane: bool = lease.is_sane()
+        pool.discard(move lease)
+        assert server_error
+        assert sane
+        assert pool.broken == 1
+        assert pool.stats().invalidated == 1
+        assert pool.stats().idle == 0
+        assert pool.created == 1
+        assert pool.query(Stmt.of(r"SELECT count(*) FROM bf_kv_poolf")?, [])?.rows.len() == 1
+    }
+}
+
+test "the pool stops at max_size" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        setup_via(mut pool, "poold")?
+        let held: Lease = pool.acquire()?
+        // `pool.Error.Full` is the only refusal that also bumps `rejected_full`, so the counter
+        // identifies the failure without a second row to catch.
+        let full: Option<Lease> = try pool.acquire()
+        let busy: u64 = pool.stats().in_use
+        let rejects: u64 = pool.stats().rejected_full
+        pool.release(move held)
+        match move full {
+            .Some(extra) => {
+                pool.release(move extra)
+                assert false
+            },
+            .None => assert true
+        }
+        assert busy == 1
+        assert rejects == 1
+        assert pool.evict() == 0
+        assert pool.stats().idle == 1
+    }
+}
+
+test "an existing connection is used exactly as a pooled one is" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "poole")?
+        let stmt: Stmt = Stmt.of(r"SELECT v FROM bf_kv_poole WHERE k = $1")?
+        let direct: i64 = i64_cell(query(mut conn, stmt, [bind.text("a")])?, 0, 0)?
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        let pooled: i64 = i64_cell(pool.query(stmt, [bind.text("a")])?, 0, 0)?
+        assert direct == pooled
+        let _ = raw(mut conn, "DROP TABLE IF EXISTS bf_kv_poole; DROP TABLE IF EXISTS bf_types_poole")?
+    }
+}
+
+/// Runs the fixture setup on a leased connection, so a pool test prepares without a second socket.
+priv fn setup_via(mut p: Pool, who: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+    p.with<u64, pg.Error>(|mut c: pg.Conn| -> u64 {
+        setup(mut c, who)?
+        1
+    })?
+}

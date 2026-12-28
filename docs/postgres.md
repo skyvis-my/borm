@@ -18,7 +18,9 @@ let result = bf_pg_versions.get_or_insert(mut conn, plan, [
 The plan holds SQL strings built once. Supply exactly two parameters in key,
 value order. Use a non-null, immutable unique key and a distinct writable
 value column. The [native example](../examples/versions/main.blood) runs
-all three operations. The adapter leaves ordinary inserts and upserts alone.
+all three operations. It passes the chosen update and merge SQL to
+[`bf_postgres.plan`](../postgres/exec.blood) once and reuses the prepared merge
+for both branches. The probe verifies that only two cache entries remain. The adapter leaves ordinary inserts and upserts alone.
 
 | Operation | 17 | 18 | 19 |
 | --- | --- | --- | --- |

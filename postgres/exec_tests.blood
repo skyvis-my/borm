@@ -1,0 +1,166 @@
+namespace bf_postgres
+
+test "planned statement binds in placeholder order" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec1")?
+        let stmt: Stmt = Stmt.of(r"SELECT v, k, note FROM bf_kv_exec1 WHERE k = $1 AND v >= $2")?
+        assert stmt.arity == 2
+        let res: pg.QueryResult = query(mut conn, stmt, [bind.text("b"), bind.i64(1)])?
+        assert res.command_tag == "SELECT 1"
+        assert nrows(res) == 1
+        assert i64_cell(res, 0, 0)? == 2
+        assert cell(res, 0, 1)? == "b"
+        assert cell_opt(res, 0, 2)?.is_none()
+        let again: pg.QueryResult = query(mut conn, stmt, [bind.text("c"), bind.i64(3)])?
+        assert cell(again, 0, 1)? == "c"
+        assert is_usable(conn)
+    }
+}
+
+test "placeholders repeat without extra binds" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec2")?
+        let stmt: Stmt = Stmt.of(r"SELECT k FROM bf_kv_exec2 WHERE k = $1 or k = $1 or v > 1024")?
+        assert stmt.arity == 1
+        let res: pg.QueryResult = query(mut conn, stmt, [bind.text("a")])?
+        assert nrows(res) == 1
+    }
+}
+
+test "reusing a statement fills the prepared cache" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec3")?
+        assert cached_stmts(conn) == 0
+        let stmt: Stmt = Stmt.of(r"SELECT count(*) FROM bf_kv_exec3 WHERE v > $1")?
+        for i in 0..4 {
+            let res: pg.QueryResult = query(mut conn, stmt, [bind.i64(i.to_i64())])?
+            assert i64_cell(res, 0, 0)? >= 0
+        }
+        assert cached_stmts(conn) == 1
+        clear_cache(mut conn)
+        assert cached_stmts(conn) == 0
+        let once: Stmt = Stmt.of(r"SELECT v FROM bf_kv_exec3 WHERE k = $1")?
+        let _ = query_once(mut conn, once, [bind.text("a")])?
+        assert cached_stmts(conn) == 0
+    }
+}
+
+test "null and optional binds reach the server as null" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec4")?
+        let insert: Stmt = Stmt.of("INSERT INTO bf_kv_exec4 (k, v, note) VALUES ($1, $2, $3)")?
+        let rows: u64 = exec(mut conn, insert, [bind.text("n1"), bind.i64(40), bind.null()])?
+        assert rows == 1
+        let rows2: u64 = exec(mut conn, insert, [bind.text("n2"), bind.i64(41), bind.opt_text(.None)])?
+        assert rows2 == 1
+        let rows3: u64 = exec(mut conn, insert, [bind.text("n3"), bind.i64(42), bind.opt_text(.Some("kept"))])?
+        assert rows3 == 1
+        let res: pg.QueryResult = query_sql(mut conn, "SELECT note FROM bf_kv_exec4 WHERE k = $1", [bind.text("n1")])?
+        assert cell_opt(res, 0, 0)?.is_none()
+        let kept: pg.QueryResult = query_sql(mut conn, "SELECT note FROM bf_kv_exec4 WHERE k = $1", [bind.text("n3")])?
+        assert cell(kept, 0, 0)? == "kept"
+    }
+}
+
+test "native integer and boolean binds round-trip" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec5")?
+        let insert: Stmt = Stmt.of("INSERT INTO bf_types_exec5 (id, label, flag, score) VALUES ($1, $2, $3, $4)")?
+        exec(mut conn, insert, [bind.i64(-9), bind.text("neg"), bind.flag(false), bind.i32(-7)])?
+        exec(mut conn, insert, [bind.u64(9), bind.bytea("by"), bind.flag(true), bind.i64(7)])?
+        let res: pg.QueryResult = query(mut conn, Stmt.of("SELECT id, label, flag, score FROM bf_types_exec5 ORDER BY id")?, [])?
+        assert nrows(res) == 2
+        assert i64_cell(res, 0, 0)? == -9
+        assert pg.decode_bool(cell(res, 0, 2)?)? == false
+        assert i64_cell(res, 1, 0)? == 9
+        assert pg.decode_bool(cell(res, 1, 2)?)? == true
+        assert i64_cell(res, 1, 3)? == 7
+    }
+}
+
+test "an arity mismatch is refused without a round trip" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec6")?
+        assert plan_error(r"SELECT $1", 2) == .Some(PlanError.Arity { placeholders: 1, binds: 2 })
+        assert plan_error(r"SELECT v FROM nonexistent_table $1", 1).is_none()
+        let err: Option<pg.Error> = query_sql_error(mut conn, "this is not sql $1", [bind.i64(1), bind.i64(2)])
+        match move err {
+            .Some(e) => assert e is .Protocol(_),
+            .None => assert false
+        }
+        assert is_usable(conn)
+        assert check_idle(mut conn)
+        let still: pg.QueryResult = query_sql(mut conn, "SELECT v FROM bf_kv_exec6 WHERE k = $1", [bind.text("a")])?
+        assert i64_cell(still, 0, 0)? == 1
+    }
+}
+
+test "one-shot SQL matches the static path" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec7")?
+        let stmt: Stmt = Stmt.of(r"SELECT v FROM bf_kv_exec7 WHERE k = $1")?
+        let static_res: pg.QueryResult = query(mut conn, stmt, [bind.text("c")])?
+        let dynamic_res: pg.QueryResult = query_sql(mut conn, r"SELECT v FROM bf_kv_exec7 WHERE k = $1", [bind.text("c")])?
+        assert i64_cell(static_res, 0, 0)? == i64_cell(dynamic_res, 0, 0)?
+        let affected: u64 = exec_sql(mut conn, "UPDATE bf_kv_exec7 SET v = v + $1 WHERE k = $2", [bind.i64(10), bind.text("c")])?
+        assert affected == 1
+        let raised: pg.QueryResult = query(mut conn, stmt, [bind.text("c")])?
+        assert i64_cell(raised, 0, 0)? == 13
+        assert exec_sql_error(mut conn, "UPDATE bf_kv_exec7 SET v = v + $1 WHERE k = $2", [bind.i64(1)]) is .Some(_)
+    }
+}
+
+test "raw runs several statements in one call" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec8")?
+        let results: Vec<pg.QueryResult> = raw(mut conn, "SELECT v FROM bf_kv_exec8 WHERE k = 'a'; UPDATE bf_kv_exec8 SET v = 0 WHERE k = 'a'")?
+        assert results.len() == 2
+        assert results[0].command_tag == "SELECT 1"
+        assert results[1].command_tag == "UPDATE 1"
+        assert i64_cell(results[0], 0, 0)? == 1
+    }
+}
+
+test "server errors keep their SQLSTATE" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "exec9")?
+        let err: Option<pg.Error> = exec_sql_error(mut conn, "INSERT INTO bf_kv_exec9 (k, v) VALUES ($1, $2)", [bind.text("a"), bind.i64(9)])
+        match move err {
+            .Some(e) => {
+                assert unique_violation(e)
+                let code: str = match sqlstate_of(e) { .Some(c) => c, .None => "" }
+                assert code == "23505"
+                assert !query_cancelled(e)
+            },
+            .None => assert false
+        }
+        assert is_usable(conn)
+    }
+}
