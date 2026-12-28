@@ -83,27 +83,129 @@ Run bloodflow studio with no flags to serve the browser view on 127.0.0.1, open 
 ## Solve common problems
 If bloodflow is not found, re-export PATH and run the commands from the folder holding bloodflow.json. init refuses a folder that already has a config; pass --force to replace that file and leave the others untouched. status --exit-code ends with code 4 while migrations are pending and 0 once the database matches, so CI can gate on it. studio --query rejects writes with a read-only notice; add --allow-write only when you mean to change data.
 # schema|Write queries|Schema and mutations
-Define the catalog once, then render the schema and write statements for the target engine. The following Blood fragments use the catalog example’s notices table.
-## Render DDL
-Add tables in declaration order. Ask the schema for the dialect’s DDL to validate its definitions and generate a creation script.
+Define a notices table once, render it for two databases, then insert a row and read back the values the database stored.
+## Describe a table
+Columns are held in declaration order. Finish a column, then attach the key and the index to the table.
+~~~Blood
+let notices = bf_schema.Table.new("notices")
+notices.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.int()))
+notices.add_column(bf_schema.Column.new("title", bf_schema.ColumnType.text()))
+let detail = bf_schema.Column.new("detail", bf_schema.ColumnType.text())
+detail.nullable = true
+notices.add_column(detail)
+let priority = bf_schema.Column.new("priority", bf_schema.ColumnType.int())
+priority.default_value = .Some(bf_schema.DefaultValue.integer(0))
+notices.add_column(priority)
+let created = bf_schema.Column.new("created_at", bf_schema.ColumnType.timestamp_tz(6))
+created.default_value = .Some(bf_schema.DefaultValue.raw("current_timestamp"))
+notices.add_column(created)
+notices.set_primary_key(bf_schema.PrimaryKey.of(["id"]))
+notices.add_index(bf_schema.Index.new("notices_title", [bf_schema.IndexColumn.of("title")]))
+~~~
+Set each column’s nullability and default before adding it to the table. Here detail can be null, priority defaults to zero and the database supplies the creation time.
+## Render the creation script
+Add a copy of the table to the schema. Keep the original for building writes below.
 ~~~Blood
 let schema = bf_schema.Db.new()
-schema.add_table(catalog.ddl.notices())
-let ddl = schema.ddl(.Sqlite)?
+schema.add_table(notices.clone())
+let script = schema.ddl(.Postgres)?
+let lite = schema.ddl(.Sqlite)?
 ~~~
-Run make ddl to inspect build/notices.pg.sql, build/notices.sqlite.sql and build/notices.json. Use Db.problems to collect validation errors before emitting a script.
-## Insert a notice
-The builder keeps the statement separate from the values. PostgreSQL uses $1 and $2. SQLite uses ?1 and ?2. Let the builder handle placeholders even when the input contains quotes.
+PostgreSQL keeps the written types and names the key after the table and its column.
+~~~SQL
+CREATE TABLE "notices" (
+  "id" integer NOT NULL,
+  "title" text NOT NULL,
+  "detail" text,
+  "priority" integer NOT NULL DEFAULT 0,
+  "created_at" timestamp(6) with time zone NOT NULL DEFAULT current_timestamp,
+  CONSTRAINT "notices_id_pk" PRIMARY KEY ("id")
+);
+
+CREATE INDEX "notices_title" ON "notices" ("title");
+~~~
+SQLite uses an inline integer primary key and stores the timestamp as text.
+~~~SQL
+CREATE TABLE "notices" (
+  "id" integer PRIMARY KEY NOT NULL,
+  "title" text NOT NULL,
+  "detail" text,
+  "priority" integer NOT NULL DEFAULT 0,
+  "created_at" text NOT NULL DEFAULT current_timestamp
+);
+
+CREATE INDEX "notices_title" ON "notices" ("title");
+~~~
+Run make ddl to compare build/notices.pg.sql and build/notices.sqlite.sql. The same command writes a JSON snapshot to build/notices.json.
+## Check before you emit
+problems returns every way a schema would be refused, in declaration order, and each error carries a stable code and a message. validate returns the first refusal, which is what Db.ddl calls before it writes anything.
 ~~~Blood
+let shaky = bf_schema.Table.new("shaky")
+shaky.schema = "crm"
+shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.int()))
+shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.text()))
+let audit = bf_schema.Db.new()
+audit.add_sequence(bf_schema.Sequence.new("shaky_id"))
+audit.add_table(shaky)
+let found = audit.problems(.Sqlite)
+~~~
+Three refusals, in the order the objects were declared.
+~~~Text
+dialect.unsupported :: standalone sequences is not supported on sqlite
+dialect.unsupported :: table schemas is not supported on sqlite
+name.duplicate :: duplicate column name 'id'
+~~~
+## Write a row
+Convert the validated table once, then build one statement per dialect. Placeholder numbers come from the bind list as it grows, so the text and the values cannot drift apart.
+~~~Blood
+let table = bloodflow.schema.writable(notices.clone())?
 let insert = bf_mutations.Insert {
-    table: bloodflow.schema.writable(catalog.ddl.notices())?
+    table: table.clone()
     cols: ["id", "title"]
     rows: [[.Int(42), .Text("O'Brien")]]
+    returning: .Only(["id", "title", "detail"])
 }
-let write = insert.build(.Sqlite)?
+let write = insert.build(.Postgres)?
 let binds = bloodflow.sql_driver.params(write)
 ~~~
-Add multiple rows with the same column order for a bulk insert. Use a returning projection for callers that need database-generated values. Inspect examples/catalog/main.blood for the PostgreSQL execution path.
+~~~SQL
+INSERT INTO "notices" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail"
+~~~
+The apostrophe in the title stays in the bound value. SQLite uses ?1 and ?2 for the same two parameters. Leaving priority out lets the database apply its default. Binding an explicit null to detail clears the field.
+## React to a conflict
+~~~Blood
+let upsert = bf_mutations.Insert {
+    table: table.clone()
+    cols: ["id", "title"]
+    rows: [[.Int(42), .Text("Rewritten")]]
+    conflict: .Some(bf_mutations.Conflict.DoUpdate {
+        target: .Columns(["id"])
+        sets: [bf_mutations.Assignment.excluded("title"),
+               bf_mutations.Assignment.raw("created_at", "current_timestamp")]
+        check: .None
+    })
+    returning: .Only(["id", "title"])
+}
+let saved = upsert.build(.Postgres)?
+~~~
+~~~SQL
+INSERT INTO "notices" ("id", "title") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "title" = excluded."title", "created_at" = current_timestamp RETURNING "id", "title"
+~~~
+## Change and remove rows
+Update and Delete bind their values the same way and join their filters with AND.
+~~~Blood
+let patch = bf_mutations.Update { table: table.clone() }
+    .set("title", .Text("Reviewed"))
+    .patch([bf_mutations.Change.clear("detail"), bf_mutations.Change.keep("priority")])
+    .filter(bf_mutations.Predicate.cmp(.Eq, "id", .Int(42)))
+let updated = patch.build(.Postgres)?
+~~~
+~~~SQL
+UPDATE "notices" SET "title" = $1, "detail" = $2 WHERE "id" = $3
+~~~
+Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.
+## Run the example
+Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.
 # select||Select and bind
 Keep the predicate value separate from the SQL text and the projected columns in the same order as the row decoder.
 ## Define a row
