@@ -1,0 +1,105 @@
+/// Ordering items: direction and null placement (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// Sort direction.
+@derive(Copy, Eq, Show)
+pub enum Dir {
+    Asc,
+    Desc,
+}
+
+/// Where `NULL` rows sort within the direction.
+@derive(Copy, Eq, Show)
+pub enum Nulls {
+    First,
+    Last,
+}
+
+/// The SQL spelling of `d`.
+pub fn Dir.keyword(d: Dir) -> str {
+    match d {
+        Dir.Asc => "ASC",
+        Dir.Desc => "DESC",
+    }
+}
+
+/// The SQL spelling of `n`.
+pub fn Nulls.keyword(n: Nulls) -> str {
+    match n {
+        Nulls.First => "NULLS FIRST",
+        Nulls.Last => "NULLS LAST",
+    }
+}
+
+/// One `ORDER BY` item, always written with an explicit `NULLS` clause.
+///
+/// The dialects disagree by default: PostgreSQL sorts `ASC NULLS LAST` and `DESC NULLS FIRST`,
+/// while SQLite sorts `ASC NULLS FIRST` and `DESC NULLS LAST`. Emitting the clause keeps one
+/// fragment ordering the same on both, which a keyset cursor depends on. `NULLS FIRST` and
+/// `NULLS LAST` need SQLite 3.30 or newer (Cloudflare D1 bundles a later version).
+@derive(Eq, Show)
+pub struct Order {
+    priv e: Expr,
+}
+
+/// One ordering item for `dir` and `nulls`. Records `Error.EmptyList` when the expression is empty.
+pub fn order<A: ToExpr>(a: A, dir: Dir, nulls: Nulls) -> Order {
+    let inner: Expr = a.to_expr()
+    let out: Expr = empty()
+    if inner.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Order { e: out }
+    }
+    push_expr(mut out, inner)
+    push_text(mut out, " ")
+    push_text(mut out, dir.keyword())
+    push_text(mut out, " ")
+    push_text(mut out, nulls.keyword())
+    Order { e: out }
+}
+
+/// `ASC NULLS LAST` (the PostgreSQL default, so `asc` matches an unqualified PostgreSQL sort).
+pub fn asc<A: ToExpr>(a: A) -> Order { order(a, Dir.Asc, Nulls.Last) }
+
+/// `DESC NULLS FIRST` (the PostgreSQL default, so `desc` matches an unqualified PostgreSQL sort).
+pub fn desc<A: ToExpr>(a: A) -> Order { order(a, Dir.Desc, Nulls.First) }
+
+/// The item as a fragment, for a `DISTINCT ON` list or an index expression.
+pub fn Order.expr(o: Order) -> Expr { o.e.clone() }
+
+/// Give up the item's expression.
+pub fn Order.into_expr(move o: Order) -> Expr { move o.e }
+
+/// True when the item emits nothing.
+pub fn Order.is_empty(o: Order) -> bool { o.e.is_empty() }
+
+/// True when no error is recorded.
+pub fn Order.is_ok(o: Order) -> bool { o.e.is_ok() }
+
+/// The first error recorded while building `o`.
+pub fn Order.error(o: Order) -> Option<Error> { o.e.error() }
+
+/// Number of bind slots in `o`.
+pub fn Order.bind_count(o: Order) -> u64 { o.e.bind_count() }
+
+/// Number of unresolved `param` holes in `o`.
+pub fn Order.open_params(o: Order) -> u64 { o.e.open_params() }
+
+/// Whether `o` literal text depends on data rather than program structure.
+pub fn Order.is_dynamic(o: Order) -> bool { o.e.is_dynamic() }
+
+/// Render the item for `d` as numbered placeholders with ordered binds.
+pub fn Order.render(o: Order, d: Dialect) -> Built fails { Error } {
+    o.e.render(d)?
+}
+
+/// Comma-separated ordering items, skipping empty ones. Returns an empty fragment when nothing
+/// remains, so a caller can omit the whole `ORDER BY` clause.
+pub fn order_items(parts: [Order]) -> Expr {
+    let items: Vec<Expr> = Vec.with_capacity<Expr>(parts.len())
+    let n: u64 = parts.len()
+    for i in 0u64..n {
+        items.push(parts[i].e.clone())
+    }
+    join_exprs(items.view_of(), ", ")
+}

@@ -1,0 +1,56 @@
+namespace bf_expressions
+
+/// `n` lowercase letters, for the identifier length boundary.
+priv fn letters(n: u64) -> str {
+    let s: str = ""
+    for _ in 0u64..n {
+        std.text.push_byte(mut s, 'a')
+    }
+    s
+}
+
+test "single identifiers are validated and quoted" {
+    assert Ident.of("users")?.rendered() == "\"users\""
+    assert Ident.of("_private")?.rendered() == "\"_private\""
+    assert Ident.of("col2")?.rendered() == "\"col2\""
+    assert Ident.of("users")?.view() == "\"users\""
+    assert Ident.of("t")?.expr().render(Dialect.Sqlite)?.sql == "\"t\""
+}
+
+test "rejected names never reach SQL" {
+    for bad in ["", "1x", "a b", "a-b", "a;b", "a\"b", "a--b", "a/*b", "ünïcode", "t.x"] {
+        match (try Ident.of(bad)) {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == Error.InvalidIdentifier,
+        }
+        assert !is_identifier(bad)
+    }
+}
+
+test "identifier length follows the sql limit" {
+    assert is_identifier(letters(sql.MAX_IDENT_LEN))
+    assert !is_identifier(letters(sql.MAX_IDENT_LEN + 1u64))
+    assert Ident.of(letters(sql.MAX_IDENT_LEN))?.rendered().len() == sql.MAX_IDENT_LEN + 2u64
+    assert (try Ident.of(letters(sql.MAX_IDENT_LEN + 1u64))).is_err()
+}
+
+test "qualified chains quote each segment" {
+    assert Ident.qualified(["public", "users", "id"])?.rendered() == "\"public\".\"users\".\"id\""
+    assert qualified(["s", "t", "c"])?.render(Dialect.Postgres)?.sql == "\"s\".\"t\".\"c\""
+    assert column_of("orders", "id")?.render(Dialect.Sqlite)?.sql == "\"orders\".\"id\""
+    match (try Ident.qualified(["ok", "bad name"])) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.InvalidIdentifier,
+    }
+    match (try Ident.qualified([])) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.EmptyList,
+    }
+}
+
+test "binds never come from identifiers" {
+    let e: Expr = qualified(["main", "events", "name"])?
+    assert e.bind_count() == 0u64
+    assert !e.is_dynamic()
+    assert e.render(Dialect.Postgres)?.binds.len() == 0u64
+}

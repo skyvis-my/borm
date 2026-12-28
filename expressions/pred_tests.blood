@@ -1,0 +1,138 @@
+namespace bf_expressions
+
+/// Render a condition for both dialects, pinning each placeholder form (`$n` and `?n`).
+priv fn pred_both(p: Pred, pg: str, lite: str) fails { Error } {
+    assert p.render(Dialect.Postgres)?.sql == pg
+    assert p.render(Dialect.Sqlite)?.sql == lite
+}
+
+/// Render a condition for one dialect only.
+priv fn pred_on(p: Pred, d: Dialect, want: str) fails { Error } {
+    assert p.render(d)?.sql == want
+}
+
+/// Assert that rendering `p` for `d` fails with `want`.
+priv fn pred_fails(p: Pred, d: Dialect, want: Error) {
+    match (try p.render(d)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == want,
+    }
+}
+
+/// A condition that means "no condition".
+priv fn empty_pred() -> Pred { Pred { e: empty() } }
+
+test "comparisons bind both sides and keep order" {
+    let p: Pred = gt(column("age")?, 18i64)
+    pred_both(p, "\"age\" > $1", "\"age\" > ?1")?
+    let lite: Built = p.render(Dialect.Sqlite)?
+    assert lite.sql == "\"age\" > ?1"
+    assert lite.binds[0] == sql.int(18i64)
+    pred_both(eq(column("name")?, "bo"), "\"name\" = $1", "\"name\" = ?1")?
+    pred_both(ne(column("a")?, column("b")?), "\"a\" <> \"b\"", "\"a\" <> \"b\"")?
+    pred_both(le(column("a")?, 1i64), "\"a\" <= $1", "\"a\" <= ?1")?
+    pred_both(lt(column("a")?, 1i64), "\"a\" < $1", "\"a\" < ?1")?
+    pred_both(ge(column("a")?, 1i64), "\"a\" >= $1", "\"a\" >= ?1")?
+}
+
+test "null and boolean tests emit no binds" {
+    pred_both(is_null(column("x")?), "\"x\" IS NULL", "\"x\" IS NULL")?
+    pred_both(is_not_null(column("x")?), "\"x\" IS NOT NULL", "\"x\" IS NOT NULL")?
+    pred_both(is_true(column("ok")?), "\"ok\" IS TRUE", "\"ok\" IS TRUE")?
+    pred_both(is_false(column("ok")?), "\"ok\" IS FALSE", "\"ok\" IS FALSE")?
+    pred_both(is_not_true(column("ok")?), "\"ok\" IS NOT TRUE", "\"ok\" IS NOT TRUE")?
+    pred_both(is_not_false(column("ok")?), "\"ok\" IS NOT FALSE", "\"ok\" IS NOT FALSE")?
+    assert is_null(column("x")?).bind_count() == 0u64
+}
+
+test "dialect-only spellings fail at render instead of emitting invalid SQL" {
+    let pg_only: Error = Error.DialectMismatch { required: Dialect.Postgres, actual: Dialect.Sqlite }
+    let lite_only: Error = Error.DialectMismatch { required: Dialect.Sqlite, actual: Dialect.Postgres }
+    pred_on(ilike(column("a")?, "x%"), Dialect.Postgres, "\"a\" ILIKE $1")?
+    pred_fails(ilike(column("a")?, "x%"), Dialect.Sqlite, pg_only)
+    pred_on(glob(column("a")?, "x*"), Dialect.Sqlite, "\"a\" GLOB ?1")?
+    pred_fails(glob(column("a")?, "x*"), Dialect.Postgres, lite_only)
+    pred_on(is_unknown(column("a")?), Dialect.Postgres, "\"a\" IS UNKNOWN")?
+    pred_fails(is_unknown(column("a")?), Dialect.Sqlite, pg_only)
+    assert ilike(column("a")?, "x%").is_ok()
+}
+
+test "patterns bind the pattern value" {
+    pred_both(like(column("path")?, "/a/%"), "\"path\" LIKE $1", "\"path\" LIKE ?1")?
+    pred_both(not_like(column("path")?, "/a/%"), "\"path\" NOT LIKE $1", "\"path\" NOT LIKE ?1")?
+    let b: Built = like(column("path")?, "/a/%").render(Dialect.Postgres)?
+    assert b.binds[0] == sql.text("/a/%")
+}
+
+test "empty IN lists select nothing or everything, never invalid SQL" {
+    let no_ids: Vec<i64> = Vec.new<i64>()
+    pred_both(in_list(column("id")?, no_ids), "1 = 0", "1 = 0")?
+    pred_both(not_in_list(column("id")?, no_ids), "1 = 1", "1 = 1")?
+    assert !in_list(column("id")?, no_ids).is_dynamic()
+    assert in_list(column("id")?, [1i64]).is_dynamic()
+    pred_both(in_list(column("id")?, [1i64, 2i64, 3i64]), "\"id\" IN ($1, $2, $3)", "\"id\" IN (?1, ?2, ?3)")?
+    pred_both(not_in_list(column("id")?, [1i64]), "\"id\" NOT IN ($1)", "\"id\" NOT IN (?1)")?
+    let b: Built = in_list(column("id")?, [7i64, 8i64]).render(Dialect.Sqlite)?
+    assert b.sql == "\"id\" IN (?1, ?2)"
+    assert b.binds[1] == sql.int(8i64)
+}
+
+test "membership against a subquery keeps the fragment parenthesized" {
+    let sub: Expr = splice([text("SELECT id FROM t"), bind(1i64)])
+    pred_both(in_subquery(column("id")?, sub), "\"id\" IN (SELECT id FROM t$1)", "\"id\" IN (SELECT id FROM t?1)")?
+    assert in_subquery(column("id")?, empty()).error() == Option.Some(Error.EmptyList)
+}
+
+test "between spans two binds" {
+    pred_both(between(column("n")?, 1i64, 9i64), "\"n\" BETWEEN $1 AND $2", "\"n\" BETWEEN ?1 AND ?2")?
+    pred_both(not_between(column("n")?, 1i64, 9i64), "\"n\" NOT BETWEEN $1 AND $2", "\"n\" NOT BETWEEN ?1 AND ?2")?
+    assert between(column("n")?, 1i64, empty()).error() == Option.Some(Error.EmptyList)
+}
+
+test "exists wraps a subquery" {
+    let sub: Expr = splice([text("SELECT 1 FROM t WHERE a = "), bind(2i64)])
+    pred_both(exists(sub), "EXISTS (SELECT 1 FROM t WHERE a = $1)", "EXISTS (SELECT 1 FROM t WHERE a = ?1)")?
+    pred_both(not_exists(sub), "NOT EXISTS (SELECT 1 FROM t WHERE a = $1)", "NOT EXISTS (SELECT 1 FROM t WHERE a = ?1)")?
+    assert exists(empty()).error() == Option.Some(Error.EmptyList)
+}
+
+test "and and or elide empties and parenthesize only when needed" {
+    pred_both(and_all([eq(column("a")?, 1i64), eq(column("b")?, 2i64)]), "(\"a\" = $1) AND (\"b\" = $2)", "(\"a\" = ?1) AND (\"b\" = ?2)")?
+    pred_both(or_all([eq(column("a")?, 1i64), eq(column("b")?, 2i64)]), "(\"a\" = $1) OR (\"b\" = $2)", "(\"a\" = ?1) OR (\"b\" = ?2)")?
+    pred_both(and_all([eq(column("a")?, 1i64), empty_pred(), eq(column("b")?, 2i64)]), "(\"a\" = $1) AND (\"b\" = $2)", "(\"a\" = ?1) AND (\"b\" = ?2)")?
+    pred_both(and_all([eq(column("a")?, 1i64)]), "\"a\" = $1", "\"a\" = ?1")?
+    assert and_all([]).is_empty()
+    assert or_all([empty_pred(), empty_pred()]).is_empty()
+    let nested: Pred = and(eq(column("a")?, 1i64), or(eq(column("b")?, 2i64), eq(column("a")?, 3i64)))
+    pred_both(nested, "(\"a\" = $1) AND ((\"b\" = $2) OR (\"a\" = $3))", "(\"a\" = ?1) AND ((\"b\" = ?2) OR (\"a\" = ?3))")?
+}
+
+test "not wraps and constants are literal" {
+    pred_both(not(eq(column("a")?, 1i64)), "NOT (\"a\" = $1)", "NOT (\"a\" = ?1)")?
+    assert not(empty_pred()).is_empty()
+    pred_both(always_true(), "1 = 1", "1 = 1")?
+    pred_both(always_false(), "1 = 0", "1 = 0")?
+    assert always_true().bind_count() == 0u64
+}
+
+test "when drops a condition" {
+    pred_both(when(true, eq(column("a")?, 1i64)), "\"a\" = $1", "\"a\" = ?1")?
+    assert when(false, eq(column("a")?, 1i64)).is_empty()
+    pred_both(and_all([when(false, eq(column("a")?, 1i64)), eq(column("a")?, 2i64)]), "\"a\" = $1", "\"a\" = ?1")?
+}
+
+test "an empty operand never forms a partial comparison" {
+    assert eq(empty(), 1i64).error() == Option.Some(Error.EmptyList)
+    assert eq(column("a")?, empty()).error() == Option.Some(Error.EmptyList)
+    assert is_null(empty()).error() == Option.Some(Error.EmptyList)
+    assert Pred.of(empty()).error() == Option.Some(Error.EmptyList)
+    assert (try Pred.of(empty()).render(Dialect.Postgres)).is_err()
+    assert Pred.of(column("a")?).is_ok()
+}
+
+test "a condition can be used as a value" {
+    let p: Pred = eq(column("a")?, 1i64)
+    let e: Expr = splice([p.expr(), text(" + 1")])
+    assert e.render(Dialect.Postgres)?.sql == "\"a\" = $1 + 1"
+    assert p.into_expr().bind_count() == 1u64
+}

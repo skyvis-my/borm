@@ -1,0 +1,102 @@
+namespace bf_expressions
+
+/// Render a built fragment for both dialects.
+priv fn interp_both(e: Expr, pg: str, lite: str) fails { Error } {
+    assert e.render(Dialect.Postgres)?.sql == pg
+    assert e.render(Dialect.Sqlite)?.sql == lite
+}
+
+test "a tagged string splices fragments and keeps named holes" {
+    let col: Expr = column("a")?
+    let one: Expr = bind(1i64)
+    let e: Expr = bf_expressions"SELECT ${col} FROM t WHERE x = ${one} AND y > :min"
+    assert e.open_params() == 1u64
+    assert e.bind_count() == 1u64
+    let got: Expr = e.fill_value("min", 9i64)?
+    interp_both(got, "SELECT \"a\" FROM t WHERE x = $1 AND y > $2", "SELECT \"a\" FROM t WHERE x = ?1 AND y > ?2")?
+    let b: Built = got.render(Dialect.Sqlite)?
+    assert b.binds[1] == sql.int(9i64)
+}
+
+test "an interpolated fragment carries its own binds and holes" {
+    let v: Expr = bind(2i64)
+    let p: Pred = eq(column("a")?, 1i64)
+    let w: Expr = bf_expressions"WHERE ${p.expr()} AND b = ${v}"
+    interp_both(w, "WHERE \"a\" = $1 AND b = $2", "WHERE \"a\" = ?1 AND b = ?2")?
+}
+
+test "an interpolation between chunks is still one statement" {
+    let inner: Expr = raw_params("k = :k")
+    let outer: Expr = bf_expressions"SELECT ${inner}"
+    assert outer.open_params() == 1u64
+    let got: Expr = outer.fill_value("k", 4i64)?
+    interp_both(got, "SELECT k = $1", "SELECT k = ?1")?
+}
+
+test "a chunk boundary cannot hide a literal" {
+    let v: Expr = bind(1i64)
+    let bad: Expr = bf_expressions"'it ${v}s'"
+    assert bad.error() == Option.Some(Error.InterpolatedInLiteral { at: 0u64 })
+    let cmt: Expr = bf_expressions"-- ${v}"
+    assert cmt.error() == Option.Some(Error.InterpolatedInLiteral { at: 0u64 })
+    let blk: Expr = bf_expressions"/* ${v}"
+    assert blk.error() == Option.Some(Error.InterpolatedInLiteral { at: 0u64 })
+    let nam: Expr = bf_expressions":ab${v}"
+    assert nam.error() == Option.Some(Error.InterpolatedInLiteral { at: 0u64 })
+}
+
+test "a closing quote ends the run for an interpolation" {
+    let v: Expr = bind("z")
+    let ok: Expr = bf_expressions"level = 'high' AND note = ${v}"
+    interp_both(ok, "level = 'high' AND note = $1", "level = 'high' AND note = ?1")?
+    let id: Expr = bf_expressions"\"col\" = ${v}"
+    interp_both(id, "\"col\" = $1", "\"col\" = ?1")?
+}
+
+test "a dash or colon before an interpolation cannot start a comment" {
+    let v: Expr = bind(1i64)
+    let pair: Expr = bf_expressions"a:${v}"
+    interp_both(pair, "a:$1", "a:?1")?
+    let d: Expr = bf_expressions"a-${v}-b"
+    interp_both(d, "a-$1-b", "a-?1-b")?
+    assert !d.render(Dialect.Postgres)?.sql.contains("--")
+}
+
+test "an interpolation that emits nothing is refused" {
+    let e: Expr = bf_expressions"x = ${empty()}"
+    assert e.error() == Option.Some(Error.EmptyList)
+    let f: Expr = bf_expressions"x = ${raw("a;b")}"
+    assert f.error() == Option.Some(Error.StatementSeparator { at: 1u64 })
+}
+
+test "the builder API is usable directly" {
+    let col: Expr = column("x")?
+    let b: RawBuilder = begin(2u64, 64u64)
+    b.lit("SELECT ")
+    b.val(col)
+    b.lit(" FROM t WHERE a = ")
+    b.val(2i64)
+    b.lit(" AND b > :hi")
+    let e: Expr = b.finish()
+    assert e.open_params() == 1u64
+    assert e.bind_count() == 1u64
+    let got: Expr = e.fill_value("hi", 3i64)?
+    interp_both(got, "SELECT \"x\" FROM t WHERE a = $1 AND b > $2", "SELECT \"x\" FROM t WHERE a = ?1 AND b > ?2")?
+    assert !got.is_dynamic()
+}
+
+test "a template with no holes is static text plus binds" {
+    let v: Expr = bind(1i64)
+    let e: Expr = bf_expressions"SELECT ${v}, ${v}"
+    interp_both(e, "SELECT $1, $2", "SELECT ?1, ?2")?
+    assert e.bind_count() == 2u64
+    assert !e.is_dynamic()
+    assert e.open_params() == 0u64
+}
+
+test "begin clamps its capacity hints" {
+    let b: RawBuilder = begin(std.u64.MAX, std.u64.MAX)
+    b.lit("SELECT 1")
+    let e: Expr = b.finish()
+    interp_both(e, "SELECT 1", "SELECT 1")?
+}

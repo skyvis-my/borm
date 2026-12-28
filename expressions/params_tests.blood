@@ -1,0 +1,133 @@
+namespace bf_expressions
+
+test "an unbound hole refuses to render" {
+    let e: Expr = param("lo")?
+    assert e.open_params() == 1u64
+    assert e.bind_count() == 0u64
+    assert e.is_dynamic()
+    match (try e.render(Dialect.Postgres)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.UnboundParameter { name: "lo" },
+    }
+}
+
+test "fill replaces every occurrence of a name" {
+    let e: Expr = splice([param("lo")?, text(" AND "), param("lo")?])
+    assert e.open_params() == 2u64
+    let filled: Expr = e.fill_value("lo", 3i64)?
+    let b: Built = filled.render(Dialect.Postgres)?
+    assert b.sql == "$1 AND $2"
+    assert b.binds.len() == 2u64
+    assert b.binds[0] == sql.int(3i64)
+    assert b.binds[1] == sql.int(3i64)
+}
+
+test "filling a name that is not there is an error" {
+    let e: Expr = column("a")?
+    match (try e.fill_value("lo", 1i64)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.UnknownParameter { name: "lo" },
+    }
+}
+
+test "Params resolves all holes or none" {
+    let e: Expr = splice([param("lo")?, text(","), param("hi")?])
+    let p: Params = Params.new()
+    p.set("lo", 1i64)?
+    p.set("hi", "z")?
+    let all: Expr = e.filled(p)?
+    let b: Built = all.render(Dialect.Sqlite)?
+    assert b.sql == "?1,?2"
+    assert b.binds[1] == sql.text("z")
+    let partial: Params = Params.new()
+    partial.set("lo", 1i64)?
+    match (try e.filled(partial)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.UnboundParameter { name: "hi" },
+    }
+}
+
+test "a filled fragment stops being dynamic" {
+    let e: Expr = param("lo")?
+    assert e.is_dynamic()
+    let done: Expr = e.fill_value("lo", 1i64)?
+    assert !done.is_dynamic()
+    assert done.open_params() == 0u64
+    assert done.bind_count() == 1u64
+    assert (try done.render(Dialect.Postgres)).is_ok()
+}
+
+test "param_names lists holes once, in order" {
+    let e: Expr = splice([param("b")?, text(","), param("a")?, text(","), param("b")?])
+    let names: Vec<str> = e.param_names()
+    assert names.len() == 2u64
+    assert names[0] == "b"
+    assert names[1] == "a"
+    assert e.has_param("a")
+    assert !e.has_param("c")
+    assert !column("a")?.has_param("a")
+}
+
+test "a hole mixes with ordinary binds in render order" {
+    let e: Expr = splice([bind(1i64), text(","), param("x")?, text(","), bind(2i64)])
+    let got: Expr = e.fill_value("x", 9i64)?
+    let b: Built = got.render(Dialect.Postgres)?
+    assert b.sql == "$1,$2,$3"
+    assert b.binds[1] == sql.int(9i64)
+    assert b.binds[2] == sql.int(2i64)
+}
+
+test "Params rejects names a dialect cannot spell" {
+    let p: Params = Params.new()
+    assert p.is_empty()
+    for bad in ["", "1x", "a b", "a;b", "ünïcode"] {
+        assert (try p.set(bad, 1i64)).is_err()
+        assert !p.has(bad)
+    }
+    p.set("lo", 1i64)?
+    assert p.has("lo")
+    assert p.len() == 1u64
+    assert p.get("lo") == Option.Some(sql.int(1i64))
+    assert p.get("missing").is_none()
+    assert p.names().len() == 1u64
+    p.set_val("hi", sql.text("w"))?
+    assert p.get("hi") == Option.Some(sql.text("w"))
+    assert p.names()[1] == "hi"
+}
+
+test "param rejects a name that cannot be a placeholder" {
+    for bad in ["", "1x", "a b", "a;b", "a\"b", "ünïcode", "?x", r"$x"] {
+        assert (try param(bad)).is_err()
+    }
+    assert param("user_id")?.open_params() == 1u64
+    assert param("user_id")?.bind_count() == 0u64
+}
+
+test "fill takes a pre-encoded value" {
+    let e: Expr = param("when")?
+    let filled: Expr = e.fill("when", sql.null())?
+    let b: Built = filled.render(Dialect.Postgres)?
+    assert b.sql == "$1"
+    assert b.binds[0] == sql.null()
+}
+
+test "fill_value takes any encodable value" {
+    let e: Expr = param("flag")?
+    let filled: Expr = e.fill_value("flag", true)?
+    let b: Built = filled.render(Dialect.Postgres)?
+    assert b.sql == "$1"
+    assert b.binds[0] == sql.bool(true)
+    let huge: u64 = std.u64.MAX
+    assert (try e.fill_value("flag", huge)).is_err()
+}
+
+test "Params holds values of mixed types" {
+    let p: Params = Params.new()
+    p.set("i", 4i64)?
+    p.set("t", "s")?
+    p.set("r", 1.5f64)?
+    assert p.get("i") == Option.Some(sql.int(4i64))
+    assert p.get("t") == Option.Some(sql.text("s"))
+    assert p.get("r") == Option.Some(sql.real(1.5f64))
+    assert p.names()[2] == "r"
+}

@@ -1,0 +1,309 @@
+/// Composable typed SQL expression fragments and the rendering pipeline that produces numbered
+/// placeholders (`$1` / `?1`) with ordered, separately-held typed binds (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// One owned element of an `Expr`: literal SQL text, a bound value, an unresolved named parameter,
+/// or a dialect gate that claims the preceding text is legal on one `Dialect` only.
+@derive(Eq, Show)
+priv enum Piece {
+    Text(str),
+    Bind(sql.Val),
+    Named(str),
+    Alt { want: Dialect, yes: str, no: Option<str> },
+}
+
+/// A dialect-neutral, composable SQL expression.
+///
+/// Holds an ordered sequence of `Piece` entries: literal SQL text (with identifiers already quoted
+/// by `Ident`) interleaved with bind slots, open `param` holes, and dialect-dependent text
+/// (`Piece.Alt`) chosen when the fragment is rendered. Because literal text never contains a bind
+/// value, the same `Expr` renders for either `Dialect` and splicing a fragment into a larger one
+/// cannot renumber placeholders early.
+///
+/// Construction is infallible. The first validation or encoding failure is recorded in `err`,
+/// turns later appends into no-ops, propagates when the fragment is spliced into another `Expr`,
+/// and is surfaced by `Expr.render`, `Expr.to_query`, and `SqlBuilder`. A fragment carrying an
+/// error never emits partial SQL.
+@derive(Eq, Show)
+pub struct Expr {
+    priv pieces: Vec<Piece>,
+    priv binds: u64,
+    priv opens: u64,
+    priv bytes: u64,
+    priv dyn_text: bool,
+    priv err: Option<Error>,
+}
+
+/// An empty fragment (renders to nothing), equivalent to Drizzle's `sql.empty`.
+pub fn empty() -> Expr {
+    Expr {
+        pieces: Vec.new<Piece>(),
+        binds: 0u64,
+        opens: 0u64,
+        bytes: 0u64,
+        dyn_text: false,
+        err: Option<Error>.None,
+    }
+}
+
+/// Record `err` if the fragment is still healthy; the first recorded error always wins.
+@inline
+priv fn mark(mut e: Expr, err: Error) {
+    if e.err is Option.None {
+        e.err = Option.Some(err.clone())
+    }
+}
+
+/// Fragment that carries `err` and emits nothing.
+priv fn failed(err: Error) -> Expr {
+    let e: Expr = empty()
+    e.err = Option.Some(err.clone())
+    e
+}
+
+/// Fragment of trusted literal SQL `s` (keywords and already-quoted identifiers). Never expose
+/// unvalidated caller text through this path; use `raw` or the `expr` interpolator.
+priv fn text(s: str) -> Expr {
+    let e: Expr = empty()
+    push_text(mut e, s)
+    e
+}
+
+/// Mark a fragment whose literal text depends on data rather than program structure (variable
+/// length lists, interpolated raw text), so execution can skip automatic statement caching. An
+/// open `param` hole marks a fragment dynamic on its own and is cleared by `Expr.fill`.
+@inline
+priv fn mark_dynamic(mut e: Expr) {
+    if e.err is Option.None {
+        e.dyn_text = true
+    }
+}
+
+@inline
+priv fn push_text(mut e: Expr, s: str) {
+    if e.err is Option.Some { .. } { return }
+    let n: u64 = s.len()
+    if n == 0u64 { return }
+    e.pieces.push(Piece.Text(s.clone()))
+    e.bytes += n
+}
+
+/// Append an owned literal SQL chunk `s`, moving it into the fragment instead of copying. The raw
+/// scanner builds each literal run in one buffer and hands it over here.
+@inline
+priv fn push_text_owned(mut e: Expr, move s: str) {
+    if e.err is Option.Some { .. } { return }
+    let n: u64 = s.len()
+    if n == 0u64 { return }
+    e.pieces.push(Piece.Text(move s))
+    e.bytes += n
+}
+
+@inline
+priv fn push_bind(mut e: Expr, move v: sql.Val) {
+    if e.err is Option.Some { .. } { return }
+    e.pieces.push(Piece.Bind(move v))
+    e.binds += 1u64
+}
+
+@inline
+priv fn push_named(mut e: Expr, name: str) {
+    if e.err is Option.Some { .. } { return }
+    e.pieces.push(Piece.Named(name.clone()))
+    e.opens += 1u64
+}
+
+/// Append text whose spelling is `yes` on `want` and `no` on the other dialect, or a recorded
+/// `Error.DialectMismatch` at render time when `no` is `Option.None`.
+priv fn push_alt(mut e: Expr, want: Dialect, yes: str, move no: Option<str>) {
+    if e.err is Option.Some { .. } { return }
+    e.pieces.push(Piece.Alt { want, yes: yes.clone(), no })
+    e.bytes += yes.len()
+}
+
+/// Append text legal on `want` only.
+@inline
+priv fn push_only(mut e: Expr, want: Dialect, yes: str) {
+    push_alt(mut e, want, yes, Option<str>.None)
+}
+
+/// Splice every piece of `src` onto the end of `e`, propagating its bind count, open-parameter
+/// count, byte estimate, dynamic flag, and first recorded error.
+priv fn push_expr(mut e: Expr, src: Expr) {
+    if src.err is Option.Some(err) {
+        mark(mut e, err)
+        return
+    }
+    let n: u64 = src.pieces.len()
+    for i in 0u64..n {
+        e.pieces.push(src.pieces[i].clone())
+    }
+    e.binds += src.binds
+    e.opens += src.opens
+    e.bytes += src.bytes
+    if src.dyn_text {
+        e.dyn_text = true
+    }
+}
+
+/// Whether `e` is still free of a recorded error.
+pub fn Expr.is_ok(e: Expr) -> bool { e.err is Option.None }
+
+/// The first error recorded while building `e`, if any.
+pub fn Expr.error(e: Expr) -> Option<Error> { e.err.clone() }
+
+/// Number of bind slots `e` contributes, excluding unresolved `param` holes.
+pub fn Expr.bind_count(e: Expr) -> u64 { e.binds }
+
+/// Number of `param` holes in `e` that no `Expr.fill` has supplied yet.
+pub fn Expr.open_params(e: Expr) -> u64 { e.opens }
+
+/// True when `e` emits no SQL and binds nothing. Always false for an errored fragment.
+pub fn Expr.is_empty(e: Expr) -> bool { e.err is Option.None && e.pieces.len() == 0u64 }
+
+/// True when `e` literal text depends on data (variable-length list or interpolated raw text) or
+/// still holds an unresolved `param` hole, so repeated builds do not produce one reusable statement
+/// shape. `Expr.fill` clearing the last hole makes the fragment static again.
+pub fn Expr.is_dynamic(e: Expr) -> bool { e.dyn_text || e.opens > 0u64 }
+
+/// Propagate an error held by `e`, or append `e` to `b`.
+priv fn builder_append(mut b: SqlBuilder, e: Expr) fails { Error } {
+    if e.err is Option.Some(err) { fail err.clone() }
+    let max: u64 = b.dialect.max_binds()
+    let n: u64 = e.pieces.len()
+    for i in 0u64..n {
+        match e.pieces[i] {
+            Piece.Text(s) => std.text.push(mut b.out, s),
+            Piece.Bind(v) => {
+                let idx: u64 = b.binds.len() + 1u64
+                if idx > max { fail Error.TooManyBinds { count: idx, max } }
+                push_placeholder(mut b.out, b.dialect, idx)
+                b.binds.push(v.clone())
+            },
+            Piece.Named(name) => fail Error.UnboundParameter { name: name.clone() },
+            Piece.Alt { want, yes, no } => {
+                if want == b.dialect {
+                    std.text.push(mut b.out, yes)
+                } else {
+                    match no {
+                        Option.None => fail Error.DialectMismatch { required: want, actual: b.dialect },
+                        Option.Some(other) => std.text.push(mut b.out, other),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Incremental, single-buffer renderer: appends fragments and values into one SQL string while
+/// collecting their ordered binds, so composing a statement costs one buffer instead of one string
+/// per fragment. Placeholder numbering follows append order.
+pub struct SqlBuilder {
+    priv out: str,
+    priv binds: Vec<sql.Val>,
+    priv dialect: Dialect,
+}
+
+/// Start rendering for `d`.
+pub fn SqlBuilder.new(d: Dialect) -> SqlBuilder {
+    SqlBuilder { out: "", binds: Vec.new<sql.Val>(), dialect: d }
+}
+
+/// Start rendering for `d` with room for `binds` parameters. `bytes` is the caller's SQL size
+/// estimate, reserved where the string buffer supports it.
+pub fn SqlBuilder.with_capacity(d: Dialect, bytes: u64, binds: u64) -> SqlBuilder {
+    let b: SqlBuilder = SqlBuilder.new(d)
+    b.binds = Vec.with_capacity<sql.Val>(binds)
+    b
+}
+
+/// Finish and return the rendered SQL with its ordered binds.
+pub fn SqlBuilder.finish(move b: SqlBuilder) -> Built {
+    Built { sql: b.out, binds: b.binds }
+}
+
+/// Number of binds appended so far.
+pub fn SqlBuilder.bind_count(b: SqlBuilder) -> u64 { b.binds.len() }
+
+/// Current rendered SQL length in bytes.
+pub fn SqlBuilder.len(b: SqlBuilder) -> u64 { b.out.len() }
+
+/// The dialect `b` renders placeholders for.
+pub fn SqlBuilder.dialect_of(b: SqlBuilder) -> Dialect { b.dialect }
+
+/// Append trusted literal SQL `s` (keywords, punctuation, already-quoted identifiers).
+pub fn SqlBuilder.text(mut b: SqlBuilder, s: str) {
+    if s.len() > 0u64 {
+        std.text.push(mut b.out, s)
+    }
+}
+
+/// Append one numbered placeholder for the pre-encoded value `v`.
+pub fn SqlBuilder.bind(mut b: SqlBuilder, move v: sql.Val) fails { Error } {
+    let idx: u64 = b.binds.len() + 1u64
+    let max: u64 = b.dialect.max_binds()
+    if idx > max { fail Error.TooManyBinds { count: idx, max } }
+    push_placeholder(mut b.out, b.dialect, idx)
+    b.binds.push(move v)
+}
+
+/// Append one numbered placeholder for `x`, encoded through `sql.ToVal`.
+pub fn SqlBuilder.value<T: sql.ToVal>(mut b: SqlBuilder, x: T) fails { Error } {
+    match (try sql.ToVal.to_val(x)) {
+        Result.Ok { value } => b.bind(value)?,
+        Result.Err { error } => fail Error.Encode(error),
+    }
+}
+
+/// Render and append the fragment `e`, keeping its bind order.
+pub fn SqlBuilder.expr(mut b: SqlBuilder, e: Expr) fails { Error } {
+    builder_append(mut b, e)?
+}
+
+/// Render `e` for `d` into SQL with numbered placeholders and its ordered binds.
+///
+/// Fails with the fragment's recorded error, `Error.UnboundParameter` for an unresolved `param`
+/// hole, `Error.DialectMismatch` for a fragment gated to the other dialect, or
+/// `Error.TooManyBinds` when the dialect parameter limit would be exceeded.
+pub fn Expr.render(e: Expr, d: Dialect) -> Built fails { Error } {
+    let b: SqlBuilder = SqlBuilder.with_capacity(d, e.bytes, e.binds)
+    b.expr(e)?
+    b.finish()
+}
+
+/// Concatenate fragments in order. Propagates the first recorded error.
+pub fn splice(parts: [Expr]) -> Expr {
+    let e: Expr = empty()
+    let n: u64 = parts.len()
+    for i in 0u64..n {
+        push_expr(mut e, parts[i])
+    }
+    e
+}
+
+/// Concatenate non-empty fragments in order with `sep` between them, skipping empty ones and
+/// propagating the first recorded error. Returns an empty fragment when nothing remains.
+pub fn join_exprs(parts: [Expr], sep: str) -> Expr {
+    let out: Expr = empty()
+    let written: u64 = 0u64
+    let n: u64 = parts.len()
+    for i in 0u64..n {
+        if parts[i].is_empty() { continue }
+        if written > 0u64 {
+            push_text(mut out, sep)
+        }
+        push_expr(mut out, parts[i])
+        written += 1u64
+    }
+    out
+}
+
+/// Wrap `e` in parentheses, leaving it untouched when empty or already errored.
+pub fn parens(e: Expr) -> Expr {
+    if e.is_empty() { return empty() }
+    let out: Expr = empty()
+    push_text(mut out, "(")
+    push_expr(mut out, e)
+    push_text(mut out, ")")
+    out
+}

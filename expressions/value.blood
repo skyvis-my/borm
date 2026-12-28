@@ -1,0 +1,111 @@
+/// What may be used as a value expression, and the bind constructors behind it
+/// (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// Anything usable in a value position of an expression: a nested `Expr`, a validated `Ident`
+/// column reference, or a scalar that becomes a bound parameter.
+///
+/// Deliberately *not* implemented by a blanket rule over `sql.ToVal`, so a name can never reach a
+/// value position as an identifier and a reference always goes through `Ident` validation. This
+/// mirrors why `sql.Column` is sealed to expression types.
+pub trait ToExpr {
+    fn to_expr(x: Self) -> Expr from {}
+}
+
+impl ToExpr for Expr {
+    fn to_expr(x: Expr) -> Expr { x.clone() }
+}
+
+impl ToExpr for Ident {
+    fn to_expr(x: Ident) -> Expr { x.expr() }
+}
+
+impl ToExpr for sql.Val {
+    fn to_expr(x: sql.Val) -> Expr { bind_val(x.clone()) }
+}
+
+impl ToExpr for bool {
+    fn to_expr(x: bool) -> Expr { bind(x) }
+}
+
+impl ToExpr for i8 {
+    fn to_expr(x: i8) -> Expr { bind(x) }
+}
+
+impl ToExpr for i16 {
+    fn to_expr(x: i16) -> Expr { bind(x) }
+}
+
+impl ToExpr for i32 {
+    fn to_expr(x: i32) -> Expr { bind(x) }
+}
+
+impl ToExpr for i64 {
+    fn to_expr(x: i64) -> Expr { bind(x) }
+}
+
+impl ToExpr for u8 {
+    fn to_expr(x: u8) -> Expr { bind(x) }
+}
+
+impl ToExpr for u16 {
+    fn to_expr(x: u16) -> Expr { bind(x) }
+}
+
+impl ToExpr for u32 {
+    fn to_expr(x: u32) -> Expr { bind(x) }
+}
+
+impl ToExpr for u64 {
+    fn to_expr(x: u64) -> Expr { bind(x) }
+}
+
+impl ToExpr for f32 {
+    fn to_expr(x: f32) -> Expr { bind(x) }
+}
+
+impl ToExpr for f64 {
+    fn to_expr(x: f64) -> Expr { bind(x) }
+}
+
+impl ToExpr for str {
+    fn to_expr(x: str) -> Expr { bind(x) }
+}
+
+impl ToExpr for Vec<u8> {
+    fn to_expr(x: Vec<u8>) -> Expr { bind(x) }
+}
+
+/// `Option.None` binds SQL `NULL`; `Option.Some` binds the value. Use `is_null` for an
+/// `IS NULL` comparison instead of `= NULL`.
+impl<T: sql.ToVal> ToExpr for Option<T> {
+    fn to_expr(x: Option<T>) -> Expr {
+        match x {
+            Option.Some { value } => bind(value),
+            Option.None => bind_val(sql.null()),
+        }
+    }
+}
+
+/// Turn any `sql.ToVal` value into a fragment that binds it as one parameter.
+///
+/// A `u64` above `std.i64.MAX` cannot be encoded and records `Error.Encode`, which surfaces at
+/// render time instead of silently truncating.
+pub fn bind<T: sql.ToVal>(x: T) -> Expr {
+    let out: Expr = empty()
+    match (try sql.ToVal.to_val(x)) {
+        Result.Ok { value } => push_bind(mut out, value),
+        Result.Err { error } => mark(mut out, Error.Encode(error)),
+    }
+    out
+}
+
+/// Bind an already-encoded `sql.Val` without a second encoding pass.
+pub fn bind_val(move v: sql.Val) -> Expr {
+    let out: Expr = empty()
+    push_bind(mut out, move v)
+    out
+}
+
+/// Adapt any `ToExpr` argument into an `Expr`.
+pub fn value<T: ToExpr>(x: T) -> Expr { x.to_expr() }

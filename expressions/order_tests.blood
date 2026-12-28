@@ -1,0 +1,81 @@
+namespace bf_expressions
+
+/// Render an ordering item for both dialects.
+priv fn order_both(o: Order, pg: str, lite: str) fails { Error } {
+    let pg_b: Built = o.render(Dialect.Postgres)?
+    let lite_b: Built = o.render(Dialect.Sqlite)?
+    assert pg_b.sql == pg
+    assert lite_b.sql == lite
+}
+
+test "the shortcuts pin the null placement" {
+    order_both(asc(column("a")?), "\"a\" ASC NULLS LAST", "\"a\" ASC NULLS LAST")?
+    order_both(desc(column("a")?), "\"a\" DESC NULLS FIRST", "\"a\" DESC NULLS FIRST")?
+    assert asc(column("a")?).bind_count() == 0u64
+    assert !desc(column("a")?).is_dynamic()
+}
+
+test "every direction and null combination is written out" {
+    order_both(order(column("a")?, Dir.Asc, Nulls.First), "\"a\" ASC NULLS FIRST", "\"a\" ASC NULLS FIRST")?
+    order_both(order(column("a")?, Dir.Desc, Nulls.Last), "\"a\" DESC NULLS LAST", "\"a\" DESC NULLS LAST")?
+    assert Dir.Asc.keyword() == "ASC"
+    assert Dir.Desc.keyword() == "DESC"
+    assert Nulls.First.keyword() == "NULLS FIRST"
+    assert Nulls.Last.keyword() == "NULLS LAST"
+}
+
+test "ordering by a bound expression continues the numbering" {
+    let o: Order = order(add(1i64, 2i64), Dir.Desc, Nulls.Last)
+    order_both(o, "($1 + $2) DESC NULLS LAST", "(?1 + ?2) DESC NULLS LAST")?
+    let b: Built = o.render(Dialect.Sqlite)?
+    assert b.binds.len() == 2u64
+    assert b.binds[1] == sql.int(2i64)
+}
+
+test "ordering by a keyset column pair" {
+    let items: Vec<Order> = Vec.new<Order>()
+    items.push(asc(column("created_at")?))
+    items.push(asc(column("id")?))
+    let e: Expr = order_items(items.view_of())
+    assert e.render(Dialect.Postgres)?.sql == "\"created_at\" ASC NULLS LAST, \"id\" ASC NULLS LAST"
+    assert e.bind_count() == 0u64
+}
+
+test "empty ordering items drop out of the list" {
+    let items: Vec<Order> = Vec.new<Order>()
+    items.push(asc(column("a")?))
+    items.push(Order { e: empty() })
+    items.push(desc(column("b")?))
+    let e: Expr = order_items(items.view_of())
+    assert e.render(Dialect.Postgres)?.sql == "\"a\" ASC NULLS LAST, \"b\" DESC NULLS FIRST"
+    let none: Vec<Order> = Vec.new<Order>()
+    assert order_items(none.view_of()).is_empty()
+}
+
+test "an empty order expression records an error instead of a bare direction" {
+    let o: Order = asc(empty())
+    assert !o.is_ok()
+    assert o.error() == Option.Some(Error.EmptyList)
+    assert (try o.render(Dialect.Postgres)).is_err()
+    let items: Vec<Order> = Vec.new<Order>()
+    items.push(o)
+    assert order_items(items.view_of()).error() == Option.Some(Error.EmptyList)
+}
+
+test "an item can be reused as an expression" {
+    let o: Order = order(func("lower", [column("name")?])?, Dir.Asc, Nulls.Last)
+    order_both(o, "lower(\"name\") ASC NULLS LAST", "lower(\"name\") ASC NULLS LAST")?
+    assert o.expr().render(Dialect.Postgres)?.sql == "lower(\"name\") ASC NULLS LAST"
+    assert o.open_params() == 0u64
+    assert order_items([o, desc(column("id")?)]).bind_count() == 0u64
+}
+
+test "holes in an ordering item stay open" {
+    let o: Order = order(param("k")?, Dir.Asc, Nulls.Last)
+    assert o.open_params() == 1u64
+    assert o.is_dynamic()
+    assert (try o.render(Dialect.Sqlite)).is_err()
+    let filled: Order = Order { e: o.expr().fill_value("k", 1i64)? }
+    order_both(filled, "$1 ASC NULLS LAST", "?1 ASC NULLS LAST")?
+    assert !filled.is_dynamic()
+}

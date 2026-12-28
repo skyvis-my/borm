@@ -1,0 +1,406 @@
+/// Safe raw SQL text and the `bf_expressions"..."` tagged-string interpolator
+/// (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// Maximum upfront parameter-slot reservation honored by `begin`.
+priv const MAX_HINT_HOLES: u64 = 4_096u64
+
+/// Maximum upfront literal-byte reservation honored by `begin`.
+priv const MAX_HINT_BYTES: u64 = 65_536u64
+
+/// Lexical position inside raw SQL text. One position is carried across every chunk of a template,
+/// so a string literal, comment, or parameter name that a `${...}` hole splits still lexes as one
+/// construct.
+@derive(Copy, Eq, Show)
+priv enum Mode {
+    /// Ordinary SQL text between tokens.
+    Neutral,
+    /// Just read a `-`, which may start a `--` comment.
+    Dash,
+    /// Just read a `/`, which may start a `/*` comment.
+    Slash,
+    /// Just read a `:` and not yet seen what follows it.
+    Colon,
+    /// Accumulating a `:name` parameter name.
+    Param,
+    /// Inside a `'...'` literal.
+    Single,
+    /// Inside `'...'`, having just read a `'` that may be a doubled quote.
+    SingleEnd,
+    /// Inside a `"..."` quoted identifier.
+    Double,
+    /// Inside `"..."`, having just read a `"` that may be a doubled quote.
+    DoubleEnd,
+    /// Inside a `--` comment.
+    Line,
+    /// Inside a `/* */` comment.
+    Block,
+    /// Inside a `/* */` comment, having just read a `*`.
+    BlockEnd,
+}
+
+/// Raw-text scanner: an `Expr` under construction plus the lexical state and buffers.
+priv struct Scan {
+    out: Expr,
+    /// Literal SQL text accumulated since the last hole or gate. Bytes rather than a `str` because
+    /// the scanner copies one byte at a time and `std.text.push_byte` refuses a byte at or past 128.
+    buf: std.bytes.Bytes,
+    /// The `:name` being accumulated.
+    name: str,
+    mode: Mode,
+    /// When true, `:name` becomes a `param` hole; when false it is reported as unbound.
+    holes: bool,
+    /// Byte offset of the token in progress, for diagnostics.
+    start: u64,
+    /// Byte offset of the byte being processed.
+    at: u64,
+}
+
+/// A scanner over an empty template.
+priv fn new_scan(holes: bool, cap_bytes: u64) -> Scan {
+    let cap: u64 = if cap_bytes > MAX_HINT_BYTES { MAX_HINT_BYTES } else { cap_bytes }
+    Scan {
+        out: empty(),
+        buf: reserve_text(cap),
+        name: "",
+        mode: Mode.Neutral,
+        holes,
+        start: 0u64,
+        at: 0u64,
+    }
+}
+
+/// A heap byte buffer with room for `cap` bytes, or the default empty one when it would not help.
+@inline
+priv fn reserve_text(cap: u64) -> std.bytes.Bytes {
+    if cap <= 23u64 { return std.bytes.Bytes.new() }
+    std.bytes.Bytes.with_capacity(cap)
+}
+
+/// True for bytes an identifier or parameter name may contain.
+@inline
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// True for the digits, which after a `:` mean a PostgreSQL array slice rather than a parameter.
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Hand the accumulated literal text to the fragment as one owned piece.
+priv fn flush(mut sc: Scan) {
+    if sc.buf.len() == 0u64 { return }
+    match (try sc.buf.to_str()) {
+        Result.Ok { value } => push_text_owned(mut sc.out, value),
+        Result.Err { .. } => reject(mut sc, Error.MalformedText { at: sc.start }),
+    }
+    sc.buf.clear()
+}
+
+/// Report `err` and stop accumulating for it; `mark` keeps the first error and later appends are
+/// ignored, so scanning can simply continue.
+@inline
+priv fn reject(mut sc: Scan, err: Error) {
+    mark(mut sc.out, err)
+}
+
+/// Close the `:name` token in progress: a hole when the scanner allows them, otherwise the recorded
+/// `Error.UnboundParameter` that stops the fragment from rendering.
+priv fn emit_param(mut sc: Scan) {
+    let name: str = std.mem.replace(mut sc.name, "")
+    if !is_identifier(name) {
+        reject(mut sc, Error.InvalidParameterName { at: sc.start })
+        return
+    }
+    if sc.holes {
+        push_named(mut sc.out, name)
+    } else {
+        reject(mut sc, Error.UnboundParameter { name })
+    }
+}
+
+/// Process one byte that is known to be outside every quoted run and comment.
+priv fn neutral(mut sc: Scan, b: u8) {
+    if b == '\'' {
+        sc.buf.push_byte(b)
+        sc.start = sc.at
+        sc.mode = Mode.Single
+        return
+    }
+    if b == '"' {
+        sc.buf.push_byte(b)
+        sc.start = sc.at
+        sc.mode = Mode.Double
+        return
+    }
+    if b == '-' {
+        sc.buf.push_byte(b)
+        sc.start = sc.at
+        sc.mode = Mode.Dash
+        return
+    }
+    if b == '/' {
+        sc.buf.push_byte(b)
+        sc.start = sc.at
+        sc.mode = Mode.Slash
+        return
+    }
+    if b == ':' {
+        flush(mut sc)
+        sc.start = sc.at
+        sc.mode = Mode.Colon
+        return
+    }
+    if b == ';' {
+        reject(mut sc, Error.StatementSeparator { at: sc.at })
+        return
+    }
+    if b == '\\' {
+        reject(mut sc, Error.Backslash { at: sc.at })
+        return
+    }
+    if b == '$' || b == '?' {
+        reject(mut sc, Error.ForeignPlaceholder { at: sc.at })
+        return
+    }
+    sc.buf.push_byte(b)
+}
+
+/// Process one byte of raw SQL text, advancing the lexical state.
+priv fn step(mut sc: Scan, b: u8) {
+    match sc.mode {
+        Mode.Single => {
+            sc.buf.push_byte(b)
+            if b == '\'' { sc.mode = Mode.SingleEnd }
+        },
+        Mode.SingleEnd => {
+            if b == '\'' {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Single
+            } else {
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
+        Mode.Double => {
+            sc.buf.push_byte(b)
+            if b == '"' { sc.mode = Mode.DoubleEnd }
+        },
+        Mode.DoubleEnd => {
+            if b == '"' {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Double
+            } else {
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
+        Mode.Line => {
+            sc.buf.push_byte(b)
+            if b == '\n' { sc.mode = Mode.Neutral }
+        },
+        Mode.Block => {
+            sc.buf.push_byte(b)
+            if b == '*' { sc.mode = Mode.BlockEnd }
+        },
+        Mode.BlockEnd => {
+            if b == '/' {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Neutral
+            } else if b == '*' {
+                sc.buf.push_byte(b)
+            } else {
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
+        Mode.Dash => {
+            if b == '-' {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Line
+            } else {
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
+        Mode.Slash => {
+            if b == '*' {
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Block
+            } else {
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
+        Mode.Colon => {
+            if b == ':' {
+                flush(mut sc)
+                push_only(mut sc.out, Dialect.Postgres, "::")
+                sc.mode = Mode.Neutral
+            } else if is_digit(b) {
+                sc.buf.push_byte(':')
+                sc.buf.push_byte(b)
+                sc.mode = Mode.Neutral
+            } else if b < 128u8 && is_ident_byte(b) {
+                sc.name = ""
+                std.text.push_byte(mut sc.name, b)
+                sc.mode = Mode.Param
+            } else {
+                reject(mut sc, Error.InvalidParameterName { at: sc.start })
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
+        Mode.Param => {
+            if b < 128u8 && is_ident_byte(b) {
+                std.text.push_byte(mut sc.name, b)
+            } else if b >= 128u8 {
+                reject(mut sc, Error.InvalidParameterName { at: sc.start })
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            } else {
+                emit_param(mut sc)
+                sc.mode = Mode.Neutral
+                neutral(mut sc, b)
+            }
+        },
+        Mode.Neutral => neutral(mut sc, b),
+    }
+}
+
+/// Feed a whole chunk of raw SQL text to `sc`.
+priv fn feed(mut sc: Scan, src: str) {
+    let n: u64 = src.len()
+    for i in 0u64..n {
+        step(mut sc, src.byte(i))
+        sc.at += 1u64
+    }
+}
+
+/// True when the scanner is inside a run whose text would swallow an interpolated value.
+///
+/// `SingleEnd` and `DoubleEnd` are deliberately not inside: an interpolation hole can only sit
+/// between static chunks, and at that point a closing quote has ended the run. If the next chunk
+/// opens with the same quote the scanner reads it as a doubled quote inside a literal, and if it
+/// does not the literal was closed; either way the emitted text lexes the same way, so a `;` or a
+/// placeholder in that run is still caught.
+@inline
+priv fn inside_literal(m: Mode) -> bool {
+    match m {
+        Mode.Single | Mode.Double | Mode.Line | Mode.Block | Mode.BlockEnd | Mode.Param => true,
+        _ => false,
+    }
+}
+
+/// Lex the tail of `src` and hand back the fragment.
+priv fn end_scan(mut sc: Scan) -> Expr {
+    if sc.mode == Mode.Param {
+        emit_param(mut sc)
+    } else if sc.mode == Mode.Colon {
+        reject(mut sc, Error.InvalidParameterName { at: sc.start })
+    } else if inside_literal(sc.mode) {
+        reject(mut sc, Error.Unterminated { at: sc.start })
+    }
+    flush(mut sc)
+    std.mem.replace(mut sc.out, empty())
+}
+
+priv fn scan_raw(src: str, holes: bool, cap: u64) -> Expr {
+    let sc: Scan = new_scan(holes, cap)
+    feed(mut sc, src)
+    end_scan(mut sc)
+}
+
+/// Trusted raw SQL text, validated rather than escaped.
+///
+/// `src` is emitted as literal SQL after a lexical scan that refuses anything capable of changing
+/// statement structure: `;`, a backslash, a driver placeholder (`?`, `?1`, `$1`), a `$` (which also
+/// covers PostgreSQL dollar-quoting), an unterminated string literal, quoted identifier, block
+/// comment, or a line comment running to the end of the text. A `/* */` comment must be closed and
+/// may not nest.
+///
+/// `:name` is not allowed here (it records `Error.UnboundParameter`); use `raw_params` or
+/// `raw_named`. A PostgreSQL `::` cast is accepted and gated to `Dialect.Postgres`, so rendering the
+/// fragment for SQLite fails instead of emitting invalid SQL.
+///
+/// The scan is deferred like every other failure: the returned fragment carries the first error and
+/// `Expr.is_ok` is false.
+pub fn raw(src: str) -> Expr { scan_raw(src, false, src.len()) }
+
+/// Raw SQL text in which each `:name` becomes a `param` hole, to be supplied later by `Expr.fill`,
+/// `Expr.filled`, or `raw_named`. Names repeat freely; each occurrence becomes its own placeholder
+/// and bind.
+pub fn raw_params(src: str) -> Expr { scan_raw(src, true, src.len()) }
+
+/// Raw SQL text with each `:name` bound to the value `p` supplies for it, in template order.
+/// Fails with `Error.UnboundParameter` when `p` has no value for a name the template uses.
+pub fn raw_named(src: str, p: Params) -> Expr fails { Error } {
+    scan_raw(src, true, src.len()).filled(p)?
+}
+
+/// Accumulator for `bf_expressions"..."` tagged strings.
+///
+/// Blood names an interpolator after its namespace, so in this package the tag is
+/// `bf_expressions`, not `expr`:
+///
+/// ```text
+/// let lo = column("created_at")?
+/// let e = bf_expressions"(${lo}) >= :from"
+/// ```
+///
+/// Each static chunk is lexed with the scanner's carried state, so a literal or comment split by an
+/// interpolation is still one construct. `:name` written in the static text becomes a `param` hole;
+/// an interpolated value is spliced as a fragment (`ToExpr`), which is how a bind, a column
+/// reference, and a nested fragment all compose.
+pub struct RawBuilder {
+    priv sc: Scan,
+}
+
+/// Start a tagged-string build with capacity hints for `holes` slots and `static_bytes` literal
+/// bytes, both clamped (`begin` is called by the compiler's lowering of `bf_expressions"..."`).
+@interpolator
+@inline
+pub fn begin(holes: u64, static_bytes: u64) -> RawBuilder {
+    let cap_holes: u64 = if holes > MAX_HINT_HOLES { MAX_HINT_HOLES } else { holes }
+    let sc: Scan = new_scan(true, static_bytes)
+    sc.out.pieces = Vec.with_capacity<Piece>(cap_holes)
+    RawBuilder { sc }
+}
+
+/// Lex and append one static chunk `s` of the template.
+@inline
+pub fn RawBuilder.lit(mut b: RawBuilder, s: str) {
+    feed(mut b.sc, s)
+}
+
+/// Splice the interpolated expression `x` between two static chunks.
+///
+/// Refused when the scanner is inside a string literal, quoted identifier, comment, or `:name`
+/// token: there the value would turn into SQL text instead of a bind, so the fragment records
+/// `Error.InterpolatedInLiteral` rather than emitting something that silently does not bind. An
+/// interpolation that emits nothing records `Error.EmptyList`, so a template cannot leave a dangling
+/// operator behind.
+pub fn RawBuilder.val<T: ToExpr>(mut b: RawBuilder, x: T) {
+    if inside_literal(b.sc.mode) {
+        reject(mut b.sc, Error.InterpolatedInLiteral { at: b.sc.start })
+        return
+    }
+    let inner: Expr = x.to_expr()
+    if inner.is_empty() {
+        reject(mut b.sc, Error.EmptyList)
+        return
+    }
+    if b.sc.mode == Mode.Colon {
+        b.sc.buf.push_byte(':')
+    }
+    if b.sc.mode == Mode.Colon || b.sc.mode == Mode.Dash || b.sc.mode == Mode.Slash {
+        b.sc.mode = Mode.Neutral
+    }
+    flush(mut b.sc)
+    push_expr(mut b.sc.out, inner)
+}
+
+/// Lex the template tail and return the fragment.
+pub fn RawBuilder.finish(move b: RawBuilder) -> Expr {
+    end_scan(mut b.sc)
+}

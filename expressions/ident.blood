@@ -1,0 +1,90 @@
+/// Validated SQL identifiers, qualified name chains, and dialect-stable quoting
+/// (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// A validated SQL identifier, or a dotted chain of validated identifiers, stored pre-quoted.
+///
+/// Quoting is eager because both supported dialects quote with the same byte: PostgreSQL and
+/// SQLite/D1 both use `"name"` (`Dialect.quote`), and `sql.validate_ident` restricts names to
+/// `^[A-Za-z_][A-Za-z0-9_]*$` with at most `sql.MAX_IDENT_LEN` (128) bytes, so a quoted name can
+/// never contain a quote, backslash, semicolon, comment marker, or non-ASCII byte.
+/// `ident_quotes_agree` in the tests pins the quoting assumption.
+///
+/// An `Ident` is the only way to get a name into SQL text: values always go through `bind`, so no
+/// caller-controlled string is ever pasted as an identifier.
+@derive(Eq, Show)
+pub struct Ident {
+    priv quoted: str,
+}
+
+/// Reject names `sql.validate_ident` refuses (empty, over `sql.MAX_IDENT_LEN`, or not matching
+/// `^[A-Za-z_][A-Za-z0-9_]*$`) with `Error.InvalidIdentifier`.
+priv fn check_ident(name: str) fails { Error } {
+    match (try sql.validate_ident(name)) {
+        Result.Ok { .. } => {},
+        Result.Err { .. } => fail Error.InvalidIdentifier,
+    }
+}
+
+/// Wrap `name` in the double quote both supported dialects use.
+priv fn quote_one(name: str) -> str {
+    let out: str = "\""
+    std.text.push(mut out, name)
+    std.text.push(mut out, "\"")
+    out
+}
+
+/// A single validated identifier, quoted.
+pub fn Ident.of(name: str) -> Ident fails { Error } {
+    check_ident(name)?
+    Ident { quoted: quote_one(name) }
+}
+
+/// A dotted chain of validated identifiers such as `public.users.id`, each segment quoted.
+/// Fails with `Error.EmptyList` for no segments and `Error.InvalidIdentifier` for a bad segment.
+pub fn Ident.qualified(parts: [view str]) -> Ident fails { Error } {
+    let n: u64 = parts.len()
+    if n == 0u64 { fail Error.EmptyList }
+    let out: str = ""
+    for i in 0u64..n {
+        check_ident(parts[i])?
+        if i > 0u64 {
+            let dot: u8 = '.'
+            std.text.push_byte(mut out, dot)
+        }
+        std.text.push(mut out, quote_one(parts[i]))
+    }
+    Ident { quoted: out }
+}
+
+/// The quoted SQL text for this identifier.
+pub fn Ident.rendered(i: Ident) -> str { i.quoted.clone() }
+
+/// The quoted SQL text, borrowed from `i`.
+pub fn Ident.view(i: Ident) -> view str from { i } { i.quoted }
+
+/// Use this identifier as a value expression (a column or table reference).
+pub fn Ident.expr(i: Ident) -> Expr { text(i.quoted) }
+
+/// True when `name` is accepted as an identifier.
+pub fn is_identifier(name: str) -> bool {
+    match (try sql.validate_ident(name)) {
+        Result.Ok { .. } => true,
+        Result.Err { .. } => false,
+    }
+}
+
+/// A bare column reference `"name"`.
+pub fn column(name: str) -> Expr fails { Error } {
+    Ident.of(name)?.expr()
+}
+
+/// A qualified column reference `"table"."name"`.
+pub fn column_of(table: str, name: str) -> Expr fails { Error } {
+    Ident.qualified([table, name])?.expr()
+}
+
+/// A qualified reference from any number of segments, such as `["schema", "table", "column"]`.
+pub fn qualified(parts: [view str]) -> Expr fails { Error } {
+    Ident.qualified(parts)?.expr()
+}

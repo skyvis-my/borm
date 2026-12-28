@@ -1,0 +1,82 @@
+namespace bf_expressions
+
+test "empty renders nothing" {
+    let b: Built = empty().render(Dialect.Postgres)?
+    assert b.sql == ""
+    assert b.binds.len() == 0u64
+}
+
+test "placeholders are numbered and binds stay separate, per dialect" {
+    let e: Expr = splice([column("id")?, text(" + "), bind(7i64), text(" * "), bind(3i64)])
+    let pg: Built = e.render(Dialect.Postgres)?
+    let lite: Built = e.render(Dialect.Sqlite)?
+    assert pg.sql == "\"id\" + $1 * $2"
+    assert lite.sql == "\"id\" + ?1 * ?2"
+    assert pg.binds.len() == 2u64
+    assert lite.binds.len() == 2u64
+    assert pg.binds[0] == sql.int(7i64)
+    assert lite.binds[1] == sql.int(3i64)
+}
+
+test "rendering twice is stable" {
+    let p: Pred = and(eq(column("a")?, 1i64), eq(column("b")?, 2i64))
+    let e: Expr = p.expr()
+    let first: Built = e.render(Dialect.Postgres)?
+    let second: Built = e.render(Dialect.Postgres)?
+    assert first == second
+    assert e.bind_count() == 2u64
+}
+
+test "join_exprs skips empties" {
+    let e: Expr = join_exprs([empty(), column("a")?, empty(), column("b")?, empty()], ", ")
+    assert e.render(Dialect.Sqlite)?.sql == "\"a\", \"b\""
+    assert join_exprs([], ", ").is_empty()
+    assert join_exprs([empty()], ", ").is_empty()
+}
+
+test "splice keeps fragment order and paren wraps" {
+    let e: Expr = parens(splice([text("a"), bind(1i64)]))
+    let b: Built = e.render(Dialect.Postgres)?
+    assert b.sql == "(a$1)"
+    assert parens(empty()).is_empty()
+}
+
+test "a spliced error wins over later appends" {
+    let bad: Expr = empty()
+    mark(mut bad, Error.EmptyList)
+    let e: Expr = splice([bind(1i64), bad, bind(2i64)])
+    assert !e.is_ok()
+    assert e.error() == Option.Some(Error.EmptyList)
+    assert (try e.render(Dialect.Postgres)).is_err()
+}
+
+test "builder appends text, values, and fragments in one buffer" {
+    let b: SqlBuilder = SqlBuilder.with_capacity(Dialect.Postgres, 64u64, 3u64)
+    b.text("SELECT ")
+    b.value(1i64)?
+    b.text(", ")
+    b.expr(eq(column("x")?, "y").expr())?
+    assert b.bind_count() == 2u64
+    assert b.dialect_of() == Dialect.Postgres
+    let out: Built = b.finish()
+    assert out.sql == "SELECT $1, \"x\" = $2"
+    assert out.binds[1] == sql.text("y")
+}
+
+test "bind limit is enforced per dialect" {
+    let b: SqlBuilder = SqlBuilder.new(Dialect.Sqlite)
+    assert b.dialect_of().max_binds() == 32_766u64
+    for _ in 0u64..32_766u64 {
+        b.bind(sql.int(1i64))?
+    }
+    match (try b.bind(sql.int(1i64))) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.TooManyBinds { count: 32_767u64, max: 32_766u64 },
+    }
+}
+
+test "literal built carries no binds" {
+    let b: Built = Built.literal("SELECT 1")
+    assert b.sql == "SELECT 1"
+    assert b.binds.len() == 0u64
+}

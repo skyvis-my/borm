@@ -1,0 +1,95 @@
+/// Arithmetic, string, and null-safe comparison operators (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// Binary operator that yields a value expression. The result is parenthesized so a caller cannot
+/// reintroduce precedence bugs by splicing it next to other operators.
+priv fn bin_op<A: ToExpr, B: ToExpr>(a: A, op: str, b: B) -> Expr {
+    let left: Expr = a.to_expr()
+    let right: Expr = b.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || right.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return out
+    }
+    push_text(mut out, "(")
+    push_expr(mut out, left)
+    push_text(mut out, op)
+    push_expr(mut out, right)
+    push_text(mut out, ")")
+    out
+}
+
+/// `a + b`
+pub fn add<A: ToExpr, B: ToExpr>(a: A, b: B) -> Expr { bin_op(a, " + ", b) }
+/// `a - b`
+pub fn sub<A: ToExpr, B: ToExpr>(a: A, b: B) -> Expr { bin_op(a, " - ", b) }
+/// `a * b`
+pub fn mul<A: ToExpr, B: ToExpr>(a: A, b: B) -> Expr { bin_op(a, " * ", b) }
+/// `a / b`
+pub fn div<A: ToExpr, B: ToExpr>(a: A, b: B) -> Expr { bin_op(a, " / ", b) }
+/// `a % b` (remainder)
+pub fn rem<A: ToExpr, B: ToExpr>(a: A, b: B) -> Expr { bin_op(a, " % ", b) }
+
+/// `- a`, parenthesized so `x - -a` cannot collapse into `x --a` (a line comment).
+pub fn neg<A: ToExpr>(a: A) -> Expr {
+    let inner: Expr = a.to_expr()
+    let out: Expr = empty()
+    if inner.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return out
+    }
+    push_text(mut out, "(-")
+    push_expr(mut out, inner)
+    push_text(mut out, ")")
+    out
+}
+
+/// `a || b` string concatenation, folded over more than two operands. PostgreSQL and SQLite both
+/// spell it `||`; `CONCAT` is newer on PostgreSQL, so `||` is the portable choice.
+/// Returns an empty fragment for no operands and `Error.EmptyList` if any operand is empty.
+pub fn concat(parts: [Expr]) -> Expr {
+    let n: u64 = parts.len()
+    if n == 0u64 { return empty() }
+    let out: Expr = empty()
+    for i in 0u64..n {
+        if parts[i].is_empty() {
+            mark(mut out, Error.EmptyList)
+            return out
+        }
+        if i > 0u64 { push_text(mut out, " || ") }
+        push_expr(mut out, parts[i])
+    }
+    out
+}
+
+/// `a IS DISTINCT FROM b` on PostgreSQL, `a IS NOT b` on SQLite. Both forms treat `NULL` as a
+/// comparable value, which is what a null-safe keyset or change check needs.
+pub fn distinct_from<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred {
+    dialect_bin(a, Dialect.Postgres, " IS DISTINCT FROM ", Option.Some(" IS NOT "), b)
+}
+
+/// `a IS NOT DISTINCT FROM b` on PostgreSQL, `a IS b` on SQLite.
+pub fn not_distinct_from<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred {
+    dialect_bin(a, Dialect.Postgres, " IS NOT DISTINCT FROM ", Option.Some(" IS "), b)
+}
+
+/// Comparison whose operator spelling differs per dialect.
+priv fn dialect_bin<A: ToExpr, B: ToExpr>(
+    a: A,
+    want: Dialect,
+    yes: str,
+    move no: Option<str>,
+    b: B,
+) -> Pred {
+    let left: Expr = a.to_expr()
+    let right: Expr = b.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || right.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_alt(mut out, want, yes, no)
+    push_expr(mut out, right)
+    Pred { e: out }
+}

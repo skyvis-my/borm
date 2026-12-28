@@ -1,0 +1,58 @@
+/// Package error type for expression construction and rendering (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// Why an `Expr` could not be built or rendered.
+///
+/// Construction failures are recorded on the `Expr` (`Expr.is_ok` is false) instead of being
+/// returned, so builder helpers stay infallible; the recorded error then propagates through every
+/// composition and is surfaced by `Expr.render`, `Expr.to_built`, `Expr.to_query` and `SqlBuilder`.
+/// Identifier and raw-SQL validation is reported before any SQL is emitted so a rejected
+/// fragment can never reach a driver.
+@derive(Eq, Show)
+pub enum Error {
+    /// A name failed `sql.validate_ident` (empty, over 128 bytes, or not `^[A-Za-z_][A-Za-z0-9_]*$`).
+    InvalidIdentifier,
+    /// A construct that requires at least one element (alias list, `IN` list, `COALESCE`
+    /// argument list, function argument list) received none.
+    EmptyList,
+    /// Raw SQL text that could not be lexed: an unterminated string literal, quoted identifier, or
+    /// block comment, or a line comment that runs to the end of the fragment (which would otherwise
+    /// swallow whatever is spliced after it). `at` is the 0-based byte offset of the opening token.
+    Unterminated { at: u64 },
+    /// Raw SQL text contains a `;` outside a quoted literal or comment. Multi-statement text is
+    /// refused so interpolated fragments cannot stack statements. `at` is the 0-based byte offset.
+    StatementSeparator { at: u64 },
+    /// Raw SQL text contains a driver placeholder (`?`, `?12`, `$3`) or a `$` (PostgreSQL positional
+    /// parameters and dollar-quoted strings), which would desync the ordered bind numbering produced
+    /// by `Expr.render`. Use `:name`, `param`, or the `bf_expressions"..."` interpolator. `at` is the
+    /// 0-based byte offset.
+    ForeignPlaceholder { at: u64 },
+    /// Raw SQL text contains a backslash. PostgreSQL and SQLite treat `\` as an ordinary character
+    /// inside a standard string literal, but a server with `standard_conforming_strings = off` does
+    /// not, so raw text refuses it rather than depending on a session setting. Pass such text as a
+    /// bind instead. `at` is the 0-based byte offset.
+    Backslash { at: u64 },
+    /// Raw SQL text contains a `:name` token with an empty name, a name that is not a valid
+    /// identifier, or a bare `:`. `at` is the 0-based byte offset of the `:`.
+    InvalidParameterName { at: u64 },
+    /// Raw SQL text that could not be reassembled as UTF-8 after a byte-wise scan. Only reachable if
+    /// a caller hands the scanner a `str` that is not valid UTF-8, which the type should already
+    /// forbid; the scan reports it rather than trapping. `at` is the 0-based byte offset of the run.
+    MalformedText { at: u64 },
+    /// An interpolated value sits inside a string literal, quoted identifier, comment, or `:name`
+    /// token, where it would be swallowed as text instead of binding. `at` is the 0-based byte
+    /// offset of the token that opened the run.
+    InterpolatedInLiteral { at: u64 },
+    /// `Expr.render` hit a `param` hole that `Expr.fill` never supplied.
+    UnboundParameter { name: str },
+    /// `Expr.fill` was given a name that no open `param` hole uses.
+    UnknownParameter { name: str },
+    /// Text is valid on one dialect only (`required`) and was rendered for another (`actual`).
+    DialectMismatch { required: Dialect, actual: Dialect },
+    /// More ordered binds than the target dialect's parameter limit allows.
+    TooManyBinds { count: u64, max: u64 },
+    /// A bind value could not be encoded by `sql.ToVal` (such as `u64 > std.i64.MAX`).
+    Encode(sql.Error),
+    /// A bridged `sql.Query` failed to build for the requested dialect.
+    Query(sql.Error),
+}

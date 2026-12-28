@@ -1,0 +1,148 @@
+namespace bf_expressions
+
+/// Render a raw fragment for both dialects, pinning each placeholder form.
+priv fn raw_both(e: Expr, pg: str, lite: str) fails { Error } {
+    assert e.render(Dialect.Postgres)?.sql == pg
+    assert e.render(Dialect.Sqlite)?.sql == lite
+}
+
+/// Assert the first error recorded while building `e`.
+priv fn raw_err(e: Expr, want: Error) {
+    assert e.error() == Option.Some(want.clone())
+}
+
+/// Assert that rendering `e` for `d` fails with `want`.
+priv fn raw_render_fails(e: Expr, d: Dialect, want: Error) {
+    match (try e.render(d)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == want,
+    }
+}
+
+test "plain raw text is emitted verbatim and stays static" {
+    raw_both(raw("SELECT 1"), "SELECT 1", "SELECT 1")?
+    raw_both(raw("lower(name) = upper(x) / 2 - 1"), "lower(name) = upper(x) / 2 - 1", "lower(name) = upper(x) / 2 - 1")?
+    raw_both(raw("a.b AS c"), "a.b AS c", "a.b AS c")?
+    assert raw("SELECT 1").bind_count() == 0u64
+    assert !raw("SELECT 1").is_dynamic()
+    assert raw("").is_empty()
+}
+
+test "raw refuses a statement separator" {
+    raw_err(raw("SELECT 1; DROP TABLE users"), Error.StatementSeparator { at: 8u64 })
+    raw_err(raw("a;b"), Error.StatementSeparator { at: 1u64 })
+    raw_render_fails(raw("a;b"), Dialect.Postgres, Error.StatementSeparator { at: 1u64 })
+}
+
+test "raw refuses backslashes and foreign placeholders" {
+    raw_err(raw(r"a\b"), Error.Backslash { at: 1u64 })
+    raw_err(raw(r"E\'x\'"), Error.Backslash { at: 1u64 })
+    raw_err(raw("a = ?"), Error.ForeignPlaceholder { at: 4u64 })
+    raw_err(raw("a = ?1"), Error.ForeignPlaceholder { at: 4u64 })
+    raw_err(raw(r"a = $1"), Error.ForeignPlaceholder { at: 4u64 })
+    raw_err(raw(r"$$ body $$"), Error.ForeignPlaceholder { at: 0u64 })
+}
+
+test "literals, quoted names and comments are lexed, not rewritten" {
+    raw_both(raw("'it''s fine'"), "'it''s fine'", "'it''s fine'")?
+    raw_both(raw("\"col\"\"umn\""), "\"col\"\"umn\"", "\"col\"\"umn\"")?
+    raw_both(raw("'a' || \"b\""), "'a' || \"b\"", "'a' || \"b\"")?
+    raw_both(raw("-- note\nSELECT 1"), "-- note\nSELECT 1", "-- note\nSELECT 1")?
+    raw_both(raw("/* note */ SELECT 1"), "/* note */ SELECT 1", "/* note */ SELECT 1")?
+    raw_both(raw("a <> -1"), "a <> -1", "a <> -1")?
+    raw_both(raw("a /% b"), "a /% b", "a /% b")?
+    raw_both(raw("'-- not a comment'"), "'-- not a comment'", "'-- not a comment'")?
+    raw_both(raw("/* a /* b */ c"), "/* a /* b */ c", "/* a /* b */ c")?
+    assert raw("'x'").bind_count() == 0u64
+}
+
+test "unterminated constructs are refused" {
+    raw_err(raw("'open"), Error.Unterminated { at: 0u64 })
+    raw_err(raw("\"open"), Error.Unterminated { at: 0u64 })
+    raw_err(raw("/* open"), Error.Unterminated { at: 0u64 })
+    raw_err(raw("-- tail"), Error.Unterminated { at: 0u64 })
+    raw_err(raw("a -- tail"), Error.Unterminated { at: 2u64 })
+    raw_err(raw("SELECT 1 -- "), Error.Unterminated { at: 9u64 })
+    raw_err(raw("'a''"), Error.Unterminated { at: 0u64 })
+}
+
+test "a cast marker is gated to PostgreSQL" {
+    let pg_only: Error = Error.DialectMismatch { required: Dialect.Postgres, actual: Dialect.Sqlite }
+    let e: Expr = raw("SELECT a::text")
+    raw_both(text("SELECT a"), "SELECT a", "SELECT a")?
+    assert e.render(Dialect.Postgres)?.sql == "SELECT a::text"
+    raw_render_fails(e, Dialect.Sqlite, pg_only)
+    let timed: Expr = raw("'12:30:45'::time")
+    assert timed.render(Dialect.Postgres)?.sql == "'12:30:45'::time"
+    raw_render_fails(timed, Dialect.Sqlite, pg_only)
+}
+
+test "a bare colon is not a cast and not a name" {
+    raw_err(raw("a: b"), Error.InvalidParameterName { at: 1u64 })
+    raw_err(raw("a:::"), Error.InvalidParameterName { at: 3u64 })
+    raw_err(raw("a:!"), Error.InvalidParameterName { at: 1u64 })
+    raw_both(raw("arr[1:2]"), "arr[1:2]", "arr[1:2]")?
+    raw_both(raw("'12:30'"), "'12:30'", "'12:30'")?
+}
+
+test "raw reports a named hole instead of guessing a value" {
+    let e: Expr = raw("WHERE a = :lo")
+    raw_err(e, Error.UnboundParameter { name: "lo" })
+    raw_render_fails(e, Dialect.Postgres, Error.UnboundParameter { name: "lo" })
+    assert e.bind_count() == 0u64
+}
+
+test "raw_params turns each name into a hole" {
+    let e: Expr = raw_params("WHERE a = :lo AND b > :hi AND c = :lo")
+    assert e.open_params() == 3u64
+    assert e.bind_count() == 0u64
+    assert e.is_dynamic()
+    let names: Vec<str> = e.param_names()
+    assert names.len() == 2u64
+    assert names[0] == "lo"
+    assert names[1] == "hi"
+    raw_render_fails(e, Dialect.Postgres, Error.UnboundParameter { name: "lo" })
+    let p: Params = Params.new()
+    p.set("lo", 1i64)?
+    p.set("hi", "z")?
+    let filled: Expr = e.filled(p)?
+    raw_both(filled, "WHERE a = $1 AND b > $2 AND c = $3", "WHERE a = ?1 AND b > ?2 AND c = ?3")?
+}
+
+test "a raw name must be spellable" {
+    raw_err(raw_params("a:"), Error.InvalidParameterName { at: 1u64 })
+    raw_err(raw_params("a[:]"), Error.InvalidParameterName { at: 2u64 })
+    raw_err(raw_params("a:-b"), Error.InvalidParameterName { at: 1u64 })
+    raw_err(raw_params(":café"), Error.InvalidParameterName { at: 0u64 })
+    raw_both(raw_params(":1abc"), ":1abc", ":1abc")?
+    let e: Expr = raw_params("x:y")
+    assert e.open_params() == 1u64
+    raw_both(e.fill_value("y", 5i64)?, "x$1", "x?1")?
+    let cast: Expr = raw_params("a::text")
+    assert cast.open_params() == 0u64
+    assert cast.render(Dialect.Postgres)?.sql == "a::text"
+    raw_render_fails(cast, Dialect.Sqlite, Error.DialectMismatch { required: Dialect.Postgres, actual: Dialect.Sqlite })
+}
+
+test "raw_named fills from a parameter map in template order" {
+    let p: Params = Params.new()
+    p.set("id", 7i64)?
+    p.set("from", "2026-01-01")?
+    let e: Expr = raw_named("WHERE id = :id AND ts > :from", p)?
+    raw_both(e, "WHERE id = $1 AND ts > $2", "WHERE id = ?1 AND ts > ?2")?
+    let b: Built = e.render(Dialect.Postgres)?
+    assert b.binds[0] == sql.int(7i64)
+    assert b.binds[1] == sql.text("2026-01-01")
+    let missing: Params = Params.new()
+    missing.set("id", 1i64)?
+    assert (try raw_named("WHERE id = :id AND ts > :from", missing)).is_err()
+}
+
+test "raw composes with the rest of the expression API" {
+    let p: Pred = and(eq(column("a")?, 1i64), Pred.of(raw("b = 2")))
+    raw_both(p.expr(), "(\"a\" = $1) AND (b = 2)", "(\"a\" = ?1) AND (b = 2)")?
+    raw_both(in_subquery(column("id")?, raw("SELECT 1")).expr(), "\"id\" IN (SELECT 1)", "\"id\" IN (SELECT 1)")?
+    let joined: Expr = join_exprs([raw("a"), raw("b")], " AND ")
+    raw_both(joined, "a AND b", "a AND b")?
+    raw_both(cast(raw("x"), Cast.Int), "CAST(x AS integer)", "CAST(x AS INTEGER)")?
+}

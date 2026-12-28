@@ -1,0 +1,133 @@
+namespace bf_expressions
+
+/// Build the query and hand back its rendered text and parameters.
+priv fn query_build(q: sql.Query, d: sql.Dialect) -> (str, Vec<sql.Val>) fails { sql.Error } {
+    q.build(d)?
+}
+
+test "the bridge matches the renderer for PostgreSQL" {
+    let e: Expr = splice([column("a")?, text(" + "), bind(1i64), text(" = "), bind("x")])
+    let r: Built = e.render(Dialect.Postgres)?
+    let q: sql.Query = e.to_query(Dialect.Postgres)?
+    let pair: (str, Vec<sql.Val>) = query_build(q, sql.Dialect.Postgres)?
+    assert pair.0 == r.sql
+    assert pair.0 == "\"a\" + $1 = $2"
+    assert pair.1.len() == 2u64
+    assert pair.1[0] == sql.int(1i64)
+    assert pair.1[1] == sql.text("x")
+    assert q.param_count() == 2u64
+}
+
+test "the bridge keeps values typed and in order" {
+    let e: Expr = splice([bind(true), text(","), bind(2.5f64), text(","), bind(-7i32), text(","), bind("s")])
+    let q: sql.Query = e.to_query(Dialect.Sqlite)?
+    let pair: (str, Vec<sql.Val>) = query_build(q, sql.Dialect.Sqlite)?
+    assert pair.0 == "?,?,?,?"
+    assert pair.1[0] == sql.bool(true)
+    assert pair.1[1] == sql.real(2.5f64)
+    assert pair.1[2] == sql.int(-7i64)
+    assert pair.1[3] == sql.text("s")
+}
+
+test "dialect-gated text is resolved at the bridge" {
+    let e: Expr = distinct_from(column("a")?, 1i64).expr()
+    let pg: sql.Query = e.to_query(Dialect.Postgres)?
+    let pg_pair: (str, Vec<sql.Val>) = query_build(pg, sql.Dialect.Postgres)?
+    assert pg_pair.0 == "\"a\" IS DISTINCT FROM $1"
+    let lite: sql.Query = e.to_query(Dialect.Sqlite)?
+    let lite_pair: (str, Vec<sql.Val>) = query_build(lite, sql.Dialect.Sqlite)?
+    assert lite_pair.0 == "\"a\" IS NOT ?"
+    let cast: Expr = cast(column("v")?, Cast.Timestamp)
+    let cast_pair: (str, Vec<sql.Val>) = query_build(cast.to_query(Dialect.Postgres)?, sql.Dialect.Postgres)?
+    assert cast_pair.0 == "CAST(\"v\" AS timestamp with time zone)"
+}
+
+test "the bridge keeps sql placeholder style" {
+    // `Expr.render` numbers SQLite placeholders (`?1,?2`); the bridged `sql.Query` hands placeholder
+    // syntax to `sql`, which writes SQLite parameters positionally. Same order, same values.
+    let e: Expr = splice([bind(1i64), text(","), bind(2i64)])
+    let pg: (str, Vec<sql.Val>) = query_build(e.to_query(Dialect.Postgres)?, sql.Dialect.Postgres)?
+    assert pg.0 == "$1,$2"
+    let lite: (str, Vec<sql.Val>) = query_build(e.to_query(Dialect.Sqlite)?, sql.Dialect.Sqlite)?
+    assert lite.0 == "?,?"
+    assert lite.1[1] == sql.int(2i64)
+}
+
+test "a cast marker cannot be bridged for the wrong dialect" {
+    let e: Expr = raw("SELECT a::text")
+    let pg: sql.Query = e.to_query(Dialect.Postgres)?
+    let pair: (str, Vec<sql.Val>) = query_build(pg, sql.Dialect.Postgres)?
+    assert pair.0 == "SELECT a::text"
+    match (try e.to_query(Dialect.Sqlite)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.DialectMismatch { required: Dialect.Postgres, actual: Dialect.Sqlite },
+    }
+}
+
+test "an unfilled hole fails at the bridge" {
+    let e: Expr = raw_params("WHERE a = :lo")
+    match (try e.to_query(Dialect.Postgres)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.UnboundParameter { name: "lo" },
+    }
+    let p: Params = Params.new()
+    p.set("lo", 1i64)?
+    let got: sql.Query = e.filled(p)?.to_query(Dialect.Postgres)?
+    let pair: (str, Vec<sql.Val>) = query_build(got, sql.Dialect.Postgres)?
+    assert pair.0 == "WHERE a = $1"
+}
+
+test "a recorded error is surfaced by the bridge" {
+    assert (try eq(column("a")?, empty()).to_query(Dialect.Postgres)).is_err()
+    assert (try raw("a;b").to_query(Dialect.Postgres)).is_err()
+    assert (try Ident.of("ok")?.to_expr().to_query(Dialect.Postgres)).is_ok()
+}
+
+test "a dynamic fragment opts out of statement caching" {
+    let e: Expr = splice([text("SELECT "), bind(1i64)])
+    assert e.to_query(Dialect.Postgres)?.prepare_mode() == sql.PrepareMode.Auto
+    let dyn: Expr = splice([text("SELECT "), bind(1i64)])
+    mark_dynamic(mut dyn)
+    assert dyn.is_dynamic()
+    assert dyn.to_query(Dialect.Postgres)?.prepare_mode() == sql.PrepareMode.Never
+    let hole: Expr = raw_params("a = :x").fill_value("x", 1i64)?
+    assert !hole.is_dynamic()
+    assert hole.to_query(Dialect.Postgres)?.prepare_mode() == sql.PrepareMode.Auto
+}
+
+test "a caller can override the prepare mode" {
+    let e: Expr = splice([column("a")?, bind(1i64)])
+    let q: sql.Query = e.to_query(Dialect.Postgres)?.with_prepare(sql.PrepareMode.Always)
+    assert q.prepare_mode() == sql.PrepareMode.Always
+    let pair: (str, Vec<sql.Val>) = query_build(q, sql.Dialect.Postgres)?
+    assert pair.0 == "\"a\"$1"
+}
+
+test "the empty fragment bridges to an empty query" {
+    let q: sql.Query = empty().to_query(Dialect.Sqlite)?
+    assert q.is_empty()
+    assert q.param_count() == 0u64
+}
+
+test "a condition or ordering item bridges on its own" {
+    let p: Pred = and(eq(column("a")?, 1i64), is_not_null(column("b")?))
+    let pq: sql.Query = p.to_query(Dialect.Postgres)?
+    let ppair: (str, Vec<sql.Val>) = query_build(pq, sql.Dialect.Postgres)?
+    assert ppair.0 == "(\"a\" = $1) AND (\"b\" IS NOT NULL)"
+    let oq: sql.Query = order_items([asc(column("ts")?)]).to_query(Dialect.Postgres)?
+    let opair: (str, Vec<sql.Val>) = query_build(oq, sql.Dialect.Postgres)?
+    assert opair.0 == "\"ts\" ASC NULLS LAST"
+}
+
+test "the bridge refuses to exceed the parameter limit" {
+    let many: Vec<i64> = Vec.new<i64>()
+    for i in 0i64..4096i64 {
+        many.push(i)
+    }
+    let p: Pred = in_list(column("id")?, many.view_of())
+    assert p.bind_count() == 4096u64
+    let q: sql.Query = p.to_query(Dialect.Postgres)?
+    let pair: (str, Vec<sql.Val>) = query_build(q, sql.Dialect.Postgres)?
+    assert pair.1.len() == 4096u64
+    assert q.param_count() == 4096u64
+}

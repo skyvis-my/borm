@@ -1,0 +1,121 @@
+namespace bf_expressions
+
+/// Render a value expression for both dialects, pinning each placeholder form.
+priv fn funcs_both(e: Expr, pg: str, lite: str) fails { Error } {
+    assert e.render(Dialect.Postgres)?.sql == pg
+    assert e.render(Dialect.Sqlite)?.sql == lite
+}
+
+test "aggregates wrap one argument" {
+    funcs_both(count_all(), "COUNT(*)", "COUNT(*)")?
+    funcs_both(count(column("id")?), "COUNT(\"id\")", "COUNT(\"id\")")?
+    funcs_both(count_distinct(column("id")?), "COUNT(DISTINCT \"id\")", "COUNT(DISTINCT \"id\")")?
+    funcs_both(sum(column("n")?), "SUM(\"n\")", "SUM(\"n\")")?
+    funcs_both(sum_distinct(column("n")?), "SUM(DISTINCT \"n\")", "SUM(DISTINCT \"n\")")?
+    funcs_both(avg(column("n")?), "AVG(\"n\")", "AVG(\"n\")")?
+    funcs_both(min(column("n")?), "MIN(\"n\")", "MIN(\"n\")")?
+    funcs_both(max(column("n")?), "MAX(\"n\")", "MAX(\"n\")")?
+    assert !count_all().is_dynamic()
+    assert !count(column("id")?).is_dynamic()
+    assert count(column("id")?).bind_count() == 0u64
+}
+
+test "scalar functions bind their arguments last" {
+    funcs_both(coalesce([column("a")?, bind(0i64)]), "COALESCE(\"a\", $1)", "COALESCE(\"a\", ?1)")?
+    funcs_both(nullif(column("d")?, 0i64), "NULLIF(\"d\", $1)", "NULLIF(\"d\", ?1)")?
+    funcs_both(abs(column("x")?), "ABS(\"x\")", "ABS(\"x\")")?
+    funcs_both(ceil(column("x")?), "CEILING(\"x\")", "CEILING(\"x\")")?
+    funcs_both(floor(column("x")?), "FLOOR(\"x\")", "FLOOR(\"x\")")?
+    funcs_both(round(column("x")?), "ROUND(\"x\")", "ROUND(\"x\")")?
+    funcs_both(round_to(column("x")?, 2i64), "ROUND(\"x\", $1)", "ROUND(\"x\", ?1)")?
+    funcs_both(lower(column("s")?), "LOWER(\"s\")", "LOWER(\"s\")")?
+    funcs_both(upper(column("s")?), "UPPER(\"s\")", "UPPER(\"s\")")?
+    funcs_both(trim(column("s")?), "TRIM(\"s\")", "TRIM(\"s\")")?
+    funcs_both(length(column("s")?), "LENGTH(\"s\")", "LENGTH(\"s\")")?
+    funcs_both(replace(column("s")?, "a", "b"), "REPLACE(\"s\", $1, $2)", "REPLACE(\"s\", ?1, ?2)")?
+    funcs_both(substr(column("s")?, 1i64, 4i64), "SUBSTR(\"s\", $1, $2)", "SUBSTR(\"s\", ?1, ?2)")?
+    funcs_both(greatest([column("a")?, column("b")?]), "GREATEST(\"a\", \"b\")", "MAX(\"a\", \"b\")")?
+    funcs_both(least([column("a")?, bind(1i64)]), "LEAST(\"a\", $1)", "MIN(\"a\", ?1)")?
+    let b: Built = round_to(column("x")?, 3i64).render(Dialect.Sqlite)?
+    assert b.binds[0] == sql.int(3i64)
+}
+
+test "functions compose, and the inner binds keep outer order" {
+    let e: Expr = upper(coalesce([column("nick")?, text("'?'")])?)
+    funcs_both(e, "UPPER(COALESCE(\"nick\", '?'))", "UPPER(COALESCE(\"nick\", '?'))")?
+    let f: Expr = sum(nullif(column("qty")?, 0i64))
+    funcs_both(f, "SUM(NULLIF(\"qty\", $1))", "SUM(NULLIF(\"qty\", ?1))")?
+}
+
+test "an empty argument records an error instead of emitting a partial call" {
+    assert count(empty()).error() == Option.Some(Error.EmptyList)
+    assert coalesce([column("a")?, empty()])?.error() == Option.Some(Error.EmptyList)
+    assert nullif(empty(), 1i64).error() == Option.Some(Error.EmptyList)
+    assert cast(empty(), Cast.Text).error() == Option.Some(Error.EmptyList)
+    assert (try coalesce([])).is_err()
+    assert (try greatest([])).is_err()
+    assert (try least([])).is_err()
+}
+
+test "caller-named functions are validated but written plain" {
+    funcs_both(func("jsonb_build_object", [])?, "jsonb_build_object()", "jsonb_build_object()")?
+    funcs_both(func("my_upper", [column("s")?])?, "my_upper(\"s\")", "my_upper(\"s\")")?
+    funcs_both(func_qualified(["pg_catalog", "now"], [])?, "pg_catalog.now()", "pg_catalog.now()")?
+    for bad in ["", "a b", "a;b", "1x", "f(\"x\")"] {
+        assert (try func(bad, [])).is_err()
+    }
+    assert (try func_qualified([], [column("a")?])).is_err()
+    assert (try func_qualified(["ok", "not ok"], [])).is_err()
+}
+
+test "now uses each dialect's clock function" {
+    funcs_both(now(), "now()", "datetime('now')")?
+    assert now().bind_count() == 0u64
+}
+
+test "cast picks the type name for the render dialect" {
+    funcs_both(cast(column("v")?, Cast.Timestamp), "CAST(\"v\" AS timestamp with time zone)", "CAST(\"v\" AS TEXT)")?
+    funcs_both(cast(bind("1"), Cast.Int), "CAST($1 AS integer)", "CAST(?1 AS INTEGER)")?
+    funcs_both(cast(column("b")?, Cast.Bool), "CAST(\"b\" AS boolean)", "CAST(\"b\" AS INTEGER)")?
+    funcs_both(cast(column("j")?, Cast.Jsonb), "CAST(\"j\" AS jsonb)", "CAST(\"j\" AS TEXT)")?
+    funcs_both(cast(column("d")?, Cast.Double), "CAST(\"d\" AS double precision)", "CAST(\"d\" AS REAL)")?
+    assert Cast.Timestamp.name_for(Dialect.Postgres) == "timestamp with time zone"
+    assert Cast.SmallInt.name_for(Dialect.Sqlite) == "INTEGER"
+    assert Cast.Bytes.name_for(Dialect.Postgres) == "bytea"
+    assert Cast.Bytes.name_for(Dialect.Sqlite) == "BLOB"
+}
+
+test "case builds arms and an optional else" {
+    let arms: Vec<When> = Vec.new<When>()
+    arms.push(When { cond: eq(column("a")?, 1i64), then: bind("x") })
+    arms.push(When { cond: is_null(column("b")?), then: text("'?'") })
+    let e: Expr = case(arms.view_of(), Option.Some(bind(0i64)))?
+    funcs_both(e, "CASE WHEN \"a\" = $1 THEN $2 WHEN \"b\" IS NULL THEN '?' ELSE $3 END", "CASE WHEN \"a\" = ?1 THEN ?2 WHEN \"b\" IS NULL THEN '?' ELSE ?3 END")?
+    let bare: Expr = case(arms.view_of(), Option.None)?
+    assert bare.render(Dialect.Postgres)?.sql == "CASE WHEN \"a\" = $1 THEN $2 WHEN \"b\" IS NULL THEN '?' END"
+    assert bare.bind_count() == 2u64
+}
+
+test "case refuses an empty arm list and records an empty arm" {
+    let no_arms: Vec<When> = Vec.new<When>()
+    assert (try case(no_arms.view_of(), Option.None)).is_err()
+    let broken: Vec<When> = Vec.new<When>()
+    broken.push(When { cond: eq(column("a")?, 1i64), then: empty() })
+    assert case(broken.view_of(), Option.None)?.error() == Option.Some(Error.EmptyList)
+    let no_else: Vec<When> = Vec.new<When>()
+    no_else.push(When { cond: Pred.of(empty()), then: bind(1i64) })
+    assert case(no_else.view_of(), Option.None)?.error() == Option.Some(Error.EmptyList)
+    let bad_else: Vec<When> = Vec.new<When>()
+    bad_else.push(When { cond: eq(column("a")?, 1i64), then: bind(1i64) })
+    assert case(bad_else.view_of(), Option.Some(empty()))?.error() == Option.Some(Error.EmptyList)
+}
+
+test "a condition can be a function result" {
+    let p: Pred = gt(count_all(), 0i64)
+    funcs_both(p.expr(), "COUNT(*) > $1", "COUNT(*) > ?1")?
+}
+
+test "single argument extrema stay scalar" {
+    funcs_both(greatest([bind(2i64)]), "($1)", "(?1)")?
+    funcs_both(least([bind(2i64)]), "($1)", "(?1)")?
+}

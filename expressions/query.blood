@@ -1,0 +1,61 @@
+/// Bridge from an `Expr` to a `sql.Query` for execution through `sql`, `sql.pg`, `sql.sqlite`, or
+/// `pool` (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// Build a `sql.Query` whose parameter order and values match `Expr.render` for `d`.
+///
+/// Fragments are fed through `sql.begin` and `QueryBuilder.push_val`, so `sql` keeps ownership of
+/// placeholder syntax for its own `Query.build` and the values stay typed end to end; nothing is
+/// re-parsed from a rendered string. PostgreSQL text therefore matches `Expr.render` byte for byte
+/// (`$1, $2`), while SQLite comes back in the driver's positional form (`?, ?`) rather than the
+/// numbered `?1, ?2` that `Expr.render` produces. Both bind in the same order to the same values.
+///
+/// Dialect-gated text (`IS DISTINCT FROM` versus `IS NOT`, cast type names, `::`) is resolved for
+/// `d` at this point, because `sql.Query` has no deferred-text mechanism. The resulting `Query`
+/// therefore carries `d`-specific SQL: build or execute it for `d`, not for another dialect. A
+/// fragment that still holds an unfilled `param` hole, holds text gated to the other dialect, or
+/// carries a recorded error fails instead of producing a partial statement.
+///
+/// A fragment marked dynamic (`Expr.is_dynamic`) is returned with
+/// `with_prepare(PrepareMode.Never)`, since its statement shape varies with data and caching it
+/// would thrash the statement cache. Pass through `Query.with_prepare` to override.
+pub fn Expr.to_query(e: Expr, d: Dialect) -> sql.Query fails { Error } {
+    if e.err is Option.Some(err) { fail err.clone() }
+    let b: sql.QueryBuilder = sql.begin(e.binds + e.opens, e.bytes)
+    append_query(mut b, e, d)?
+    let q: sql.Query = b.finish()
+    if e.is_dynamic() { return q.with_prepare(sql.PrepareMode.Never) }
+    q
+}
+
+/// Feed one fragment's pieces to a `sql` builder, in order.
+priv fn append_query(mut b: sql.QueryBuilder, e: Expr, d: Dialect) fails { Error } {
+    let n: u64 = e.pieces.len()
+    for i in 0u64..n {
+        match e.pieces[i] {
+            Piece.Text(s) => b.lit(s),
+            Piece.Bind(v) => b.push_val(v.clone()),
+            Piece.Named(name) => fail Error.UnboundParameter { name: name.clone() },
+            Piece.Alt { want, yes, no } => {
+                if want == d {
+                    b.lit(yes)
+                } else {
+                    match no {
+                        Option.None => fail Error.DialectMismatch { required: want, actual: d },
+                        Option.Some(other) => b.lit(other),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Build a `sql.Query` from the condition, as `Expr.to_query`.
+pub fn Pred.to_query(p: Pred, d: Dialect) -> sql.Query fails { Error } {
+    p.e.to_query(d)?
+}
+
+/// Build a `sql.Query` from the ordering item, as `Expr.to_query`.
+pub fn Order.to_query(o: Order, d: Dialect) -> sql.Query fails { Error } {
+    o.e.to_query(d)?
+}

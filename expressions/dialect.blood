@@ -1,0 +1,109 @@
+/// Render dialects, placeholder syntax, bind limits, and the rendered `(sql, binds)` pair
+/// (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// SQL dialect an `Expr` is rendered for.
+///
+/// Only the two dialects Bloodflow targets are representable, so placeholder syntax and dialect
+/// gates are total over this type. `Dialect.to_sql` bridges to `sql.Dialect`, which carries the
+/// host-independent limits and quoting rules this package reuses.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    /// PostgreSQL: `$1`, `$2`, ... placeholders.
+    Postgres,
+    /// SQLite and Cloudflare D1: `?1`, `?2`, ... numbered placeholders.
+    Sqlite,
+}
+
+/// Map to `sql.Dialect` so `sql`, `sql.pg`, and `bsqlite` execution paths accept the same value.
+@inline
+pub fn Dialect.to_sql(d: Dialect) -> sql.Dialect {
+    match d {
+        Dialect.Postgres => sql.Dialect.Postgres,
+        Dialect.Sqlite => sql.Dialect.Sqlite,
+    }
+}
+
+/// Map from `sql.Dialect`, returning `Option.None` for `Mysql` and `Duckdb`, which this package
+/// does not claim to support.
+pub fn Dialect.from_sql(d: sql.Dialect) -> Option<Dialect> {
+    match d {
+        sql.Dialect.Postgres => Option.Some(Dialect.Postgres),
+        sql.Dialect.Sqlite => Option.Some(Dialect.Sqlite),
+        _ => Option.None,
+    }
+}
+
+/// Static limits and syntax for `d`, read from `sql.Dialect.caps` so both packages agree.
+@inline
+pub fn Dialect.limits(d: Dialect) -> sql.DialectCaps {
+    d.to_sql().caps()
+}
+
+/// Maximum ordered binds one statement may carry on `d`.
+@inline
+pub fn Dialect.max_binds(d: Dialect) -> u64 {
+    d.limits().max_bind_params
+}
+
+/// Byte used to quote an identifier on `d` (double quote on both supported dialects).
+@inline
+pub fn Dialect.quote(d: Dialect) -> u8 {
+    d.limits().quote_byte
+}
+
+/// True when `d` uses `$N` placeholders instead of numbered `?N`.
+@inline
+pub fn Dialect.dollar_params(d: Dialect) -> bool {
+    d.limits().dollar_params
+}
+
+/// True when `d` places `NULL` first for a plain `ORDER BY ... ASC`.
+@inline
+pub fn Dialect.nulls_first_on_asc(d: Dialect) -> bool {
+    d.limits().nulls_first_on_asc
+}
+
+/// True when `d` supports `ARRAY[...]`/`ANY` value arrays.
+@inline
+pub fn Dialect.has_any_array(d: Dialect) -> bool {
+    d.limits().has_any_array
+}
+
+/// True when `d` supports `DEFAULT` in an insert value list.
+@inline
+pub fn Dialect.has_set_default(d: Dialect) -> bool {
+    d.limits().has_set_default
+}
+
+/// Rendered SQL text with its ordered, separately-held typed binds.
+///
+/// `sql` contains numbered placeholders (`$1`, `$2`, ... on `Dialect.Postgres` and `?1`, `?2`, ...
+/// on `Dialect.Sqlite`), and `binds[i]` is the value for placeholder `i + 1`. No bind value is ever
+/// inlined into `sql`, so the same `Built` is safe to log and safe to hand to a driver.
+@derive(Eq, Show)
+pub struct Built {
+    pub sql: str,
+    pub binds: Vec<sql.Val>,
+}
+
+/// A rendered statement with no binds.
+@inline
+pub fn Built.literal(move s: str) -> Built {
+    Built { sql: s, binds: Vec.new<sql.Val>() }
+}
+
+/// Append one numbered placeholder for ordinal `idx` (1-based) to `out` in `d` syntax.
+priv fn push_placeholder(mut out: str, d: Dialect, idx: u64) {
+    match d {
+        Dialect.Postgres => {
+            std.text.push_byte(mut out, 36u8)
+            std.text.push_u64(mut out, idx)
+        },
+        Dialect.Sqlite => {
+            let q: u8 = '?'
+            std.text.push_byte(mut out, q)
+            std.text.push_u64(mut out, idx)
+        },
+    }
+}

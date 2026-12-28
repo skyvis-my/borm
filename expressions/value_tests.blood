@@ -1,0 +1,48 @@
+namespace bf_expressions
+
+test "scalars bind as typed values in order" {
+    let e: Expr = splice([bind(true), text(","), bind(-3i32), text(","), bind(2.5f64)])
+    let b: Built = e.render(Dialect.Postgres)?
+    assert b.sql == "$1,$2,$3"
+    assert b.binds[0] == sql.bool(true)
+    assert b.binds[1] == sql.int(-3i64)
+    assert b.binds[2] == sql.real(2.5f64)
+}
+
+test "str and bytes bind through sql" {
+    let b: Built = splice([bind("hello"), bind(0x01u8)]).render(Dialect.Sqlite)?
+    assert b.sql == "?1?2"
+    assert b.binds[0] == sql.text("hello")
+}
+
+test "option none binds null" {
+    let some: Option<i64> = Option.Some(5i64)
+    let none: Option<i64> = Option.None
+    let b: Built = splice([value(some), value(none)]).render(Dialect.Postgres)?
+    assert b.sql == "$1$2"
+    assert b.binds[0] == sql.int(5i64)
+    assert b.binds[1] == sql.null()
+}
+
+test "an unencodable value records Error.Encode and emits nothing" {
+    let big: u64 = std.u64.MAX
+    let e: Expr = bind(big)
+    assert !e.is_ok()
+    assert (try e.render(Dialect.Postgres)).is_err()
+    assert eq(column("a")?, big).is_ok() == false
+}
+
+test "to_expr covers values, columns, and fragments" {
+    assert column("x")?.to_expr().render(Dialect.Postgres)?.sql == "\"x\""
+    assert Ident.of("t")?.to_expr().render(Dialect.Sqlite)?.sql == "\"t\""
+    assert sql.int(4i64).to_expr().render(Dialect.Postgres)?.sql == "$1"
+    let nested: Expr = add(1i64, 2i64)
+    assert nested.to_expr() == nested
+    assert value(9i64).render(Dialect.Postgres)?.binds[0] == sql.int(9i64)
+}
+
+test "bind_val splices a pre-encoded value without re-encoding" {
+    let e: Expr = bind_val(sql.text("x"))
+    assert e.bind_count() == 1u64
+    assert e.render(Dialect.Sqlite)?.sql == "?1"
+}

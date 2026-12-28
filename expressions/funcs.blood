@@ -1,0 +1,308 @@
+/// SQL functions, aggregates, casts, and `CASE` (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// Append `name(args)` for a trusted function name and one fragment per argument. Records
+/// `Error.EmptyList` when an argument emits nothing.
+priv fn call(name: str, args: [Expr]) -> Expr {
+    let out: Expr = empty()
+    push_text(mut out, name)
+    push_text(mut out, "(")
+    let n: u64 = args.len()
+    for i in 0u64..n {
+        if args[i].is_empty() {
+            mark(mut out, Error.EmptyList)
+            return out
+        }
+        if i > 0u64 { push_text(mut out, ", ") }
+        push_expr(mut out, args[i])
+    }
+    push_text(mut out, ")")
+    out
+}
+
+/// `name(args)` for a caller-supplied function name.
+///
+/// The name is written plain, not quoted, so the engine folds it like any built-in call; it is
+/// still validated by `sql.validate_ident`, so no caller text reaches SQL unchecked. Fails with
+/// `Error.InvalidIdentifier` for a name `Ident.of` would reject.
+pub fn func(name: str, args: [Expr]) -> Expr fails { Error } {
+    check_ident(name)?
+    let out: Expr = empty()
+    push_text(mut out, name)
+    push_expr(mut out, call("", args))
+    out
+}
+
+/// Build a plain dotted name chain from validated segments.
+priv fn plain_chain(parts: [view str]) -> str fails { Error } {
+    let n: u64 = parts.len()
+    if n == 0u64 { fail Error.EmptyList }
+    let out: str = ""
+    for i in 0u64..n {
+        check_ident(parts[i])?
+        if i > 0u64 {
+            let dot: u8 = '.'
+            std.text.push_byte(mut out, dot)
+        }
+        std.text.push(mut out, parts[i])
+    }
+    out
+}
+
+/// `schema.name(args)` for a qualified function name such as `pg_catalog.now`, each segment
+/// validated and written plain. Fails with `Error.EmptyList` for no segments and
+/// `Error.InvalidIdentifier` for a bad one.
+pub fn func_qualified(parts: [view str], args: [Expr]) -> Expr fails { Error } {
+    let name: str = plain_chain(parts)?
+    let out: Expr = empty()
+    push_text(mut out, name)
+    push_expr(mut out, call("", args))
+    out
+}
+
+/// `COUNT(*)`.
+pub fn count_all() -> Expr { text("COUNT(*)") }
+
+/// `COUNT(e)`
+pub fn count<A: ToExpr>(a: A) -> Expr { call("COUNT", [a.to_expr()]) }
+
+/// `COUNT(DISTINCT e)`
+pub fn count_distinct<A: ToExpr>(a: A) -> Expr {
+    let inner: Expr = a.to_expr()
+    let arg: Expr = empty()
+    push_text(mut arg, "DISTINCT ")
+    push_expr(mut arg, inner)
+    call("COUNT", [arg])
+}
+
+/// `SUM(e)`
+pub fn sum<A: ToExpr>(a: A) -> Expr { call("SUM", [a.to_expr()]) }
+
+/// `SUM(DISTINCT e)`
+pub fn sum_distinct<A: ToExpr>(a: A) -> Expr {
+    let arg: Expr = empty()
+    push_text(mut arg, "DISTINCT ")
+    push_expr(mut arg, a.to_expr())
+    call("SUM", [arg])
+}
+
+/// `AVG(e)`
+pub fn avg<A: ToExpr>(a: A) -> Expr { call("AVG", [a.to_expr()]) }
+
+/// `MIN(e)`
+pub fn min<A: ToExpr>(a: A) -> Expr { call("MIN", [a.to_expr()]) }
+
+/// `MAX(e)`
+pub fn max<A: ToExpr>(a: A) -> Expr { call("MAX", [a.to_expr()]) }
+
+/// `COALESCE(a, b, ...)`. Fails with `Error.EmptyList` for no arguments, since `COALESCE()` is
+/// invalid SQL, and records it when an argument emits nothing.
+pub fn coalesce(parts: [Expr]) -> Expr fails { Error } {
+    if parts.len() == 0u64 { fail Error.EmptyList }
+    call("COALESCE", parts)
+}
+
+/// `NULLIF(a, b)` — the portable way to turn a zero divisor into `NULL`.
+pub fn nullif<A: ToExpr, B: ToExpr>(a: A, b: B) -> Expr {
+    call("NULLIF", [a.to_expr(), b.to_expr()])
+}
+
+/// `ABS(e)`
+pub fn abs<A: ToExpr>(a: A) -> Expr { call("ABS", [a.to_expr()]) }
+
+/// `CEIL(e)` — SQLite spells it `CEIL` only from 3.35 and both spellings exist on PostgreSQL, so
+/// `CEILING` is the common subset.
+pub fn ceil<A: ToExpr>(a: A) -> Expr { call("CEILING", [a.to_expr()]) }
+
+/// `FLOOR(e)`
+pub fn floor<A: ToExpr>(a: A) -> Expr { call("FLOOR", [a.to_expr()]) }
+
+/// `ROUND(e)`
+pub fn round<A: ToExpr>(a: A) -> Expr { call("ROUND", [a.to_expr()]) }
+
+/// `ROUND(e, digits)`
+pub fn round_to<A: ToExpr>(a: A, digits: i64) -> Expr {
+    call("ROUND", [a.to_expr(), bind(digits)])
+}
+
+/// `LOWER(e)`
+pub fn lower<A: ToExpr>(a: A) -> Expr { call("LOWER", [a.to_expr()]) }
+
+/// `UPPER(e)`
+pub fn upper<A: ToExpr>(a: A) -> Expr { call("UPPER", [a.to_expr()]) }
+
+/// `TRIM(e)`
+pub fn trim<A: ToExpr>(a: A) -> Expr { call("TRIM", [a.to_expr()]) }
+
+/// `LENGTH(e)` — characters for `TEXT` on both dialects, so this is not a byte count. Use
+/// `OCTET_LENGTH` through `func` when a byte length is required.
+pub fn length<A: ToExpr>(a: A) -> Expr { call("LENGTH", [a.to_expr()]) }
+
+/// `REPLACE(s, from, to)`
+pub fn replace<A: ToExpr, B: ToExpr, C: ToExpr>(s: A, from: B, to: C) -> Expr {
+    call("REPLACE", [s.to_expr(), from.to_expr(), to.to_expr()])
+}
+
+/// `SUBSTR(s, from, count)` — 1-based, as on both dialects.
+pub fn substr<A: ToExpr, B: ToExpr, C: ToExpr>(s: A, from: B, count: C) -> Expr {
+    call("SUBSTR", [s.to_expr(), from.to_expr(), count.to_expr()])
+}
+
+/// SQLite's unary MAX/MIN are aggregates. Preserve the scalar value for one argument.
+priv fn extremum(parts: [Expr], pg: str, lite: str) -> Expr fails { Error } {
+    if parts.len() == 0u64 { fail Error.EmptyList }
+    let out: Expr = empty()
+    if parts.len() > 1u64 {
+        push_alt(mut out, Dialect.Postgres, pg, Option.Some(lite.clone()))
+    }
+    push_expr(mut out, call("", parts))
+    out
+}
+
+/// PostgreSQL GREATEST or SQLite scalar MAX. SQLite propagates a NULL argument.
+pub fn greatest(parts: [Expr]) -> Expr fails { Error } {
+    extremum(parts, "GREATEST", "MAX")?
+}
+
+/// PostgreSQL LEAST or SQLite scalar MIN. SQLite propagates a NULL argument.
+pub fn least(parts: [Expr]) -> Expr fails { Error } {
+    extremum(parts, "LEAST", "MIN")?
+}
+
+/// Transaction start time on PostgreSQL (`now()`), current UTC time on SQLite
+/// (`datetime('now')`), chosen at render time. Note the different clocks: PostgreSQL reports the
+/// transaction, SQLite the statement.
+pub fn now() -> Expr {
+    let out: Expr = empty()
+    push_alt(mut out, Dialect.Postgres, "now()", Option.Some("datetime('now')"))
+    out
+}
+
+/// A portable cast target, rendered with the type name the dialect uses.
+@derive(Copy, Eq, Show)
+pub enum Cast {
+    Text,
+    SmallInt,
+    Int,
+    BigInt,
+    Numeric,
+    Real,
+    Double,
+    Bool,
+    Bytes,
+    Date,
+    Time,
+    Timestamp,
+    Uuid,
+    Json,
+    Jsonb,
+}
+
+/// The PostgreSQL type name for `c`.
+priv fn pg_type_name(c: Cast) -> str {
+    match c {
+        Cast.Text => "text",
+        Cast.SmallInt => "smallint",
+        Cast.Int => "integer",
+        Cast.BigInt => "bigint",
+        Cast.Numeric => "numeric",
+        Cast.Real => "real",
+        Cast.Double => "double precision",
+        Cast.Bool => "boolean",
+        Cast.Bytes => "bytea",
+        Cast.Date => "date",
+        Cast.Time => "time",
+        Cast.Timestamp => "timestamp with time zone",
+        Cast.Uuid => "uuid",
+        Cast.Json => "json",
+        Cast.Jsonb => "jsonb",
+    }
+}
+
+/// The SQLite type name for `c`. SQLite has type affinities rather than storage types, so the
+/// temporal and `json` targets keep the text representation and only change comparison affinity.
+priv fn sqlite_type_name(c: Cast) -> str {
+    match c {
+        Cast.Text => "TEXT",
+        Cast.SmallInt => "INTEGER",
+        Cast.Int => "INTEGER",
+        Cast.BigInt => "INTEGER",
+        Cast.Numeric => "NUMERIC",
+        Cast.Real => "REAL",
+        Cast.Double => "REAL",
+        Cast.Bool => "INTEGER",
+        Cast.Bytes => "BLOB",
+        Cast.Date => "TEXT",
+        Cast.Time => "TEXT",
+        Cast.Timestamp => "TEXT",
+        Cast.Uuid => "TEXT",
+        Cast.Json => "TEXT",
+        Cast.Jsonb => "TEXT",
+    }
+}
+
+/// The type name `cast` writes for `d`.
+pub fn Cast.name_for(c: Cast, d: Dialect) -> str {
+    match d {
+        Dialect.Postgres => pg_type_name(c),
+        Dialect.Sqlite => sqlite_type_name(c),
+    }
+}
+
+/// `CAST(e AS <type>)`, with the type name chosen for the render dialect. Records
+/// `Error.EmptyList` when `e` emits nothing.
+pub fn cast<A: ToExpr>(a: A, target: Cast) -> Expr {
+    let inner: Expr = a.to_expr()
+    let out: Expr = empty()
+    if inner.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return out
+    }
+    push_text(mut out, "CAST(")
+    push_expr(mut out, inner)
+    push_text(mut out, " AS ")
+    push_alt(mut out, Dialect.Postgres, pg_type_name(target), Option.Some(sqlite_type_name(target)))
+    push_text(mut out, ")")
+    out
+}
+
+/// One `WHEN cond THEN result` arm of a `CASE`.
+@derive(Eq, Show)
+pub struct When {
+    pub cond: Pred,
+    pub then: Expr,
+}
+
+/// `CASE WHEN ... THEN ... [ELSE els] END`.
+///
+/// Fails with `Error.EmptyList` when there are no arms, and records it when an arm's condition or result,
+/// or the `ELSE` expression, emits nothing. Use `Pred.expr` to place a condition in a result slot.
+pub fn case(parts: [When], els: Option<Expr>) -> Expr fails { Error } {
+    let n: u64 = parts.len()
+    if n == 0u64 { fail Error.EmptyList }
+    let out: Expr = empty()
+    push_text(mut out, "CASE")
+    for i in 0u64..n {
+        if parts[i].cond.is_empty() || parts[i].then.is_empty() {
+            mark(mut out, Error.EmptyList)
+            return out
+        }
+        push_text(mut out, " WHEN ")
+        push_expr(mut out, parts[i].cond.expr())
+        push_text(mut out, " THEN ")
+        push_expr(mut out, parts[i].then)
+    }
+    match els {
+        Option.None => {},
+        Option.Some(e) => {
+            if e.is_empty() {
+                mark(mut out, Error.EmptyList)
+                return out
+            }
+            push_text(mut out, " ELSE ")
+            push_expr(mut out, e)
+        },
+    }
+    push_text(mut out, " END")
+    out
+}

@@ -36,6 +36,8 @@ pg-matrix: toolchain ddl eager-build host-build
 
 .PHONY: compound
 compound: toolchain ddl
+	blood build catalog.expressions.main -o build/expressions
+	./build/expressions | python3 tools/expressions.py
 	mkdir -p build
 	blood build catalog.compound.main -o build/compound
 	./build/compound | python3 tools/compound.py

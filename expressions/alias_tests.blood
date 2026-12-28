@@ -1,0 +1,48 @@
+namespace bf_expressions
+
+/// Render an alias or table reference for both dialects (they quote identically).
+priv fn alias_both(e: Expr, want: str) fails { Error } {
+    assert e.render(Dialect.Postgres)?.sql == want
+    assert e.render(Dialect.Sqlite)?.sql == want
+}
+
+test "aliases are quoted, so case survives" {
+    alias_both(column("Total")?.aliased("total")?, "\"Total\" AS \"total\"")?
+    alias_both(column("a")?.aliased_ident(Ident.of("b")?), "\"a\" AS \"b\"")?
+    let b: Built = column("a")?.aliased("b")?.render(Dialect.Postgres)?
+    assert b.binds.len() == 0u64
+}
+
+test "an aliasing over a bound expression keeps the parentheses" {
+    let e: Expr = add(1i64, 2i64).aliased("sum")?
+    assert e.render(Dialect.Postgres)?.sql == "($1 + $2) AS \"sum\""
+    assert e.render(Dialect.Sqlite)?.sql == "(?1 + ?2) AS \"sum\""
+    assert e.bind_count() == 2u64
+}
+
+test "a bad alias fails instead of becoming text" {
+    for bad in ["", "a b", "a\"b", "a;b", "1x", "DROP TABLE users"] {
+        assert (try column("a")?.aliased(bad)).is_err()
+    }
+}
+
+test "aliasing nothing records an error instead of emitting a dangling AS" {
+    assert empty().aliased_ident(Ident.of("x")?).error() == Option.Some(Error.EmptyList)
+    assert (try empty().aliased("x")).is_ok()
+    assert !empty().aliased_ident(Ident.of("x")?).is_ok()
+}
+
+test "table references are quoted and stay static" {
+    alias_both(table_ref("users")?, "\"users\"")?
+    alias_both(table_ref_qualified(["public", "users"])?, "\"public\".\"users\"")?
+    alias_both(table_alias(Ident.of("orders")?, Ident.of("o")?), "\"orders\" AS \"o\"")?
+    let e: Expr = table_alias(Ident.qualified(["main", "events"])?, Ident.of("ev")?)
+    alias_both(e, "\"main\".\"events\" AS \"ev\"")?
+    assert e.bind_count() == 0u64
+    assert !e.is_dynamic()
+}
+
+test "a bad table name fails at the call" {
+    assert (try table_ref("users; DROP TABLE x")).is_err()
+    assert (try table_ref_qualified(["main", ""])).is_err()
+}

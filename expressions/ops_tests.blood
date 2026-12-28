@@ -1,0 +1,53 @@
+namespace bf_expressions
+
+/// Render a value expression for both dialects, pinning each placeholder form.
+priv fn ops_both(e: Expr, pg: str, lite: str) fails { Error } {
+    assert e.render(Dialect.Postgres)?.sql == pg
+    assert e.render(Dialect.Sqlite)?.sql == lite
+}
+
+test "arithmetic parenthesizes and binds in order" {
+    ops_both(add(1i64, 2i64), "($1 + $2)", "(?1 + ?2)")?
+    ops_both(sub(column("a")?, 1i64), "(\"a\" - $1)", "(\"a\" - ?1)")?
+    ops_both(mul(column("q")?, column("p")?), "(\"q\" * \"p\")", "(\"q\" * \"p\")")?
+    ops_both(div(column("t")?, column("n")?), "(\"t\" / \"n\")", "(\"t\" / \"n\")")?
+    ops_both(rem(column("i")?, 3i64), "(\"i\" % $1)", "(\"i\" % ?1)")?
+    let b: Built = add(7i64, 8i64).render(Dialect.Postgres)?
+    assert b.binds[0] == sql.int(7i64)
+    assert b.binds[1] == sql.int(8i64)
+}
+
+test "nesting keeps precedence without extra depth" {
+    ops_both(add(mul(1i64, 2i64), 3i64), "(($1 * $2) + $3)", "((?1 * ?2) + ?3)")?
+    ops_both(sub(mul(column("a")?, 2i64), column("b")?), "((\"a\" * $1) - \"b\")", "((\"a\" * ?1) - \"b\")")?
+}
+
+test "negation is wrapped so it cannot start a line comment" {
+    let e: Expr = sub(column("a")?, neg(1i64))
+    ops_both(e, "(\"a\" - (-$1))", "(\"a\" - (-?1))")?
+    assert !e.render(Dialect.Postgres)?.sql.contains("--")
+}
+
+test "concat folds operands with the portable operator" {
+    ops_both(concat([column("a")?, bind("x"), column("b")?]), "\"a\" || $1 || \"b\"", "\"a\" || ?1 || \"b\"")?
+    ops_both(concat([column("a")?]), "\"a\"", "\"a\"")?
+    assert concat([]).is_empty()
+}
+
+test "null-safe comparison uses each dialect's spelling" {
+    ops_both(distinct_from(column("a")?, column("b")?).expr(), "\"a\" IS DISTINCT FROM \"b\"", "\"a\" IS NOT \"b\"")?
+    ops_both(not_distinct_from(column("a")?, column("b")?).expr(), "\"a\" IS NOT DISTINCT FROM \"b\"", "\"a\" IS \"b\"")?
+    let none: Option<i64> = Option.None
+    let b: Built = distinct_from(column("a")?, none).render(Dialect.Sqlite)?
+    assert b.sql == "\"a\" IS NOT ?1"
+    assert b.binds[0] == sql.null()
+}
+
+test "an empty operand records EmptyList instead of a partial operator" {
+    assert add(empty(), 1i64).error() == Option.Some(Error.EmptyList)
+    assert sub(1i64, empty()).error() == Option.Some(Error.EmptyList)
+    assert neg(empty()).error() == Option.Some(Error.EmptyList)
+    assert concat([column("a")?, empty()]).error() == Option.Some(Error.EmptyList)
+    assert distinct_from(empty(), 1i64).error() == Option.Some(Error.EmptyList)
+    assert not_distinct_from(column("a")?, empty()).error() == Option.Some(Error.EmptyList)
+}

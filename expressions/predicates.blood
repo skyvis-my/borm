@@ -1,0 +1,372 @@
+/// Typed SQL conditions: comparison, null, boolean, membership, pattern, range, and existential
+/// predicates (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// A boolean SQL condition, kept distinct from `Expr` so combinators cannot accept a value
+/// expression and a value position cannot silently receive a condition.
+///
+/// An empty `Pred` means *no condition* and is skipped by `and_all`, `or_all`, and `when`, so a
+/// dynamic filter list can elide without emitting a bare `WHERE`. It is not a SQL boolean; use
+/// `always_true` or `always_false` when a real constant condition is required.
+@derive(Eq, Show)
+pub struct Pred {
+    priv e: Expr,
+}
+
+/// Treat the value expression `e` as a condition (for a boolean column or a `CASE` test).
+/// Records `Error.EmptyList` when `e` emits nothing.
+pub fn Pred.of(e: Expr) -> Pred {
+    let out: Expr = empty()
+    if e.is_empty() {
+        mark(mut out, Error.EmptyList)
+    } else {
+        push_expr(mut out, e)
+    }
+    Pred { e: out }
+}
+
+/// The condition as a value expression, for example as a `CASE` test or a selected column.
+pub fn Pred.expr(p: Pred) -> Expr { p.e.clone() }
+
+/// Give up the condition's expression.
+pub fn Pred.into_expr(move p: Pred) -> Expr { move p.e }
+
+/// True when this means "no condition" and clause builders should skip it.
+pub fn Pred.is_empty(p: Pred) -> bool { p.e.is_empty() }
+
+/// True when no error is recorded.
+pub fn Pred.is_ok(p: Pred) -> bool { p.e.is_ok() }
+
+/// The first error recorded while building `p`.
+pub fn Pred.error(p: Pred) -> Option<Error> { p.e.error() }
+
+/// Number of bind slots in `p`.
+pub fn Pred.bind_count(p: Pred) -> u64 { p.e.bind_count() }
+
+/// Number of unresolved `param` holes in `p`.
+pub fn Pred.open_params(p: Pred) -> u64 { p.e.open_params() }
+
+/// Whether `p` literal text depends on data rather than program structure.
+pub fn Pred.is_dynamic(p: Pred) -> bool { p.e.is_dynamic() }
+
+/// Render the condition for `d` as numbered placeholders with ordered binds.
+pub fn Pred.render(p: Pred, d: Dialect) -> Built fails { Error } {
+    p.e.render(d)?
+}
+
+/// Build a binary comparison fragment, rejecting an empty operand on either side.
+priv fn bin_expr<A: ToExpr, B: ToExpr>(a: A, op: str, b: B) -> Expr {
+    let left: Expr = a.to_expr()
+    let right: Expr = b.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || right.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return out
+    }
+    push_expr(mut out, left)
+    push_text(mut out, op)
+    push_expr(mut out, right)
+    out
+}
+
+/// Build a binary comparison condition.
+priv fn bin_pred<A: ToExpr, B: ToExpr>(a: A, op: str, b: B) -> Pred {
+    Pred { e: bin_expr(a, op, b) }
+}
+
+/// Build a suffix condition such as `x IS NULL`, validating the operand first.
+priv fn suffix_pred<A: ToExpr>(a: A, suffix: str) -> Pred {
+    let left: Expr = a.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_text(mut out, suffix)
+    Pred { e: out }
+}
+
+/// `a = b`
+pub fn eq<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred { bin_pred(a, " = ", b) }
+/// `a <> b`
+pub fn ne<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred { bin_pred(a, " <> ", b) }
+/// `a < b`
+pub fn lt<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred { bin_pred(a, " < ", b) }
+/// `a <= b`
+pub fn le<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred { bin_pred(a, " <= ", b) }
+/// `a > b`
+pub fn gt<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred { bin_pred(a, " > ", b) }
+/// `a >= b`
+pub fn ge<A: ToExpr, B: ToExpr>(a: A, b: B) -> Pred { bin_pred(a, " >= ", b) }
+
+/// `a IS NULL`. Use this rather than `eq(a, None)`, which compares against a bound `NULL` and is
+/// never true under three-valued logic.
+pub fn is_null<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NULL") }
+
+/// `a IS NOT NULL`
+pub fn is_not_null<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NOT NULL") }
+
+/// `a IS TRUE` (PostgreSQL and SQLite 3.23+)
+pub fn is_true<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS TRUE") }
+
+/// `a IS FALSE`
+pub fn is_false<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS FALSE") }
+
+/// `a IS NOT TRUE`
+pub fn is_not_true<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NOT TRUE") }
+
+/// `a IS NOT FALSE`
+pub fn is_not_false<A: ToExpr>(a: A) -> Pred { suffix_pred(a, " IS NOT FALSE") }
+
+/// `a IS UNKNOWN` on PostgreSQL. SQLite has no `IS UNKNOWN`, so rendering this for
+/// `Dialect.Sqlite` fails with `Error.DialectMismatch`.
+pub fn is_unknown<A: ToExpr>(a: A) -> Pred {
+    let left: Expr = a.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_only(mut out, Dialect.Postgres, " IS UNKNOWN")
+    Pred { e: out }
+}
+
+/// `a LIKE b`, binding the pattern as a value. A `%` or `_` supplied by an end user still acts as
+/// a wildcard: escape it before calling if the pattern is untrusted input.
+pub fn like<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred { bin_pred(a, " LIKE ", pat) }
+
+/// `a NOT LIKE b`
+pub fn not_like<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred { bin_pred(a, " NOT LIKE ", pat) }
+
+/// `a ILIKE b` (case-insensitive). PostgreSQL only; SQLite has no `ILIKE`, so rendering for
+/// `Dialect.Sqlite` fails. Emulate it with `lower(a) LIKE lower(b)`.
+pub fn ilike<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred {
+    let left: Expr = a.to_expr()
+    let right: Expr = pat.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || right.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_only(mut out, Dialect.Postgres, " ILIKE ")
+    push_expr(mut out, right)
+    Pred { e: out }
+}
+
+/// `a GLOB b`. SQLite only; PostgreSQL has no `GLOB`, so rendering for `Dialect.Postgres` fails.
+pub fn glob<A: ToExpr, B: ToExpr>(a: A, pat: B) -> Pred {
+    let left: Expr = a.to_expr()
+    let right: Expr = pat.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || right.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_only(mut out, Dialect.Sqlite, " GLOB ")
+    push_expr(mut out, right)
+    Pred { e: out }
+}
+
+/// `a IN (x, y, ...)`.
+///
+/// Empty `xs` emits `1 = 0` rather than invalid `IN ()`, so an empty allow-list selects nothing
+/// instead of failing at execution. Any element that encodes to `NULL` follows standard
+/// three-valued logic. The list length is data-derived, so the fragment is marked dynamic.
+pub fn in_list<A: ToExpr, T: ToExpr>(a: A, xs: [T]) -> Pred {
+    let left: Expr = a.to_expr()
+    if left.is_empty() {
+        return Pred { e: mark_empty(left) }
+    }
+    if xs.len() == 0u64 {
+        let out: Expr = empty()
+        push_text(mut out, "1 = 0")
+        return Pred { e: out }
+    }
+    let out: Expr = empty()
+    push_expr(mut out, left)
+    push_text(mut out, " IN (")
+    let n: u64 = xs.len()
+    for i in 0u64..n {
+        if i > 0u64 { push_text(mut out, ", ") }
+        push_expr(mut out, xs[i].to_expr())
+    }
+    push_text(mut out, ")")
+    mark_dynamic(mut out)
+    Pred { e: out }
+}
+
+/// `a NOT IN (x, y, ...)`. Empty `xs` emits `1 = 1` so an empty deny-list selects everything
+/// instead of inverting the test through `NOT IN ()`.
+pub fn not_in_list<A: ToExpr, T: ToExpr>(a: A, xs: [T]) -> Pred {
+    let left: Expr = a.to_expr()
+    if left.is_empty() {
+        return Pred { e: mark_empty(left) }
+    }
+    if xs.len() == 0u64 {
+        let out: Expr = empty()
+        push_text(mut out, "1 = 1")
+        return Pred { e: out }
+    }
+    let out: Expr = empty()
+    push_expr(mut out, left)
+    push_text(mut out, " NOT IN (")
+    let n: u64 = xs.len()
+    for i in 0u64..n {
+        if i > 0u64 { push_text(mut out, ", ") }
+        push_expr(mut out, xs[i].to_expr())
+    }
+    push_text(mut out, ")")
+    mark_dynamic(mut out)
+    Pred { e: out }
+}
+
+/// Record `Error.EmptyList` on a copy of `e`.
+priv fn mark_empty(e: Expr) -> Expr {
+    let out: Expr = empty()
+    push_expr(mut out, e)
+    mark(mut out, Error.EmptyList)
+    out
+}
+
+/// `a IN (<sub>)` where `sub` is a parenthesized expression or a subquery built elsewhere.
+/// Fails with `Error.EmptyList` when `sub` emits nothing.
+pub fn in_subquery<A: ToExpr>(a: A, sub: Expr) -> Pred {
+    let left: Expr = a.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || sub.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_text(mut out, " IN (")
+    push_expr(mut out, sub)
+    push_text(mut out, ")")
+    mark_dynamic(mut out)
+    Pred { e: out }
+}
+
+/// `a BETWEEN lo AND hi`
+pub fn between<A: ToExpr, L: ToExpr, H: ToExpr>(a: A, lo: L, hi: H) -> Pred {
+    let left: Expr = a.to_expr()
+    let low: Expr = lo.to_expr()
+    let high: Expr = hi.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || low.is_empty() || high.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_text(mut out, " BETWEEN ")
+    push_expr(mut out, low)
+    push_text(mut out, " AND ")
+    push_expr(mut out, high)
+    Pred { e: out }
+}
+
+/// `a NOT BETWEEN lo AND hi`
+pub fn not_between<A: ToExpr, L: ToExpr, H: ToExpr>(a: A, lo: L, hi: H) -> Pred {
+    let left: Expr = a.to_expr()
+    let low: Expr = lo.to_expr()
+    let high: Expr = hi.to_expr()
+    let out: Expr = empty()
+    if left.is_empty() || low.is_empty() || high.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_expr(mut out, left)
+    push_text(mut out, " NOT BETWEEN ")
+    push_expr(mut out, low)
+    push_text(mut out, " AND ")
+    push_expr(mut out, high)
+    Pred { e: out }
+}
+
+/// `EXISTS (<sub>)`
+pub fn exists(sub: Expr) -> Pred {
+    let out: Expr = empty()
+    if sub.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_text(mut out, "EXISTS (")
+    push_expr(mut out, sub)
+    push_text(mut out, ")")
+    Pred { e: out }
+}
+
+/// `NOT EXISTS (<sub>)`
+pub fn not_exists(sub: Expr) -> Pred {
+    let out: Expr = empty()
+    if sub.is_empty() {
+        mark(mut out, Error.EmptyList)
+        return Pred { e: out }
+    }
+    push_text(mut out, "NOT EXISTS (")
+    push_expr(mut out, sub)
+    push_text(mut out, ")")
+    Pred { e: out }
+}
+
+/// `NOT (p)`. An empty condition stays empty rather than becoming `NOT ()`.
+pub fn not(p: Pred) -> Pred {
+    if p.e.is_empty() { return p.clone() }
+    let out: Expr = empty()
+    push_text(mut out, "NOT (")
+    push_expr(mut out, p.e)
+    push_text(mut out, ")")
+    Pred { e: out }
+}
+
+/// Join non-empty conditions with ` AND `, parenthesizing each part when more than one remains so
+/// an inner `OR` cannot change precedence. One part is returned without extra parentheses; no
+/// parts gives an empty condition. Propagates the first recorded error.
+pub fn and_all(parts: [Pred]) -> Pred {
+    Pred { e: join_bool(parts, " AND ") }
+}
+
+/// Join non-empty conditions with ` OR `, with the same empty-eliding and parenthesizing rules as
+/// `and_all`.
+pub fn or_all(parts: [Pred]) -> Pred {
+    Pred { e: join_bool(parts, " OR ") }
+}
+
+priv fn join_bool(parts: [Pred], sep: str) -> Expr {
+    let n: u64 = parts.len()
+    let live: u64 = 0u64
+    for i in 0u64..n {
+        if !parts[i].e.is_empty() { live += 1u64 }
+    }
+    let out: Expr = empty()
+    if live == 0u64 { return out }
+    let written: u64 = 0u64
+    for i in 0u64..n {
+        if parts[i].e.is_empty() { continue }
+        if written > 0u64 { push_text(mut out, sep) }
+        if live > 1u64 { push_text(mut out, "(") }
+        push_expr(mut out, parts[i].e)
+        if live > 1u64 { push_text(mut out, ")") }
+        written += 1u64
+    }
+    out
+}
+
+/// `a AND b`
+pub fn and(move a: Pred, move b: Pred) -> Pred { and_all([a, b]) }
+
+/// `a OR b`
+pub fn or(move a: Pred, move b: Pred) -> Pred { or_all([a, b]) }
+
+/// Drop `p` when `cond` is false, keeping the surrounding clause elidable.
+pub fn when(cond: bool, p: Pred) -> Pred {
+    if cond { p } else { Pred { e: empty() } }
+}
+
+/// Constant condition `1 = 1`.
+pub fn always_true() -> Pred { Pred { e: text("1 = 1") } }
+
+/// Constant condition `1 = 0`.
+pub fn always_false() -> Pred { Pred { e: text("1 = 0") } }

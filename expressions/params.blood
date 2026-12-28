@@ -1,0 +1,177 @@
+/// Named parameters: `param` holes, a `Params` map, and the fills that turn holes into binds
+/// (`namespace bf_expressions`).
+namespace bf_expressions
+
+/// A named parameter hole. Renders as nothing on its own: `Expr.render` fails with
+/// `Error.UnboundParameter` until `Expr.fill`, `Expr.filled`, or `raw_named` supplies a value.
+///
+/// Names follow the same rule as identifiers (`sql.validate_ident`, so `^[A-Za-z_][A-Za-z0-9_]*$`)
+/// and never reach the SQL text; a filled hole becomes a numbered placeholder like any other bind.
+/// One name may appear many times in a fragment, and each occurrence becomes its own placeholder
+/// and bind, matching PostgreSQL's `$N` numbering and SQLite's positional `?N`.
+pub fn param(name: str) -> Expr fails { Error } {
+    check_ident(name)?
+    let e: Expr = empty()
+    push_named(mut e, name)
+    e
+}
+
+/// Values supplied for `param` holes, keyed by name.
+///
+/// Keys are program-derived parameter names. `std.Map` is unseeded, so this is not a store for
+/// names chosen by an end user; build the fragment with `param` from program text instead.
+@derive(Eq, Show)
+pub struct Params {
+    priv vals: std.Map<str, sql.Val>,
+}
+
+/// An empty parameter set.
+pub fn Params.new() -> Params {
+    Params { vals: std.Map.new<str, sql.Val>() }
+}
+
+/// Number of supplied parameters.
+pub fn Params.len(p: Params) -> u64 { p.vals.len() }
+
+/// True when nothing has been supplied.
+pub fn Params.is_empty(p: Params) -> bool { p.vals.len() == 0u64 }
+
+/// Whether `name` has a value.
+pub fn Params.has(p: Params, name: str) -> bool { p.vals.contains(name) }
+
+/// The value supplied for `name`.
+pub fn Params.get(p: Params, name: str) -> Option<sql.Val> { p.vals.lookup(name) }
+
+/// Supply the pre-encoded value `v` for `name`, replacing any earlier value.
+/// Fails with `Error.InvalidIdentifier` for a name `param` would reject.
+pub fn Params.set_val(mut p: Params, name: str, move v: sql.Val) fails { Error } {
+    check_ident(name)?
+    p.vals.insert(name.clone(), move v)
+}
+
+/// Supply `x`, encoded through `sql.ToVal`, for `name`.
+/// Fails with `Error.InvalidIdentifier` or `Error.Encode`.
+pub fn Params.set<T: sql.ToVal>(mut p: Params, name: str, x: T) fails { Error } {
+    match (try sql.ToVal.to_val(x)) {
+        Result.Ok { value } => p.set_val(name, value)?,
+        Result.Err { error } => fail Error.Encode(error),
+    }
+}
+
+/// The supplied names, in insertion order.
+pub fn Params.names(p: Params) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let keys: [str] = p.vals.keys_view()
+    let n: u64 = keys.len()
+    for i in 0u64..n {
+        out.push(keys[i].clone())
+    }
+    out
+}
+
+/// Replace every `param(name)` hole in `e` with the value `v`, keeping fragment order.
+///
+/// Fails with `Error.InvalidIdentifier` for a bad `name` and `Error.UnknownParameter` when `e`
+/// holds no such hole, which catches a typo that would otherwise silently drop a condition.
+/// Repeated holes share one encoded value, so the bind is cloned once per occurrence.
+pub fn Expr.fill(e: Expr, name: str, move v: sql.Val) -> Expr fails { Error } {
+    check_ident(name)?
+    if e.err is Option.Some(err) { fail err.clone() }
+    let out: Expr = empty()
+    let n: u64 = e.pieces.len()
+    let hits: u64 = 0u64
+    for i in 0u64..n {
+        match e.pieces[i] {
+            Piece.Named(hole) => {
+                if hole == name {
+                    out.pieces.push(Piece.Bind(v.clone()))
+                    hits += 1u64
+                } else {
+                    out.pieces.push(Piece.Named(hole.clone()))
+                }
+            },
+            other => out.pieces.push(other.clone()),
+        }
+    }
+    if hits == 0u64 { fail Error.UnknownParameter { name: name.clone() } }
+    out.binds = e.binds + hits
+    out.opens = e.opens - hits
+    out.bytes = e.bytes
+    out.dyn_text = e.dyn_text
+    out.err = e.err.clone()
+    out
+}
+
+/// Replace every `param(name)` hole in `e` with `x`, encoded through `sql.ToVal`.
+pub fn Expr.fill_value<T: sql.ToVal>(e: Expr, name: str, x: T) -> Expr fails { Error } {
+    match (try sql.ToVal.to_val(x)) {
+        Result.Ok { value } => e.fill(name, value)?,
+        Result.Err { error } => fail Error.Encode(error),
+    }
+}
+
+/// Replace every hole in `e` that `p` has a value for.
+///
+/// Fails with `Error.UnboundParameter` for the first hole `p` does not supply, so a statement is
+/// never rendered from a partially filled fragment. Does not report names `p` supplies but `e`
+/// never asks for; check those with `Expr.param_names` when a caller must reject extra input.
+pub fn Expr.filled(e: Expr, p: Params) -> Expr fails { Error } {
+    if e.opens == 0u64 { return e.clone() }
+    if e.err is Option.Some(err) { fail err.clone() }
+    let out: Expr = empty()
+    let n: u64 = e.pieces.len()
+    let filled: u64 = 0u64
+    for i in 0u64..n {
+        match e.pieces[i] {
+            Piece.Named(hole) => {
+                match p.vals.lookup(hole.clone()) {
+                    Option.Some(v) => {
+                        out.pieces.push(Piece.Bind(v))
+                        filled += 1u64
+                    },
+                    Option.None => fail Error.UnboundParameter { name: hole.clone() },
+                }
+            },
+            other => out.pieces.push(other.clone()),
+        }
+    }
+    out.binds = e.binds + filled
+    out.opens = e.opens - filled
+    out.bytes = e.bytes
+    out.dyn_text = e.dyn_text
+    out.err = e.err.clone()
+    out
+}
+
+/// The hole names in `e`, in first-appearance order, without repeats. Use it to check that incoming
+/// keys are exactly the set a fragment expects before calling `Expr.filled`.
+pub fn Expr.param_names(e: Expr) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = e.pieces.len()
+    for i in 0u64..n {
+        match e.pieces[i] {
+            Piece.Named(name) => {
+                let seen: u64 = out.len()
+                let dup: bool = false
+                for j in 0u64..seen {
+                    if out[j] == name { dup = true }
+                }
+                if !dup { out.push(name.clone()) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// True when `e` holds a `param(name)` hole.
+pub fn Expr.has_param(e: Expr, name: str) -> bool {
+    let n: u64 = e.pieces.len()
+    for i in 0u64..n {
+        match e.pieces[i] {
+            Piece.Named(hole) => if hole == name { return true },
+            _ => {},
+        }
+    }
+    false
+}
