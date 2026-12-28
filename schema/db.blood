@@ -1,0 +1,328 @@
+namespace bf_schema
+
+/// A whole schema: the single source of truth for tables and the standalone objects around them.
+/// Nothing here is dialect-specific; a `Dialect` is supplied when the schema is validated or emitted.
+@derive(std.Eq, std.Ord)
+pub struct Db {
+    pub tables: Vec<Table> = [],
+    pub enums: Vec<EnumType> = [],
+    pub sequences: Vec<Sequence> = [],
+    pub views: Vec<View> = [],
+    /// Explicitly declared PostgreSQL namespaces. Schemas named by an object are implied as well, so
+    /// this is only for an empty schema that still has to exist.
+    pub schemas: Vec<str> = []
+}
+
+pub fn Db.new() -> Db {
+    Db {}
+}
+
+pub fn Db.add_table(mut db: Db, t: Table) {
+    db.tables.push(t.clone())
+}
+
+pub fn Db.add_enum(mut db: Db, e: EnumType) {
+    db.enums.push(e.clone())
+}
+
+pub fn Db.add_sequence(mut db: Db, s: Sequence) {
+    db.sequences.push(s.clone())
+}
+
+pub fn Db.add_view(mut db: Db, v: View) {
+    db.views.push(v.clone())
+}
+
+pub fn Db.add_schema(mut db: Db, name: str) {
+    db.schemas.push(name.clone())
+}
+
+pub fn Db.table_index(db: Db, schema: str, name: str) -> Option<u64> {
+    for i in 0..db.tables.len() {
+        let t = db.tables[i]
+        if t.name == name && t.schema == schema {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Db.table(db: Db, schema: str, name: str) -> Option<Table> {
+    match Db.table_index(db, schema, name) {
+        .Some(i) => .Some(db.tables[i].clone()),
+        .None => .None
+    }
+}
+
+pub fn Db.table_names(db: Db) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in db.tables {
+        out.push(t.qualified_name())
+    }
+    out
+}
+
+pub fn Db.enum_index(db: Db, qualified: str) -> Option<u64> {
+    for i in 0..db.enums.len() {
+        if db.enums[i].qualified_name() == qualified {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Distinct schemas the schema needs: those declared plus those any object names, sorted.
+pub fn Db.required_schemas(db: Db) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in db.schemas {
+        add_if_absent(mut out, s)
+    }
+    for t in db.tables {
+        add_if_absent(mut out, t.schema)
+    }
+    for e in db.enums {
+        add_if_absent(mut out, e.schema)
+    }
+    for s in db.sequences {
+        add_if_absent(mut out, s.schema)
+    }
+    for v in db.views {
+        add_if_absent(mut out, v.schema)
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn add_if_absent(mut out: Vec<str>, name: str) {
+    if !name.is_empty() && !out.contains(name) {
+        out.push(name.clone())
+    }
+}
+
+/// Table indexes in an order where every foreign key's target is created before the key that needs it,
+/// except where a cycle forces one to wait. Ties break on the qualified name, so the result depends only
+/// on the schema and not on how it was assembled.
+pub fn Db.creation_order(db: Db) -> Vec<u64> {
+    let count = db.tables.len()
+    let order: Vec<u64> = []
+    let done: Vec<bool> = Vec.filled(count, false)
+    loop (pass: u64 = 0) {
+        if order.len() >= count {
+            break
+        }
+        let before = order.len()
+        for i in 0..count {
+            if done[i] {
+                continue
+            }
+            if ready_to_create(db, i, done.view_of()) {
+                order.push(i)
+                done[i] = true
+            }
+        }
+        if order.len() == before {
+            append_rest(db, mut order, mut done)
+            break
+        }
+        continue(pass + 1)
+    }
+    order
+}
+
+priv fn ready_to_create(db: Db, i: u64, done: [bool]) -> bool {
+    let t = db.tables[i]
+    for f in t.foreign_keys {
+        match Db.table_index(db, f.ref_schema, f.ref_table) {
+            .Some(target) => {
+                if target != i && !done[target] {
+                    return false
+                }
+            },
+            .None => {}
+        }
+    }
+    true
+}
+
+/// Tables left over after no progress: they sit in a foreign-key cycle. Emit them in name order so the
+/// result stays deterministic; PostgreSQL defers their cyclic keys to `ALTER TABLE` and SQLite refuses.
+priv fn append_rest(db: Db, mut order: Vec<u64>, mut done: Vec<bool>) {
+    let rest: Vec<u64> = []
+    for i in 0..db.tables.len() {
+        if !done[i] {
+            rest.push(i)
+        }
+    }
+    rest.sort_by { a, b => db.tables[a].qualified_name().cmp(db.tables[b].qualified_name()) }
+    for i in rest {
+        order.push(i)
+        done[i] = true
+    }
+}
+
+/// Every way this schema would be refused for `dialect`, in declaration order. An empty result means
+/// `Db.ddl` can emit a script without dropping semantics.
+pub fn Db.problems(db: Db, dialect: Dialect) -> Vec<Error> {
+    let out: Vec<Error> = []
+    if db.tables.is_empty() && db.enums.is_empty() && db.sequences.is_empty() && db.views.is_empty()
+        && db.schemas.is_empty() {
+        out.push(.EmptyList { what: "schema" })
+    }
+    for name in db.schemas {
+        let problem = name_problem("schema", name, dialect)
+        if problem is .Some(e) {
+            out.push(e)
+        }
+    }
+    check_unique_names("schema", db.schemas, dialect, mut out)
+    check_enums(db, dialect, mut out)
+    check_sequences(db, dialect, mut out)
+    for i in 0..db.tables.len() {
+        check_table(db, i, dialect, mut out)
+    }
+    check_names(db, dialect, mut out)
+    check_views(db, dialect, mut out)
+    out
+}
+
+/// The first refusal, if any. `Db.problems` gives the full list.
+pub fn Db.validate(db: Db, dialect: Dialect) fails { Error } {
+    let found = db.problems(dialect)
+    if !found.is_empty() {
+        fail found[0].clone()
+    }
+}
+
+priv fn check_enums(db: Db, dialect: Dialect, mut out: Vec<Error>) {
+    for e in db.enums {
+        let problem = name_problem("type", e.name, dialect)
+        if problem is .Some(err) {
+            out.push(err)
+        }
+        if !e.schema.is_empty() {
+            let schema_problem = name_problem("schema", e.schema, dialect)
+            if schema_problem is .Some(err) {
+                out.push(err)
+            }
+        }
+        if e.values.is_empty() {
+            out.push(.EmptyList { what: "enum '${e.qualified_name()}' values" })
+        }
+        let seen: Vec<str> = []
+        for v in e.values {
+            if seen.contains(v) {
+                out.push(.DuplicateName { kind: "enum value", name: v.clone() })
+            }
+            seen.push(v.clone())
+        }
+    }
+    check_unique_names("type", qualified_names_of_enums(db), dialect, mut out)
+}
+
+priv fn qualified_names_of_enums(db: Db) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in db.enums {
+        out.push(e.qualified_name())
+    }
+    out
+}
+
+priv fn check_sequences(db: Db, dialect: Dialect, mut out: Vec<Error>) {
+    if db.sequences.is_empty() {
+        return
+    }
+    if !dialect.supports_sequences() {
+        out.push(.Unsupported { feature: "standalone sequences", dialect: dialect })
+    }
+    for s in db.sequences {
+        let problem = name_problem("sequence", s.name, dialect)
+        if problem is .Some(e) {
+            out.push(e)
+        }
+        if !s.schema.is_empty() {
+            let schema_problem = name_problem("schema", s.schema, dialect)
+            if schema_problem is .Some(e) {
+                out.push(e)
+            }
+        }
+        if !s.data_type.is_integer_family() || s.data_type.is_array {
+            out.push(.InvalidType {
+                table: "sequence",
+                column: s.qualified_name(),
+                reason: "a sequence needs smallint, integer or bigint"
+            })
+        }
+        if s.increment is .Some(v) && v == 0 {
+            out.push(.InvalidValue { kind: "sequence", name: s.qualified_name(), reason: "INCREMENT BY 0" })
+        }
+        if s.min_value.is_some() && s.max_value.is_some() {
+            let lo = s.min_value ?? 0
+            let hi = s.max_value ?? 0
+            if lo > hi {
+                out.push(.InvalidValue {
+                    kind: "sequence",
+                    name: s.qualified_name(),
+                    reason: "MINVALUE $lo exceeds MAXVALUE $hi"
+                })
+            }
+        }
+    }
+}
+
+priv fn check_views(db: Db, dialect: Dialect, mut out: Vec<Error>) {
+    for v in db.views {
+        let problem = name_problem("view", v.name, dialect)
+        if problem is .Some(e) {
+            out.push(e)
+        }
+        if !v.schema.is_empty() {
+            let schema_problem = name_problem("schema", v.schema, dialect)
+            if schema_problem is .Some(e) {
+                out.push(e)
+            }
+            if !dialect.supports_schemas() {
+                out.push(.Unsupported { feature: "view schemas", dialect: dialect })
+            }
+        }
+        if v.materialized && !dialect.supports_materialized_views() {
+            out.push(.Unsupported { feature: "materialized views", dialect: dialect })
+        }
+        if v.check_option.is_some() && !dialect.supports_check_option() {
+            out.push(.Unsupported { feature: "views WITH CHECK OPTION", dialect: dialect })
+        }
+        let sql_problem = raw_sql_error(v.query)
+        if sql_problem is .Some(reason) {
+            out.push(.InvalidSql { context: "view '${v.qualified_name()}'", sql: v.query.clone(), reason: reason })
+        } else if view_body_error(v.query).is_some() {
+            out.push(.InvalidSql {
+                context: "view '${v.qualified_name()}'",
+                sql: v.query.clone(),
+                reason: view_body_error(v.query) ?? ""
+            })
+        }
+        let seen: Vec<str> = []
+        for c in v.columns {
+            let col_problem = name_problem("column", c, dialect)
+            if col_problem is .Some(e) {
+                out.push(e)
+            }
+            if seen.contains(c) {
+                out.push(.DuplicateName { kind: "view column", name: c.clone() })
+            }
+            seen.push(c.clone())
+        }
+    }
+}
+
+priv fn check_unique_names(kind: str, names: Vec<str>, dialect: Dialect, mut out: Vec<Error>) {
+    let seen: Vec<str> = []
+    for n in names {
+        if n.is_empty() {
+            continue
+        }
+        if seen.contains(n) {
+            out.push(.DuplicateName { kind: kind.clone(), name: n.clone() })
+        }
+        seen.push(n.clone())
+    }
+}

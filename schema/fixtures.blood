@@ -1,0 +1,216 @@
+namespace bf_schema
+
+/// Shared schemas for the tests. `blog_db` is valid on both dialects, so its PostgreSQL and SQLite
+/// scripts and its JSON can be compared directly; `app_db` exercises the features only PostgreSQL has.
+priv fn blog_db() -> Db {
+    let db = Db.new()
+    db.add_enum(EnumType.new("post_state", ["draft", "live", "archived"]))
+    db.add_enum(EnumType.new("user_role", ["admin", "editor", "member"]))
+    db.add_table(users_table())
+    db.add_table(posts_table())
+    db.add_table(comments_table())
+    db.add_view(recent_posts_view())
+    db
+}
+
+priv fn users_table() -> Table {
+    let t = Table.new("users")
+    t.comment = "Accounts that can sign in."
+    let id = Column.new("id", ColumnType.big_int())
+    id.auto_increment = .Some(.Always)
+    t.add_column(id)
+    let email = Column.new("email", ColumnType.varchar(255))
+    email.comment = "Address used for sign-in."
+    t.add_column(email)
+    let display = Column.new("display", ColumnType.varchar(120))
+    display.nullable = true
+    display.default_value = .Some(DefaultValue.string(""))
+    t.add_column(display)
+    let role = Column.new("role", ColumnType.enumerated("user_role"))
+    role.default_value = .Some(DefaultValue.string("member"))
+    t.add_column(role)
+    let created = Column.new("created_at", ColumnType.timestamp_tz(6))
+    created.default_value = .Some(DefaultValue.raw("current_timestamp"))
+    t.add_column(created)
+    let handle = Column.new("handle", ColumnType.text())
+    handle.generated = .Some(Generated.stored("lower(display)"))
+    t.add_column(handle)
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    t.add_unique(UniqueConstraint.of(["email"]))
+    let idx = Index.new("users_role_idx", [IndexColumn.of("role")])
+    idx.predicate = "role <> 'member'"
+    t.add_index(idx)
+    t
+}
+
+priv fn posts_table() -> Table {
+    let t = Table.new("posts")
+    let id = Column.new("id", ColumnType.big_int())
+    id.auto_increment = .Some(.Always)
+    t.add_column(id)
+    t.add_column(Column.new("title", ColumnType.varchar(200)))
+    t.add_column(Column.new("slug", ColumnType.varchar(220)))
+    let body = Column.new("body", ColumnType.text())
+    body.default_value = .Some(DefaultValue.string(""))
+    t.add_column(body)
+    t.add_column(Column.new("author_id", ColumnType.big_int()))
+    let state = Column.new("state", ColumnType.enumerated("post_state"))
+    state.default_value = .Some(DefaultValue.string("draft"))
+    t.add_column(state)
+    let views = Column.new("views", ColumnType.int())
+    views.default_value = .Some(DefaultValue.integer(0))
+    t.add_column(views)
+    let published = Column.new("published_at", ColumnType.timestamp_tz(6))
+    published.nullable = true
+    t.add_column(published)
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    t.add_unique(UniqueConstraint.of(["slug"]))
+    t.add_foreign_key(cascade_to("author_id", "users", "id"))
+    t.add_index(Index.new("posts_author_idx", [
+        IndexColumn.of("author_id"),
+        IndexColumn.of("state")
+    ]))
+    t.add_check(CheckConstraint.named("posts_views_non_negative", "views >= 0"))
+    t
+}
+
+priv fn comments_table() -> Table {
+    let t = Table.new("comments")
+    let id = Column.new("id", ColumnType.big_int())
+    id.auto_increment = .Some(.Always)
+    t.add_column(id)
+    t.add_column(Column.new("post_id", ColumnType.big_int()))
+    let author = Column.new("author_id", ColumnType.big_int())
+    author.nullable = true
+    t.add_column(author)
+    t.add_column(Column.new("body", ColumnType.varchar(1000)))
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    t.add_foreign_key(cascade_to("post_id", "posts", "id"))
+    let loose = ForeignKey.to(["author_id"], "users", ["id"])
+    loose.on_delete = .SetNull
+    t.add_foreign_key(loose)
+    t.add_index(Index.new("comments_post_idx", [IndexColumn.of("post_id")]))
+    t
+}
+
+priv fn cascade_to(column: str, table: str, referenced: str) -> ForeignKey {
+    let f = ForeignKey.to([column.clone()], table, [referenced.clone()])
+    f.on_delete = .Cascade
+    f
+}
+
+priv fn recent_posts_view() -> View {
+    let v = View.new("recent_posts", "SELECT id, title FROM posts WHERE published_at IS NOT NULL")
+    v.columns = ["id", "title"]
+    v
+}
+
+/// Two tables whose foreign keys point at each other. PostgreSQL breaks the cycle with `ALTER TABLE ADD
+/// CONSTRAINT`; SQLite cannot, so it refuses.
+priv fn cyclic_db() -> Db {
+    let db = Db.new()
+    let a = Table.new("a")
+    a.add_column(Column.new("id", ColumnType.int()))
+    a.add_column(Column.new("b_id", ColumnType.int()))
+    a.set_primary_key(PrimaryKey.of(["id"]))
+    a.add_foreign_key(ForeignKey.to(["b_id"], "b", ["id"]))
+    let b = Table.new("b")
+    b.add_column(Column.new("id", ColumnType.int()))
+    b.add_column(Column.new("a_id", ColumnType.int()))
+    b.set_primary_key(PrimaryKey.of(["id"]))
+    b.add_foreign_key(ForeignKey.to(["a_id"], "a", ["id"]))
+    db.add_table(b)
+    db.add_table(a)
+    db
+}
+
+/// Every PostgreSQL-only capability at once: a named namespace, a sequence, an unlogged table, a
+/// `jsonb` array column, comments, an access method, operator class, covering columns, `NULLS NOT
+/// DISTINCT`, a deferrable key, a `NO INHERIT` check, and both view kinds.
+priv fn app_db() -> Db {
+    let db = Db.new()
+    db.add_schema("app")
+    db.add_enum(named_enum())
+    db.add_sequence(order_sequence())
+    db.add_table(accounts_table())
+    db.add_table(events_table())
+    db.add_view(daily_view())
+    db.add_view(spend_view())
+    db
+}
+
+priv fn named_enum() -> EnumType {
+    let e = EnumType.new("tier", ["free", "paid"])
+    e.schema = "app"
+    e
+}
+
+priv fn order_sequence() -> Sequence {
+    let s = Sequence.new("order_no")
+    s.schema = "app"
+    s.data_type = ColumnType.big_int()
+    s.increment = .Some(2)
+    s.start = .Some(1000)
+    s.cache = .Some(10)
+    s.cycles = true
+    s
+}
+
+priv fn accounts_table() -> Table {
+    let t = Table.new("accounts")
+    t.schema = "app"
+    t.add_column(Column.new("id", ColumnType.int()))
+    let tags = Column.new("tags", ColumnType.array_of(ColumnType.text()))
+    tags.nullable = true
+    t.add_column(tags)
+    t.add_column(Column.new("tier", ColumnType.enumerated("app.tier")))
+    t.set_primary_key(PrimaryKey.named("accounts_pkey", ["id"]))
+    let f = ForeignKey.to(["id"], "events", ["account_id"])
+    f.ref_schema = "app"
+    f.deferrable = .Some(.DeferrableInitiallyDeferred)
+    t.add_foreign_key(f)
+    let positive = CheckConstraint.named("accounts_id_positive", "id > 0")
+    positive.no_inherit = true
+    t.add_check(positive)
+    t
+}
+
+priv fn events_table() -> Table {
+    let t = Table.new("events")
+    t.schema = "app"
+    t.unlogged = true
+    t.add_column(Column.new("account_id", ColumnType.int()))
+    t.add_column(Column.new("spent", ColumnType.numeric(12, 2)))
+    t.add_column(Column.new("card", ColumnType.jsonb()))
+    t.add_unique(UniqueConstraint.named("events_account_key", ["account_id"]))
+    let fast = Index.new("events_card_idx", [IndexColumn.expression_sql("card")])
+    fast.using = .Some(.Gin)
+    t.add_index(fast)
+    let key = Index.unique_index("events_spent_key", [spent_entry()])
+    key.include = ["account_id"]
+    key.nulls_not_distinct = true
+    t.add_index(key)
+    t
+}
+
+priv fn spent_entry() -> IndexColumn {
+    let c = IndexColumn.of("spent")
+    c.order = .Some(.Desc)
+    c.nulls = .Some(.Last)
+    c.opclass = "numeric_ops"
+    c
+}
+
+priv fn daily_view() -> View {
+    let v = View.new("daily_spend", "SELECT account_id, sum(spent) AS total FROM app.events GROUP BY account_id")
+    v.schema = "app"
+    v.materialized = true
+    v
+}
+
+priv fn spend_view() -> View {
+    let v = View.new("paid_accounts", "SELECT id FROM app.accounts WHERE tier = 'paid'")
+    v.schema = "app"
+    v.check_option = .Some(.Local)
+    v
+}

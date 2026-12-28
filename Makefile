@@ -21,20 +21,28 @@ oracle:
 	tools/with-postgres python3 tools/oracle.py
 
 .PHONY: catalog
-catalog: toolchain
+catalog: toolchain ddl
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	tools/with-postgres --tcp tools/catalog
 
 .PHONY: pg-matrix
-pg-matrix: toolchain
+pg-matrix: toolchain ddl
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
 	tools/pg-matrix
 
 .PHONY: compound
-compound: toolchain
+compound: toolchain ddl
 	mkdir -p build
 	blood build catalog.compound.main -o build/compound
 	./build/compound | python3 tools/compound.py
+
+.PHONY: ddl
+ddl: toolchain
+	mkdir -p build
+	blood build catalog.ddl.main -o build/ddl
+	BLOODFLOW_FORMAT=postgres ./build/ddl >build/notices.pg.sql
+	BLOODFLOW_FORMAT=sqlite ./build/ddl >build/notices.sqlite.sql
+	BLOODFLOW_FORMAT=json ./build/ddl >build/notices.json

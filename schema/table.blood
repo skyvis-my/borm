@@ -1,0 +1,165 @@
+namespace bf_schema
+
+/// A table and everything attached to it. This is the single source of truth: the JSON export and both
+/// DDL dialects are derived from this value and never carry state of their own.
+@derive(std.Eq, std.Ord)
+pub struct Table {
+    pub name: str,
+    /// PostgreSQL namespace. Empty means the default schema; SQLite refuses any non-empty value.
+    pub schema: str = "",
+    pub columns: Vec<Column> = [],
+    pub primary_key: Option<PrimaryKey> = .None,
+    pub indexes: Vec<Index> = [],
+    pub foreign_keys: Vec<ForeignKey> = [],
+    pub unique_constraints: Vec<UniqueConstraint> = [],
+    pub check_constraints: Vec<CheckConstraint> = [],
+    pub comment: str = "",
+    /// `CREATE UNLOGGED TABLE`. PostgreSQL only.
+    pub unlogged: bool = false
+}
+
+pub fn Table.new(name: str) -> Table {
+    Table { name: name.clone() }
+}
+
+/// `schema.name` when a schema is set, otherwise `name`. Used in error messages and as the sort key for
+/// the deterministic JSON tables array.
+pub fn Table.qualified_name(t: Table) -> str {
+    if t.schema.is_empty() {
+        t.name.clone()
+    } else {
+        "${t.schema}.${t.name}"
+    }
+}
+
+pub fn Table.qualified_ident(t: Table) -> str {
+    if t.schema.is_empty() {
+        quote_ident(t.name)
+    } else {
+        "${quote_ident(t.schema)}.${quote_ident(t.name)}"
+    }
+}
+
+pub fn Table.add_column(mut t: Table, c: Column) {
+    t.columns.push(c.clone())
+}
+
+pub fn Table.add_index(mut t: Table, i: Index) {
+    t.indexes.push(i.clone())
+}
+
+pub fn Table.add_foreign_key(mut t: Table, f: ForeignKey) {
+    t.foreign_keys.push(f.clone())
+}
+
+pub fn Table.add_unique(mut t: Table, u: UniqueConstraint) {
+    t.unique_constraints.push(u.clone())
+}
+
+pub fn Table.add_check(mut t: Table, c: CheckConstraint) {
+    t.check_constraints.push(c.clone())
+}
+
+pub fn Table.set_primary_key(mut t: Table, pk: PrimaryKey) {
+    t.primary_key = .Some(pk.clone())
+}
+
+pub fn Table.column_index(t: Table, name: str) -> Option<u64> {
+    for i in 0..t.columns.len() {
+        if t.columns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Table.has_column(t: Table, name: str) -> bool {
+    t.column_index(name).is_some()
+}
+
+pub fn Table.column_names(t: Table) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in t.columns {
+        out.push(c.name.clone())
+    }
+    out
+}
+
+/// Column indexes, in primary-key order, that the table actually has. Unknown names are skipped;
+/// `Db.validate` reports them.
+pub fn Table.primary_key_indexes(t: Table) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let pk = match t.primary_key {
+        .Some(p) => p,
+        .None => return out
+    }
+    for name in pk.columns {
+        if t.column_index(name) is .Some(i) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// A primary key over one integer column that SQLite can alias to the rowid. Composite and non-integer
+/// keys are table-level constraints on both dialects instead.
+pub fn Table.rowid_alias(t: Table) -> Option<u64> {
+    let pk = match t.primary_key {
+        .Some(p) => p,
+        .None => return .None
+    }
+    if pk.columns.len() != 1 {
+        return .None
+    }
+    let at = match t.column_index(pk.columns[0]) {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let c = t.columns[at]
+    if !c.type.is_integer_family() || c.type.is_array {
+        return .None
+    }
+    .Some(at)
+}
+
+pub fn Table.is_empty(t: Table) -> bool {
+    t.columns.is_empty()
+}
+
+pub fn Table.primary_key_name(t: Table) -> str {
+    match t.primary_key {
+        .Some(p) => {
+            if p.name is .Some(n) {
+                n.clone()
+            } else {
+                constraint_name(t.name, p.columns, "pk")
+            }
+        },
+        .None => ""
+    }
+}
+
+pub fn Table.unique_name(t: Table, u: UniqueConstraint) -> str {
+    match u.name {
+        .Some(n) => n.clone(),
+        .None => constraint_name(t.name, u.columns, "unique")
+    }
+}
+
+pub fn Table.foreign_key_name(t: Table, f: ForeignKey) -> str {
+    match f.name {
+        .Some(n) => n.clone(),
+        .None => constraint_name(t.name, f.columns, "fk")
+    }
+}
+
+/// `{table}_{columns}_{suffix}`. Unnamed constraints and indexes get this so that a snapshot always
+/// carries a concrete, order-independent name.
+priv fn constraint_name(table: str, columns: [str], suffix: str) -> str {
+    let parts: Vec<str> = [table.clone()]
+    for c in columns {
+        parts.push(c.clone())
+    }
+    parts.push(suffix.clone())
+    std.text.join(parts, "_")
+}

@@ -1,0 +1,433 @@
+namespace bf_schema
+
+/// Bumped when the JSON contract changes shape. Readers should refuse a version they do not know.
+pub const EXPORT_VERSION: u64 = 1
+
+/// The deterministic schema document: a `tables` array carrying exactly the contracted core fields, plus
+/// extensions after them, followed by the standalone objects.
+///
+/// Field order is the declaration order below. Every list whose order carries no meaning is sorted, so
+/// two schemas that describe the same database encode to the same bytes:
+///
+/// - tables, enums, sequences, views, declared schemas and all per-table constraints sort by name
+/// - columns, index columns, view columns and enum values keep declaration order, which is meaningful
+///
+/// The four contracted column fields (`name`, `type`, `nullable`, `default`) and the four contracted
+/// table fields (`name`, `columns`, `primaryKey`, `indexes`, `foreignKeys`) are always present, with
+/// `null` or `[]` when there is nothing there. Extension fields are omitted when they hold no value.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportSchema {
+    pub version: u64,
+    pub tables: Vec<ExportTable>,
+    @std.Json(omit_empty)
+    pub schemas: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub enums: Vec<ExportEnum> = [],
+    @std.Json(omit_empty)
+    pub sequences: Vec<ExportSequence> = [],
+    @std.Json(omit_empty)
+    pub views: Vec<ExportView> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportTable {
+    pub name: str,
+    pub columns: Vec<ExportColumn>,
+    pub primary_key: Option<ExportPrimaryKey>,
+    pub indexes: Vec<ExportIndex>,
+    pub foreign_keys: Vec<ExportForeignKey>,
+    @std.Json(omit_empty)
+    pub schema: str = "",
+    @std.Json(omit_empty)
+    pub unique_constraints: Vec<ExportUnique> = [],
+    @std.Json(omit_empty)
+    pub check_constraints: Vec<ExportCheck> = [],
+    @std.Json(omit_empty)
+    pub comment: str = "",
+    /// Present only for an unlogged table.
+    @std.Json(omit_empty)
+    pub unlogged: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportColumn {
+    pub name: str,
+    pub type: str,
+    pub nullable: bool,
+    /// The dialect-neutral SQL fragment, or `null` when the column declares no default.
+    @std.Json(rename: "default")
+    pub default_value: Option<str>,
+    /// `null`, `boolean`, `number`, `string` or `raw`, so a reader rebuilds the typed default without
+    /// parsing `default`.
+    @std.Json(omit_empty)
+    pub default_kind: str = "",
+    @std.Json(omit_empty)
+    pub auto_increment: str = "",
+    @std.Json(omit_empty)
+    pub generated: Option<ExportGenerated> = .None,
+    @std.Json(omit_empty)
+    pub comment: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportGenerated {
+    pub mode: str,
+    pub expression: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportPrimaryKey {
+    pub name: str,
+    pub columns: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportUnique {
+    pub name: str,
+    pub columns: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportCheck {
+    @std.Json(omit_empty)
+    pub name: str = "",
+    pub expression: str,
+    pub no_inherit: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportForeignKey {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub referenced_table: str,
+    pub referenced_columns: Vec<str>,
+    pub on_delete: str,
+    pub on_update: str,
+    @std.Json(omit_empty)
+    pub referenced_schema: str = "",
+    @std.Json(omit_empty)
+    pub deferrable: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportIndex {
+    pub name: str,
+    pub columns: Vec<ExportIndexColumn>,
+    pub unique: bool,
+    pub nulls_not_distinct: bool,
+    @std.Json(omit_empty)
+    pub using: str = "",
+    @std.Json(omit_empty)
+    pub predicate: str = "",
+    @std.Json(omit_empty)
+    pub include: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportIndexColumn {
+    /// Present unless the entry is an expression.
+    @std.Json(omit_empty)
+    pub column: str = "",
+    @std.Json(omit_empty)
+    pub expression: str = "",
+    @std.Json(omit_empty)
+    pub order: str = "",
+    @std.Json(omit_empty)
+    pub nulls: str = "",
+    @std.Json(omit_empty)
+    pub opclass: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportEnum {
+    pub name: str,
+    pub values: Vec<str>,
+    @std.Json(omit_empty)
+    pub schema: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportSequence {
+    pub name: str,
+    pub data_type: str,
+    pub increment: Option<i64>,
+    pub min_value: Option<i64>,
+    pub max_value: Option<i64>,
+    pub start: Option<i64>,
+    pub cache: Option<u64>,
+    pub cycles: bool,
+    @std.Json(omit_empty)
+    pub schema: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExportView {
+    pub name: str,
+    pub columns: Vec<str>,
+    pub query: str,
+    pub materialized: bool,
+    @std.Json(omit_empty)
+    pub check_option: str = "",
+    @std.Json(omit_empty)
+    pub schema: str = ""
+}
+
+/// The tables array, sorted by qualified name.
+pub fn Db.export_tables(db: Db) -> Vec<ExportTable> {
+    let out: Vec<ExportTable> = []
+    for t in db.tables {
+        out.push(export_table(t))
+    }
+    out.sort_by { a, b => table_sort_key(a).cmp(table_sort_key(b)) }
+    out
+}
+
+priv fn table_sort_key(t: ExportTable) -> str {
+    if t.schema.is_empty() {
+        t.name.clone()
+    } else {
+        "${t.schema}.${t.name}"
+    }
+}
+
+/// The whole document. Deterministic by `Db.export_tables`.
+pub fn Db.export(db: Db) -> ExportSchema {
+    let enums: Vec<ExportEnum> = []
+    for e in db.enums {
+        enums.push(ExportEnum {
+            name: e.name.clone(),
+            values: e.values.clone(),
+            schema: e.schema.clone()
+        })
+    }
+    enums.sort_by { a, b => enum_sort_key(a).cmp(enum_sort_key(b)) }
+
+    let sequences: Vec<ExportSequence> = []
+    for s in db.sequences {
+        sequences.push(ExportSequence {
+            name: s.name.clone(),
+            data_type: s.data_type.token(),
+            increment: s.increment,
+            min_value: s.min_value,
+            max_value: s.max_value,
+            start: s.start,
+            cache: s.cache,
+            cycles: s.cycles,
+            schema: s.schema.clone()
+        })
+    }
+    sequences.sort_by { a, b => sequence_sort_key(a).cmp(sequence_sort_key(b)) }
+
+    let views: Vec<ExportView> = []
+    for v in db.views {
+        views.push(ExportView {
+            name: v.name.clone(),
+            columns: v.columns.clone(),
+            query: v.query.clone(),
+            materialized: v.materialized,
+            check_option: match v.check_option {
+                .Some(c) => c.token(),
+                .None => ""
+            },
+            schema: v.schema.clone()
+        })
+    }
+    views.sort_by { a, b => view_sort_key(a).cmp(view_sort_key(b)) }
+
+    ExportSchema {
+        version: EXPORT_VERSION,
+        tables: db.export_tables(),
+        schemas: db.required_schemas(),
+        enums: enums,
+        sequences: sequences,
+        views: views
+    }
+}
+
+/// Compact JSON. Two runs over the same schema produce the same bytes.
+pub fn Db.to_json(db: Db) -> str {
+    std.json.encode(db.export())
+}
+
+/// The contracted `tables` array on its own, compact.
+pub fn Db.to_tables_json(db: Db) -> str {
+    std.json.encode(db.export_tables())
+}
+
+/// The whole document, indented two spaces per level, for a checked-in snapshot file.
+pub fn Db.to_json_pretty(db: Db) -> str {
+    std.json.encode_pretty_with(db.export(), std.json.PrettyOptions { indent: 2, max_output: 0 })
+}
+
+priv fn enum_sort_key(e: ExportEnum) -> str {
+    if e.schema.is_empty() {
+        e.name.clone()
+    } else {
+        "${e.schema}.${e.name}"
+    }
+}
+
+priv fn sequence_sort_key(s: ExportSequence) -> str {
+    if s.schema.is_empty() {
+        s.name.clone()
+    } else {
+        "${s.schema}.${s.name}"
+    }
+}
+
+priv fn view_sort_key(v: ExportView) -> str {
+    if v.schema.is_empty() {
+        v.name.clone()
+    } else {
+        "${v.schema}.${v.name}"
+    }
+}
+
+priv fn export_table(t: Table) -> ExportTable {
+    let columns: Vec<ExportColumn> = []
+    for c in t.columns {
+        columns.push(export_column(c))
+    }
+
+    let pk: Option<ExportPrimaryKey> = match t.primary_key {
+        .Some(p) => {
+            .Some(ExportPrimaryKey { name: Table.primary_key_name(t), columns: p.columns.clone() })
+        },
+        .None => .None
+    }
+
+    let indexes: Vec<ExportIndex> = []
+    for i in t.indexes {
+        indexes.push(export_index(i))
+    }
+    indexes.sort_by { a, b => a.name.cmp(b.name) }
+
+    let keys: Vec<ExportForeignKey> = []
+    for f in t.foreign_keys {
+        keys.push(ExportForeignKey {
+            name: Table.foreign_key_name(t, f),
+            columns: f.columns.clone(),
+            referenced_table: f.ref_table.clone(),
+            referenced_columns: f.ref_columns.clone(),
+            on_delete: f.on_delete.token(),
+            on_update: f.on_update.token(),
+            referenced_schema: f.ref_schema.clone(),
+            deferrable: match f.deferrable {
+                .Some(d) => d.token(),
+                .None => ""
+            }
+        })
+    }
+    keys.sort_by { a, b => a.name.cmp(b.name) }
+
+    let uniques: Vec<ExportUnique> = []
+    for u in t.unique_constraints {
+        uniques.push(ExportUnique { name: Table.unique_name(t, u), columns: u.columns.clone() })
+    }
+    uniques.sort_by { a, b => a.name.cmp(b.name) }
+
+    let checks: Vec<ExportCheck> = []
+    for c in t.check_constraints {
+        checks.push(ExportCheck {
+            name: match c.name {
+                .Some(n) => n.clone(),
+                .None => ""
+            },
+            expression: c.expression.clone(),
+            no_inherit: c.no_inherit
+        })
+    }
+    checks.sort_by { a, b => check_cmp(a, b) }
+
+    ExportTable {
+        name: t.name.clone(),
+        columns: columns,
+        primary_key: pk,
+        indexes: indexes,
+        foreign_keys: keys,
+        schema: t.schema.clone(),
+        unique_constraints: uniques,
+        check_constraints: checks,
+        comment: t.comment.clone(),
+        unlogged: if t.unlogged { .Some(true) } else { .None }
+    }
+}
+
+/// Named checks sort by name; unnamed ones sort by their expression, so an unnamed constraint still has
+/// one place in the document.
+priv fn check_cmp(a: ExportCheck, b: ExportCheck) -> std.Ordering {
+    if a.name == b.name {
+        a.expression.cmp(b.expression)
+    } else {
+        a.name.cmp(b.name)
+    }
+}
+
+priv fn export_column(c: Column) -> ExportColumn {
+    ExportColumn {
+        name: c.name.clone(),
+        type: c.type.token(),
+        nullable: c.nullable,
+        default_value: match c.default_value {
+            .Some(d) => .Some(d.token()),
+            .None => .None
+        },
+        default_kind: match c.default_value {
+            .Some(d) => d.kind(),
+            .None => ""
+        },
+        auto_increment: match c.auto_increment {
+            .Some(a) => a.token(),
+            .None => ""
+        },
+        generated: match c.generated {
+            .Some(g) => .Some(ExportGenerated { mode: g.mode.token(), expression: g.expression.clone() }),
+            .None => .None
+        },
+        comment: c.comment.clone()
+    }
+}
+
+priv fn export_index(i: Index) -> ExportIndex {
+    let columns: Vec<ExportIndexColumn> = []
+    for c in i.columns {
+        columns.push(ExportIndexColumn {
+            column: c.column.clone(),
+            expression: c.expression.clone(),
+            order: match c.order {
+                .Some(o) => o.token(),
+                .None => ""
+            },
+            nulls: match c.nulls {
+                .Some(n) => n.token(),
+                .None => ""
+            },
+            opclass: c.opclass.clone()
+        })
+    }
+    ExportIndex {
+        name: i.name.clone(),
+        columns: columns,
+        unique: i.unique,
+        nulls_not_distinct: i.nulls_not_distinct,
+        using: match i.using {
+            .Some(m) => m.token(),
+            .None => ""
+        },
+        predicate: i.predicate.clone(),
+        include: i.include.clone()
+    }
+}

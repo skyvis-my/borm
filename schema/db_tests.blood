@@ -1,0 +1,125 @@
+namespace bf_schema
+
+test "a dialect name resolves to its canonical spelling" {
+    std.test.assert_eq_str("pg", name_of(Dialect.of("pg")), "postgres")
+    std.test.assert_eq_str("postgresql", name_of(Dialect.of("postgresql")), "postgres")
+    std.test.assert_msg(Dialect.of("PostgreSQL").is_none(), "names are matched exactly")
+    std.test.assert_eq_str("d1 is sqlite", name_of(Dialect.of("d1")), "sqlite")
+    std.test.assert_eq_str("unknown", name_of(Dialect.of("mysql")), "")
+    std.test.assert_eq("json tag", std.json.encode(Dialect.Postgres), "\"postgres\"")
+}
+
+test "identifier limits are part of the dialect" {
+    std.test.assert_eq("postgres", Dialect.max_identifier_bytes(.Postgres), MAX_POSTGRES_IDENTIFIER_BYTES)
+    std.test.assert_eq("sqlite", Dialect.max_identifier_bytes(.Sqlite), std.u64.MAX)
+}
+
+test "capabilities split the two dialects" {
+    let only_postgres: Vec<(str, bool, bool)> = [
+        ("schemas", Dialect.supports_schemas(.Postgres), Dialect.supports_schemas(.Sqlite)),
+        ("sequences", Dialect.supports_sequences(.Postgres), Dialect.supports_sequences(.Sqlite)),
+        ("enum types", Dialect.supports_enum_types(.Postgres), Dialect.supports_enum_types(.Sqlite)),
+        ("comments", Dialect.supports_comments(.Postgres), Dialect.supports_comments(.Sqlite)),
+        ("add constraint", Dialect.supports_add_constraint(.Postgres), Dialect.supports_add_constraint(.Sqlite)),
+        ("materialized views", Dialect.supports_materialized_views(.Postgres), Dialect.supports_materialized_views(.Sqlite)),
+        ("array types", Dialect.supports_array_types(.Postgres), Dialect.supports_array_types(.Sqlite)),
+        ("index methods", Dialect.supports_index_methods(.Postgres), Dialect.supports_index_methods(.Sqlite)),
+        ("index include", Dialect.supports_index_include(.Postgres), Dialect.supports_index_include(.Sqlite)),
+        ("deferrable", Dialect.supports_deferrable(.Postgres), Dialect.supports_deferrable(.Sqlite))
+    ]
+    for entry in only_postgres {
+        std.test.assert_msg(entry.1, "${entry.0} on postgres")
+        std.test.assert_msg(!entry.2, "${entry.0} on sqlite")
+    }
+    std.test.assert_eq("partial indexes", Dialect.supports_partial_indexes(.Sqlite), true)
+    std.test.assert_eq("expression indexes", Dialect.supports_expression_indexes(.Sqlite), true)
+}
+
+test "tables are created after the tables they reference" {
+    let order = named_order(blog_db())
+    std.test.assert_eq_str("blog", order, "users,posts,comments")
+    std.test.assert_eq_str("app", named_order(app_db()), "app.events,app.accounts")
+    let cycle = named_order(cyclic_db())
+    std.test.assert_msg(!cycle.is_empty(), "a cycle still yields every table")
+    std.test.assert_eq("cycle size", creation_names(cyclic_db()).len(), 2u64)
+}
+
+test "lookups resolve by schema and name" {
+    let db = app_db()
+    std.test.assert_msg(Db.table(db, "app", "events").is_some(), "qualified")
+    std.test.assert_msg(Db.table(db, "", "events").is_none(), "the default namespace is separate")
+    std.test.assert_eq_str("names", std.text.join(Db.table_names(db), ","), "app.accounts,app.events")
+    std.test.assert_msg(Db.enum_index(db, "app.tier").is_some(), "enum by qualified name")
+    std.test.assert_msg(Db.enum_index(db, "tier").is_none(), "not by bare name")
+    std.test.assert_eq_str("schemas", std.json.encode(db.required_schemas()), "[\"app\"]")
+    std.test.assert_eq("blog needs none", blog_db().required_schemas().len(), 0u64)
+}
+
+test "constraint names follow the convention and an explicit name wins" {
+    let t = Table.new("orders")
+    t.add_column(Column.new("id", ColumnType.int()))
+    t.add_column(Column.new("code", ColumnType.text()))
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    t.add_unique(UniqueConstraint.of(["code"]))
+    t.add_foreign_key(ForeignKey.to(["id"], "users", ["id"]))
+    std.test.assert_eq_str("pk", Table.primary_key_name(t), "orders_id_pk")
+    let u = t.unique_constraints[0].clone()
+    std.test.assert_eq_str("unique", Table.unique_name(t, u), "orders_code_unique")
+    let f = t.foreign_keys[0].clone()
+    std.test.assert_eq_str("fk", Table.foreign_key_name(t, f), "orders_id_fk")
+    let named = Table.new("orders")
+    named.add_column(Column.new("id", ColumnType.int()))
+    named.set_primary_key(PrimaryKey.named("orders_key", ["id"]))
+    std.test.assert_eq_str("explicit", Table.primary_key_name(named), "orders_key")
+}
+
+test "a single integer key is the sqlite rowid alias" {
+    let t = Table.new("t")
+    t.add_column(Column.new("id", ColumnType.int()))
+    t.add_column(Column.new("name", ColumnType.text()))
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    std.test.assert_eq("alias", Table.rowid_alias(t) ?? std.u64.MAX, 0u64)
+    let wide = t.clone()
+    wide.set_primary_key(PrimaryKey.of(["id", "name"]))
+    std.test.assert_msg(wide.rowid_alias().is_none(), "a composite key is not an alias")
+    let textual = Table.new("u")
+    textual.add_column(Column.new("id", ColumnType.text()))
+    textual.set_primary_key(PrimaryKey.of(["id"]))
+    std.test.assert_msg(textual.rowid_alias().is_none(), "a text key is not an alias")
+    let later = Table.new("v")
+    later.add_column(Column.new("name", ColumnType.text()))
+    let id = Column.new("id", ColumnType.int())
+    id.nullable = false
+    later.add_column(id)
+    later.set_primary_key(PrimaryKey.of(["id"]))
+    std.test.assert_eq("position does not matter", later.rowid_alias() ?? std.u64.MAX, 1u64)
+}
+
+test "an error carries a stable code beside its message" {
+    let long = Error.NameTooLong { kind: "table", name: "x", limit: 63, dialect: .Postgres }
+    std.test.assert_eq_str("code", long.code(), "name.too_long")
+    std.test.assert_eq_str("message", long.message(), "table name 'x' is longer than 63 bytes, the limit for postgres")
+    let unknown = Error.UnknownColumn { table: "users", column: "missing" }
+    std.test.assert_eq_str("code", unknown.code(), "column.unknown")
+    std.test.assert_eq_str("message", unknown.message(), "table 'users' has no column 'missing'")
+}
+
+priv fn name_of(d: Option<Dialect>) -> str {
+    match d {
+        .Some(v) => Dialect.name(v),
+        .None => ""
+    }
+}
+
+priv fn named_order(db: Db) -> str {
+    std.text.join(creation_names(db), ",")
+}
+
+/// Every table, in the order `Db.creation_order` emits it.
+priv fn creation_names(db: Db) -> Vec<str> {
+    let out: Vec<str> = []
+    for at in Db.creation_order(db) {
+        out.push(db.tables[at].qualified_name())
+    }
+    out
+}

@@ -1,0 +1,264 @@
+namespace bf_schema
+
+test "an empty schema is refused" {
+    std.test.assert_eq_str("empty", first_code(Db.new(), .Postgres), "list.empty")
+}
+
+test "identifier names are screened" {
+    std.test.assert_eq_str("empty", table_code(""), "name.empty")
+    std.test.assert_eq_str("leading space", table_code(" users"), "name.invalid")
+    std.test.assert_eq_str("trailing space", table_code("users "), "name.invalid")
+    std.test.assert_eq_str("quote", table_code("user\"s"), "name.invalid")
+    std.test.assert_eq_str("semicolon", table_code("users;drop"), "name.invalid")
+    std.test.assert_eq_str("paren", table_code("users(1)"), "name.invalid")
+    std.test.assert_eq_str("dot", table_code("app.users"), "name.invalid")
+    std.test.assert_eq_str("digit lead", table_code("1users"), "")
+    std.test.assert_eq_str("tab", table_code("\tusers"), "name.invalid")
+    std.test.assert_eq_str("control", table_code("\x01users"), "name.invalid")
+}
+
+test "postgres truncates at 63 bytes and sqlite does not" {
+    let ok = table_code(letter_run(63))
+    let over = table_code(letter_run(64))
+    std.test.assert_eq_str("63 bytes", ok, "")
+    std.test.assert_eq_str("64 bytes", over, "name.too_long")
+    std.test.assert_eq_str("multi-byte counts as bytes", first_code(one_table("${letter_run(62)}é"), .Postgres),
+        "name.too_long")
+    std.test.assert_eq_str("sqlite has no limit", first_code(one_table(letter_run(200)), .Sqlite), "")
+}
+
+test "a valid blog schema is accepted on both dialects" {
+    std.test.assert_eq("postgres", blog_db().problems(.Postgres).len(), 0u64)
+    std.test.assert_eq("sqlite", blog_db().problems(.Sqlite).len(), 0u64)
+}
+
+test "columns are unique and constraints only name columns that exist" {
+    let t = Table.new("dup")
+    t.add_column(Column.new("id", ColumnType.int()))
+    t.add_column(Column.new("id", ColumnType.int()))
+    t.set_primary_key(PrimaryKey.of(["missing"]))
+    let db = Db.new()
+    db.add_table(t)
+    std.test.assert_msg(has_code(db, "name.duplicate"), "repeated column")
+    std.test.assert_msg(has_code(db, "column.unknown"), "primary key over an absent column")
+}
+
+test "a primary key column cannot be nullable" {
+    let t = Table.new("npk")
+    let id = Column.new("id", ColumnType.int())
+    id.nullable = true
+    t.add_column(id)
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    std.test.assert_eq_str("nullable pk", first_code(table_only(t), .Postgres), "nullability.invalid")
+}
+
+test "a foreign key must match its target" {
+    std.test.assert_eq_str("unknown table", foreign_code(bad_target()), "table.unknown")
+    std.test.assert_eq_str("count mismatch", foreign_code(count_mismatch()), "column.count_mismatch")
+    std.test.assert_eq_str("type mismatch", foreign_code(type_mismatch()), "type.invalid")
+    std.test.assert_eq_str("no key to point at", foreign_code(unkeyed_target()), "value.invalid")
+    std.test.assert_eq_str("columns must be listed", foreign_code(no_columns()), "list.empty")
+}
+
+test "type parameters and enum membership are checked" {
+    let weird = Column.new("c", ColumnType.char(0))
+    std.test.assert_eq_str("zero length", first_code(column_only(weird), .Postgres), "type.invalid")
+    let ghost = Column.new("c", ColumnType.enumerated("no_such_enum"))
+    std.test.assert_eq_str("undeclared enum", first_code(column_only(ghost), .Postgres), "type.invalid")
+    let listy = Column.new("c", ColumnType.array_of(ColumnType.text()))
+    std.test.assert_eq_str("array on sqlite", first_code(column_only(listy), .Sqlite), "type.invalid")
+    std.test.assert_eq_str("array on postgres", first_code(column_only(listy), .Postgres), "")
+}
+
+test "defaults cannot contradict the column" {
+    let serial = Column.new("c", ColumnType.serial())
+    serial.default_value = .Some(DefaultValue.integer(1))
+    std.test.assert_eq_str("serial default", first_code(column_only(serial), .Postgres), "default.invalid")
+    let both = Column.new("c", ColumnType.text())
+    both.default_value = .Some(DefaultValue.string("a"))
+    both.generated = .Some(Generated.stored("'b'"))
+    std.test.assert_eq_str("generated default", first_code(column_only(both), .Postgres), "default.invalid")
+    let floaty = Column.new("c", ColumnType.int())
+    floaty.auto_increment = .Some(.Always)
+    std.test.assert_eq_str("auto increment without key", first_code(column_only(floaty), .Postgres), "")
+    std.test.assert_eq_str("sqlite auto increment needs rowid",
+        first_code(column_only(floaty), .Sqlite), "default.invalid")
+}
+
+test "raw SQL fragments are screened" {
+    let check = Table.new("r")
+    check.add_column(Column.new("c", ColumnType.int()))
+    check.add_check(CheckConstraint.of("1 = 1; DROP TABLE s"))
+    std.test.assert_eq_str("check body", first_code(table_only(check), .Postgres), "sql.invalid")
+    let idx = Index.new("r_c_idx", [IndexColumn.of("c")])
+    idx.predicate = "c > 0 UNION SELECT 1 -- x"
+    let indexed = Table.new("i")
+    indexed.add_column(Column.new("c", ColumnType.int()))
+    indexed.add_index(idx)
+    std.test.assert_eq_str("index predicate", first_code(table_only(indexed), .Postgres), "sql.invalid")
+    let view = View.new("v", "DELETE FROM users")
+    let vdb = Db.new()
+    vdb.add_view(view)
+    std.test.assert_eq_str("view body", first_code(vdb, .Postgres), "sql.invalid")
+    let dotted = View.new("v", "SELECT 1;")
+    let ddb = Db.new()
+    ddb.add_view(dotted)
+    std.test.assert_eq_str("view terminator", first_code(ddb, .Postgres), "sql.invalid")
+}
+
+test "NULLS NOT DISTINCT needs a unique index" {
+    let t = Table.new("n")
+    t.add_column(Column.new("c", ColumnType.int()))
+    let idx = Index.new("n_c_idx", [IndexColumn.of("c")])
+    idx.nulls_not_distinct = true
+    t.add_index(idx)
+    std.test.assert_eq_str("non-unique", first_code(table_only(t), .Postgres), "value.invalid")
+}
+
+test "postgres-only features are refused on sqlite" {
+    let problems = app_db().problems(.Sqlite)
+    std.test.assert_msg(codes_of(problems).contains("dialect.unsupported"), "at least one unsupported feature")
+    std.test.assert_eq("postgres accepts", app_db().problems(.Postgres).len(), 0u64)
+    std.test.assert_msg(feature_refused(.Sqlite, "standalone sequences"), "sequences")
+    std.test.assert_msg(!feature_refused(.Postgres, "standalone sequences"), "sequences on postgres")
+}
+
+priv fn feature_refused(dialect: Dialect, feature: str) -> bool {
+    let db = Db.new()
+    let seq = Sequence.new("n")
+    db.add_sequence(seq)
+    for e in db.problems(dialect) {
+        match e {
+            .Unsupported { feature: f } => {
+                if f == feature {
+                    return true
+                }
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn codes_of(problems: Vec<Error>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in problems {
+        out.push(e.code())
+    }
+    out
+}
+
+priv fn has_code(db: Db, code: str) -> bool {
+    for e in db.problems(.Postgres) {
+        if e.code() == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_code(db: Db, dialect: Dialect) -> str {
+    let found = db.problems(dialect)
+    match found.get_cloned(0) {
+        .Some(e) => e.code(),
+        .None => ""
+    }
+}
+
+priv fn table_only(t: Table) -> Db {
+    let db = Db.new()
+    db.add_table(t)
+    db
+}
+
+priv fn column_only(c: Column) -> Db {
+    let t = Table.new("probe")
+    t.add_column(c)
+    table_only(t)
+}
+
+priv fn one_table(name: str) -> Db {
+    let t = Table.new(name)
+    t.add_column(Column.new("id", ColumnType.int()))
+    table_only(t)
+}
+
+priv fn table_code(name: str) -> str {
+    first_code(one_table(name), .Postgres)
+}
+
+priv fn letter_run(n: u64) -> str {
+    let out: str = ""
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out.push("a")
+        continue(i + 1)
+    }
+    out
+}
+
+/// A child table whose only column is a foreign key to `target`'s `id`.
+priv fn foreign_to(target: str, column_type: ColumnType, ref_columns: Vec<str>) -> Db {
+    let db = Db.new()
+    let parent = Table.new(target)
+    parent.add_column(Column.new("id", ColumnType.int()))
+    parent.set_primary_key(PrimaryKey.of(["id"]))
+    db.add_table(parent)
+    let child = Table.new("child")
+    child.add_column(Column.new("c", column_type))
+    child.add_foreign_key(ForeignKey.to(["c"], target, ref_columns))
+    db.add_table(child)
+    db
+}
+
+priv fn bad_target() -> Db {
+    let db = Db.new()
+    let child = Table.new("child")
+    child.add_column(Column.new("c", ColumnType.int()))
+    child.add_foreign_key(ForeignKey.to(["c"], "absent", ["id"]))
+    db.add_table(child)
+    db
+}
+
+priv fn count_mismatch() -> Db {
+    foreign_to("parent", ColumnType.int(), ["id", "extra"])
+}
+
+priv fn type_mismatch() -> Db {
+    foreign_to("parent", ColumnType.big_int(), ["id"])
+}
+
+priv fn unkeyed_target() -> Db {
+    let db = Db.new()
+    let parent = Table.new("parent")
+    parent.add_column(Column.new("id", ColumnType.int()))
+    db.add_table(parent)
+    let child = Table.new("child")
+    child.add_column(Column.new("c", ColumnType.int()))
+    child.add_foreign_key(ForeignKey.to(["c"], "parent", ["id"]))
+    db.add_table(child)
+    db
+}
+
+priv fn no_columns() -> Db {
+    let db = Db.new()
+    let parent = Table.new("parent")
+    parent.add_column(Column.new("id", ColumnType.int()))
+    parent.set_primary_key(PrimaryKey.of(["id"]))
+    db.add_table(parent)
+    let child = Table.new("child")
+    child.add_column(Column.new("c", ColumnType.int()))
+    child.add_foreign_key(ForeignKey.to([], "parent", []))
+    db.add_table(child)
+    db
+}
+
+priv fn foreign_code(db: Db) -> str {
+    let found = db.problems(.Postgres)
+    match found.get_cloned(0) {
+        .Some(e) => e.code(),
+        .None => ""
+    }
+}

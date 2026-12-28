@@ -1,0 +1,548 @@
+namespace bf_schema
+
+/// Everything that makes one table invalid for `dialect`. Column order, then primary key, unique
+/// constraints, foreign keys, indexes and checks, so the reported list follows the declaration.
+priv fn check_table(db: Db, at: u64, dialect: Dialect, mut out: Vec<Error>) {
+    let t = db.tables[at]
+    let qualified = t.qualified_name()
+    let problem = name_problem("table", t.name, dialect)
+    if problem is .Some(e) {
+        out.push(e)
+    }
+    if !t.schema.is_empty() {
+        let schema_problem = name_problem("schema", t.schema, dialect)
+        if schema_problem is .Some(e) {
+            out.push(e)
+        }
+        if !dialect.supports_schemas() {
+            out.push(.Unsupported { feature: "table schemas", dialect: dialect })
+        }
+    }
+    if t.unlogged && !dialect.supports_unlogged() {
+        out.push(.Unsupported { feature: "unlogged tables", dialect: dialect })
+    }
+    if t.columns.is_empty() {
+        out.push(.EmptyList { what: "table '$qualified' columns" })
+    }
+    let seen: Vec<str> = []
+    for c in t.columns {
+        let col_problem = name_problem("column", c.name, dialect)
+        if col_problem is .Some(e) {
+            out.push(e)
+        }
+        if seen.contains(c.name) {
+            out.push(.DuplicateName { kind: "column", name: c.name.clone() })
+        }
+        seen.push(c.name.clone())
+        check_column_type(db, t, c, dialect, mut out)
+        check_column_value(t, c, dialect, mut out)
+    }
+    check_primary_key(t, dialect, mut out)
+    for u in t.unique_constraints {
+        check_named_columns(t, u.columns, dialect, "unique", mut out)
+        if u.columns.is_empty() {
+            out.push(.EmptyList { what: "unique constraint on '$qualified'" })
+        }
+    }
+    for f in t.foreign_keys {
+        check_foreign_key(db, t, f, dialect, mut out)
+    }
+    check_indexes(t, dialect, mut out)
+    for c in t.check_constraints {
+        if c.name is .Some(n) {
+            let name_err = name_problem("constraint", n, dialect)
+            if name_err is .Some(e) {
+                out.push(e)
+            }
+        }
+        let sql_problem = raw_sql_error(c.expression)
+        if sql_problem is .Some(reason) {
+            out.push(.InvalidSql {
+                context: "check constraint on '$qualified'",
+                sql: c.expression.clone(),
+                reason: reason
+            })
+        }
+        if c.no_inherit && !dialect.supports_no_inherit() {
+            out.push(.Unsupported { feature: "check constraints NOT VALID / NO INHERIT", dialect: dialect })
+        }
+    }
+}
+
+priv fn check_column_type(db: Db, t: Table, c: Column, dialect: Dialect, mut out: Vec<Error>) {
+    let qualified = t.qualified_name()
+    let param = c.type.param_error()
+    if param is .Some(reason) {
+        out.push(.InvalidType { table: qualified.clone(), column: c.name.clone(), reason: reason })
+    }
+    if c.type.is_array && !dialect.supports_array_types() {
+        out.push(.InvalidType {
+            table: qualified.clone(),
+            column: c.name.clone(),
+            reason: "array column types have no SQLite equivalent"
+        })
+    }
+    if c.type.scalar == .Enum {
+        if c.type.type_name.is_empty() {
+            out.push(.InvalidType {
+                table: qualified.clone(),
+                column: c.name.clone(),
+                reason: "no enum is named"
+            })
+        } else if Db.enum_index(db, c.type.type_name).is_none() {
+            out.push(.InvalidType {
+                table: qualified.clone(),
+                column: c.name.clone(),
+                reason: "enum '${c.type.type_name}' is not declared in this schema"
+            })
+        }
+    }
+}
+
+priv fn check_column_value(t: Table, c: Column, dialect: Dialect, mut out: Vec<Error>) {
+    let qualified = t.qualified_name()
+    if c.default_value is .Some(d) {
+        let problem = d.problem()
+        if problem is .Some(reason) {
+            out.push(.InvalidDefault {
+                table: qualified.clone(),
+                column: c.name.clone(),
+                value: d.token(),
+                reason: reason
+            })
+        }
+        let serial = c.type.scalar == .Serial || c.type.scalar == .SmallSerial
+            || c.type.scalar == .BigSerial
+        if serial {
+            out.push(.InvalidDefault {
+                table: qualified.clone(),
+                column: c.name.clone(),
+                value: d.token(),
+                reason: "a serial type already supplies a default"
+            })
+        }
+    }
+    if c.generated.is_some() && c.default_value.is_some() {
+        out.push(.InvalidDefault {
+            table: qualified.clone(),
+            column: c.name.clone(),
+            value: (c.default_value ?? .Null).token(),
+            reason: "a generated column cannot also declare DEFAULT"
+        })
+    }
+    if c.generated is .Some(g) {
+        let sql_problem = raw_sql_error(g.expression)
+        if sql_problem is .Some(reason) {
+            out.push(.InvalidSql {
+                context: "generated column '$qualified.${c.name}'",
+                sql: g.expression.clone(),
+                reason: reason
+            })
+        }
+    }
+    if c.auto_increment is .Some(_) {
+        check_auto_increment(t, c, dialect, mut out)
+    }
+}
+
+priv fn check_auto_increment(t: Table, c: Column, dialect: Dialect, mut out: Vec<Error>) {
+    let qualified = t.qualified_name()
+    if !c.type.is_integer_family() || c.type.is_array {
+        out.push(.InvalidDefault {
+            table: qualified.clone(),
+            column: c.name.clone(),
+            value: c.type.token(),
+            reason: "auto increment needs a plain integer type"
+        })
+    }
+    if c.default_value.is_some() {
+        out.push(.InvalidDefault {
+            table: qualified.clone(),
+            column: c.name.clone(),
+            value: (c.default_value ?? .Null).token(),
+            reason: "a column cannot have both a default and auto increment"
+        })
+    }
+    if c.generated.is_some() {
+        out.push(.InvalidDefault {
+            table: qualified.clone(),
+            column: c.name.clone(),
+            value: "auto increment",
+            reason: "a generated column cannot auto increment"
+        })
+    }
+    if dialect == .Sqlite {
+        let alias = Table.rowid_alias(t)
+        let at = Table.column_index(t, c.name) ?? std.u64.MAX
+        if alias != .Some(at) {
+            out.push(.InvalidDefault {
+                table: qualified,
+                column: c.name.clone(),
+                value: "auto increment",
+                reason: "SQLite auto increment needs the column to be the sole INTEGER PRIMARY KEY"
+            })
+        }
+    }
+}
+
+priv fn check_primary_key(t: Table, dialect: Dialect, mut out: Vec<Error>) {
+    if t.primary_key is .None {
+        return
+    }
+    let pk = match t.primary_key {
+        .Some(p) => p.clone(),
+        .None => PrimaryKey.of([])
+    }
+    let qualified = t.qualified_name()
+    if pk.columns.is_empty() {
+        out.push(.EmptyList { what: "primary key on '$qualified'" })
+    }
+    check_named_columns(t, pk.columns, dialect, "primary key", mut out)
+    for name in pk.columns {
+        if t.column_index(name) is .Some(i) {
+            let c = t.columns[i]
+            if c.nullable {
+                out.push(.InvalidNullability {
+                    table: qualified.clone(),
+                    column: name.clone(),
+                    reason: "a primary key column cannot be nullable"
+                })
+            }
+        }
+    }
+}
+
+/// Report columns that no longer exist, and names listed twice. `label` names the constraint in the
+/// `EmptyList` case.
+priv fn check_named_columns(t: Table, names: Vec<str>, dialect: Dialect, label: str, mut out: Vec<Error>) {
+    let qualified = t.qualified_name()
+    let seen: Vec<str> = []
+    for name in names {
+        if !t.has_column(name) {
+            out.push(.UnknownColumn { table: qualified.clone(), column: name.clone() })
+        }
+        if seen.contains(name) {
+            out.push(.DuplicateName { kind: "$label column", name: name.clone() })
+        }
+        seen.push(name.clone())
+    }
+}
+
+priv fn check_foreign_key(db: Db, t: Table, f: ForeignKey, dialect: Dialect, mut out: Vec<Error>) {
+    let qualified = t.qualified_name()
+    let label = "foreign key '${Table.foreign_key_name(t, f)}'"
+    if f.columns.is_empty() {
+        out.push(.EmptyList { what: "$label columns" })
+    }
+    if f.ref_columns.is_empty() {
+        out.push(.EmptyList { what: "$label referenced columns" })
+    }
+    if !f.columns.is_empty() && !f.ref_columns.is_empty() && f.columns.len() != f.ref_columns.len() {
+        out.push(.ColumnCountMismatch {
+            context: label.clone(),
+            columns: f.columns.len(),
+            referenced: f.ref_columns.len()
+        })
+    }
+    let ref_err = name_problem("table", f.ref_table, dialect)
+    if ref_err is .Some(e) {
+        out.push(e)
+    }
+    if !f.ref_schema.is_empty() && !dialect.supports_schemas() {
+        out.push(.Unsupported { feature: "schema-qualified foreign keys", dialect: dialect })
+    }
+    if f.deferrable.is_some() && !dialect.supports_deferrable() {
+        out.push(.Unsupported { feature: "deferrable constraints", dialect: dialect })
+    }
+    check_named_columns(t, f.columns, dialect, "foreign key", mut out)
+    let target = match Db.table_index(db, f.ref_schema, f.ref_table) {
+        .Some(i) => db.tables[i],
+        .None => {
+            out.push(.UnknownTable { name: f.reference_name(), context: label.clone() })
+            return
+        }
+    }
+    for name in f.ref_columns {
+        if !target.has_column(name) {
+            out.push(.UnknownColumn { table: target.qualified_name(), column: name.clone() })
+        }
+    }
+    if f.columns.len() == f.ref_columns.len() {
+        for i in 0..f.columns.len() {
+            let from = t.column_index(f.columns[i])
+            let to = target.column_index(f.ref_columns[i])
+            if from.is_some() && to.is_some() {
+                let a = t.columns[from ?? 0].type
+                let b = target.columns[to ?? 0].type
+                if a.token() != b.token() {
+                    out.push(.InvalidType {
+                        table: qualified.clone(),
+                        column: f.columns[i].clone(),
+                        reason: "a foreign key needs the referenced type: ${b.token()} not ${a.token()}"
+                    })
+                }
+            }
+        }
+    }
+    if !target_allows_reference(target, f.ref_columns) {
+        let ref = target.qualified_name()
+        let cols = std.text.join(f.ref_columns, ", ")
+        out.push(.InvalidValue {
+            kind: "foreign key",
+            name: Table.foreign_key_name(t, f),
+            reason: "'$ref' has no primary key or unique constraint on $cols"
+        })
+    }
+}
+
+/// A foreign key may only point at a key the target guarantees to be unique.
+priv fn target_allows_reference(target: Table, columns: Vec<str>) -> bool {
+    if target.primary_key is .Some(pk) && same_column_set(pk.columns, columns) {
+        return true
+    }
+    for u in target.unique_constraints {
+        if same_column_set(u.columns, columns) {
+            return true
+        }
+    }
+    for i in target.indexes {
+        if i.unique && same_column_set(index_column_names(i), columns) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn index_column_names(i: Index) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in i.columns {
+        if !c.column.is_empty() {
+            out.push(c.column.clone())
+        }
+    }
+    out
+}
+
+/// Order-insensitive set comparison, matching how PostgreSQL treats a multi-column key.
+priv fn same_column_set(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for name in a {
+        if !b.contains(name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_indexes(t: Table, dialect: Dialect, mut out: Vec<Error>) {
+    let qualified = t.qualified_name()
+    let seen: Vec<str> = []
+    for i in t.indexes {
+        let name_err = name_problem("index", i.name, dialect)
+        if name_err is .Some(e) {
+            out.push(e)
+        }
+        if seen.contains(i.name) {
+            out.push(.DuplicateName { kind: "index", name: i.name.clone() })
+        }
+        seen.push(i.name.clone())
+        if i.columns.is_empty() {
+            out.push(.EmptyList { what: "index '${i.name}' columns" })
+        }
+        for c in i.columns {
+            let problem = index_column_error(c)
+            if problem is .Some(reason) {
+                out.push(.InvalidSql {
+                    context: "index '${i.name}'",
+                    sql: if c.is_expression() { c.expression.clone() } else { c.column.clone() },
+                    reason: reason
+                })
+            }
+            if !c.column.is_empty() && !t.has_column(c.column) {
+                out.push(.UnknownColumn { table: qualified.clone(), column: c.column.clone() })
+            }
+            if !c.opclass.is_empty() && !dialect.supports_index_methods() {
+                out.push(.Unsupported { feature: "index operator classes", dialect: dialect })
+            }
+            if c.nulls.is_some() && !dialect.supports_index_nulls() {
+                out.push(.Unsupported { feature: "NULLS FIRST / NULLS LAST in an index", dialect: dialect })
+            }
+        }
+        if i.using.is_some() && !dialect.supports_index_methods() {
+            out.push(.Unsupported { feature: "index access methods", dialect: dialect })
+        }
+        if (!i.include.is_empty() || i.nulls_not_distinct) && !dialect.supports_index_include() {
+            out.push(.Unsupported { feature: "index INCLUDE / NULLS NOT DISTINCT", dialect: dialect })
+        }
+        if i.nulls_not_distinct && !i.unique {
+            out.push(.InvalidValue {
+                kind: "index",
+                name: i.name.clone(),
+                reason: "NULLS NOT DISTINCT only applies to a unique index"
+            })
+        }
+        if !i.predicate.is_empty() {
+            let pred_problem = raw_sql_error(i.predicate)
+            if pred_problem is .Some(reason) {
+                out.push(.InvalidSql {
+                    context: "index '${i.name}' predicate",
+                    sql: i.predicate.clone(),
+                    reason: reason
+                })
+            }
+        }
+        for c in i.include {
+            if !t.has_column(c) {
+                out.push(.UnknownColumn { table: qualified.clone(), column: c.clone() })
+            }
+        }
+    }
+}
+
+/// Names that share a PostgreSQL namespace: tables, views and sequences are relations, while constraints
+/// and indexes each have their own namespace. Checked in declaration order, so the list is reproducible.
+priv fn check_names(db: Db, dialect: Dialect, mut out: Vec<Error>) {
+    let relations: Vec<str> = []
+    check_relations(db, dialect, mut relations, mut out)
+    let keys: Vec<str> = []
+    check_constraint_names(db, dialect, mut keys, mut out)
+}
+
+priv fn check_relations(db: Db, dialect: Dialect, mut seen: Vec<str>, mut out: Vec<Error>) {
+    for t in db.tables {
+        note_name("relation", t.schema, t.name, dialect, mut seen, mut out)
+    }
+    for v in db.views {
+        note_name("relation", v.schema, v.name, dialect, mut seen, mut out)
+    }
+    for s in db.sequences {
+        note_name("relation", s.schema, s.name, dialect, mut seen, mut out)
+    }
+}
+
+priv fn check_constraint_names(db: Db, dialect: Dialect, mut seen: Vec<str>, mut out: Vec<Error>) {
+    for t in db.tables {
+        if t.primary_key.is_some() {
+            let pk = t.primary_key ?? PrimaryKey.of([])
+            let name = Table.primary_key_name(t)
+            let problem = name_problem("constraint", name, dialect)
+            if problem is .Some(e) {
+                out.push(e)
+            }
+            note_name("constraint", t.schema, name, dialect, mut seen, mut out)
+            let _ = pk
+        }
+        for u in t.unique_constraints {
+            note_name("constraint", t.schema, Table.unique_name(t, u), dialect, mut seen, mut out)
+        }
+        for f in t.foreign_keys {
+            note_name("constraint", t.schema, Table.foreign_key_name(t, f), dialect, mut seen, mut out)
+        }
+        for c in t.check_constraints {
+            if c.name is .Some(n) {
+                note_name("constraint", t.schema, n, dialect, mut seen, mut out)
+            }
+        }
+        for i in t.indexes {
+            note_name("index", t.schema, i.name, dialect, mut seen, mut out)
+        }
+    }
+}
+
+/// Record one name in one namespace and report a repeat. `scope` is the schema, empty for the default.
+priv fn note_name(
+    kind: str,
+    scope: str,
+    name: str,
+    dialect: Dialect,
+    mut seen: Vec<str>,
+    mut out: Vec<Error>
+) {
+    if name.is_empty() {
+        return
+    }
+    let problem = name_problem(kind, name, dialect)
+    if problem is .Some(e) {
+        out.push(e)
+    }
+    let key = if scope.is_empty() { name.clone() } else { "$scope.$name" }
+    if seen.contains(key) {
+        out.push(.DuplicateName { kind: kind.clone(), name: name.clone() })
+    }
+    seen.push(key)
+}
+
+priv fn view_body_error(query: str) -> Option<str> {
+    let at = skip_spaces(query, 0)
+    if at >= query.len() {
+        return .Some("view body is empty")
+    }
+    if query.byte(at) == '(' {
+        return .None
+    }
+    if whole_word(query, at, "select") || whole_word(query, at, "with") || whole_word(query, at, "values")
+        || whole_word(query, at, "table") {
+        return .None
+    }
+    .Some("a view body must start with SELECT, WITH, VALUES or TABLE")
+}
+
+priv fn whole_word(s: str, at: u64, word: str) -> bool {
+    if !starts_with_ci(s, at, word) {
+        return false
+    }
+    is_word_end(s, at + word.len())
+}
+
+priv fn starts_with_ci(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() {
+        return false
+    }
+    for i in 0..word.len() {
+        if lower_byte(s.byte(at + i)) != lower_byte(word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_word_end(s: str, at: u64) -> bool {
+    if at >= s.len() {
+        return true
+    }
+    let c = s.byte(at)
+    !(is_alpha(c) || is_digit(c) || c == '_' || c == '$')
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = from) {
+        if i >= n {
+            break
+        }
+        let c = s.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            return i
+        }
+        continue(i + 1)
+    }
+    n
+}

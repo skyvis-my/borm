@@ -1,0 +1,368 @@
+namespace bf_schema
+
+/// The closed set of logical column kinds this package models. Every kind maps to a real PostgreSQL
+/// type; on SQLite several collapse onto one declared affinity, which is what SQLite itself does.
+@derive(std.Eq, std.Copy, std.Ord)
+pub enum ScalarType {
+    SmallInt,
+    Integer,
+    BigInt,
+    SmallSerial,
+    Serial,
+    BigSerial,
+    Real,
+    Double,
+    Numeric,
+    Boolean,
+    Char,
+    Varchar,
+    Text,
+    Bytea,
+    Date,
+    Time,
+    TimeTz,
+    Timestamp,
+    TimestampTz,
+    Interval,
+    Uuid,
+    Json,
+    Jsonb,
+    Enum
+}
+
+/// A scalar kind plus the parameters that finish it: length, precision, scale, enum name, arrayness.
+/// This is the single source of truth for a column's type; the JSON `type` token and every DDL
+/// spelling are derived from it, never stored alongside.
+@derive(std.Eq, std.Ord)
+pub struct ColumnType {
+    pub scalar: ScalarType,
+    pub length: Option<u64> = .None,
+    pub precision: Option<u64> = .None,
+    pub scale: Option<u64> = .None,
+    pub type_name: str = "",
+    pub is_array: bool = false
+}
+
+pub fn ColumnType.new(scalar: ScalarType) -> ColumnType {
+    ColumnType { scalar: scalar }
+}
+
+pub fn ColumnType.small_int() -> ColumnType {
+    ColumnType.new(.SmallInt)
+}
+
+pub fn ColumnType.int() -> ColumnType {
+    ColumnType.new(.Integer)
+}
+
+pub fn ColumnType.big_int() -> ColumnType {
+    ColumnType.new(.BigInt)
+}
+
+pub fn ColumnType.small_serial() -> ColumnType {
+    ColumnType.new(.SmallSerial)
+}
+
+pub fn ColumnType.serial() -> ColumnType {
+    ColumnType.new(.Serial)
+}
+
+pub fn ColumnType.big_serial() -> ColumnType {
+    ColumnType.new(.BigSerial)
+}
+
+pub fn ColumnType.real() -> ColumnType {
+    ColumnType.new(.Real)
+}
+
+pub fn ColumnType.double() -> ColumnType {
+    ColumnType.new(.Double)
+}
+
+pub fn ColumnType.numeric(precision: u64, scale: u64) -> ColumnType {
+    ColumnType { scalar: .Numeric, precision: .Some(precision), scale: .Some(scale) }
+}
+
+pub fn ColumnType.decimal(precision: u64, scale: u64) -> ColumnType {
+    ColumnType.numeric(precision, scale)
+}
+
+pub fn ColumnType.boolean() -> ColumnType {
+    ColumnType.new(.Boolean)
+}
+
+pub fn ColumnType.char(length: u64) -> ColumnType {
+    ColumnType { scalar: .Char, length: .Some(length) }
+}
+
+pub fn ColumnType.varchar(length: u64) -> ColumnType {
+    ColumnType { scalar: .Varchar, length: .Some(length) }
+}
+
+pub fn ColumnType.text() -> ColumnType {
+    ColumnType.new(.Text)
+}
+
+pub fn ColumnType.bytea() -> ColumnType {
+    ColumnType.new(.Bytea)
+}
+
+pub fn ColumnType.date() -> ColumnType {
+    ColumnType.new(.Date)
+}
+
+pub fn ColumnType.time(precision: u64) -> ColumnType {
+    ColumnType { scalar: .Time, precision: .Some(precision) }
+}
+
+pub fn ColumnType.time_tz(precision: u64) -> ColumnType {
+    ColumnType { scalar: .TimeTz, precision: .Some(precision) }
+}
+
+pub fn ColumnType.timestamp(precision: u64) -> ColumnType {
+    ColumnType { scalar: .Timestamp, precision: .Some(precision) }
+}
+
+pub fn ColumnType.timestamp_tz(precision: u64) -> ColumnType {
+    ColumnType { scalar: .TimestampTz, precision: .Some(precision) }
+}
+
+pub fn ColumnType.interval(precision: u64) -> ColumnType {
+    ColumnType { scalar: .Interval, precision: .Some(precision) }
+}
+
+pub fn ColumnType.uuid() -> ColumnType {
+    ColumnType.new(.Uuid)
+}
+
+pub fn ColumnType.json() -> ColumnType {
+    ColumnType.new(.Json)
+}
+
+pub fn ColumnType.jsonb() -> ColumnType {
+    ColumnType.new(.Jsonb)
+}
+
+/// A user-defined enum. `name` is the enum's qualified name, exactly as `EnumType.qualified_name`
+/// prints it.
+pub fn ColumnType.enumerated(name: str) -> ColumnType {
+    ColumnType { scalar: .Enum, type_name: name.clone() }
+}
+
+/// Element type of a one-dimensional array.
+pub fn ColumnType.array_of(t: ColumnType) -> ColumnType {
+    let out = t.clone()
+    out.is_array = true
+    out
+}
+
+pub fn ColumnType.is_integer_family(t: ColumnType) -> bool {
+    match t.scalar {
+        .SmallInt | .Integer | .BigInt | .SmallSerial | .Serial | .BigSerial => true,
+        _ => false
+    }
+}
+
+/// Lowercase name from the closed vocabulary; see `ColumnType.token` for the full grammar.
+pub fn ColumnType.scalar_name(t: ColumnType) -> str {
+    match t.scalar {
+        .SmallInt => "smallint",
+        .Integer => "integer",
+        .BigInt => "bigint",
+        .SmallSerial => "smallserial",
+        .Serial => "serial",
+        .BigSerial => "bigserial",
+        .Real => "real",
+        .Double => "double_precision",
+        .Numeric => "numeric",
+        .Boolean => "boolean",
+        .Char => "char",
+        .Varchar => "varchar",
+        .Text => "text",
+        .Bytea => "bytea",
+        .Date => "date",
+        .Time => "time",
+        .TimeTz => "timetz",
+        .Timestamp => "timestamp",
+        .TimestampTz => "timestamptz",
+        .Interval => "interval",
+        .Uuid => "uuid",
+        .Json => "json",
+        .Jsonb => "jsonb",
+        .Enum => "enum"
+    }
+}
+
+priv fn ColumnType.array_suffix(t: ColumnType) -> str {
+    if t.is_array {
+        "[]"
+    } else {
+        ""
+    }
+}
+
+/// The JSON `type` token, from this closed grammar:
+///
+/// - `integer`, `text`, `boolean`, `double_precision`, `serial`, …
+/// - `char(30)`, `varchar(255)` for kinds that carry a length
+/// - `numeric`, `numeric(10)`, `numeric(10,2)` for exact decimals
+/// - `time(3)`, `timetz(3)`, `timestamp(6)`, `timestamptz(6)`, `interval(2)` for temporal precision
+/// - `enum:<name>` for a user-defined enum, `<name>` being its qualified name
+/// - a `[]` suffix on any of the above for a one-dimensional array
+pub fn ColumnType.token(t: ColumnType) -> str {
+    let tail = t.array_suffix()
+    if t.scalar == .Enum {
+        return "enum:${t.type_name}$tail"
+    }
+    "${t.scalar_name()}${t.token_params()}$tail"
+}
+
+priv fn ColumnType.token_params(t: ColumnType) -> str {
+    match t.scalar {
+        .Char | .Varchar => {
+            match t.length {
+                .Some(l) => "($l)",
+                .None => ""
+            }
+        },
+        .Numeric => {
+            match t.precision {
+                .Some(p) => {
+                    match t.scale {
+                        .Some(s) => "($p,$s)",
+                        .None => "($p)"
+                    }
+                },
+                .None => ""
+            }
+        },
+        .Time | .TimeTz | .Timestamp | .TimestampTz | .Interval => {
+            match t.precision {
+                .Some(p) => "($p)",
+                .None => ""
+            }
+        },
+        _ => ""
+    }
+}
+
+/// `None` when the parameters fit the scalar kind. A scale without a precision, a parameter on a kind
+/// that takes none, a zero length or precision, and an enum without a name are all refused.
+pub fn ColumnType.param_error(t: ColumnType) -> Option<str> {
+    let name = t.scalar_name()
+    match t.scalar {
+        .Char | .Varchar => {
+            if t.precision.is_some() || t.scale.is_some() {
+                return .Some("$name takes a length, not precision or scale")
+            }
+            if t.length is .Some(l) && l == 0 {
+                return .Some("$name length must be greater than zero")
+            }
+        },
+        .Numeric => {
+            if t.length.is_some() {
+                return .Some("numeric takes precision and scale, not a length")
+            }
+            if t.scale.is_some() && t.precision.is_none() {
+                return .Some("numeric scale needs a precision")
+            }
+            if t.precision is .Some(p) && p == 0 {
+                return .Some("numeric precision must be greater than zero")
+            }
+            if t.precision is .Some(p) && t.scale is .Some(s) && s > p {
+                return .Some("numeric scale $s exceeds precision $p")
+            }
+        },
+        .Time | .TimeTz | .Timestamp | .TimestampTz | .Interval => {
+            if t.length.is_some() || t.scale.is_some() {
+                return .Some("$name takes a fractional-seconds precision only")
+            }
+            if t.precision is .Some(p) && p == 0 {
+                return .Some("$name precision must be greater than zero")
+            }
+        },
+        .Enum => {
+            if t.type_name.is_empty() {
+                return .Some("enum column type needs the enum's name")
+            }
+            if t.length.is_some() || t.precision.is_some() || t.scale.is_some() {
+                return .Some("enum takes a type name, not length, precision or scale")
+            }
+        },
+        _ => {
+            if t.length.is_some() || t.precision.is_some() || t.scale.is_some() {
+                return .Some("$name takes no type parameters")
+            }
+        }
+    }
+    .None
+}
+
+/// The declared PostgreSQL type for this column type.
+pub fn ColumnType.pg_sql(t: ColumnType) -> str {
+    let base = match t.scalar {
+        .SmallInt => "smallint",
+        .Integer => "integer",
+        .BigInt => "bigint",
+        .SmallSerial => "smallserial",
+        .Serial => "serial",
+        .BigSerial => "bigserial",
+        .Real => "real",
+        .Double => "double precision",
+        .Numeric => numeric_sql(t),
+        .Boolean => "boolean",
+        .Char => sized("character", t.length),
+        .Varchar => sized("character varying", t.length),
+        .Text => "text",
+        .Bytea => "bytea",
+        .Date => "date",
+        .Time => timed("time", t),
+        .TimeTz => "${timed("time", t)} with time zone",
+        .Timestamp => "${timed("timestamp", t)} without time zone",
+        .TimestampTz => "${timed("timestamp", t)} with time zone",
+        .Interval => timed("interval", t),
+        .Uuid => "uuid",
+        .Json => "json",
+        .Jsonb => "jsonb",
+        .Enum => quote_qualified(t.type_name)
+    }
+    "$base${t.array_suffix()}"
+}
+
+priv fn sized(base: str, length: Option<u64>) -> str {
+    match length {
+        .Some(l) => "$base($l)",
+        .None => base.clone()
+    }
+}
+
+priv fn numeric_sql(t: ColumnType) -> str {
+    match t.precision {
+        .Some(p) => {
+            match t.scale {
+                .Some(s) => "numeric($p,$s)",
+                .None => "numeric($p)"
+            }
+        },
+        .None => "numeric"
+    }
+}
+
+priv fn timed(base: str, t: ColumnType) -> str {
+    match t.precision {
+        .Some(p) => "$base($p)",
+        .None => base.clone()
+    }
+}
+
+/// The declared SQLite type. Integer kinds and booleans share SQLite's `integer` affinity, exact
+/// decimals and floats share `real`, and every textual, temporal and structured kind shares `text`.
+/// SQLite has no array type, so an array column is refused by `Db.validate` before this is reached.
+pub fn ColumnType.sqlite_sql(t: ColumnType) -> str {
+    match t.scalar {
+        .SmallInt | .Integer | .BigInt | .SmallSerial | .Serial | .BigSerial | .Boolean => "integer",
+        .Real | .Double | .Numeric => "real",
+        .Bytea => "blob",
+        _ => "text"
+    }
+}

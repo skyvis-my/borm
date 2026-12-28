@@ -1,0 +1,198 @@
+namespace bf_schema
+
+/// A column's server-side default: one literal value, or a verbatim SQL expression.
+///
+/// Numbers keep their exact written text so `numeric` values never round-trip through a float.
+/// `Raw` is a developer-authored escape hatch and is trusted input, like the body of a `CHECK`; it is
+/// screened for statement terminators and comment markers before it reaches any generated DDL.
+@derive(std.Eq, std.Ord)
+pub enum DefaultValue {
+    Null,
+    Boolean { value: bool },
+    Number { text: str },
+    String { value: str },
+    Raw { sql: str }
+}
+
+pub fn DefaultValue.boolean(value: bool) -> DefaultValue {
+    .Boolean { value: value }
+}
+
+pub fn DefaultValue.number(text: str) -> DefaultValue {
+    .Number { text: text.clone() }
+}
+
+pub fn DefaultValue.integer(value: i64) -> DefaultValue {
+    let text = "$value"
+    .Number { text: text }
+}
+
+pub fn DefaultValue.string(value: str) -> DefaultValue {
+    .String { value: value.clone() }
+}
+
+pub fn DefaultValue.raw(sql: str) -> DefaultValue {
+    .Raw { sql: sql.clone() }
+}
+
+/// Stable tag for the JSON extension `defaultKind`, so an importer rebuilds the typed value without
+/// parsing the SQL fragment in `default`.
+pub fn DefaultValue.kind(d: DefaultValue) -> str {
+    match d {
+        .Null => "null",
+        .Boolean { .. } => "boolean",
+        .Number { .. } => "number",
+        .String { .. } => "string",
+        .Raw { .. } => "raw"
+    }
+}
+
+/// The dialect-neutral SQL fragment stored in JSON `default`.
+pub fn DefaultValue.token(d: DefaultValue) -> str {
+    match d {
+        .Null => "NULL",
+        .Boolean { value: v } => if v { "true" } else { "false" },
+        .Number { text: t } => t.clone(),
+        .String { value: v } => quote_literal(v),
+        .Raw { sql: s } => s.clone()
+    }
+}
+
+pub fn DefaultValue.pg_sql(d: DefaultValue) -> str {
+    d.token()
+}
+
+/// SQLite has no boolean literal, so a boolean default is written as its integer affinity value.
+pub fn DefaultValue.sqlite_sql(d: DefaultValue) -> str {
+    match d {
+        .Boolean { value: v } => if v { "1" } else { "0" },
+        _ => d.token()
+    }
+}
+
+/// `None` when the default may reach generated DDL. Numbers must be plain numeric literals and raw
+/// expressions must be a single statement with balanced quoting.
+pub fn DefaultValue.problem(d: DefaultValue) -> Option<str> {
+    match d {
+        .Number { text: t } => number_literal_error(t),
+        .Raw { sql: s } => raw_sql_error(s),
+        _ => .None
+    }
+}
+
+/// Why `text` is not a bare numeric literal, or `None` when it is. Covers the forms SQL accepts and
+/// nothing that could smuggle an operator or a call.
+priv fn number_literal_error(text: str) -> Option<str> {
+    if text.is_empty() {
+        return .Some("number default is empty")
+    }
+    let start: u64 = if text.byte(0) == '+' || text.byte(0) == '-' { 1 } else { 0 }
+    let n = text.len()
+    if start >= n {
+        return .Some("number default has no digits")
+    }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    let seen_e = false
+    let after_e = false
+    loop (i: u64 = start) {
+        if i >= n {
+            break
+        }
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' {
+            if seen_e {
+                after_e = true
+            } else {
+                digits += 1
+            }
+        } else if c == '.' {
+            if seen_e {
+                return .Some("number default has a '.' after an exponent")
+            }
+            dots += 1
+        } else if c == 'e' || c == 'E' {
+            if seen_e {
+                return .Some("number default has two exponents")
+            }
+            if digits == 0 {
+                return .Some("number default has no mantissa digits")
+            }
+            seen_e = true
+            if i + 1 < n && (text.byte(i + 1) == '+' || text.byte(i + 1) == '-') {
+                continue(i + 2)
+            }
+            continue(i + 1)
+        } else {
+            return .Some("number default has an unsupported character")
+        }
+        continue(i + 1)
+    }
+    if digits == 0 {
+        return .Some("number default has no digits")
+    }
+    if seen_e && !after_e {
+        return .Some("number default has no exponent digits")
+    }
+    if dots > 1 {
+        return .Some("number default has more than one '.'")
+    }
+    .None
+}
+
+/// Screen a developer-authored SQL fragment: it must be a single expression, with balanced quoting
+/// and parentheses, and must not open a comment or terminate the statement it is embedded in.
+priv fn raw_sql_error(sql: str) -> Option<str> {
+    if sql.trim().is_empty() {
+        return .Some("expression is empty")
+    }
+    if sql.contains("--") || sql.contains("/*") || sql.contains("*/") {
+        return .Some("expression contains a comment marker")
+    }
+    let n = sql.len()
+    let depth: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let c = sql.byte(i)
+        if c == '\'' || c == '"' {
+            let closed = find_quote(sql, i + 1, n, c)
+            if closed is .None {
+                return .Some("expression has an unterminated quoted section")
+            }
+            i = closed ?? i
+        } else if c == ';' {
+            return .Some("expression contains ';'")
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return .Some("expression has an unbalanced ')'")
+            }
+            depth -= 1
+        }
+        continue(i + 1)
+    }
+    if depth != 0 {
+        return .Some("expression has unbalanced parentheses")
+    }
+    .None
+}
+
+/// Index just past the closing `mark`, treating a doubled `mark` as one literal quote.
+priv fn find_quote(sql: str, from: u64, n: u64, mark: u8) -> Option<u64> {
+    loop (i: u64 = from) {
+        if i >= n {
+            return .None
+        }
+        if sql.byte(i) == mark {
+            if i + 1 < n && sql.byte(i + 1) == mark {
+                continue(i + 2)
+            }
+            return .Some(i + 1)
+        }
+        continue(i + 1)
+    }
+    .None
+}

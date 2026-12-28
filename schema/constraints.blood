@@ -1,0 +1,266 @@
+namespace bf_schema
+
+@derive(std.Eq, std.Copy, std.Ord)
+pub enum ReferentialAction {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault
+}
+
+/// PostgreSQL constraint deferrability. SQLite has no `DEFERRABLE` clause, so any value here is
+/// refused on that dialect.
+@derive(std.Eq, std.Copy, std.Ord)
+pub enum Deferrable {
+    NotDeferrable,
+    Deferrable,
+    DeferrableInitiallyDeferred,
+    DeferrableInitiallyImmediate
+}
+
+/// PostgreSQL index access methods. SQLite only has rowid and expression indexes, so `using` is
+/// refused there.
+@derive(std.Eq, std.Copy, std.Ord)
+pub enum IndexMethod {
+    BTree,
+    Hash,
+    GiSt,
+    SpGiSt,
+    Gin,
+    Brin
+}
+
+@derive(std.Eq, std.Copy, std.Ord)
+pub enum SortOrder {
+    Asc,
+    Desc
+}
+
+@derive(std.Eq, std.Copy, std.Ord)
+pub enum NullOrder {
+    First,
+    Last
+}
+
+pub fn ReferentialAction.token(r: ReferentialAction) -> str {
+    match r {
+        .NoAction => "noAction",
+        .Restrict => "restrict",
+        .Cascade => "cascade",
+        .SetNull => "setNull",
+        .SetDefault => "setDefault"
+    }
+}
+
+pub fn ReferentialAction.sql(r: ReferentialAction) -> str {
+    match r {
+        .NoAction => "NO ACTION",
+        .Restrict => "RESTRICT",
+        .Cascade => "CASCADE",
+        .SetNull => "SET NULL",
+        .SetDefault => "SET DEFAULT"
+    }
+}
+
+pub fn Deferrable.token(d: Deferrable) -> str {
+    match d {
+        .NotDeferrable => "notDeferrable",
+        .Deferrable => "deferrable",
+        .DeferrableInitiallyDeferred => "deferrableInitiallyDeferred",
+        .DeferrableInitiallyImmediate => "deferrableInitiallyImmediate"
+    }
+}
+
+pub fn Deferrable.sql(d: Deferrable) -> str {
+    match d {
+        .NotDeferrable => "NOT DEFERRABLE",
+        .Deferrable => "DEFERRABLE",
+        .DeferrableInitiallyDeferred => "DEFERRABLE INITIALLY DEFERRED",
+        .DeferrableInitiallyImmediate => "DEFERRABLE INITIALLY IMMEDIATE"
+    }
+}
+
+pub fn IndexMethod.token(m: IndexMethod) -> str {
+    match m {
+        .BTree => "btree",
+        .Hash => "hash",
+        .GiSt => "gist",
+        .SpGiSt => "spgist",
+        .Gin => "gin",
+        .Brin => "brin"
+    }
+}
+
+pub fn SortOrder.token(o: SortOrder) -> str {
+    match o {
+        .Asc => "asc",
+        .Desc => "desc"
+    }
+}
+
+pub fn NullOrder.token(o: NullOrder) -> str {
+    match o {
+        .First => "first",
+        .Last => "last"
+    }
+}
+
+/// One entry of an index: a column, or a parenthesised expression when `column` is empty.
+@derive(std.Eq, std.Ord)
+pub struct IndexColumn {
+    pub column: str = "",
+    pub expression: str = "",
+    pub order: Option<SortOrder> = .None,
+    pub nulls: Option<NullOrder> = .None,
+    pub opclass: str = ""
+}
+
+pub fn IndexColumn.of(column: str) -> IndexColumn {
+    IndexColumn { column: column.clone() }
+}
+
+pub fn IndexColumn.expression_sql(sql: str) -> IndexColumn {
+    IndexColumn { expression: sql.clone() }
+}
+
+pub fn IndexColumn.is_expression(ic: IndexColumn) -> bool {
+    ic.column.is_empty()
+}
+
+priv fn index_column_error(ic: IndexColumn) -> Option<str> {
+    if ic.column.is_empty() && ic.expression.is_empty() {
+        return .Some("an index column needs either a column name or an expression")
+    }
+    if !ic.column.is_empty() && !ic.expression.is_empty() {
+        return .Some("an index column cannot be both a column and an expression")
+    }
+    if !ic.expression.is_empty() {
+        return raw_sql_error(ic.expression)
+    }
+    .None
+}
+
+/// A named secondary index. `name` is always required: it is how a migration refers to the index.
+@derive(std.Eq, std.Ord)
+pub struct Index {
+    pub name: str,
+    pub columns: Vec<IndexColumn>,
+    pub unique: bool = false,
+    pub using: Option<IndexMethod> = .None,
+    pub predicate: str = "",
+    pub include: Vec<str> = [],
+    pub nulls_not_distinct: bool = false
+}
+
+pub fn Index.new(name: str, columns: Vec<IndexColumn>) -> Index {
+    Index { name: name.clone(), columns: columns.clone() }
+}
+
+pub fn Index.unique_index(name: str, columns: Vec<IndexColumn>) -> Index {
+    Index { name: name.clone(), columns: columns.clone(), unique: true }
+}
+
+priv fn index_extra_error(i: Index) -> Option<Error> {
+    for c in i.columns {
+        let problem = index_column_error(c)
+        if problem is .Some(r) {
+            return .Some(.InvalidSql {
+                context: "index '${i.name}' column",
+                sql: if c.is_expression() { c.expression.clone() } else { c.column.clone() },
+                reason: r
+            })
+        }
+    }
+    if !i.predicate.is_empty() {
+        let problem = raw_sql_error(i.predicate)
+        if problem is .Some(r) {
+            return .Some(.InvalidSql { context: "index '${i.name}' predicate", sql: i.predicate.clone(), reason: r })
+        }
+    }
+    .None
+}
+
+/// The table-level primary key. An empty `name` resolves to the `{table}_{columns}_pk` convention in
+/// `Table.primary_key_name`, so the exported JSON always carries a concrete name.
+@derive(std.Eq, std.Ord)
+pub struct PrimaryKey {
+    pub name: Option<str> = .None,
+    pub columns: Vec<str>
+}
+
+pub fn PrimaryKey.of(columns: Vec<str>) -> PrimaryKey {
+    PrimaryKey { columns: columns.clone() }
+}
+
+pub fn PrimaryKey.named(name: str, columns: Vec<str>) -> PrimaryKey {
+    PrimaryKey { name: .Some(name.clone()), columns: columns.clone() }
+}
+
+@derive(std.Eq, std.Ord)
+pub struct UniqueConstraint {
+    pub name: Option<str> = .None,
+    pub columns: Vec<str>
+}
+
+pub fn UniqueConstraint.of(columns: Vec<str>) -> UniqueConstraint {
+    UniqueConstraint { columns: columns.clone() }
+}
+
+pub fn UniqueConstraint.named(name: str, columns: Vec<str>) -> UniqueConstraint {
+    UniqueConstraint { name: .Some(name.clone()), columns: columns.clone() }
+}
+
+/// A foreign key to `ref_schema.ref_table`. The referenced table is named by schema and name rather
+/// than a dotted string, so it always resolves against a `Table` in the same `Db`.
+@derive(std.Eq, std.Ord)
+pub struct ForeignKey {
+    pub name: Option<str> = .None,
+    pub columns: Vec<str>,
+    pub ref_schema: str = "",
+    pub ref_table: str,
+    pub ref_columns: Vec<str>,
+    pub on_delete: ReferentialAction = .NoAction,
+    pub on_update: ReferentialAction = .NoAction,
+    pub deferrable: Option<Deferrable> = .None
+}
+
+pub fn ForeignKey.to(columns: Vec<str>, ref_table: str, ref_columns: Vec<str>) -> ForeignKey {
+    ForeignKey { columns: columns.clone(), ref_table: ref_table.clone(), ref_columns: ref_columns.clone() }
+}
+
+/// `schema.table`, as it is quoted into DDL and reported in error messages.
+pub fn ForeignKey.reference_name(f: ForeignKey) -> str {
+    if f.ref_schema.is_empty() {
+        f.ref_table.clone()
+    } else {
+        "${f.ref_schema}.${f.ref_table}"
+    }
+}
+
+pub fn ForeignKey.qualified_ident(f: ForeignKey) -> str {
+    if f.ref_schema.is_empty() {
+        quote_ident(f.ref_table)
+    } else {
+        "${quote_ident(f.ref_schema)}.${quote_ident(f.ref_table)}"
+    }
+}
+
+@derive(std.Eq, std.Ord)
+pub struct CheckConstraint {
+    pub name: Option<str> = .None,
+    pub expression: str,
+    pub no_inherit: bool = false
+}
+
+pub fn CheckConstraint.of(expression: str) -> CheckConstraint {
+    CheckConstraint { expression: expression.clone() }
+}
+
+pub fn CheckConstraint.named(name: str, expression: str) -> CheckConstraint {
+    CheckConstraint { name: .Some(name.clone()), expression: expression.clone() }
+}
+
+priv fn check_constraint_error(c: CheckConstraint) -> Option<str> {
+    raw_sql_error(c.expression)
+}

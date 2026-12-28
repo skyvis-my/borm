@@ -1,0 +1,168 @@
+namespace bf_schema
+
+/// A table with a column and nothing else: the shape every consumer must be able to rely on.
+priv fn bare_table_json() -> str {
+    let s: str = ""
+    s.push("[{\"name\":\"t\",\"columns\":[{\"name\":\"a\",\"type\":\"integer\",")
+    s.push("\"nullable\":false,\"default\":null}],")
+    s.push("\"primaryKey\":null,\"indexes\":[],\"foreignKeys\":[]}]")
+    s
+}
+
+/// The users table from `blog_db`, with every extension the fixture declares.
+priv fn users_table_json() -> str {
+    let s: str = ""
+    s.push("{\"name\":\"users\",\"columns\":[")
+    s.push("{\"name\":\"id\",\"type\":\"bigint\",\"nullable\":false,")
+    s.push("\"default\":null,\"autoIncrement\":\"always\"},")
+    s.push("{\"name\":\"email\",\"type\":\"varchar(255)\",\"nullable\":false,")
+    s.push("\"default\":null,\"comment\":\"Address used for sign-in.\"},")
+    s.push("{\"name\":\"display\",\"type\":\"varchar(120)\",\"nullable\":true,")
+    s.push("\"default\":\"''\",\"defaultKind\":\"string\"},")
+    s.push("{\"name\":\"role\",\"type\":\"enum:user_role\",\"nullable\":false,")
+    s.push("\"default\":\"'member'\",\"defaultKind\":\"string\"},")
+    s.push("{\"name\":\"created_at\",\"type\":\"timestamptz(6)\",\"nullable\":false,")
+    s.push("\"default\":\"current_timestamp\",\"defaultKind\":\"raw\"},")
+    s.push("{\"name\":\"handle\",\"type\":\"text\",\"nullable\":false,\"default\":null,")
+    s.push("\"generated\":{\"mode\":\"stored\",\"expression\":\"lower(display)\"}}],")
+    s.push("\"primaryKey\":{\"name\":\"users_id_pk\",\"columns\":[\"id\"]},\"indexes\":[")
+    s.push("{\"name\":\"users_role_idx\",\"columns\":[{\"column\":\"role\"}],")
+    s.push("\"unique\":false,\"nullsNotDistinct\":false,\"predicate\":\"role <> 'member'\"}],")
+    s.push("\"foreignKeys\":[],\"uniqueConstraints\":[")
+    s.push("{\"name\":\"users_email_unique\",\"columns\":[\"email\"]}],")
+    s.push("\"comment\":\"Accounts that can sign in.\"}")
+    s
+}
+
+test "the contracted fields are always present" {
+    let tables = bare_table_json()
+    std.test.assert_eq_str("tables array", bare_db().to_tables_json(), tables)
+    std.test.assert_eq_str("document", bare_db().to_json(), "{\"version\":1,\"tables\":$tables}")
+}
+
+test "extensions are omitted when they hold nothing" {
+    let text = bare_db().to_tables_json()
+    std.test.assert_msg(!text.contains("schema"), "no schema key")
+    std.test.assert_msg(!text.contains("uniqueConstraints"), "no unique key")
+    std.test.assert_msg(!text.contains("checkConstraints"), "no check key")
+    std.test.assert_msg(!text.contains("comment"), "no comment key")
+    std.test.assert_msg(!text.contains("unlogged"), "no unlogged key")
+    std.test.assert_msg(!text.contains("enums"), "no enums key")
+    std.test.assert_msg(!text.contains("sequences"), "no sequences key")
+    std.test.assert_msg(!text.contains("views"), "no views key")
+}
+
+test "a table exports its extensions after the core" {
+    let tables = blog_db().export_tables()
+    let at = table_position(tables, "users") ?? 0
+    std.test.assert_eq_str("users", std.json.encode(tables[at]), users_table_json())
+}
+
+test "the tables array is sorted by qualified name" {
+    std.test.assert_eq_str("blog", joined_names(blog_db().export_tables()), "comments,posts,users")
+    std.test.assert_eq_str("app", joined_names(app_db().export_tables()), "app.accounts,app.events")
+}
+
+test "bytes depend on the schema, not on how it was assembled" {
+    let forward = blog_db()
+    let backward = Db.new()
+    let names: Vec<str> = ["comments", "posts", "users"]
+    for name in names {
+        let t = Db.table(forward, "", name) ?? Table.new(name)
+        backward.add_table(t)
+    }
+    backward.add_enum(EnumType.new("user_role", ["admin", "editor", "member"]))
+    backward.add_enum(EnumType.new("post_state", ["draft", "live", "archived"]))
+    backward.add_view(recent_posts_view())
+    std.test.assert_eq_str("document", backward.to_json(), forward.to_json())
+    std.test.assert_eq_str("pretty", backward.to_json_pretty(), forward.to_json_pretty())
+}
+
+test "a repeat export of one schema is byte-identical" {
+    let db = app_db()
+    std.test.assert_eq_str("compact", db.to_json(), db.to_json())
+    std.test.assert_eq_str("pretty", db.to_json_pretty(), db.to_json_pretty())
+}
+
+test "pretty output indents two spaces per level" {
+    let text = bare_db().to_json_pretty()
+    std.test.assert_msg(text.starts_with("{\n  \"version\": 1,\n"), "version line")
+    std.test.assert_msg(text.contains("        \"name\": \"a\","), "column key at depth four")
+    std.test.assert_msg(!text.contains("\n\n"), "no blank lines")
+    std.test.assert_eq("no trailing newline", text.ends_with("}"), true)
+}
+
+test "the document carries the standalone objects" {
+    let doc = blog_db().export()
+    std.test.assert_eq("version", doc.version, EXPORT_VERSION)
+    std.test.assert_eq("enums", doc.enums.len(), 2u64)
+    std.test.assert_eq_str("enum order", joined_plain_names(doc.enums), "post_state,user_role")
+    std.test.assert_eq("views", doc.views.len(), 1u64)
+    std.test.assert_eq("schemas absent", doc.schemas.len(), 0u64)
+    std.test.assert_msg(doc.tables[0].primary_key.is_some(), "comments has a key")
+}
+
+test "postgres-only objects reach the document" {
+    let doc = app_db().export()
+    std.test.assert_eq_str("declared schema", std.json.encode(doc.schemas), "[\"app\"]")
+    std.test.assert_eq_str("enum qualified", doc.enums[0].schema, "app")
+    std.test.assert_eq("tables sorted", doc.tables.len(), 2u64)
+    std.test.assert_msg(doc.tables[1].unlogged ?? false, "events is unlogged")
+    std.test.assert_eq_str("sequence export", std.json.encode(doc.sequences), "[${sequence_json()}]")
+    std.test.assert_eq_str("view order", joined_view_names(doc.views), "daily_spend,paid_accounts")
+    std.test.assert_eq("materialized", doc.views[0].materialized, true)
+    std.test.assert_eq_str("check option", doc.views[1].check_option, "local")
+}
+
+priv fn sequence_json() -> str {
+    let s: str = ""
+    s.push("{\"name\":\"order_no\",\"dataType\":\"bigint\",\"increment\":2,")
+    s.push("\"minValue\":null,\"maxValue\":null,\"start\":1000,\"cache\":10,")
+    s.push("\"cycles\":true,\"schema\":\"app\"}")
+    s
+}
+
+priv fn joined_names(tables: Vec<ExportTable>) -> str {
+    let out: Vec<str> = []
+    for t in tables {
+        if t.schema.is_empty() {
+            out.push(t.name.clone())
+        } else {
+            out.push("${t.schema}.${t.name}")
+        }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn joined_plain_names(enums: Vec<ExportEnum>) -> str {
+    let out: Vec<str> = []
+    for e in enums {
+        out.push(e.name.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn joined_view_names(views: Vec<ExportView>) -> str {
+    let out: Vec<str> = []
+    for v in views {
+        out.push(v.name.clone())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn table_position(tables: Vec<ExportTable>, name: str) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bare_db() -> Db {
+    let db = Db.new()
+    let t = Table.new("t")
+    t.add_column(Column.new("a", ColumnType.int()))
+    db.add_table(t)
+    db
+}

@@ -1,0 +1,218 @@
+namespace bf_schema
+
+/// The blog schema written by hand, in the order `Db.ddl` must emit it: enums, then tables in foreign-key
+/// order, then indexes, then comments, then the view.
+/// Golden: the whole blog schema as PostgreSQL DDL.
+priv fn pg_blog_script() -> str {
+    let s: str = ""
+    s.push("CREATE TYPE \"post_state\" AS ENUM ('draft', 'live', 'archived');\n\n")
+    s.push("CREATE TYPE \"user_role\" AS ENUM ('admin', 'editor', 'member');\n\n")
+    s.push("CREATE TABLE \"users\" (\n  \"id\" bigint NOT NULL GENERATED ALWAYS AS IDENTITY,\n")
+    s.push("  \"email\" character varying(255) NOT NULL,\n")
+    s.push("  \"display\" character varying(120) DEFAULT '',\n")
+    s.push("  \"role\" \"user_role\" NOT NULL DEFAULT 'member',\n")
+    s.push("  \"created_at\" timestamp(6) with time zone NOT NULL DEFAULT current_timestamp,\n")
+    s.push("  \"handle\" text GENERATED ALWAYS AS (lower(display)) STORED,\n")
+    s.push("  CONSTRAINT \"users_id_pk\" PRIMARY KEY (\"id\"),\n")
+    s.push("  CONSTRAINT \"users_email_unique\" UNIQUE (\"email\")\n);\n\nCREATE TABLE \"posts\" (\n")
+    s.push("  \"id\" bigint NOT NULL GENERATED ALWAYS AS IDENTITY,\n")
+    s.push("  \"title\" character varying(200) NOT NULL,\n  \"slug\" character varying(220) NOT NULL,\n")
+    s.push("  \"body\" text NOT NULL DEFAULT '',\n  \"author_id\" bigint NOT NULL,\n")
+    s.push("  \"state\" \"post_state\" NOT NULL DEFAULT 'draft',\n")
+    s.push("  \"views\" integer NOT NULL DEFAULT 0,\n  \"published_at\" timestamp(6) with time zone,\n")
+    s.push("  CONSTRAINT \"posts_id_pk\" PRIMARY KEY (\"id\"),\n")
+    s.push("  CONSTRAINT \"posts_slug_unique\" UNIQUE (\"slug\"),\n")
+    s.push("  CONSTRAINT \"posts_author_id_fk\" FOREIGN KEY (\"author_id\") REFERENCES \"users\" (\"id\"")
+    s.push(") ON DELETE CASCADE ON UPDATE NO ACTION,\n")
+    s.push("  CONSTRAINT \"posts_views_non_negative\" CHECK (views >= 0)\n);\n\n")
+    s.push("CREATE TABLE \"comments\" (\n  \"id\" bigint NOT NULL GENERATED ALWAYS AS IDENTITY,\n")
+    s.push("  \"post_id\" bigint NOT NULL,\n  \"author_id\" bigint,\n")
+    s.push("  \"body\" character varying(1000) NOT NULL,\n")
+    s.push("  CONSTRAINT \"comments_id_pk\" PRIMARY KEY (\"id\"),\n")
+    s.push("  CONSTRAINT \"comments_author_id_fk\" FOREIGN KEY (\"author_id\") REFERENCES \"users\" (\"i")
+    s.push("d\") ON DELETE SET NULL ON UPDATE NO ACTION,\n")
+    s.push("  CONSTRAINT \"comments_post_id_fk\" FOREIGN KEY (\"post_id\") REFERENCES \"posts\" (\"id\")")
+    s.push(" ON DELETE CASCADE ON UPDATE NO ACTION\n);\n\n")
+    s.push("CREATE INDEX \"comments_post_idx\" ON \"comments\" (\"post_id\");\n\n")
+    s.push("CREATE INDEX \"posts_author_idx\" ON \"posts\" (\"author_id\", \"state\");\n\n")
+    s.push("CREATE INDEX \"users_role_idx\" ON \"users\" (\"role\") WHERE (role <> 'member');\n\n")
+    s.push("COMMENT ON TABLE \"users\" IS 'Accounts that can sign in.';\n\n")
+    s.push("COMMENT ON COLUMN \"users\".\"email\" IS 'Address used for sign-in.';\n\n")
+    s.push("CREATE OR REPLACE VIEW \"recent_posts\" (\"id\", \"title\") AS SELECT id, title FROM posts W")
+    s.push("HERE published_at IS NOT NULL;\n")
+    s
+}
+
+/// Golden: the same schema as SQLite DDL, with SQLite affinities, the rowid alias and the
+/// derived enum checks.
+priv fn sqlite_blog_script() -> str {
+    let s: str = ""
+    s.push("CREATE TABLE \"users\" (\n  \"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n")
+    s.push("  \"email\" text NOT NULL,\n  \"display\" text DEFAULT '',\n")
+    s.push("  \"role\" text NOT NULL DEFAULT 'member',\n")
+    s.push("  \"created_at\" text NOT NULL DEFAULT current_timestamp,\n")
+    s.push("  \"handle\" text GENERATED ALWAYS AS (lower(display)) STORED,\n")
+    s.push("  CONSTRAINT \"users_email_unique\" UNIQUE (\"email\"),\n")
+    s.push("  CONSTRAINT \"users_role_check\" CHECK (\"role\" IN ('admin', 'editor', 'member'))\n);\n\n")
+    s.push("CREATE TABLE \"posts\" (\n  \"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n")
+    s.push("  \"title\" text NOT NULL,\n  \"slug\" text NOT NULL,\n")
+    s.push("  \"body\" text NOT NULL DEFAULT '',\n  \"author_id\" integer NOT NULL,\n")
+    s.push("  \"state\" text NOT NULL DEFAULT 'draft',\n  \"views\" integer NOT NULL DEFAULT 0,\n")
+    s.push("  \"published_at\" text,\n  CONSTRAINT \"posts_slug_unique\" UNIQUE (\"slug\"),\n")
+    s.push("  CONSTRAINT \"posts_author_id_fk\" FOREIGN KEY (\"author_id\") REFERENCES \"users\" (\"id\"")
+    s.push(") ON DELETE CASCADE ON UPDATE NO ACTION,\n")
+    s.push("  CONSTRAINT \"posts_views_non_negative\" CHECK (views >= 0),\n")
+    s.push("  CONSTRAINT \"posts_state_check\" CHECK (\"state\" IN ('draft', 'live', 'archived'))\n);\n")
+    s.push("\nCREATE TABLE \"comments\" (\n  \"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL,\n")
+    s.push("  \"post_id\" integer NOT NULL,\n  \"author_id\" integer,\n  \"body\" text NOT NULL,\n")
+    s.push("  CONSTRAINT \"comments_author_id_fk\" FOREIGN KEY (\"author_id\") REFERENCES \"users\" (\"i")
+    s.push("d\") ON DELETE SET NULL ON UPDATE NO ACTION,\n")
+    s.push("  CONSTRAINT \"comments_post_id_fk\" FOREIGN KEY (\"post_id\") REFERENCES \"posts\" (\"id\")")
+    s.push(" ON DELETE CASCADE ON UPDATE NO ACTION\n);\n\n")
+    s.push("CREATE INDEX \"comments_post_idx\" ON \"comments\" (\"post_id\");\n\n")
+    s.push("CREATE INDEX \"posts_author_idx\" ON \"posts\" (\"author_id\", \"state\");\n\n")
+    s.push("CREATE INDEX \"users_role_idx\" ON \"users\" (\"role\") WHERE (role <> 'member');\n\n")
+    s.push("DROP VIEW IF EXISTS \"recent_posts\";\n\n")
+    s.push("CREATE VIEW \"recent_posts\" (\"id\", \"title\") AS SELECT id, title FROM posts WHERE publis")
+    s.push("hed_at IS NOT NULL;\n")
+    s
+}
+
+/// Golden: every PostgreSQL-only feature in one script.
+priv fn pg_app_script() -> str {
+    let s: str = ""
+    s.push("CREATE SCHEMA \"app\";\n\nCREATE TYPE \"app\".\"tier\" AS ENUM ('free', 'paid');\n\n")
+    s.push("CREATE SEQUENCE \"app\".\"order_no\" AS bigint INCREMENT BY 2 START WITH 1000 CACHE 10 CYCLE")
+    s.push(";\n\nCREATE UNLOGGED TABLE \"app\".\"events\" (\n  \"account_id\" integer NOT NULL,\n")
+    s.push("  \"spent\" numeric(12,2) NOT NULL,\n  \"card\" jsonb NOT NULL,\n")
+    s.push("  CONSTRAINT \"events_account_key\" UNIQUE (\"account_id\")\n);\n\n")
+    s.push("CREATE TABLE \"app\".\"accounts\" (\n  \"id\" integer NOT NULL,\n  \"tags\" text[],\n")
+    s.push("  \"tier\" \"app\".\"tier\" NOT NULL,\n")
+    s.push("  CONSTRAINT \"accounts_pkey\" PRIMARY KEY (\"id\"),\n")
+    s.push("  CONSTRAINT \"accounts_id_fk\" FOREIGN KEY (\"id\") REFERENCES \"app\".\"events\" (\"accoun")
+    s.push("t_id\") ON DELETE NO ACTION ON UPDATE NO ACTION DEFERRABLE INITIALLY DEFERRED,\n")
+    s.push("  CONSTRAINT \"accounts_id_positive\" CHECK (id > 0) NO INHERIT\n);\n\n")
+    s.push("CREATE INDEX \"events_card_idx\" ON \"app\".\"events\" USING gin ((card));\n\n")
+    s.push("CREATE UNIQUE INDEX \"events_spent_key\" ON \"app\".\"events\" (\"spent\" numeric_ops DESC N")
+    s.push("ULLS LAST) INCLUDE (\"account_id\") NULLS NOT DISTINCT;\n\n")
+    s.push("CREATE MATERIALIZED VIEW \"app\".\"daily_spend\" AS SELECT account_id, sum(spent) AS total F")
+    s.push("ROM app.events GROUP BY account_id;\n\n")
+    s.push("CREATE OR REPLACE VIEW \"app\".\"paid_accounts\" AS SELECT id FROM app.accounts WHERE tier =")
+    s.push(" 'paid' WITH LOCAL CHECK OPTION;\n")
+    s
+}
+
+/// Golden: the cyclic schema, where the key with no created target becomes an `ALTER TABLE`.
+priv fn pg_cycle_script() -> str {
+    let s: str = ""
+    s.push("CREATE TABLE \"a\" (\n  \"id\" integer NOT NULL,\n  \"b_id\" integer NOT NULL,\n")
+    s.push("  CONSTRAINT \"a_id_pk\" PRIMARY KEY (\"id\")\n);\n\nCREATE TABLE \"b\" (\n")
+    s.push("  \"id\" integer NOT NULL,\n  \"a_id\" integer NOT NULL,\n")
+    s.push("  CONSTRAINT \"b_id_pk\" PRIMARY KEY (\"id\"),\n")
+    s.push("  CONSTRAINT \"b_a_id_fk\" FOREIGN KEY (\"a_id\") REFERENCES \"a\" (\"id\") ON DELETE NO ACT")
+    s.push("ION ON UPDATE NO ACTION\n);\n\n")
+    s.push("ALTER TABLE \"a\" ADD CONSTRAINT \"a_b_id_fk\" FOREIGN KEY (\"b_id\") REFERENCES \"b\" (\"id")
+    s.push("\") ON DELETE NO ACTION ON UPDATE NO ACTION;\n")
+    s
+}
+
+test "the postgres script is the whole schema" {
+    std.test.assert_eq_str("postgres", blog_db().ddl(.Postgres)?, pg_blog_script())
+}
+
+test "the sqlite script keeps every table that postgres can build" {
+    std.test.assert_eq_str("sqlite", blog_db().ddl(.Sqlite)?, sqlite_blog_script())
+}
+
+test "postgres-only features reach the script in dependency order" {
+    std.test.assert_eq_str("app", app_db().ddl(.Postgres)?, pg_app_script())
+}
+
+test "a generated script is byte-stable" {
+    let forward = blog_db().ddl(.Postgres)?
+    std.test.assert_eq_str("repeat", blog_db().ddl(.Postgres)?, forward)
+    let backward = Db.new()
+    let names: Vec<str> = ["users", "comments", "posts"]
+    for name in names {
+        let t = Db.table(blog_db(), "", name) ?? Table.new(name)
+        backward.add_table(t)
+    }
+    backward.add_enum(EnumType.new("user_role", ["admin", "editor", "member"]))
+    backward.add_enum(EnumType.new("post_state", ["draft", "live", "archived"]))
+    backward.add_view(recent_posts_view())
+    std.test.assert_eq_str("assembly order", backward.ddl(.Postgres)?, forward)
+    std.test.assert_eq_str("sqlite order", backward.ddl(.Sqlite)?, blog_db().ddl(.Sqlite)?)
+}
+
+test "postgres defers the cyclic key and sqlite refuses the cycle" {
+    std.test.assert_eq_str("postgres", cyclic_db().ddl(.Postgres)?, pg_cycle_script())
+    let outcome = try cyclic_db().ddl(.Sqlite)
+    match outcome {
+        .Ok(_) => std.test.fail_msg("expected sqlite to refuse the cycle"),
+        .Err(e) => {
+            std.test.assert_eq_str("code", e.code(), "references.cyclic")
+            std.test.assert_eq_str("message", e.message(),
+                "foreign keys between a, b form a cycle with no first table")
+        }
+    }
+}
+
+test "script options change only what they name" {
+    let opts = DdlOptions { if_not_exists: true, sqlite_foreign_keys_pragma: true }
+    let pg = simple_db().ddl_with(.Postgres, opts)?
+    std.test.assert_msg(pg.starts_with("CREATE TABLE IF NOT EXISTS \"t\" (\n"), "postgres if not exists")
+    std.test.assert_msg(!pg.contains("PRAGMA"), "the pragma is a sqlite statement")
+    std.test.assert_msg(!pg.contains("ALTER TABLE"), "a self reference stays inline")
+    let lite = simple_db().ddl_with(.Sqlite, opts)?
+    std.test.assert_msg(lite.starts_with("PRAGMA foreign_keys = ON;\n\n"), "pragma first")
+    std.test.assert_msg(lite.contains("CREATE TABLE IF NOT EXISTS \"t\" (\n"), "sqlite if not exists")
+    std.test.assert_msg(lite.contains("\"id\" integer PRIMARY KEY NOT NULL,\n"), "rowid alias without a sequence")
+    let plain = simple_db().ddl(.Sqlite)?
+    std.test.assert_msg(!plain.contains("PRAGMA"), "the pragma is off by default")
+    std.test.assert_msg(!plain.contains("IF NOT EXISTS"), "no if not exists by default")
+}
+
+test "sqlite replaces a view, postgres replaces it in place" {
+    let lite = blog_db().ddl(.Sqlite)?
+    std.test.assert_msg(lite.contains("DROP VIEW IF EXISTS \"recent_posts\";\n\nCREATE VIEW"), "drop then create")
+    let opts = DdlOptions { if_not_exists: true }
+    let guarded = blog_db().ddl_with(.Sqlite, opts)?
+    std.test.assert_msg(guarded.contains("CREATE VIEW IF NOT EXISTS \"recent_posts\""), "guarded create")
+    std.test.assert_msg(!guarded.contains("DROP VIEW"), "no drop when guarded")
+    let pg = blog_db().ddl(.Postgres)?
+    std.test.assert_msg(pg.contains("CREATE OR REPLACE VIEW \"recent_posts\""), "postgres replace")
+}
+
+test "nothing is emitted for a dialect that cannot hold the schema" {
+    let outcome = try app_db().ddl(.Sqlite)
+    match outcome {
+        .Ok(_) => std.test.fail_msg("expected a refusal"),
+        .Err(e) => std.test.assert_eq_str("code", e.code(), "dialect.unsupported")
+    }
+}
+
+priv fn simple_db() -> Db {
+    let db = Db.new()
+    let t = Table.new("t")
+    t.add_column(Column.new("id", ColumnType.int()))
+    t.add_column(Column.new("other", ColumnType.int()))
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    t.add_foreign_key(ForeignKey.to(["other"], "t", ["id"]))
+    db.add_table(t)
+    db
+}
+
+test "virtual columns require an explicit supported PostgreSQL major" {
+    let t = Table.new("prices")
+    t.add_column(Column.new("amount", ColumnType.int()))
+    let doubled = Column.new("doubled", ColumnType.int())
+    doubled.generated = .Some(Generated.virtual_of("amount * 2"))
+    t.add_column(doubled)
+    let db = Db.new()
+    db.add_table(t)
+    let unsupported = try db.ddl(.Postgres)
+    assert unsupported.is_err()
+    assert db.ddl_with(.Postgres, DdlOptions { pg_major: 18 })?.contains(" VIRTUAL")
+    assert db.ddl_with(.Postgres, DdlOptions { pg_major: 19 })?.contains(" VIRTUAL")
+    assert db.ddl(.Sqlite)?.contains(" VIRTUAL")
+}

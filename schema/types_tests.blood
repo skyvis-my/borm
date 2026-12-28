@@ -1,0 +1,109 @@
+namespace bf_schema
+
+test "type token grammar" {
+    std.test.assert_eq_str("bare", ColumnType.int().token(), "integer")
+    std.test.assert_eq_str("double", ColumnType.double().token(), "double_precision")
+    std.test.assert_eq_str("char", ColumnType.char(3).token(), "char(3)")
+    std.test.assert_eq_str("varchar", ColumnType.varchar(255).token(), "varchar(255)")
+    std.test.assert_eq_str("numeric", ColumnType.numeric(10, 2).token(), "numeric(10,2)")
+    std.test.assert_eq_str("timestamptz", ColumnType.timestamp_tz(6).token(), "timestamptz(6)")
+    std.test.assert_eq_str("enum", ColumnType.enumerated("app.tier").token(), "enum:app.tier")
+    std.test.assert_eq_str("array", ColumnType.array_of(ColumnType.text()).token(), "text[]")
+    std.test.assert_eq_str("array of varchar", ColumnType.array_of(ColumnType.varchar(8)).token(), "varchar(8)[]")
+}
+
+test "postgres type names are the declared spellings" {
+    std.test.assert_eq_str("varchar", ColumnType.varchar(120).pg_sql(), "character varying(120)")
+    std.test.assert_eq_str("char", ColumnType.char(2).pg_sql(), "character(2)")
+    std.test.assert_eq_str("double", ColumnType.double().pg_sql(), "double precision")
+    std.test.assert_eq_str("bare numeric", ColumnType.new(.Numeric).pg_sql(), "numeric")
+    std.test.assert_eq_str("numeric precision", ColumnType.new(.Numeric).pg_precision(10), "numeric(10)")
+    std.test.assert_eq_str("timestamptz", ColumnType.timestamp_tz(3).pg_sql(),
+        "timestamp(3) with time zone")
+    std.test.assert_eq_str("enum", ColumnType.enumerated("app.tier").pg_sql(), "\"app\".\"tier\"")
+    std.test.assert_eq_str("array", ColumnType.array_of(ColumnType.jsonb()).pg_sql(), "jsonb[]")
+}
+
+priv fn ColumnType.pg_precision(t: ColumnType, p: u64) -> str {
+    let c = t.clone()
+    c.precision = .Some(p)
+    c.pg_sql()
+}
+
+test "sqlite types collapse onto affinity" {
+    std.test.assert_eq_str("bigint", ColumnType.big_int().sqlite_sql(), "integer")
+    std.test.assert_eq_str("boolean", ColumnType.boolean().sqlite_sql(), "integer")
+    std.test.assert_eq_str("numeric", ColumnType.numeric(12, 2).sqlite_sql(), "real")
+    std.test.assert_eq_str("bytea", ColumnType.bytea().sqlite_sql(), "blob")
+    std.test.assert_eq_str("jsonb", ColumnType.jsonb().sqlite_sql(), "text")
+    std.test.assert_eq_str("enum", ColumnType.enumerated("tier").sqlite_sql(), "text")
+    std.test.assert_eq_str("timestamptz", ColumnType.timestamp_tz(6).sqlite_sql(), "text")
+}
+
+test "type parameters that do not fit their kind are refused" {
+    std.test.assert_msg(ColumnType.int().param_error().is_none(), "plain integer")
+    std.test.assert_msg(ColumnType.numeric(10, 2).param_error().is_none(), "precision and scale")
+    std.test.assert_msg(ColumnType.numeric(2, 9).param_error().is_some(), "scale above precision")
+    std.test.assert_eq_str("zero length", type_problem(ColumnType.char(0)),
+        "char length must be greater than zero")
+    std.test.assert_eq_str("scale alone", type_problem(ColumnType.new(.Numeric).with_scale(2)),
+        "numeric scale needs a precision")
+    std.test.assert_eq_str("length on text", type_problem(ColumnType.text().with_length(4)),
+        "text takes no type parameters")
+    std.test.assert_eq_str("precision on interval", type_problem(ColumnType.interval(0)),
+        "interval precision must be greater than zero")
+    std.test.assert_eq_str("nameless enum", type_problem(ColumnType.new(.Enum)),
+        "enum column type needs the enum's name")
+    std.test.assert_eq_str("serial has no params", type_problem(ColumnType.serial().with_length(4)),
+        "serial takes no type parameters")
+}
+
+priv fn ColumnType.with_length(t: ColumnType, n: u64) -> ColumnType {
+    let c = t.clone()
+    c.length = .Some(n)
+    c
+}
+
+priv fn ColumnType.with_scale(t: ColumnType, n: u64) -> ColumnType {
+    let c = t.clone()
+    c.scale = .Some(n)
+    c
+}
+
+priv fn type_problem(t: ColumnType) -> str {
+    match t.param_error() {
+        .Some(r) => r.clone(),
+        .None => ""
+    }
+}
+
+test "default values render per dialect" {
+    std.test.assert_eq_str("null", DefaultValue.Null.token(), "NULL")
+    std.test.assert_eq_str("boolean pg", DefaultValue.boolean(true).pg_sql(), "true")
+    std.test.assert_eq_str("boolean sqlite", DefaultValue.boolean(false).sqlite_sql(), "0")
+    std.test.assert_eq_str("number", DefaultValue.integer(-12).token(), "-12")
+    std.test.assert_eq_str("string", DefaultValue.string("it's").token(), "'it''s'")
+    std.test.assert_eq_str("raw", DefaultValue.raw("current_timestamp").token(), "current_timestamp")
+    std.test.assert_eq_str("kind", DefaultValue.string("x").kind(), "string")
+}
+
+test "malformed defaults are refused" {
+    std.test.assert_msg(DefaultValue.integer(7).problem().is_none(), "integer literal")
+    std.test.assert_msg(DefaultValue.number("1e-4").problem().is_none(), "exponent literal")
+    std.test.assert_msg(DefaultValue.number("12.").problem().is_none(), "trailing point")
+    std.test.assert_msg(DefaultValue.number("12.3.4").problem().is_some(), "two points")
+    std.test.assert_msg(DefaultValue.number("1e").problem().is_some(), "hanging exponent")
+    std.test.assert_msg(DefaultValue.number("0x10").problem().is_some(), "hex literal")
+    std.test.assert_msg(DefaultValue.raw("1; DROP TABLE users").problem().is_some(), "statement break")
+    std.test.assert_msg(DefaultValue.raw("a -- b").problem().is_some(), "line comment")
+    std.test.assert_msg(DefaultValue.raw("'unbalanced").problem().is_some(), "unbalanced quote")
+    std.test.assert_msg(DefaultValue.raw("f((x)").problem().is_some(), "unbalanced paren")
+    std.test.assert_msg(DefaultValue.raw("concat('a''b', c)").problem().is_none(), "doubled quote")
+}
+
+test "auto increment and generated mode tokens" {
+    std.test.assert_eq_str("always", AutoIncrement.Always.token(), "always")
+    std.test.assert_eq_str("by default", AutoIncrement.ByDefault.token(), "byDefault")
+    std.test.assert_eq_str("stored", GeneratedMode.Stored.token(), "stored")
+    std.test.assert_eq_str("virtual", GeneratedMode.Virtual.token(), "virtual")
+}

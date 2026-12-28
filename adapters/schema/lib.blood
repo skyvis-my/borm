@@ -1,0 +1,48 @@
+namespace bloodflow.schema
+
+/// Build once from validated metadata. Generated columns are read-only.
+pub fn writable(t: bf_schema.Table) -> bf_mutations.Table fails { bf_schema.Error } {
+    let cols = Vec.new<bf_mutations.Column>()
+    for c in t.columns {
+        if c.generated.is_some() || c.auto_increment is .Some(.Always) { continue }
+        if c.type.is_array {
+            fail bf_schema.Error.InvalidType { table: t.name.clone(), column: c.name.clone(), reason: "array binds need a driver codec" }
+        }
+        let kind: bf_mutations.Kind = match c.type.scalar {
+            .SmallInt | .Integer | .BigInt | .Serial | .SmallSerial | .BigSerial => .Int,
+            .Real | .Double => .Float,
+            .Numeric => .Decimal,
+            .Boolean => .Bool,
+            .Bytea => .Blob,
+            .Json | .Jsonb => .Json,
+            _ => .Text,
+        }
+        let serial = match c.type.scalar {
+            .Serial | .SmallSerial | .BigSerial => true,
+            _ => false,
+        }
+        cols.push(bf_mutations.Column {
+            name: c.name.clone(), kind, nullable: c.nullable,
+            has_default: serial || c.auto_increment.is_some() || c.default_value.is_some()
+        })
+    }
+    if cols.is_empty() { fail bf_schema.Error.EmptyList { what: "writable columns" } }
+    let schema: Option<str> = if t.schema.is_empty() { .None } else { .Some(t.schema.clone()) }
+    bf_mutations.Table { name: t.name.clone(), schema, columns: cols }
+}
+
+test "schema defaults may be omitted and computed fields cannot be assigned" {
+    let t = bf_schema.Table.new("products")
+    let price = bf_schema.Column.new("price", bf_schema.ColumnType.int())
+    price.default_value = .Some(bf_schema.DefaultValue.integer(1))
+    t.add_column(price)
+    let total = bf_schema.Column.new("total", bf_schema.ColumnType.int())
+    total.generated = .Some(bf_schema.Generated.stored("price * 2"))
+    t.add_column(total)
+    let table = writable(t)?
+    assert table.columns.len() == 1
+    assert table.columns[0].has_default
+    let bad = bf_mutations.Insert { table, cols: ["total"], rows: [[.Int(2)]] }
+    let result = try bad.build(.Postgres)
+    assert result.is_err()
+}

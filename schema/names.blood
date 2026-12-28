@@ -1,0 +1,72 @@
+namespace bf_schema
+
+pub const MAX_POSTGRES_IDENTIFIER_BYTES: u64 = 63
+
+/// Why `name` cannot be used as one identifier. Rejected: the empty string, surrounding whitespace,
+/// control characters, and the punctuation that would break the JSON type grammar or make a quoted
+/// identifier ambiguous. Otherwise any UTF-8 text is accepted, quoted at emit time.
+priv fn name_problem(kind: str, name: str, dialect: Dialect) -> Option<Error> {
+    if name.is_empty() {
+        return .Some(.EmptyName { kind: kind.clone() })
+    }
+    if name != name.trim() {
+        return .Some(.InvalidName {
+            kind: kind.clone(),
+            name: name.clone(),
+            reason: "it has leading or trailing whitespace"
+        })
+    }
+    let dots: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == 127 {
+            return .Some(.InvalidName {
+                kind: kind.clone(),
+                name: name.clone(),
+                reason: "it contains a control character"
+            })
+        }
+        if c == '\'' || c == '"' || c == '\\' || c == ';' || c == ',' || c == '(' || c == ')'
+            || c == '[' || c == ']' || c == ':' {
+            return .Some(.InvalidName {
+                kind: kind.clone(),
+                name: name.clone(),
+                reason: "it contains a character reserved by the schema format"
+            })
+        }
+        if c == '.' {
+            dots += 1
+        }
+    }
+    if dots > 0 {
+        return .Some(.InvalidName {
+            kind: kind.clone(),
+            name: name.clone(),
+            reason: "it contains '.', which schemas are named with separately"
+        })
+    }
+    if name.len() > dialect.max_identifier_bytes() {
+        return .Some(.NameTooLong {
+            kind: kind.clone(),
+            name: name.clone(),
+            limit: dialect.max_identifier_bytes(),
+            dialect: dialect
+        })
+    }
+    .None
+}
+
+/// A dotted `schema.object` name, as stored in `ColumnType.type_name`. Each part goes through
+/// `name_problem`, so an empty part such as `auth.` is refused.
+priv fn qualified_name_problem(kind: str, name: str, dialect: Dialect) -> Option<Error> {
+    if name.is_empty() {
+        return .Some(.EmptyName { kind: kind.clone() })
+    }
+    for part in name.split(".") {
+        let problem = name_problem(kind, part, dialect)
+        if problem is .Some(e) {
+            return .Some(e)
+        }
+    }
+    .None
+}

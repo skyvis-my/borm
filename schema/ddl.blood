@@ -1,0 +1,544 @@
+namespace bf_schema
+
+@derive(std.Eq, std.Copy, std.Ord)
+pub struct DdlOptions {
+    pub pg_major: u64 = 17,
+    /// Emit `IF NOT EXISTS`. PostgreSQL has no such clause for `CREATE TYPE`, so types stay
+    /// unconditional; SQLite instead swaps a view's `DROP`/`CREATE` pair for `CREATE VIEW IF NOT EXISTS`.
+    pub if_not_exists: bool = false,
+    /// SQLite leaves foreign keys unenforced unless a connection turns them on. Emitting the pragma makes
+    /// a script self-describing where the runner does not set it itself.
+    pub sqlite_foreign_keys_pragma: bool = false
+}
+
+/// The full creation script for a dialect. The schema is validated first, so nothing is silently dropped:
+/// a feature the dialect has no equivalent for is refused rather than skipped.
+pub fn Db.ddl(db: Db, dialect: Dialect) -> str fails { Error } {
+    db.ddl_with(dialect, DdlOptions {})?
+}
+
+pub fn Db.ddl_with(db: Db, dialect: Dialect, opts: DdlOptions) -> str fails { Error } {
+    db.validate(dialect)?
+    if !dialect.supports_generated_virtual(opts.pg_major) {
+        for table in db.tables {
+            for col in table.columns {
+                if col.generated is .Some(g) && g.mode == .Virtual {
+                    fail Error.Unsupported { feature: "virtual generated columns", dialect }
+                }
+            }
+        }
+    }
+    let statements: Vec<str> = []
+    match dialect {
+        .Postgres => pg_script(db, opts, mut statements),
+        .Sqlite => sqlite_script(db, opts, mut statements)?
+    }
+    let body = std.text.join(statements, "\n\n")
+    "$body\n"
+}
+
+priv fn exists(opts: DdlOptions) -> str {
+    if opts.if_not_exists {
+        "IF NOT EXISTS "
+    } else {
+        ""
+    }
+}
+
+priv fn push(mut out: Vec<str>, statement: str) {
+    out.push("$statement;")
+}
+
+/// `head (a, b)` with one entry per line.
+priv fn block(head: str, parts: Vec<str>) -> str {
+    let body = std.text.join(parts, ",\n  ")
+    "$head (\n  $body\n)"
+}
+
+priv fn joined(parts: Vec<str>) -> str {
+    std.text.join(parts, " ")
+}
+
+priv fn column_list(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for n in names {
+        out.push(quote_ident(n))
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn pg_script(db: Db, opts: DdlOptions, mut out: Vec<str>) {
+    for s in db.required_schemas() {
+        push(mut out, "CREATE SCHEMA ${exists(opts)}${quote_ident(s)}")
+    }
+    for e in sorted_enums(db.enums) {
+        let values: Vec<str> = []
+        for v in e.values {
+            values.push(quote_literal(v))
+        }
+        let list = std.text.join(values, ", ")
+        push(mut out, "CREATE TYPE ${e.qualified_ident()} AS ENUM ($list)")
+    }
+    for s in sorted_sequences(db.sequences) {
+        push(mut out, pg_sequence(s, opts))
+    }
+    let deferred: Vec<(u64, u64)> = []
+    let created: Vec<str> = []
+    for at in db.creation_order() {
+        let t = db.tables[at]
+        let parts: Vec<str> = []
+        for c in t.columns {
+            parts.push(pg_column(c))
+        }
+        if t.primary_key.is_some() {
+            parts.push(pg_primary_key(t))
+        }
+        for u in sorted_unique(t) {
+            parts.push(pg_unique(t, u))
+        }
+        for entry in sorted_keys(t) {
+            let f = t.foreign_keys[entry.1]
+            if f.reference_name() == t.qualified_name() || created.contains(f.reference_name()) {
+                parts.push(pg_foreign_key(t, f))
+            } else {
+                deferred.push((at, entry.1))
+            }
+        }
+        for c in t.check_constraints {
+            parts.push(pg_check(c))
+        }
+        let unlogged = if t.unlogged { "UNLOGGED " } else { "" }
+        let head = "CREATE ${unlogged}TABLE ${exists(opts)}${t.qualified_ident()}"
+        push(mut out, block(head, parts))
+        created.push(t.qualified_name())
+    }
+    for entry in deferred {
+        let t = db.tables[entry.0]
+        let f = t.foreign_keys[entry.1]
+        push(mut out, "ALTER TABLE ${t.qualified_ident()} ADD ${pg_foreign_key(t, f)}")
+    }
+    for entry in sorted_indexes(db) {
+        push(mut out, pg_index(db.tables[entry.0], entry.1, opts))
+    }
+    for line in pg_comments(db) {
+        push(mut out, line)
+    }
+    for v in sorted_views(db.views) {
+        push(mut out, pg_view(v, opts))
+    }
+}
+
+priv fn pg_sequence(s: Sequence, opts: DdlOptions) -> str {
+    let parts: Vec<str> = ["CREATE SEQUENCE ${exists(opts)}${s.qualified_ident()}"]
+    parts.push("AS ${s.data_type.pg_sql()}")
+    if s.increment is .Some(v) {
+        let n = "$v"
+        parts.push("INCREMENT BY $n")
+    }
+    if s.min_value is .Some(v) {
+        let n = "$v"
+        parts.push("MINVALUE $n")
+    }
+    if s.max_value is .Some(v) {
+        let n = "$v"
+        parts.push("MAXVALUE $n")
+    }
+    if s.start is .Some(v) {
+        let n = "$v"
+        parts.push("START WITH $n")
+    }
+    if s.cache is .Some(v) {
+        parts.push("CACHE $v")
+    }
+    if s.cycles {
+        parts.push("CYCLE")
+    }
+    joined(parts)
+}
+
+priv fn pg_column(c: Column) -> str {
+    let parts: Vec<str> = ["${quote_ident(c.name)} ${c.type.pg_sql()}"]
+    if c.generated is .Some(g) {
+        let expr = g.expression.clone()
+        let mode = match g.mode {
+            .Stored => "STORED",
+            .Virtual => "VIRTUAL"
+        }
+        parts.push("GENERATED ALWAYS AS ($expr) $mode")
+        return joined(parts)
+    }
+    if !c.nullable {
+        parts.push("NOT NULL")
+    }
+    if c.default_value is .Some(d) {
+        let sql = d.pg_sql()
+        parts.push("DEFAULT $sql")
+    }
+    if c.auto_increment is .Some(a) {
+        let clause = match a {
+            .Always => "GENERATED ALWAYS AS IDENTITY",
+            .ByDefault => "GENERATED BY DEFAULT AS IDENTITY"
+        }
+        parts.push(clause)
+    }
+    joined(parts)
+}
+
+priv fn pg_primary_key(t: Table) -> str {
+    let pk = match t.primary_key {
+        .Some(p) => p,
+        .None => PrimaryKey.of([])
+    }
+    let cols = column_list(pk.columns)
+    let name = quote_ident(Table.primary_key_name(t))
+    "CONSTRAINT $name PRIMARY KEY ($cols)"
+}
+
+priv fn pg_unique(t: Table, u: UniqueConstraint) -> str {
+    let cols = column_list(u.columns)
+    let name = quote_ident(Table.unique_name(t, u))
+    "CONSTRAINT $name UNIQUE ($cols)"
+}
+
+priv fn pg_foreign_key(t: Table, f: ForeignKey) -> str {
+    let parts: Vec<str> = []
+    let name = quote_ident(Table.foreign_key_name(t, f))
+    let cols = column_list(f.columns)
+    let refs = column_list(f.ref_columns)
+    parts.push("CONSTRAINT $name FOREIGN KEY ($cols) REFERENCES ${f.qualified_ident()} ($refs)")
+    parts.push("ON DELETE ${f.on_delete.sql()}")
+    parts.push("ON UPDATE ${f.on_update.sql()}")
+    if f.deferrable is .Some(d) {
+        let sql = d.sql()
+        parts.push(sql)
+    }
+    joined(parts)
+}
+
+priv fn pg_check(c: CheckConstraint) -> str {
+    let expr = c.expression.clone()
+    let head = match c.name {
+        .Some(n) => "CONSTRAINT ${quote_ident(n)} CHECK ($expr)",
+        .None => "CHECK ($expr)"
+    }
+    if c.no_inherit {
+        "$head NO INHERIT"
+    } else {
+        head
+    }
+}
+
+priv fn pg_index(t: Table, i: Index, opts: DdlOptions) -> str {
+    let unique = if i.unique { "UNIQUE " } else { "" }
+    let head = "CREATE ${unique}INDEX ${exists(opts)}${quote_ident(i.name)} ON ${t.qualified_ident()}"
+    "$head ${index_body(i, true)}"
+}
+
+priv fn index_body(i: Index, pg: bool) -> str {
+    let parts: Vec<str> = []
+    if pg && i.using is .Some(m) {
+        let method = m.token()
+        parts.push("USING $method")
+    }
+    let cols: Vec<str> = []
+    for c in i.columns {
+        cols.push(index_element(c, pg))
+    }
+    let list = std.text.join(cols, ", ")
+    parts.push("($list)")
+    if pg && !i.include.is_empty() {
+        let inc = column_list(i.include)
+        parts.push("INCLUDE ($inc)")
+    }
+    if pg && i.nulls_not_distinct {
+        parts.push("NULLS NOT DISTINCT")
+    }
+    if !i.predicate.is_empty() {
+        let pred = i.predicate.clone()
+        parts.push("WHERE ($pred)")
+    }
+    joined(parts)
+}
+
+/// One entry of an index column list. An expression carries its own parentheses, which is how both
+/// dialects distinguish an indexed expression from an indexed column.
+priv fn index_element(c: IndexColumn, pg: bool) -> str {
+    let parts: Vec<str> = []
+    if c.is_expression() {
+        let expr = c.expression.clone()
+        parts.push("($expr)")
+    } else {
+        parts.push(quote_ident(c.column))
+        if pg && !c.opclass.is_empty() {
+            let oc = c.opclass.clone()
+            parts.push(oc)
+        }
+    }
+    if c.order is .Some(o) {
+        let kw = match o {
+            .Asc => "ASC",
+            .Desc => "DESC"
+        }
+        parts.push(kw)
+    }
+    if pg && c.nulls is .Some(n) {
+        let kw = match n {
+            .First => "NULLS FIRST",
+            .Last => "NULLS LAST"
+        }
+        parts.push(kw)
+    }
+    joined(parts)
+}
+
+priv fn pg_comments(db: Db) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in db.tables {
+        if !t.comment.is_empty() {
+            let text = quote_literal(t.comment)
+            let head = t.qualified_ident()
+            out.push("COMMENT ON TABLE $head IS $text")
+        }
+        for c in t.columns {
+            if !c.comment.is_empty() {
+                let text = quote_literal(c.comment)
+                let head = t.qualified_ident()
+                let col = quote_ident(c.name)
+                out.push("COMMENT ON COLUMN $head.$col IS $text")
+            }
+        }
+    }
+    out
+}
+
+priv fn pg_view(v: View, opts: DdlOptions) -> str {
+    let cols = view_column_list(v)
+    let query = v.query.clone()
+    if v.materialized {
+        "CREATE MATERIALIZED VIEW ${exists(opts)}${v.qualified_ident()}$cols AS $query"
+    } else {
+        let check = match v.check_option {
+            .Some(c) => " WITH ${c.sql()} CHECK OPTION",
+            .None => ""
+        }
+        "CREATE OR REPLACE VIEW ${v.qualified_ident()}$cols AS $query$check"
+    }
+}
+
+priv fn view_column_list(v: View) -> str {
+    if v.columns.is_empty() {
+        ""
+    } else {
+        let cols = column_list(v.columns)
+        " ($cols)"
+    }
+}
+
+priv fn sqlite_script(db: Db, opts: DdlOptions, mut out: Vec<str>) fails { Error } {
+    if opts.sqlite_foreign_keys_pragma {
+        push(mut out, "PRAGMA foreign_keys = ON")
+    }
+    let created: Vec<str> = []
+    for at in db.creation_order() {
+        let t = db.tables[at]
+        for entry in sorted_keys(t) {
+            let f = t.foreign_keys[entry.1]
+            let target = f.reference_name()
+            if target != t.qualified_name() && !created.contains(target) {
+                let names: Vec<str> = [t.qualified_name(), target]
+                names.sort_by { a, b => a.cmp(b) }
+                fail .CyclicReferences { tables: names }
+            }
+        }
+        let parts: Vec<str> = []
+        let alias = Table.rowid_alias(t)
+        for i in 0..t.columns.len() {
+            parts.push(sqlite_column(t.columns[i], alias == .Some(i)))
+        }
+        if t.primary_key.is_some() && alias.is_none() {
+            parts.push(sqlite_primary_key(t))
+        }
+        for u in sorted_unique(t) {
+            let cols = column_list(u.columns)
+            let name = quote_ident(Table.unique_name(t, u))
+            parts.push("CONSTRAINT $name UNIQUE ($cols)")
+        }
+        for entry in sorted_keys(t) {
+            parts.push(sqlite_foreign_key(t, t.foreign_keys[entry.1]))
+        }
+        for c in t.check_constraints {
+            parts.push(sqlite_check(c))
+        }
+        for line in sqlite_enum_checks(t, db) {
+            parts.push(line.clone())
+        }
+        let head = "CREATE TABLE ${exists(opts)}${quote_ident(t.name)}"
+        push(mut out, block(head, parts))
+        created.push(t.qualified_name())
+    }
+    for entry in sorted_indexes(db) {
+        let t = db.tables[entry.0]
+        let i = entry.1
+        let unique = if i.unique { "UNIQUE " } else { "" }
+        let body = index_body(i, false)
+        push(mut out, "CREATE ${unique}INDEX ${exists(opts)}${quote_ident(i.name)} ON ${quote_ident(t.name)} $body")
+    }
+    for v in sorted_views(db.views) {
+        let cols = view_column_list(v)
+        let query = v.query.clone()
+        let name = quote_ident(v.name)
+        if opts.if_not_exists {
+            push(mut out, "CREATE VIEW IF NOT EXISTS $name$cols AS $query")
+        } else {
+            push(mut out, "DROP VIEW IF EXISTS $name")
+            push(mut out, "CREATE VIEW $name$cols AS $query")
+        }
+    }
+}
+
+priv fn sqlite_column(c: Column, is_rowid: bool) -> str {
+    let parts: Vec<str> = ["${quote_ident(c.name)} ${c.type.sqlite_sql()}"]
+    if c.generated is .Some(g) {
+        let expr = g.expression.clone()
+        let mode = if g.mode == .Virtual { "VIRTUAL" } else { "STORED" }
+        parts.push("GENERATED ALWAYS AS ($expr) $mode")
+        return joined(parts)
+    }
+    if is_rowid {
+        parts.push("PRIMARY KEY")
+        if c.auto_increment is .Some(.Always) {
+            parts.push("AUTOINCREMENT")
+        }
+    }
+    if !c.nullable {
+        parts.push("NOT NULL")
+    }
+    if c.default_value is .Some(d) {
+        let sql = d.sqlite_sql()
+        parts.push("DEFAULT $sql")
+    }
+    joined(parts)
+}
+
+priv fn sqlite_primary_key(t: Table) -> str {
+    let pk = match t.primary_key {
+        .Some(p) => p,
+        .None => PrimaryKey.of([])
+    }
+    let cols = column_list(pk.columns)
+    let name = quote_ident(Table.primary_key_name(t))
+    "CONSTRAINT $name PRIMARY KEY ($cols)"
+}
+
+priv fn sqlite_foreign_key(t: Table, f: ForeignKey) -> str {
+    let name = quote_ident(Table.foreign_key_name(t, f))
+    let cols = column_list(f.columns)
+    let refs = column_list(f.ref_columns)
+    let del = f.on_delete.sql()
+    let upd = f.on_update.sql()
+    "CONSTRAINT $name FOREIGN KEY ($cols) REFERENCES ${quote_ident(f.ref_table)} ($refs) ON DELETE $del ON UPDATE $upd"
+}
+
+priv fn sqlite_check(c: CheckConstraint) -> str {
+    let expr = c.expression.clone()
+    match c.name {
+        .Some(n) => "CONSTRAINT ${quote_ident(n)} CHECK ($expr)",
+        .None => "CHECK ($expr)"
+    }
+}
+
+/// SQLite has no enum type, so each enum-backed column gets a check over the declared values. The values
+/// come from `EnumType`, which is why validation requires the enum to be declared on both dialects.
+priv fn sqlite_enum_checks(t: Table, db: Db) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in t.columns {
+        if c.type.scalar != .Enum {
+            continue
+        }
+        let at = match Db.enum_index(db, c.type.type_name) {
+            .Some(i) => i,
+            .None => continue
+        }
+        let e = db.enums[at]
+        if e.values.is_empty() {
+            continue
+        }
+        let values: Vec<str> = []
+        for v in e.values {
+            values.push(quote_literal(v))
+        }
+        let list = std.text.join(values, ", ")
+        let col = quote_ident(c.name)
+        let name = quote_ident(enum_check_name(t, c))
+        out.push("CONSTRAINT $name CHECK ($col IN ($list))")
+    }
+    out
+}
+
+priv fn enum_check_name(t: Table, c: Column) -> str {
+    let cols: Vec<str> = [c.name.clone()]
+    constraint_name(t.name, cols, "check")
+}
+
+priv fn sorted_unique(t: Table) -> Vec<UniqueConstraint> {
+    let out: Vec<UniqueConstraint> = []
+    for u in t.unique_constraints {
+        out.push(u.clone())
+    }
+    out.sort_by { a, b => Table.unique_name(t, a).cmp(Table.unique_name(t, b)) }
+    out
+}
+
+/// Foreign keys as (name, position) pairs sorted by name, so constraint order in the script does not
+/// depend on how the table was assembled.
+priv fn sorted_keys(t: Table) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in 0..t.foreign_keys.len() {
+        out.push((Table.foreign_key_name(t, t.foreign_keys[i]), i))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn sorted_indexes(db: Db) -> Vec<(u64, Index)> {
+    let out: Vec<(u64, Index)> = []
+    for i in 0..db.tables.len() {
+        for idx in db.tables[i].indexes {
+            out.push((i, idx.clone()))
+        }
+    }
+    out.sort_by { a, b => index_sort_key(db, a).cmp(index_sort_key(db, b)) }
+    out
+}
+
+priv fn index_sort_key(db: Db, pair: (u64, Index)) -> str {
+    let t = db.tables[pair.0]
+    "${t.qualified_name()}.${pair.1.name}"
+}
+
+priv fn sorted_views(views: Vec<View>) -> Vec<View> {
+    let out: Vec<View> = []
+    for v in views {
+        out.push(v.clone())
+    }
+    out.sort_by { a, b => a.qualified_name().cmp(b.qualified_name()) }
+    out
+}
+
+priv fn sorted_sequences(seqs: Vec<Sequence>) -> Vec<Sequence> {
+    let out: Vec<Sequence> = []
+    for s in seqs {
+        out.push(s.clone())
+    }
+    out.sort_by { a, b => a.qualified_name().cmp(b.qualified_name()) }
+    out
+}
+
+priv fn sorted_enums(enums: Vec<EnumType>) -> Vec<EnumType> {
+    let out: Vec<EnumType> = []
+    for e in enums {
+        out.push(e.clone())
+    }
+    out.sort_by { a, b => a.qualified_name().cmp(b.qualified_name()) }
+    out
+}

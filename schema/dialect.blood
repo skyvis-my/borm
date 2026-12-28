@@ -1,0 +1,139 @@
+namespace bf_schema
+
+@derive(std.Eq, std.Copy, std.Ord, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Dialect {
+    Postgres,
+    Sqlite
+}
+
+pub fn Dialect.name(d: Dialect) -> str {
+    match d {
+        .Postgres => "postgres",
+        .Sqlite => "sqlite"
+    }
+}
+
+/// PostgreSQL truncates identifiers to 63 bytes; SQLite (and therefore D1) has no such limit.
+pub fn Dialect.max_identifier_bytes(d: Dialect) -> u64 {
+    match d {
+        .Postgres => 63,
+        .Sqlite => std.u64.MAX
+    }
+}
+
+/// `CREATE SCHEMA`, and dotted `schema.object` qualification.
+pub fn Dialect.supports_schemas(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+pub fn Dialect.supports_sequences(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// Native `CREATE TYPE .. AS ENUM`. Without it an enum becomes `text` plus a `CHECK`.
+pub fn Dialect.supports_enum_types(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// `COMMENT ON ..`. SQLite has no out-of-band comment storage.
+pub fn Dialect.supports_comments(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// `ALTER TABLE .. ADD CONSTRAINT`, used to break foreign-key cycles.
+pub fn Dialect.supports_add_constraint(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+pub fn Dialect.supports_materialized_views(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// `WITH [CASCADED|LOCAL] CHECK OPTION` on a view.
+pub fn Dialect.supports_check_option(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// `text[]` and friends. SQLite and D1 store lists as encoded text instead, which is a codec decision,
+/// not a column type.
+pub fn Dialect.supports_array_types(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// A partial index (`WHERE ..`) and an index over an expression. Both need SQLite 3.9 or newer.
+pub fn Dialect.supports_partial_indexes(d: Dialect) -> bool {
+    true
+}
+
+pub fn Dialect.supports_expression_indexes(d: Dialect) -> bool {
+    true
+}
+
+/// `CREATE UNLOGGED TABLE`.
+pub fn Dialect.supports_unlogged(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// An index access method (`USING gin`) and operator classes.
+pub fn Dialect.supports_index_methods(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// `INCLUDE (..)` covering columns, and `NULLS NOT DISTINCT`.
+pub fn Dialect.supports_index_include(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// `NULLS FIRST` / `NULLS LAST` inside a `CREATE INDEX` column list. SQLite accepts these in `ORDER BY`
+/// but not in an index definition.
+pub fn Dialect.supports_index_nulls(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+pub fn Dialect.supports_generated_virtual(d: Dialect, pg_major: u64) -> bool {
+    d == .Sqlite || pg_major == 18 || pg_major == 19
+}
+
+/// `DEFERRABLE` on a constraint. SQLite constraints are always effectively immediate.
+pub fn Dialect.supports_deferrable(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+/// `CHECK .. NO INHERIT`, which a child table does not inherit.
+pub fn Dialect.supports_no_inherit(d: Dialect) -> bool {
+    d == .Postgres
+}
+
+pub fn Dialect.of(name: str) -> Option<Dialect> {
+    match name {
+        "postgres" => .Some(.Postgres),
+        "postgresql" => .Some(.Postgres),
+        "pg" => .Some(.Postgres),
+        "sqlite" => .Some(.Sqlite),
+        "d1" => .Some(.Sqlite),
+        _ => .None
+    }
+}
+
+priv fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+/// A standard SQL string literal: single quotes, with embedded quotes doubled.
+priv fn quote_literal(value: str) -> str {
+    let escaped = value.replace("'", "''")
+    "'$escaped'"
+}
+
+/// Quotes a dotted `schema.object` name one part at a time. Validation refuses empty parts, so every
+/// part here is a real identifier.
+priv fn quote_qualified(name: str) -> str {
+    let parts = name.split(".")
+    let quoted: Vec<str> = []
+    for p in parts {
+        quoted.push(quote_ident(p))
+    }
+    std.text.join(quoted, ".")
+}
