@@ -1,0 +1,166 @@
+namespace bf_relations
+
+priv fn plan_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "tenant", "title", "author_id"])?
+        .with_table("comments", ["id", "post_id", "post_tenant", "body", "deleted"])?
+        .with_one("author", "posts", "users", [FieldPair.new("author_id", "id")])?
+        .with_many("comments", "posts", "comments", [
+            FieldPair.new("id", "post_id"),
+            FieldPair.new("tenant", "post_tenant"),
+        ])?
+        .with_many("replies", "comments", "comments", [FieldPair.new("id", "post_id")])?
+}
+
+priv fn refused_plan(move outcome: std.Result<Plan, RelationsError>) -> str {
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn eager_fails(move path: Vec<str>, move opts: Eager) -> str fails { RelationsError } {
+    let plan = Plan.new(plan_schema()?, "posts")?
+    refused_plan(try plan.eager(path, opts))
+}
+
+test "a bare plan is one root read" {
+    let plan = Plan.new(plan_schema()?, "posts")?
+    assert plan.stage_count() == 1
+    assert plan.query_count() == 1
+    assert plan.eager_count() == 0
+    assert plan.depth_limit() == 8
+    assert plan.batches_everything()
+    assert plan.per_parent_paths().is_empty()
+    assert plan.root().is_root()
+    assert plan.root().table == "posts"
+    assert plan.root().columns == ["id", "tenant", "title", "author_id"]
+    assert plan.stage_for(["author"]).is_none()
+    assert plan.queries_for([4])? == 1
+    assert refused_plan(try Plan.new(plan_schema()?, "nowhere")) == "unknown_table"
+}
+
+test "eager levels resolve against the schema once" {
+    let plan = Plan.new(plan_schema()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], Eager.all())?
+    assert plan.stage_count() == 3
+    assert plan.query_count() == 3
+    assert plan.eager_count() == 2
+    assert plan.batches_everything()
+    let .Some(author) = plan.stage_for(["author"]) else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert author.index == 1
+    assert author.parent == 0
+    assert author.cardinality is .One
+    assert author.table == "users"
+    assert author.parent_keys == ["author_id"]
+    assert author.own_keys == ["id"]
+    let .Some(comments) = plan.stage_for(["comments"]) else {
+        fail RelationsError.UnknownStage { index: 2 }
+    }
+    assert comments.cardinality is .Many
+    assert comments.parent_keys == ["id", "tenant"]
+    assert comments.own_keys == ["post_id", "post_tenant"]
+    assert plan.queries_for([3, 3, 5])? == 3
+    let kids: Vec<str> = []
+    for s in plan.children_of([]) {
+        kids.push(s.relation.clone())
+    }
+    assert kids == ["author", "comments"]
+}
+
+test "a projection always carries the columns that match a level" {
+    let plan = Plan.new(plan_schema()?, "posts")?
+        .eager(["comments"], Eager.only(["body"]))?
+    let .Some(comments) = plan.stage_for(["comments"]) else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert comments.columns == ["body", "post_id", "post_tenant"]
+    assert refused_plan(try plan.clone().eager(["comments", "replies"], Eager.only(["nope"])))
+        == "unknown_column"
+}
+
+test "a root projection can be narrowed" {
+    let plan = Plan.new(plan_schema()?, "posts")?.with_root(Eager.only(["id", "tenant"]))?
+    assert plan.root().columns == ["id", "tenant"]
+    let deep = plan.eager(["comments"], Eager.all())?
+    let .Some(comments) = deep.stage_for(["comments"]) else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert comments.parent_keys == ["id", "tenant"]
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.with_root(Eager.only(["ghost"])))
+        == "unknown_column"
+}
+
+test "a plan refuses paths it cannot resolve" {
+    assert eager_fails(["nope"], Eager.all())? == "unknown_relation"
+    assert eager_fails(["author", "posts"], Eager.all())? == "missing_ancestor"
+    assert eager_fails(["replies"], Eager.all())? == "unknown_relation"
+    let two = Plan.new(plan_schema()?, "posts")?.eager(["comments"], Eager.all())?
+    assert refused_plan(try two.clone().eager(["comments"], Eager.all())) == "duplicate_path"
+    assert refused_plan(try two.clone().eager(["comments", "replies"], Eager.all())) == "ok"
+    assert refused_plan(try two.eager(["comments", "replies"], Eager.only(["author_id"])))
+        == "unknown_column"
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.eager([], Eager.all())) == "empty_name"
+}
+
+test "depth is bounded" {
+    let schema = Schema.new()
+        .with_table("a", ["id", "b_id"])?
+        .with_table("b", ["id", "a_id"])?
+        .with_many("b", "a", "b", [FieldPair.new("b_id", "id")])?
+        .with_many("a", "b", "a", [FieldPair.new("a_id", "id")])?
+    let plan = Plan.new(schema, "a")?.with_depth_limit(1)
+    assert plan.depth_limit() == 1
+    assert refused_plan(try plan.clone().eager(["b"], Eager.all())) == "ok"
+    assert refused_plan(try plan.clone().eager(["b", "a"], Eager.all())) == "depth_exceeded"
+    let one_deep = plan.eager(["b"], Eager.all())?
+    assert refused_plan(try one_deep.eager(["b", "a"], Eager.all())) == "depth_exceeded"
+}
+
+test "a row cap needs an order and can batch" {
+    let capped = Eager.only(["id"]).with_order([OrderTerm.desc("id")]).per_parent(3)
+    let plan = Plan.new(plan_schema()?, "posts")?.eager(["comments"], capped)?
+    assert plan.batches_everything()
+    assert plan.per_parent_paths() == [["comments"]]
+    assert plan.query_count() == 2
+    assert plan.queries_for([4, 0])? == 2
+    let .Some(comments) = plan.stage_for(["comments"]) else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert comments.per_parent()
+    assert comments.limit == .Some(3)
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.eager(["comments"], Eager.all().per_parent(3)))
+        == "order_required"
+}
+
+test "filters are checked against the level they belong to" {
+    let ok = Eager.all().with_filters([
+        Filter.IsNotNull { column: "body" },
+        Filter.In { column: "deleted", values: [Value.bool(false)] },
+    ])
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.eager(["comments"], ok)) == "ok"
+    let ghost = Eager.all().with_filters([Filter.IsNull { column: "ghost" }])
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.eager(["comments"], ghost))
+        == "unknown_column"
+    let empty = Eager.all().with_filters([Filter.In { column: "deleted", values: [] }])
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.eager(["comments"], empty)) == "empty_in"
+    let bad_order = Eager.all().with_order([OrderTerm.asc("ghost")])
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.eager(["comments"], bad_order))
+        == "unknown_column"
+}
+
+test "narrow parent projections retain composite and nested join keys" {
+    let p = Plan.new(plan_schema()?, "posts")?
+        .with_root(Eager.only(["title"]))?
+        .eager(["comments"], Eager.only(["body"]))?
+        .eager(["comments", "replies"], Eager.all())?
+    assert p.root().columns == ["title", "id", "tenant"]
+    let .Some(child) = p.stage_at(1) else { fail RelationsError.UnknownStage { index: 1 } }
+    assert child.columns == ["body", "post_id", "post_tenant", "id"]
+    let changed = p.with_root(Eager.only(["author_id"]))?
+    assert changed.root().columns == ["author_id", "id", "tenant"]
+}

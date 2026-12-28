@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native oracle catalog compound introspection d1-admin
+check: native oracle catalog compound introspection d1-admin eager
 	tools/negative
 
 native: toolchain
@@ -28,7 +28,7 @@ catalog: toolchain ddl
 	tools/with-postgres --tcp tools/catalog $(CATALOG_FLAGS)
 
 .PHONY: pg-matrix
-pg-matrix: toolchain ddl
+pg-matrix: toolchain ddl eager-build
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
@@ -56,3 +56,13 @@ introspection:
 d1-admin: ddl
 	python3 -m unittest discover -s d1kit/tests -t .
 	python3 -m unittest acceptance.test_d1
+
+.PHONY: eager-build eager
+eager-build: toolchain
+	mkdir -p build
+	blood build catalog.relations.main -o build/relations
+
+eager: eager-build
+	blood build catalog.ranked.main -o build/ranked
+	./build/ranked | python3 tools/ranked.py
+	tools/with-postgres --tcp tools/relations

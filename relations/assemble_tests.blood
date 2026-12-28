@@ -1,0 +1,227 @@
+namespace bf_relations
+
+priv fn nest_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "title", "author_id"])?
+        .with_table("comments", ["id", "post_id", "body", "author_id"])?
+        .with_one("author", "posts", "users", [FieldPair.new("author_id", "id")])?
+        .with_many("comments", "posts", "comments", [FieldPair.new("id", "post_id")])?
+        .with_one("author", "comments", "users", [FieldPair.new("author_id", "id")])?
+}
+
+priv fn post(move id: i64, move title: str, move author: Value) -> Row {
+    Row.new("posts", ["id", "title", "author_id"], [Value.int(id), Value.text(title), author])
+}
+
+priv fn user(move id: i64, move name: str) -> Row {
+    Row.new("users", ["id", "name"], [Value.int(id), Value.text(name)])
+}
+
+priv fn comment(move id: i64, move post_id: i64, move body: str, move author: Value) -> Row {
+    Row.new("comments", ["id", "post_id", "body", "author_id"], [Value.int(id), Value.int(post_id), Value.text(body), author])
+}
+
+priv fn nested() -> Plan fails { RelationsError } {
+    Plan.new(nest_schema()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], Eager.all())?
+        .eager(["comments", "author"], Eager.all())?
+}
+
+priv fn loaded_err(move outcome: std.Result<Vec<Loaded>, RelationsError>) -> str {
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn one_err(l: Loaded, move relation: str) -> str {
+    let outcome = try l.one(relation)
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn many_err(l: Loaded, move relation: str) -> str {
+    let outcome = try l.many(relation)
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn child_names(l: Loaded) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in l.children.view_of() {
+        out.push(c.relation.clone())
+    }
+    out
+}
+
+test "a root read assembles with no children" {
+    let bare = Plan.new(nest_schema()?, "posts")?
+    let solo = bare.assemble([[post(10, "hello", Value.int(1))]])?
+    assert solo.len() == 1
+    assert solo[0].children.is_empty()
+    assert solo[0].value("title") == Value.text("hello")
+    assert solo[0].value("missing") == Value.null()
+    assert solo[0].has("author") == false
+    assert one_err(solo[0], "author") == "not_loaded"
+    assert many_err(solo[0], "comments") == "not_loaded"
+    assert loaded_err(try bare.assemble([[]])) == "ok"
+
+    let p = nested()?
+    let trees = p.assemble([[post(10, "hello", Value.int(1))]])?
+    assert trees.len() == 1
+    assert child_names(trees[0]) == ["author", "comments"]
+    assert trees[0].one("author")?.is_none()
+    assert trees[0].many("comments")?.is_empty()
+}
+
+test "a many level attaches every match in arrival order" {
+    let p = nested()?
+    let trees = p.assemble([
+        [post(10, "hello", Value.int(1)), post(11, "world", Value.int(2)), post(12, "orphan", Value.int(1))],
+        [user(1, "ada")],
+        [comment(100, 10, "hi", Value.int(1)), comment(101, 10, "yo", Value.int(1)), comment(102, 11, "hey", Value.int(2))],
+        [],
+    ])?
+    assert trees.len() == 3
+    let first_comments = trees[0].many("comments")?
+    assert first_comments.len() == 2
+    assert first_comments[0].value("body") == Value.text("hi")
+    assert first_comments[1].value("body") == Value.text("yo")
+    let second_comments = trees[1].many("comments")?
+    assert second_comments.len() == 1
+    assert second_comments[0].value("body") == Value.text("hey")
+    assert trees[2].many("comments")?.is_empty()
+    assert trees[2].has("comments")
+    let .Some(empty) = trees[2].child("comments") else {
+        fail RelationsError.NotLoaded { path: ["comments"] }
+    }
+    assert empty.count() == 0
+}
+
+test "a one level attaches the row its key selects" {
+    let p = nested()?
+    let trees = p.assemble([
+        [post(10, "hello", Value.int(1)), post(11, "world", Value.int(2)), post(12, "missing", Value.int(3))],
+        [user(2, "bob"), user(1, "ada")],
+        [],
+        [],
+    ])?
+    let .Some(ten) = trees[0].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["author"] }
+    }
+    assert ten.value("name") == Value.text("ada")
+    let .Some(eleven) = trees[1].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["author"] }
+    }
+    assert eleven.value("name") == Value.text("bob")
+    assert trees[2].one("author")?.is_none()
+}
+
+test "a null key matches nothing" {
+    let p = nested()?
+    let trees = p.assemble([
+        [post(10, "hello", Value.null()), post(11, "world", Value.int(2))],
+        [user(1, "ada"), user(2, "bob")],
+        [comment(100, 10, "hi", Value.null())],
+        [],
+    ])?
+    assert trees[0].one("author")?.is_none()
+    let .Some(second) = trees[1].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["author"] }
+    }
+    assert second.value("name") == Value.text("bob")
+    let kids = trees[0].many("comments")?
+    assert kids.len() == 1
+    assert kids[0].one("author")?.is_none()
+}
+
+test "nested levels carry their own eager rows" {
+    let p = nested()?
+    let trees = p.assemble([
+        [post(10, "hello", Value.int(1)), post(11, "world", Value.int(2))],
+        [user(1, "ada"), user(2, "bob")],
+        [comment(100, 10, "hi", Value.int(2)), comment(101, 10, "yo", Value.int(1)), comment(102, 11, "hey", Value.int(2))],
+        [user(2, "bob"), user(1, "ada")],
+    ])?
+    assert child_names(trees[0]) == ["author", "comments"]
+    assert child_names(trees[1]) == ["author", "comments"]
+    let kids = trees[0].many("comments")?
+    assert kids.len() == 2
+    let .Some(writer) = kids[0].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["comments", "author"] }
+    }
+    assert writer.value("name") == Value.text("bob")
+    let .Some(other) = kids[1].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["comments", "author"] }
+    }
+    assert other.value("name") == Value.text("ada")
+    assert child_names(kids[0]) == ["author"]
+    let .Some(top_author) = trees[0].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["author"] }
+    }
+    assert child_names(top_author).is_empty()
+}
+
+test "cardinality is checked at the accessor, not silently truncated" {
+    let p = nested()?
+    let trees = p.assemble([
+        [post(10, "hello", Value.int(1))],
+        [user(1, "ada")],
+        [comment(100, 10, "hi", Value.int(1))],
+        [],
+    ])?
+    assert one_err(trees[0], "comments") == "cardinality_mismatch"
+    assert many_err(trees[0], "author") == "cardinality_mismatch"
+    assert one_err(trees[0], "ghost") == "not_loaded"
+    let .Some(level) = trees[0].child("comments") else {
+        fail RelationsError.NotLoaded { path: ["comments"] }
+    }
+    assert level.cardinality is .Many
+    assert level.relation == "comments"
+}
+
+test "a one level that matched twice is refused" {
+    let p = nested()?
+    let outcome = try p.assemble([
+        [post(10, "hello", Value.int(1))],
+        [user(1, "ada"), user(1, "again")],
+        [],
+        [],
+    ])
+    assert loaded_err(outcome) == "duplicate_rows"
+}
+
+test "rows from another table are refused before they are nested" {
+    let p = nested()?
+    let crossed: Vec<Vec<Row>> = [
+        [post(10, "hello", Value.int(1))],
+        [comment(100, 10, "hi", Value.int(1))],
+        [],
+        [],
+    ]
+    assert loaded_err(try p.assemble(crossed)) == "wrong_table"
+    let deep: Vec<Vec<Row>> = [
+        [post(10, "hello", Value.int(1))],
+        [user(1, "ada")],
+        [comment(100, 10, "hi", Value.int(1))],
+        [post(11, "nope", Value.int(1))],
+    ]
+    assert loaded_err(try p.assemble(deep)) == "wrong_table"
+}
+
+test "a level that returned no rows reads as empty, not as an error" {
+    let p = nested()?
+    let trees = p.assemble([[post(10, "hello", Value.int(1))], [], [], []])?
+    assert trees.len() == 1
+    assert trees[0].one("author")?.is_none()
+    assert trees[0].many("comments")?.is_empty()
+    assert trees[0].child_index("author") == .Some(0)
+    assert trees[0].child_index("comments") == .Some(1)
+    assert trees[0].child_index("ghost").is_none()
+}

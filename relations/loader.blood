@@ -1,0 +1,141 @@
+namespace bf_relations
+
+/// What a plan cost: statements issued, rows handed back, and the per-level breakdown.
+@derive(Eq, Show)
+pub struct Stats {
+    pub queries: u64
+    pub rows: u64
+    pub by_stage: Vec<u64>
+}
+
+/// The result of running one plan: nested rows, the counts, and whether anything loaded per parent.
+@derive(Eq, Show)
+pub struct LoaderRun {
+    pub trees: Vec<Loaded>
+    pub stats: Stats
+    pub audit: Audit
+}
+
+pub fn LoaderRun.clean(r: LoaderRun) -> bool { r.audit.clean() }
+
+/// Drives one eager plan: derives each level's keys from the rows above it, hands back the
+/// statements to run, takes the rows in, and reports the round trips it saw. It never opens a
+/// connection, so the same path works against a driver, a mock, or a fixture.
+pub struct Loader {
+    priv plan: Plan
+    priv dialect: Dialect
+    priv fed: Vec<Vec<Row>>
+    priv issued: Vec<u64>
+    priv keys: Vec<Vec<Key>>
+}
+
+pub fn Loader.new(move plan: Plan, dialect: Dialect) -> Loader {
+    let n = plan.stage_count()
+    let fed: Vec<Vec<Row>> = []
+    let issued: Vec<u64> = []
+    let keys: Vec<Vec<Key>> = []
+    for _ in 0..n {
+        fed.push([])
+        issued.push(0)
+        keys.push([])
+    }
+    Loader { plan, dialect, fed, issued, keys }
+}
+
+pub fn Loader.dialect_of(l: Loader) -> Dialect { l.dialect }
+
+pub fn Loader.stage_count(l: Loader) -> u64 { l.fed.len() }
+
+/// The deduplicated parent keys a level filters on, in parent row order. A parent whose key is
+/// null is left out, because SQL never matches a null with `IN`.
+pub fn Loader.keys_for(l: Loader, index: u64) -> Vec<Key> fails { RelationsError } {
+    let .Some(stage) = l.plan.stage_at(index) else {
+        fail RelationsError.UnknownStage { index }
+    }
+    if stage.is_root() { return [] }
+    let parents = l.fed[stage.parent].view_of()
+    let out: Vec<Key> = []
+    let seen = Set.new<str>()
+    for row in parents {
+        if row.has_null(stage.parent_keys.view_of()) { continue }
+        let tuple = row.key(stage.parent_keys.view_of())
+        if seen.insert(key_tag(tuple.view_of())) { out.push(Key.new(tuple)) }
+    }
+    out
+}
+
+/// The statements for one level, counted as they are handed out. A batched level returns one
+/// statement, or none when its parents produced no keys. Window ranking preserves per-parent limits.
+pub fn Loader.queries(mut l: Loader, index: u64) -> Vec<Query> fails { RelationsError } {
+    let .Some(stage) = l.plan.stage_at(index) else {
+        fail RelationsError.UnknownStage { index }
+    }
+    if stage.is_root() {
+        let .Some(root) = l.plan.query_at(0, [], l.dialect)? else {
+            fail RelationsError.UnknownStage { index: 0 }
+        }
+        l.issued[0] += 1
+        return [root]
+    }
+    let keys = l.keys_for(index)?
+    l.keys[index] = keys.clone()
+    if keys.is_empty() { return [] }
+    let .Some(whole) = l.plan.query_at(index, keys.view_of(), l.dialect)? else {
+        fail RelationsError.UnknownStage { index }
+    }
+    l.issued[index] += 1
+    [whole]
+}
+
+/// Hand a level the rows its statement returned, in the order they came back.
+pub fn Loader.feed(mut l: Loader, index: u64, move rows: Vec<Row>) -> () fails { RelationsError } {
+    if index >= l.fed.len() { fail RelationsError.UnknownStage { index } }
+    let .Some(stage) = l.plan.stage_at(index) else {
+        fail RelationsError.UnknownStage { index }
+    }
+    for r in rows.view_of() {
+        if r.table != stage.table {
+            fail RelationsError.WrongTable { path: stage.path.clone(), wanted: stage.table.clone(), got: r.table.clone() }
+        }
+    }
+    l.fed[index] = rows
+}
+
+pub fn Loader.rows(l: Loader, index: u64) -> Vec<Row> { l.fed.get_cloned(index) ?? [] }
+
+pub fn Loader.keys_at(l: Loader, index: u64) -> Vec<Key> { l.keys.get_cloned(index) ?? [] }
+
+pub fn Loader.row_counts(l: Loader) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for set in l.fed.view_of() {
+        out.push(set.len())
+    }
+    out
+}
+
+pub fn Loader.issued(l: Loader) -> Vec<u64> { l.issued.clone() }
+
+pub fn Loader.stats(l: Loader) -> Stats {
+    let queries: u64 = 0
+    for n in l.issued.view_of() {
+        queries += n
+    }
+    let rows: u64 = 0
+    for set in l.fed.view_of() {
+        rows += set.len()
+    }
+    Stats { queries, rows, by_stage: l.issued.clone() }
+}
+
+pub fn Loader.audit(l: Loader) -> Audit {
+    l.plan.audit(l.row_counts(), l.issued())
+}
+
+/// Nested rows for the whole plan, plus the round-trip report.
+pub fn Loader.finish(l: Loader) -> LoaderRun fails { RelationsError } {
+    LoaderRun {
+        trees: l.plan.assemble(l.fed)?,
+        stats: l.stats(),
+        audit: l.audit(),
+    }
+}

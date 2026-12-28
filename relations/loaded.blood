@@ -1,0 +1,66 @@
+namespace bf_relations
+
+/// One eager level attached to a row: the relation's name, how the plan declared it, and the rows
+/// that matched. A `one` level holds at most one row; a missing key holds none.
+@derive(Eq, Show)
+pub struct LoadedChild {
+    pub relation: str
+    pub cardinality: Cardinality
+    pub rows: Vec<Loaded>
+}
+
+/// A row with its planned levels attached. A relation the plan did not name is absent here, so
+/// reading it is an error rather than a round trip.
+@derive(Eq, Show)
+pub struct Loaded {
+    pub row: Row
+    pub children: Vec<LoadedChild>
+}
+
+pub fn Loaded.new(move row: Row) -> Loaded { Loaded { row, children: [] } }
+
+pub fn Loaded.value(l: Loaded, column: str) -> Value { l.row.at(column) }
+
+pub fn Loaded.has(l: Loaded, relation: str) -> bool { l.child_index(relation).is_some() }
+
+pub fn Loaded.child_index(l: Loaded, relation: str) -> Option<u64> {
+    for i in 0..l.children.len() {
+        if l.children[i].relation == relation { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Loaded.child(l: Loaded, relation: str) -> Option<view LoadedChild> {
+    let .Some(i) = l.child_index(relation) else { return .None }
+    l.children.get_view(i)
+}
+
+/// The rows under a relation, failing when the plan never loaded it. This is the seam that keeps
+/// a missing level an error instead of an implicit load.
+pub fn Loaded.level(l: Loaded, move relation: str) -> view LoadedChild fails { RelationsError } {
+    let .Some(child) = l.child(relation.clone()) else {
+        fail RelationsError.NotLoaded { path: [relation] }
+    }
+    child
+}
+
+/// The single row of a `one` level. Asking for a `many` level this way is a type error, not a
+/// silent truncation.
+pub fn Loaded.one(l: Loaded, move relation: str) -> Option<Loaded> fails { RelationsError } {
+    let child = l.level(relation.clone())?
+    if child.cardinality is .Many {
+        fail RelationsError.CardinalityMismatch { path: [relation], declared: child.cardinality, asked: Cardinality.One }
+    }
+    child.rows.get_cloned(0)
+}
+
+/// Every row of a `many` level.
+pub fn Loaded.many(l: Loaded, move relation: str) -> Vec<Loaded> fails { RelationsError } {
+    let child = l.level(relation.clone())?
+    if child.cardinality is .One {
+        fail RelationsError.CardinalityMismatch { path: [relation], declared: child.cardinality, asked: Cardinality.Many }
+    }
+    child.rows.clone()
+}
+
+pub fn LoadedChild.count(c: LoadedChild) -> u64 { c.rows.len() }

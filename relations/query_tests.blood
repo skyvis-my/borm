@@ -1,0 +1,202 @@
+namespace bf_relations
+
+priv fn shop() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "tenant", "title", "author_id"])?
+        .with_table("comments", ["id", "post_id", "body", "deleted"])?
+        .with_one("author", "posts", "users", [FieldPair.new("author_id", "id")])?
+        .with_many("comments", "posts", "comments", [FieldPair.new("id", "post_id")])?
+}
+
+/// The same shape as `shop`, but the child key spans two columns.
+priv fn tenant_shop() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "tenant", "title", "author_id"])?
+        .with_table("comments", ["id", "post_id", "post_tenant", "body", "deleted"])?
+        .with_one("author", "posts", "users", [FieldPair.new("author_id", "id")])?
+        .with_many("comments", "posts", "comments", [
+            FieldPair.new("id", "post_id"),
+            FieldPair.new("tenant", "post_tenant"),
+        ])?
+}
+
+priv fn plan() -> Plan fails { RelationsError } {
+    Plan.new(shop()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], Eager.all())?
+}
+
+priv fn keys(move tuples: Vec<Vec<Value>>) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for t in tuples.view_of() {
+        out.push(Key.new(t.clone()))
+    }
+    out
+}
+
+priv fn bind_columns(q: Query) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in q.binds.view_of() {
+        out.push(b.column.clone())
+    }
+    out
+}
+
+/// The kind of failure a level's SQL refused to render, or "ok" when it rendered.
+priv fn query_err(p: Plan, index: u64, at: [Key], dialect: Dialect) -> str {
+    let outcome = try p.query_at(index, at, dialect)
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn parent_err(p: Plan, index: u64, key: Key, dialect: Dialect) -> str {
+    let outcome = try p.query_for_parent(index, key, dialect)
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+test "the root read carries no keys and no binds" {
+    let p = plan()?
+    let .Some(q) = p.query_at(0, [], Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 0 }
+    }
+    assert q.sql == "SELECT \"posts\".\"id\", \"posts\".\"tenant\", \"posts\".\"title\", \"posts\".\"author_id\" FROM \"posts\""
+    assert q.binds.is_empty()
+    assert q.values().is_empty()
+    assert q.placeholder_count() == 0
+    assert q.table == "posts"
+    assert q.path == []
+    let .Some(lite) = p.query_at(0, [], Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 0 }
+    }
+    assert lite.sql == q.sql
+    assert query_err(p, 9, [], Dialect.Postgres) == "unknown_stage"
+}
+
+test "a one level reads the parent's key column" {
+    let p = plan()?
+    let .Some(q) = p.query_at(1, keys([[Value.int(7)]]).view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert q.sql == "SELECT \"users\".\"id\", \"users\".\"name\" FROM \"users\" WHERE \"users\".\"id\" IN ($1)"
+    assert q.binds.len() == 1
+    assert bind_columns(q) == ["id"]
+    assert q.path == ["author"]
+    assert q.table == "users"
+}
+
+test "a batched level is one IN read with ordered binds" {
+    let p = plan()?
+    let three = keys([[Value.int(1)], [Value.int(2)], [Value.int(3)]])
+    let .Some(pg) = p.query_at(2, three.view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 2 }
+    }
+    assert pg.sql == "SELECT \"comments\".\"id\", \"comments\".\"post_id\", \"comments\".\"body\", \"comments\".\"deleted\" FROM \"comments\" WHERE \"comments\".\"post_id\" IN ($1, $2, $3)"
+    assert pg.values() == [Value.int(1), Value.int(2), Value.int(3)]
+    assert bind_columns(pg) == ["post_id", "post_id", "post_id"]
+    assert pg.placeholder_count() == 3
+    assert pg.path == ["comments"]
+    let .Some(lite) = p.query_at(2, keys([[Value.int(1)], [Value.int(2)]]).view_of(), Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 2 }
+    }
+    assert lite.sql == "SELECT \"comments\".\"id\", \"comments\".\"post_id\", \"comments\".\"body\", \"comments\".\"deleted\" FROM \"comments\" WHERE \"comments\".\"post_id\" IN (?1, ?2)"
+    assert lite.values() == [Value.int(1), Value.int(2)]
+}
+
+test "a level with no parent keys reads nothing" {
+    let p = plan()?
+    assert p.query_at(1, [], Dialect.Postgres)?.is_none()
+    assert p.query_at(2, [], Dialect.Sqlite)?.is_none()
+}
+
+test "a composite key is one row-value predicate per dialect" {
+    let p = Plan.new(tenant_shop()?, "posts")?.eager(["comments"], Eager.all())?
+    let both = keys([[Value.int(1), Value.text("a")], [Value.int(2), Value.text("b")]])
+    let .Some(pg) = p.query_at(1, both.view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert pg.sql.ends_with("WHERE (\"comments\".\"post_id\", \"comments\".\"post_tenant\") IN (($1, $2), ($3, $4))")
+    assert pg.binds.len() == 4
+    assert pg.placeholder_count() == 4
+    assert bind_columns(pg) == ["post_id", "post_tenant", "post_id", "post_tenant"]
+    assert pg.values() == [Value.int(1), Value.text("a"), Value.int(2), Value.text("b")]
+    let .Some(lite) = p.query_at(1, both.view_of(), Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert lite.sql.ends_with("WHERE ((\"comments\".\"post_id\" = ?1 AND \"comments\".\"post_tenant\" = ?2) OR (\"comments\".\"post_id\" = ?3 AND \"comments\".\"post_tenant\" = ?4))")
+    assert lite.values() == pg.values()
+    assert lite.placeholder_count() == 4
+}
+
+test "filters, order and a cap ride on the same statement" {
+    let capped = Eager.only(["body", "deleted"])
+        .with_filters([
+            Filter.Cmp { column: "deleted", op: BinOp.Eq, value: Value.bool(false) },
+            Filter.IsNull { column: "body" },
+        ])
+        .with_order([OrderTerm.desc("id"), OrderTerm.asc("body")])
+        .per_parent(2)
+    let p = Plan.new(shop()?, "posts")?.eager(["comments"], capped)?
+    let q = p.query_for_parent(1, Key.new([Value.int(9)]), Dialect.Postgres)?
+    assert q.sql == "SELECT \"comments\".\"body\", \"comments\".\"deleted\", \"comments\".\"post_id\" FROM \"comments\" WHERE \"comments\".\"post_id\" IN ($1) AND \"comments\".\"deleted\" = $2 AND \"comments\".\"body\" IS NULL ORDER BY \"comments\".\"id\" DESC, \"comments\".\"body\" ASC LIMIT 2"
+    assert q.values() == [Value.int(9), Value.bool(false)]
+    assert q.binds[1].column == "deleted"
+    assert p.queries_for([3, 6])? == 2
+}
+
+test "a filter follows the keys in placeholder order" {
+    let filtered = Eager.all().with_filters([
+        Filter.In { column: "name", values: [Value.text("ada"), Value.text("bob")] },
+        Filter.IsNotNull { column: "name" },
+    ])
+    let p = Plan.new(shop()?, "posts")?.eager(["author"], filtered)?
+    let .Some(pg) = p.query_at(1, keys([[Value.int(4)], [Value.int(5)]]).view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert pg.sql == "SELECT \"users\".\"id\", \"users\".\"name\" FROM \"users\" WHERE \"users\".\"id\" IN ($1, $2) AND \"users\".\"name\" IN ($3, $4) AND \"users\".\"name\" IS NOT NULL"
+    assert pg.values() == [Value.int(4), Value.int(5), Value.text("ada"), Value.text("bob")]
+    assert bind_columns(pg) == ["id", "id", "name", "name"]
+    assert pg.placeholder_count() == 4
+    let .Some(lite) = p.query_at(1, keys([[Value.int(4)]]).view_of(), Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert lite.sql.ends_with("WHERE \"users\".\"id\" IN (?1) AND \"users\".\"name\" IN (?2, ?3) AND \"users\".\"name\" IS NOT NULL")
+    assert lite.placeholder_count() == 3
+}
+
+test "a limited stage supports single and multiple keys" {
+    let capped = Eager.all().with_order([OrderTerm.desc("id")]).per_parent(3)
+    let p = Plan.new(shop()?, "posts")?.eager(["comments"], capped)?
+    let two = keys([[Value.int(1)], [Value.int(2)]])
+    assert p.query_at(1, two.view_of(), Dialect.Postgres)?.is_some()
+    let one = p.query_for_parent(1, Key.new([Value.int(1)]), Dialect.Sqlite)?
+    assert one.sql.contains("LIMIT 3")
+    assert one.sql.contains("?1")
+    assert one.values() == [Value.int(1)]
+    assert parent_err(p, 1, Key.new([Value.int(1), Value.int(2)]), Dialect.Sqlite) == "key_arity"
+    assert parent_err(p, 0, Key.new([Value.int(1)]), Dialect.Sqlite) == "not_batchable"
+}
+
+test "one shape covers every key of a level, in either dialect" {
+    let p = plan()?
+    let .Some(pg) = p.query_at(2, keys([[Value.int(1)], [Value.int(9)]]).view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 2 }
+    }
+    let .Some(other) = p.query_at(2, keys([[Value.text("x")]]).view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 2 }
+    }
+    let .Some(lite) = p.query_at(2, keys([[Value.int(2)], [Value.int(8)]]).view_of(), Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 2 }
+    }
+    assert pg.dialect != lite.dialect
+    assert pg.binds.len() == 2
+    assert pg.shape_of() == "SELECT \"comments\".\"id\", \"comments\".\"post_id\", \"comments\".\"body\", \"comments\".\"deleted\" FROM \"comments\" WHERE \"comments\".\"post_id\" IN (_)"
+    assert pg.shape_of() == other.shape_of()
+    assert pg.shape_of() == lite.shape_of()
+}

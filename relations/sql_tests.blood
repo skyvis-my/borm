@@ -1,0 +1,67 @@
+namespace bf_relations
+
+test "dialects number their own placeholders" {
+    assert Dialect.Postgres.placeholder(1) == "$1"
+    assert Dialect.Postgres.placeholder(42) == "$42"
+    assert Dialect.Sqlite.placeholder(1) == "?1"
+    assert Dialect.Sqlite.placeholder(42) == "?42"
+    assert Dialect.Postgres.name() == "postgres"
+    assert Dialect.Sqlite.name() == "sqlite"
+    assert Dialect.Postgres.supports_row_values()
+    assert !Dialect.Sqlite.supports_row_values()
+}
+
+test "identifiers are quoted and cannot escape their quotes" {
+    assert quote_ident("posts") == "\"posts\""
+    assert quote_ident("order") == "\"order\""
+    assert quote_ident("a\"b") == "\"a\"\"b\""
+    assert quote_ident("") == "\"\""
+}
+
+test "a built query keeps its SQL and its binds apart, in bind order" {
+    let sql = Sql.new(Dialect.Postgres)
+    sql.raw("SELECT * FROM \"posts\" WHERE \"author_id\" = ")
+    sql.bind("author_id", Value.int(7))
+    sql.raw(" AND \"title\" <> ")
+    sql.bind("title", Value.text("draft"))
+    let q = sql.into_query("posts", ["author"])
+    assert q.sql == "SELECT * FROM \"posts\" WHERE \"author_id\" = $1 AND \"title\" <> $2"
+    assert q.binds.len() == 2
+    assert q.binds[0].column == "author_id"
+    assert q.binds[0].value == Value.int(7)
+    assert q.binds[1].column == "title"
+    assert q.table == "posts"
+    assert q.path == ["author"]
+    assert q.values() == [Value.int(7), Value.text("draft")]
+    assert q.placeholder_count() == 2
+}
+
+priv fn two_binds(dialect: Dialect) -> Query {
+    let sql = Sql.new(dialect)
+    sql.raw("WHERE \"id\" IN (")
+    sql.bind("id", Value.int(1))
+    sql.raw(", ")
+    sql.bind("id", Value.int(2))
+    sql.raw(")")
+    sql.into_query("posts", [])
+}
+
+test "the same builder numbers placeholders per dialect" {
+    let pg_q = two_binds(Dialect.Postgres)
+    let lite_q = two_binds(Dialect.Sqlite)
+    assert pg_q.sql == "WHERE \"id\" IN ($1, $2)"
+    assert lite_q.sql == "WHERE \"id\" IN (?1, ?2)"
+    assert pg_q.values() == lite_q.values()
+    assert pg_q.placeholder_count() == lite_q.placeholder_count()
+    assert pg_q.binds.len() == 2
+}
+
+test "a query with no binds has no placeholders" {
+    let sql = Sql.new(Dialect.Sqlite)
+    sql.raw("SELECT 1")
+    let q = sql.into_query("users", [])
+    assert q.binds.is_empty()
+    assert q.values().is_empty()
+    assert q.placeholder_count() == 0
+    assert q.shape_of() == "SELECT 1"
+}

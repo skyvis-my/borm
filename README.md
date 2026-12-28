@@ -52,3 +52,9 @@ and schema reconstruction against disposable databases.
 Run `make d1-admin` for [D1 migration and catalog checks](d1kit/README.md).
 The suite uses disposable SQLite files and a simulated HTTP endpoint.
 It does not require Cloudflare credentials.
+
+## Load related rows
+
+Run `make eager` to exercise [eager relations](relations/README.md).
+The example loads three levels in three SQL statements and applies a
+separate limit to each author's posts.

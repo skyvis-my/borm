@@ -1,0 +1,36 @@
+namespace catalog.relations
+
+pub fn recent() -> bf_relations.Plan fails { bf_relations.RelationsError } {
+    let schema = bf_relations.Schema.new()
+        .with_table("authors", ["id", "name"])?
+        .with_table("posts", ["id", "author_id"])?
+        .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?
+        .with_one("author", "posts", "authors", [bf_relations.FieldPair.new("author_id", "id")])?
+    let latest = bf_relations.Eager.all().with_order([bf_relations.OrderTerm.desc("id")]).per_parent(2)
+    bf_relations.Plan.new(schema, "authors")?
+        .with_root(bf_relations.Eager.all().with_order([bf_relations.OrderTerm.asc("id")]))?
+        .eager(["posts"], latest)?
+        .eager(["posts", "author"], bf_relations.Eager.all())?
+}
+
+pub fn main() fails { NotFound, sql.Error, bf_relations.RelationsError } {
+    let plan = recent()?
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.os.env("BLOODFLOW_TEST_URL")?)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let run = bloodflow.sql_driver.load(plan)?
+            assert run.clean()
+            assert run.stats.by_stage == [1, 1, 1]
+            assert run.trees.len() == 3
+            let posts = run.trees[0].many("posts")?
+            assert posts.len() == 2
+            assert posts[0].value("id") == bf_relations.Value.int(13)
+            assert posts[1].value("id") == bf_relations.Value.int(12)
+            let .Some(author) = posts[0].one("author")? else { fail NotFound {} }
+            assert author.value("name") == bf_relations.Value.text("Ada")
+            assert run.trees[1].many("posts")?.len() == 2
+            assert run.trees[2].many("posts")?.is_empty()
+        }
+    }
+}

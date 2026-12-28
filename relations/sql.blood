@@ -1,0 +1,124 @@
+namespace bf_relations
+
+/// Which server a compiled statement targets. The two differ only in how a numbered
+/// placeholder is spelled and how a composite key list is written.
+@derive(Copy, Eq, Hash, Show)
+pub enum Dialect {
+    Postgres
+    Sqlite
+}
+
+pub fn Dialect.name(d: Dialect) -> str {
+    match d {
+        .Postgres => "postgres",
+        .Sqlite => "sqlite",
+    }
+}
+
+/// The placeholder for bind position `n`, counting from 1.
+pub fn Dialect.placeholder(d: Dialect, n: u64) -> str {
+    match d {
+        .Postgres => "$$${n}",
+        .Sqlite => "?${n}",
+    }
+}
+
+pub fn Dialect.supports_row_values(d: Dialect) -> bool {
+    match d {
+        .Postgres => true,
+        .Sqlite => false,
+    }
+}
+
+/// A quoted identifier. `"` inside a name is doubled, so a column called `a"b` cannot end the
+/// quoted span and reach the parser as SQL.
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+/// One positional bind and the column it feeds, so a caller can check order without parsing SQL.
+@derive(Eq, Show)
+pub struct Bind {
+    pub column: str
+    pub value: Value
+}
+
+/// A statement ready for the wire. `sql` carries only numbered placeholders; every value lives
+/// in `binds`, in placeholder order. Nothing is interpolated into the text.
+@derive(Eq, Show)
+pub struct Query {
+    pub table: str
+    pub path: Vec<str>
+    pub dialect: Dialect
+    pub sql: str
+    pub binds: Vec<Bind>
+}
+
+/// The bound values alone, in placeholder order.
+pub fn Query.values(q: Query) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for b in q.binds {
+        out.push(b.value.clone())
+    }
+    out
+}
+
+/// How many placeholders the text carries. Must always equal `q.binds.len()`.
+pub fn Query.placeholder_count(q: Query) -> u64 {
+    let marks = if q.dialect is .Postgres { "$" } else { "?" }
+    let count: u64 = 0
+    let at: u64 = 0
+    loop (at = at) {
+        let found = q.sql.find_from(marks, at) ?? q.sql.len()
+        if found >= q.sql.len() { break count }
+        let next = found + 1
+        if digit_run(q.sql, next) is .Some(_) { count += 1 }
+        continue(next)
+    }
+}
+
+priv fn digit_run(s: str, from: u64) -> Option<u64> {
+    let at = from
+    loop (at = at) {
+        if at >= s.len() {
+            break if at == from { .None } else { .Some(at - from) }
+        }
+        let b = s.byte(at)
+        if b < '0' || b > '9' {
+            if at == from { break .None }
+            break .Some(at - from)
+        }
+        continue(at + 1)
+    }
+}
+
+/// SQL text under construction, numbering placeholders as binds are appended.
+pub struct Sql {
+    priv dialect: Dialect
+    priv text: str
+    priv binds: Vec<Bind>
+}
+
+pub fn Sql.new(dialect: Dialect) -> Sql { Sql { dialect, text: "", binds: [] } }
+
+pub fn Sql.raw(mut s: Sql, part: str) { s.text.push(part) }
+
+pub fn Sql.quoted(mut s: Sql, part: str) { s.text.push(part) }
+
+pub fn Sql.text_of(s: Sql) -> str { s.text.clone() }
+
+pub fn Sql.binds_of(s: Sql) -> Vec<Bind> { s.binds.clone() }
+
+pub fn Sql.next(s: Sql) -> u64 { s.binds.len() + 1 }
+
+/// Append the placeholder for the next bind position and record its value.
+pub fn Sql.bind(mut s: Sql, move column: str, move value: Value) {
+    s.binds.push(Bind { column, value })
+    let n = s.binds.len()
+    s.text.push(s.dialect.placeholder(n))
+}
+
+pub fn Sql.into_query(move s: Sql, move table: str, move path: Vec<str>) -> Query {
+    Query { table, path, dialect: s.dialect, sql: s.text, binds: s.binds }
+}

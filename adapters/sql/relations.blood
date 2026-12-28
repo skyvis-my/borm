@@ -1,0 +1,52 @@
+namespace bloodflow.sql_driver
+
+priv fn bind_relation(value: bf_relations.Value) -> sql.Val {
+    match value {
+        .Null => .Null,
+        .Bool(v) => .Bool(v),
+        .Int(v) => .Int(v),
+        .Float(v) => .Real(v),
+        .Text(v) => .Text(v.clone()),
+    }
+}
+
+priv fn scalar(value: sql.Val) -> bf_relations.Value fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Bool(v) => .Bool(v),
+        .Int(v) => .Int(v),
+        .Real(v) => .Float(v),
+        .Text(v) => .Text(v.clone()),
+        _ => fail sql.Error.Decode,
+    }
+}
+
+/// Run all levels through the caller's Db layer, including any active InTx scope.
+pub fn load(move plan: bf_relations.Plan) -> bf_relations.LoaderRun
+    needs { sql.Db } fails { sql.Error, bf_relations.RelationsError } {
+    let dialect: bf_relations.Dialect = match sql.Db.dialect() {
+        .Postgres => .Postgres,
+        .Sqlite => .Sqlite,
+        _ => fail sql.Error.Usage,
+    }
+    let loader = bf_relations.Loader.new(plan, dialect)
+    for i in 0..loader.stage_count() {
+        let rows = Vec.new<bf_relations.Row>()
+        let queries = loader.queries(i)?
+        for q in queries {
+            let params = Vec.with_capacity<sql.Val>(q.binds.len())
+            for b in q.binds { params.push(bind_relation(b.value)) }
+            let .Rows(result) = sql.Db.run(.Auto, .Query, q.sql, params.view_of(), 0)? else {
+                fail sql.Error.Decode
+            }
+            for record in result.items {
+                if record.vals.len() != result.columns.len() { fail sql.Error.Decode }
+                let values = Vec.with_capacity<bf_relations.Value>(record.vals.len())
+                for v in record.vals { values.push(scalar(v)?) }
+                rows.push(bf_relations.Row.new(q.table.clone(), result.columns.clone(), values))
+            }
+        }
+        loader.feed(i, rows)?
+    }
+    loader.finish()?
+}

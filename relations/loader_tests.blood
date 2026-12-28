@@ -1,0 +1,184 @@
+namespace bf_relations
+
+priv fn load_plan(move opts: Eager) -> Plan fails { RelationsError } {
+    Plan.new(nest_schema()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], opts)?
+}
+
+priv fn three_posts() -> Vec<Row> {
+    [post(10, "hello", Value.int(1)), post(11, "world", Value.int(2)), post(12, "again", Value.int(1))]
+}
+
+priv fn two_users() -> Vec<Row> {
+    [user(1, "ada"), user(2, "bob")]
+}
+
+priv fn some_comments() -> Vec<Row> {
+    [comment(100, 10, "hi", Value.int(2)), comment(101, 11, "yo", Value.int(1))]
+}
+
+priv fn loader_err(move outcome: std.Result<LoaderRun, RelationsError>) -> str {
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn feed_err(mut l: Loader, index: u64, move rows: Vec<Row>) -> str {
+    let outcome = try l.feed(index, rows)
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn reason_names(a: Audit) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in a.offenders.view_of() {
+        let tag = if o.reason is .NotBatched { "not_batched" } else { "repeated_level" }
+        let path = std.text.join(o.path, ".")
+        let count = std.text.show(o.queries)
+        out.push("$path:$tag:$count")
+    }
+    out
+}
+
+test "a batched plan loads every level in one statement each" {
+    let ld = Loader.new(load_plan(Eager.all())?, Dialect.Postgres)
+    assert ld.stage_count() == 3
+    let root = ld.queries(0)?
+    assert root.len() == 1
+    assert root[0].sql.starts_with("SELECT \"posts\".\"id\"")
+    assert root[0].binds.is_empty()
+    ld.feed(0, three_posts())?
+    assert ld.keys_for(1)?.len() == 2
+    let authors = ld.queries(1)?
+    assert authors.len() == 1
+    assert authors[0].values() == [Value.int(1), Value.int(2)]
+    assert authors[0].sql.contains("IN ($1, $2)")
+    ld.feed(1, two_users())?
+    let comments = ld.queries(2)?
+    assert comments.len() == 1
+    assert comments[0].values() == [Value.int(10), Value.int(11), Value.int(12)]
+    ld.feed(2, some_comments())?
+    assert ld.row_counts() == [3, 2, 2]
+    assert ld.issued() == [1, 1, 1]
+    let stats = ld.stats()
+    assert stats.queries == 3
+    assert stats.rows == 7
+    assert stats.by_stage == [1, 1, 1]
+    let run = ld.finish()?
+    assert run.clean()
+    assert run.stats.queries == 3
+    assert run.audit.planned == 3
+    assert run.audit.expected == 3
+    assert run.audit.executed == 3
+    assert run.trees.len() == 3
+    assert run.trees[0].many("comments")?.len() == 1
+    assert run.trees[2].many("comments")?.is_empty()
+}
+
+test "keys are deduplicated and a null key is never bound" {
+    let ld = Loader.new(load_plan(Eager.all())?, Dialect.Sqlite)
+    ld.feed(0, [
+        post(10, "a", Value.int(1)),
+        post(11, "b", Value.int(1)),
+        post(12, "c", Value.null()),
+        post(13, "d", Value.int(2)),
+    ])?
+    let found = ld.keys_for(1)?
+    assert found.len() == 2
+    let tags: Vec<str> = []
+    for k in found.view_of() {
+        tags.push(k.tag())
+    }
+    assert tags == ["k1:i1", "k1:i2"]
+    let stmts = ld.queries(1)?
+    assert stmts.len() == 1
+    assert stmts[0].values() == [Value.int(1), Value.int(2)]
+    assert stmts[0].sql.ends_with("WHERE \"users\".\"id\" IN (?1, ?2)")
+}
+
+test "a level with no parent keys issues nothing" {
+    let ld = Loader.new(load_plan(Eager.all())?, Dialect.Postgres)
+    ld.queries(0)?
+    ld.feed(0, [])?
+    assert ld.queries(1)?.is_empty()
+    assert ld.queries(2)?.is_empty()
+    assert ld.keys_for(1)?.is_empty()
+    let run = ld.finish()?
+    assert run.trees.is_empty()
+    assert run.stats.queries == 1
+    assert run.audit.executed == 1
+    assert run.audit.expected == 1
+    assert run.clean()
+}
+
+test "a row cap batches all parent keys" {
+    let capped = Eager.all().with_order([OrderTerm.desc("id")]).per_parent(2)
+    let ld = Loader.new(load_plan(capped)?, Dialect.Postgres)
+    ld.queries(0)?
+    ld.feed(0, three_posts())?
+    let authors = ld.queries(1)?
+    assert authors.len() == 1
+    ld.feed(1, two_users())?
+    let stmts = ld.queries(2)?
+    assert stmts.len() == 1
+    assert stmts[0].sql.contains("ROW_NUMBER() OVER (PARTITION BY")
+    assert stmts[0].values() == [Value.int(10), Value.int(11), Value.int(12)]
+    ld.feed(2, some_comments())?
+    let run = ld.finish()?
+    assert run.clean()
+    assert run.stats.by_stage == [1, 1, 1]
+    assert run.audit.expected == 3
+    assert run.audit.executed == 3
+
+}
+
+test "the audit reports a level read more often than its budget" {
+    let ld = Loader.new(load_plan(Eager.all())?, Dialect.Postgres)
+    ld.queries(0)?
+    ld.feed(0, three_posts())?
+    ld.queries(1)?
+    ld.feed(1, two_users())?
+    ld.queries(2)?
+    ld.feed(2, some_comments())?
+    ld.queries(2)?
+    let a = ld.audit()
+    assert a.clean() == false
+    assert a.planned == 3
+    assert a.expected == 3
+    assert a.executed == 4
+    assert reason_names(a) == ["comments:repeated_level:2"]
+    assert loader_err(try ld.finish()) == "ok"
+}
+
+test "a loader refuses rows it cannot match back" {
+    let ld = Loader.new(load_plan(Eager.all())?, Dialect.Postgres)
+    assert feed_err(mut ld, 9, three_posts()) == "unknown_stage"
+    assert feed_err(mut ld, 0, some_comments()) == "wrong_table"
+    ld.feed(0, three_posts())?
+    assert ld.rows(0).len() == 3
+    assert ld.rows(1).is_empty()
+}
+
+test "sqlite and postgres drive the same plan to the same trees" {
+    let lite = Loader.new(load_plan(Eager.all())?, Dialect.Sqlite)
+    let pg = Loader.new(load_plan(Eager.all())?, Dialect.Postgres)
+    lite.feed(0, three_posts())?
+    pg.feed(0, three_posts())?
+    let lite_sql = lite.queries(1)?
+    let pg_sql = pg.queries(1)?
+    assert lite_sql[0].sql.contains("?1")
+    assert pg_sql[0].sql.contains("$1")
+    assert lite_sql[0].values() == pg_sql[0].values()
+    lite.feed(1, two_users())?
+    pg.feed(1, two_users())?
+    lite.feed(2, some_comments())?
+    pg.feed(2, some_comments())?
+    let lite_run = lite.finish()?
+    let pg_run = pg.finish()?
+    assert lite_run.trees == pg_run.trees
+    assert lite_run.stats == pg_run.stats
+}

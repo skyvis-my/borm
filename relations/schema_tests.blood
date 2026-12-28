@@ -1,0 +1,91 @@
+namespace bf_relations
+
+priv fn blog(move s: Schema) -> Schema fails { RelationsError } {
+    s.with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "title", "author_id", "tenant_id"])?
+        .with_table("comments", ["id", "post_id", "body"])?
+        .with_one("author", "posts", "users", [FieldPair.new("author_id", "id")])?
+        .with_many("comments", "posts", "comments", [FieldPair.new("id", "post_id")])?
+        .with_many("posts", "users", "posts", [FieldPair.new("id", "author_id")])?
+}
+
+/// The name of the error a refused schema edit carried, or "ok" when the edit was accepted.
+priv fn refused(move outcome: std.Result<Schema, RelationsError>) -> str {
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn table_fails(move name: str, move cols: Vec<str>) -> str {
+    refused(try Schema.new().with_table(name, cols))
+}
+
+test "schema keeps tables and relations in declaration order" {
+    let schema = blog(Schema.new())?
+    let tables: Vec<str> = []
+    for t in schema.tables() {
+        tables.push(t.name.clone())
+    }
+    assert tables == ["users", "posts", "comments"]
+    let declared: Vec<str> = []
+    for r in schema.relations_of("posts") {
+        declared.push(r.name.clone())
+    }
+    assert declared == ["author", "comments"]
+    assert schema.relations_of("comments").is_empty()
+    assert schema.relations().len() == 3
+    let .Some(posts) = schema.table("posts") else {
+        fail RelationsError.UnknownTable { name: "posts" }
+    }
+    assert posts.columns == ["id", "title", "author_id", "tenant_id"]
+    assert posts.has("author_id")
+    assert !posts.has("body")
+    assert posts.column_at("author_id") == .Some(2)
+    assert schema.table("nowhere").is_none()
+}
+
+test "schema resolves a relation by owner and name" {
+    let schema = blog(Schema.new())?
+    let .Some(author) = schema.relation("posts", "author") else {
+        fail RelationsError.UnknownRelation { table: "posts", name: "author" }
+    }
+    assert author.cardinality is .One
+    assert author.from == "posts"
+    assert author.to == "users"
+    assert author.pairs.len() == 1
+    assert author.pairs[0].local == "author_id"
+    assert author.pairs[0].foreign == "id"
+    let .Some(comments) = schema.relation("posts", "comments") else {
+        fail RelationsError.UnknownRelation { table: "posts", name: "comments" }
+    }
+    assert comments.cardinality is .Many
+    assert schema.relation("users", "author").is_none()
+    assert schema.relation("comments", "author").is_none()
+}
+
+test "schema refuses a bad table" {
+    assert table_fails("", ["id"]) == "empty_name"
+    assert table_fails("users", ["id", "id"]) == "duplicate_column"
+    assert table_fails("users", [""]) == "empty_name"
+    let base = Schema.new().with_table("users", ["id"])?
+    assert refused(try base.clone().with_table("users", ["id"])) == "duplicate_table"
+    assert refused(try base.with_table("posts", ["id"])) == "ok"
+    assert refused(try Schema.new().with_table("users", ["id"])) == "ok"
+}
+
+test "schema refuses a bad relation" {
+    let schema = blog(Schema.new())?
+    assert refused(try schema.clone().with_one("author", "posts", "users", [FieldPair.new("author_id", "id")]))
+        == "duplicate_relation"
+    assert refused(try schema.clone().with_many("ghost", "posts", "users", [])) == "empty_key"
+    assert refused(try schema.clone().with_many("ghost", "posts", "users", [FieldPair.new("missing", "id")]))
+        == "unknown_column"
+    assert refused(try schema.clone().with_many("ghost", "posts", "users", [FieldPair.new("id", "missing")]))
+        == "unknown_column"
+    assert refused(try schema.clone().with_many("ghost", "nowhere", "users", [FieldPair.new("id", "id")]))
+        == "unknown_table"
+    assert refused(try schema.clone().with_many("ghost", "posts", "nowhere", [FieldPair.new("id", "id")]))
+        == "unknown_table"
+    assert refused(try schema.with_one("", "posts", "users", [FieldPair.new("id", "id")])) == "empty_name"
+}

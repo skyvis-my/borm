@@ -1,0 +1,144 @@
+namespace bf_relations
+
+priv fn flat_plan() -> Plan fails { RelationsError } {
+    Plan.new(nest_schema()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], Eager.all())?
+}
+
+priv fn capped_plan() -> Plan fails { RelationsError } {
+    let capped = Eager.all().with_order([OrderTerm.desc("id")]).per_parent(5)
+    Plan.new(nest_schema()?, "posts")?.eager(["comments"], capped)?
+}
+
+priv fn audit_err(move outcome: std.Result<Audit, RelationsError>) -> str {
+    match outcome.err() {
+        .Some(e) => RelationsError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn offender(a: Audit, at: u64) -> str {
+    let .Some(o) = a.offenders.get_cloned(at) else { return "none" }
+    let tag = if o.reason is .NotBatched { "not_batched" } else { "repeated_level" }
+    let path = std.text.join(o.path, ".")
+    let parents = std.text.show(o.parents)
+    let queries = std.text.show(o.queries)
+    "$path:$tag:$parents:$queries"
+}
+
+test "a batched plan costs one statement per level, whatever the row counts" {
+    let p = flat_plan()?
+    assert p.query_count() == 3
+    let a = p.audit([1000, 900, 2500], [1, 1, 1])
+    assert a.planned == 3
+    assert a.expected == 3
+    assert a.executed == 3
+    assert a.clean()
+    assert a.offenders.is_empty()
+    assert a.check()?.clean()
+    let shape = p.audit_shape()
+    assert shape.expected == 3
+    assert shape.executed == 0
+    assert shape.clean()
+}
+
+test "a capped plan flags manual per-parent execution" {
+    let p = capped_plan()?
+    assert p.batches_everything()
+    assert p.per_parent_paths() == [["comments"]]
+    let a = p.audit([40, 0], [1, 40])
+    assert a.clean() == false
+    assert a.expected == 2
+    assert a.executed == 41
+    assert a.planned == 2
+    assert offender(a, 0) == "comments:not_batched:40:40"
+    assert offender(a, 1) == "none"
+    assert a.paths() == [["comments"]]
+    let shape = p.audit_shape()
+    assert shape.clean()
+    assert audit_err(try a.clone().check()) == "nplus_one"
+}
+
+test "a level read twice as often as budgeted is reported" {
+    let p = flat_plan()?
+    let a = p.audit([3, 3, 6], [1, 2, 1])
+    assert a.expected == 3
+    assert a.executed == 4
+    assert a.clean() == false
+    assert offender(a, 0) == "author:repeated_level:3:2"
+    let worst = p.audit([3, 3, 6], [2, 1, 4])
+    assert worst.executed == 7
+    assert worst.offenders.len() == 2
+    let none = p.audit([3, 3, 6], [0, 0, 0])
+    assert none.clean()
+    assert none.executed == 0
+}
+
+test "a statement shape ignores the values it bound" {
+    let p = flat_plan()?
+    let .Some(root) = p.query_at(0, [], Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 0 }
+    }
+    assert root.shape_of() == "SELECT \"posts\".\"id\", \"posts\".\"title\", \"posts\".\"author_id\" FROM \"posts\""
+    let one_key: Vec<Key> = [Key.new([Value.int(1)])]
+    let many_keys: Vec<Key> = [Key.new([Value.int(22)]), Key.new([Value.text("long value")])]
+    let .Some(a) = p.query_at(1, one_key.view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    let .Some(b) = p.query_at(1, many_keys.view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert a.shape_of() == "SELECT \"users\".\"id\", \"users\".\"name\" FROM \"users\" WHERE \"users\".\"id\" IN (_)"
+    assert a.shape_of() == b.shape_of()
+    assert a.sql != b.sql
+    let capped = capped_plan()?
+    let first = capped.query_for_parent(1, Key.new([Value.int(7)]), Dialect.Postgres)?
+    let second = capped.query_for_parent(1, Key.new([Value.int(8)]), Dialect.Postgres)?
+    assert first.shape_of() == second.shape_of()
+    assert first.sql.contains("$1")
+    assert second.sql.contains("$1")
+    assert first.values() != second.values()
+    assert first.shape_of().contains("LIMIT 5")
+}
+
+test "repeated shapes find a correlated read in a raw statement log" {
+    let p = flat_plan()?
+    let log: Vec<Query> = []
+    let .Some(root) = p.query_at(0, [], Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 0 }
+    }
+    log.push(root.clone())
+    let ids: Vec<i64> = [1, 2, 3]
+    for id in ids.view_of() {
+        let single: Vec<Key> = [Key.new([Value.int(id)])]
+        let .Some(level) = p.query_at(1, single.view_of(), Dialect.Sqlite)? else {
+            fail RelationsError.UnknownStage { index: 1 }
+        }
+        log.push(level)
+    }
+    let last_key: Vec<Key> = [Key.new([Value.int(4)])]
+    let .Some(last) = p.query_at(2, last_key.view_of(), Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 2 }
+    }
+    log.push(last.clone())
+    let found = repeated_shapes(log)
+    assert found.len() == 1
+    let .Some(one) = found.get_cloned(0) else {
+        fail RelationsError.NplusOne { path: ["author"], queries: 3, reason: NplusReason.RepeatedLevel }
+    }
+    assert one.path == ["author"]
+    assert one.reason is .RepeatedLevel
+    assert one.queries == 3
+        let pair: Vec<Query> = [root, last]
+    assert repeated_shapes(pair).is_empty()
+}
+
+test "an empty log has no shapes to repeat" {
+    assert repeated_shapes([]).is_empty()
+    let clean = Audit { planned: 0, expected: 0, executed: 0, offenders: [] }
+    assert clean.clean()
+    assert clean.paths().is_empty()
+    assert offender(clean, 0) == "none"
+    assert clean.check()?.planned == 0
+}

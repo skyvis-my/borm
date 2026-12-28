@@ -1,0 +1,482 @@
+namespace bf_relations
+
+/// One parent key tuple: the values a batched child read filters on.
+@derive(Eq, Show)
+pub struct Key {
+    pub tuple: Vec<Value>
+}
+
+pub fn Key.new(move tuple: Vec<Value>) -> Key { Key { tuple } }
+
+pub fn Key.values(k: Key) -> Vec<Value> { k.tuple.clone() }
+
+pub fn Key.tag(k: Key) -> str { key_tag(k.tuple.clone()) }
+
+priv fn qualified(table: str, column: str) -> str {
+    "${quote_ident(table)}.${quote_ident(column)}"
+}
+
+priv fn path_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// A level of an eager plan, already resolved against the schema: which table to read, which
+/// columns to project, and which parent columns select it.
+@derive(Eq, Show)
+pub struct Stage {
+    pub index: u64
+    pub parent: u64
+    pub path: Vec<str>
+    pub relation: str
+    pub table: str
+    pub columns: Vec<str>
+    pub cardinality: Cardinality
+    pub parent_keys: Vec<str>
+    pub own_keys: Vec<str>
+    pub filters: Vec<Filter>
+    pub order: Vec<OrderTerm>
+    pub limit: Option<u64>
+}
+
+pub fn Stage.is_root(s: Stage) -> bool { s.path.is_empty() }
+
+/// A child row cap applies independently to each parent key.
+pub fn Stage.per_parent(s: Stage) -> bool { !s.is_root() && s.limit.is_some() }
+
+pub fn Stage.name(s: Stage) -> str {
+    if s.is_root() { s.table.clone() } else { s.relation.clone() }
+}
+
+/// An explicit eager plan: a root read plus the levels to load beneath it. Nothing loads that this
+/// does not name, so a caller can count the round trips before running anything.
+pub struct Plan {
+    priv schema: Schema
+    priv stages: Vec<Stage>
+    priv depth_limit: u64
+}
+
+pub fn Plan.new(move schema: Schema, move root: str) -> Plan fails { RelationsError } {
+    let .Some(table) = schema.table(root) else { fail RelationsError.UnknownTable { name: root } }
+    let stage = Stage {
+        index: 0,
+        parent: 0,
+        path: [],
+        relation: "",
+        table: table.name.clone(),
+        columns: table.columns.clone(),
+        cardinality: Cardinality.Many,
+        parent_keys: [],
+        own_keys: [],
+        filters: [],
+        order: [],
+        limit: .None,
+    }
+    Plan { schema, stages: [stage], depth_limit: 8 }
+}
+
+/// How deep a plan may nest. Guards against an accidental cycle expanded forever.
+pub fn Plan.with_depth_limit(move p: Plan, n: u64) -> Plan {
+    p.depth_limit = n
+    p
+}
+
+pub fn Plan.depth_limit(p: Plan) -> u64 { p.depth_limit }
+
+pub fn Plan.stages(p: Plan) -> Vec<Stage> { p.stages.clone() }
+
+/// How many levels the plan has, root included. Equal to the round trips a fully batched plan costs.
+pub fn Plan.stage_count(p: Plan) -> u64 { p.stages.len() }
+
+pub fn Plan.stage_at(p: Plan, index: u64) -> Option<Stage> { p.stages.get_cloned(index) }
+
+pub fn Plan.root(p: Plan) -> Stage { p.stages[0].clone() }
+
+pub fn Plan.stage_for(p: Plan, path: [str]) -> Option<Stage> {
+    let found = p.stage_index(path) ?? (return .None)
+    p.stages.get_cloned(found)
+}
+
+pub fn Plan.stage_index(p: Plan, path: [str]) -> Option<u64> {
+    for i in 0..p.stages.len() {
+        if path_eq(p.stages[i].path.view_of(), path) { return .Some(i) }
+    }
+    .None
+}
+
+/// The levels planned directly beneath `path`. The root is `[]`.
+pub fn Plan.children_of(p: Plan, path: [str]) -> Vec<Stage> {
+    let out: Vec<Stage> = []
+    for s in p.stages.view_of() {
+        if s.path.len() == path.len() + 1 && path_eq(s.path.view_of()[..path.len()], path) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// The root read: every column of the root table, no filter.
+pub fn Plan.with_root(move p: Plan, move opts: Eager) -> Plan fails { RelationsError } {
+    let root = p.stages[0].clone()
+    let table = p.table_of(root.table.clone())?
+    let keys = Vec.new<str>()
+    for stage in p.stages.view_of() {
+        if stage.parent == 0 {
+            for k in stage.parent_keys { keys.push(k.clone()) }
+        }
+    }
+    p.stages[0].columns = p.project_keyed(table, opts.columns.view_of(), keys.view_of())?
+    p.stages[0].filters = p.check_filters(table, opts.filters.view_of(), root.path.clone())?
+    p.stages[0].order = p.check_order(table, opts.order.view_of())?
+    p.stages[0].limit = opts.limit
+    p
+}
+
+/// Add a level. `path` names the relations from the root, so `["posts", "comments"]` loads
+/// comments for the posts this plan already plans. Every step of the path must already be planned.
+pub fn Plan.eager(move p: Plan, move path: Vec<str>, move opts: Eager) -> Plan fails { RelationsError } {
+    if path.is_empty() { fail RelationsError.EmptyName { what: "relation" } }
+    if path.len() > p.depth_limit {
+        fail RelationsError.DepthExceeded { path, limit: p.depth_limit }
+    }
+    if p.stage_index(path.view_of()).is_some() { fail RelationsError.DuplicatePath { path } }
+
+    let parent_index = if path.len() == 1 {
+        0
+    } else {
+        let up = path.slice(0, path.len() - 1)
+        let .Some(found) = p.stage_index(up.view_of()) else {
+            fail RelationsError.MissingAncestor { path: path.clone() }
+        }
+        found
+    }
+    let .Some(parent) = p.stages.get_view(parent_index) else { return p }
+    let name = path[path.len() - 1].clone()
+    let .Some(rel) = p.schema.relation(parent.table.clone(), name) else {
+        fail RelationsError.UnknownRelation { table: parent.table.clone(), name }
+    }
+    let .Some(target) = p.schema.table(rel.to) else {
+        fail RelationsError.UnknownTable { name: rel.to.clone() }
+    }
+
+    let parent_keys: Vec<str> = []
+    let own_keys: Vec<str> = []
+    for pair in rel.pairs.view_of() {
+        parent_keys.push(pair.local.clone())
+        own_keys.push(pair.foreign.clone())
+    }
+    let columns = p.project_keyed(target, opts.columns.view_of(), own_keys.view_of())?
+    let filters = p.check_filters(target, opts.filters.view_of(), path.clone())?
+    let order = p.check_order(target, opts.order.view_of())?
+    if opts.limit.is_some() && order.is_empty() {
+        fail RelationsError.OrderRequired { path: path.clone() }
+    }
+
+    for key in parent_keys {
+        if !p.stages[parent_index].columns.contains(key) {
+            p.stages[parent_index].columns.push(key.clone())
+        }
+    }
+    p.stages.push(Stage {
+        index: p.stages.len(),
+        parent: parent_index,
+        path: path.clone(),
+        relation: name,
+        table: target.name.clone(),
+        columns,
+        cardinality: rel.cardinality,
+        parent_keys,
+        own_keys,
+        filters,
+        order,
+        limit: opts.limit,
+    })
+    p
+}
+
+priv fn Plan.table_of(p: Plan, move name: str) -> Table fails { RelationsError } {
+    let .Some(t) = p.schema.table(name) else { fail RelationsError.UnknownTable { name } }
+    t
+}
+
+/// The projection for a level, always extended with the columns that match it back to its parent.
+priv fn Plan.project_keyed(p: Plan, table: Table, want: [str], keys: [str]) -> Vec<str> fails { RelationsError } {
+    let out: Vec<str> = []
+    if want.is_empty() {
+        for c in table.columns.view_of() {
+            out.push(c.clone())
+        }
+    } else {
+        for c in want {
+            if !table.has(c) {
+                fail RelationsError.UnknownColumn { table: table.name.clone(), column: c.clone() }
+            }
+            if !out.contains(c) { out.push(c.clone()) }
+        }
+    }
+    for k in keys {
+        if !table.has(k) {
+            fail RelationsError.UnknownColumn { table: table.name.clone(), column: k.clone() }
+        }
+        if !out.contains(k) { out.push(k.clone()) }
+    }
+    out
+}
+
+priv fn Plan.check_filters(p: Plan, table: Table, want: [Filter], move path: Vec<str>) -> Vec<Filter> fails { RelationsError } {
+    let out: Vec<Filter> = []
+    for f in want {
+        let column = f.column()
+        if !table.has(column) {
+            fail RelationsError.UnknownColumn { table: table.name.clone(), column }
+        }
+        if f is .In { values } && values.is_empty() {
+            fail RelationsError.EmptyIn { path, column }
+        }
+        out.push(f.clone())
+    }
+    out
+}
+
+priv fn Plan.check_order(p: Plan, table: Table, want: [OrderTerm]) -> Vec<OrderTerm> fails { RelationsError } {
+    let out: Vec<OrderTerm> = []
+    for t in want {
+        if !table.has(t.column) {
+            fail RelationsError.UnknownColumn { table: table.name.clone(), column: t.column.clone() }
+        }
+        out.push(t.clone())
+    }
+    out
+}
+
+/// The number of round trips this plan costs, counting each level once. A plan that batches
+/// everything stays flat as rows grow.
+pub fn Plan.query_count(p: Plan) -> u64 { p.stages.len() }
+
+pub fn Plan.eager_count(p: Plan) -> u64 {
+    if p.stages.len() == 0 { 0 } else { p.stages.len() - 1 }
+}
+
+/// Levels with an independent limit for each parent.
+pub fn Plan.per_parent_paths(p: Plan) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for s in p.stages.view_of() {
+        if s.per_parent() { out.push(s.path.clone()) }
+    }
+    out
+}
+
+pub fn Plan.batches_everything(p: Plan) -> bool { p.stages.len() > 0 }
+
+/// Round trips for a given row count per level: `rows[i]` is how many rows level `i` returned.
+/// Counts are upper bounds when all join keys on a nonempty parent are null.
+pub fn Plan.queries_for(p: Plan, rows: Vec<u64>) -> u64 fails { RelationsError } {
+    let total: u64 = 0
+    for s in p.stages.view_of() {
+        if s.is_root() {
+            total += 1
+            continue
+        }
+        let .Some(parents) = rows.get_cloned(s.parent) else {
+            fail RelationsError.UnknownStage { index: s.parent }
+        }
+        if parents > 0 { total += 1 }
+    }
+    total
+}
+
+/// SQL for one level. `keys` are the parent key tuples, in parent row order and already
+/// deduplicated. A level below the root with no keys has nothing to load, so it yields no query
+/// rather than an unfiltered read of the whole table.
+pub fn Plan.query_at(p: Plan, index: u64, keys: [Key], move dialect: Dialect) -> Option<Query> fails { RelationsError } {
+    let .Some(stage) = p.stages.get_cloned(index) else {
+        fail RelationsError.UnknownStage { index }
+    }
+    if !stage.is_root() && keys.is_empty() { return .None }
+    if !stage.is_root() {
+        for key in keys {
+            if key.tuple.len() != stage.parent_keys.len() {
+                fail RelationsError.KeyArity { path: stage.path.clone(), wanted: stage.parent_keys.len(), got: key.tuple.len() }
+            }
+        }
+    }
+    .Some(p.render(stage, keys, dialect))
+}
+
+/// The query that loads one parent row's children. Use query_at for multiple parents.
+pub fn Plan.query_for_parent(p: Plan, index: u64, key: Key, move dialect: Dialect) -> Query fails { RelationsError } {
+    let .Some(stage) = p.stages.get_cloned(index) else {
+        fail RelationsError.UnknownStage { index }
+    }
+    if !stage.per_parent() {
+        fail RelationsError.NotBatchable { path: stage.path.clone() }
+    }
+    if key.tuple.len() != stage.parent_keys.len() {
+        fail RelationsError.KeyArity { path: stage.path.clone(), wanted: stage.parent_keys.len(), got: key.tuple.len() }
+    }
+    p.render(stage, [key.clone()], dialect)
+}
+
+priv fn render_order(mut sql: Sql, stage: Stage) {
+    for i in 0..stage.order.len() {
+        if i > 0 { sql.raw(", ") }
+        let .Some(term) = stage.order.get_view(i) else { break }
+        sql.raw(qualified(stage.table, term.column.clone()))
+        sql.raw(" ")
+        sql.raw(term.direction.sql())
+    }
+}
+
+priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Query {
+    let sql = Sql.new(dialect)
+    let ranked = stage.per_parent() && keys.len() > 1
+    let rank = "__bf_rank"
+    if ranked {
+        while stage.columns.contains(rank) { rank.push("_") }
+        sql.raw("SELECT ")
+        for i in 0..stage.columns.len() {
+            if i > 0 { sql.raw(", ") }
+            sql.raw(quote_ident(stage.columns[i]))
+        }
+        sql.raw(" FROM (")
+    }
+    sql.raw("SELECT ")
+    for i in 0..stage.columns.len() {
+        if i > 0 { sql.raw(", ") }
+        sql.raw(qualified(stage.table, stage.columns[i].clone()))
+    }
+    if ranked {
+        sql.raw(", ROW_NUMBER() OVER (PARTITION BY ")
+        for i in 0..stage.own_keys.len() {
+            if i > 0 { sql.raw(", ") }
+            sql.raw(qualified(stage.table, stage.own_keys[i]))
+        }
+        sql.raw(" ORDER BY ")
+        render_order(mut sql, stage)
+        sql.raw(") AS ")
+        sql.raw(quote_ident(rank))
+    }
+    sql.raw(" FROM ")
+    sql.raw(quote_ident(stage.table))
+
+    let filtered = false
+    if !stage.is_root() && !keys.is_empty() {
+        sql.raw(" WHERE ")
+        p.render_keys(mut sql, stage, keys, dialect)
+        filtered = true
+    }
+    for f in stage.filters.view_of() {
+        sql.raw(if filtered { " AND " } else { " WHERE " })
+        p.render_filter(mut sql, stage.table, f)
+        filtered = true
+    }
+    if ranked {
+        sql.raw(") AS bf_children WHERE ")
+        sql.raw(quote_ident(rank))
+        sql.raw(" <= ")
+        sql.raw(std.text.show(stage.limit ?? 0))
+        sql.raw(" ORDER BY ")
+        sql.raw(quote_ident(rank))
+    } else {
+        if !stage.order.is_empty() {
+            sql.raw(" ORDER BY ")
+            render_order(mut sql, stage)
+        }
+        if stage.limit is .Some(n) {
+            sql.raw(" LIMIT ")
+            sql.raw(std.text.show(n))
+        }
+    }
+    sql.into_query(stage.table.clone(), stage.path.clone())
+}
+
+/// The key predicate for one level: one column uses `IN`, and a composite key uses a row-value
+/// `IN` on Postgres or an OR of AND groups on SQLite, which has no row-value constructor.
+priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], dialect: Dialect) {
+    if stage.own_keys.len() == 1 {
+        let only = stage.own_keys[0].clone()
+        sql.raw(qualified(stage.table, only))
+        sql.raw(" IN (")
+        for i in 0..keys.len() {
+            if i > 0 { sql.raw(", ") }
+            let v = keys[i].tuple.get_cloned(0) ?? Value.null()
+            sql.bind(only.clone(), v)
+        }
+        sql.raw(")")
+        return
+    }
+    if dialect is .Postgres {
+        sql.raw("(")
+        for j in 0..stage.own_keys.len() {
+            if j > 0 { sql.raw(", ") }
+            sql.raw(qualified(stage.table, stage.own_keys[j].clone()))
+        }
+        sql.raw(") IN (")
+        for i in 0..keys.len() {
+            if i > 0 { sql.raw(", ") }
+            sql.raw("(")
+            p.render_tuple(mut sql, stage, keys, i)
+            sql.raw(")")
+        }
+        sql.raw(")")
+    } else {
+        sql.raw("(")
+        for i in 0..keys.len() {
+            if i > 0 { sql.raw(" OR ") }
+            sql.raw("(")
+            p.render_tuple_eq(mut sql, stage, keys, i)
+            sql.raw(")")
+        }
+        sql.raw(")")
+    }
+}
+
+priv fn Plan.render_tuple(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: u64) {
+    for j in 0..stage.own_keys.len() {
+        if j > 0 { sql.raw(", ") }
+        let v = keys[at].tuple.get_cloned(j) ?? Value.null()
+        sql.bind(stage.own_keys[j].clone(), v)
+    }
+}
+
+priv fn Plan.render_tuple_eq(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: u64) {
+    for j in 0..stage.own_keys.len() {
+        if j > 0 { sql.raw(" AND ") }
+        sql.raw(qualified(stage.table, stage.own_keys[j].clone()))
+        sql.raw(" = ")
+        let v = keys[at].tuple.get_cloned(j) ?? Value.null()
+        sql.bind(stage.own_keys[j].clone(), v)
+    }
+}
+
+priv fn Plan.render_filter(p: Plan, mut sql: Sql, table: str, f: Filter) {
+    match f {
+        .IsNull { column } => {
+            sql.raw(qualified(table, column))
+            sql.raw(" IS NULL")
+        }
+        .IsNotNull { column } => {
+            sql.raw(qualified(table, column))
+            sql.raw(" IS NOT NULL")
+        }
+        .Cmp { column, op, value } => {
+            sql.raw(qualified(table, column))
+            sql.raw(" ")
+            sql.raw(op.sql())
+            sql.raw(" ")
+            sql.bind(column.clone(), value.clone())
+        }
+        .In { column, values } => {
+            sql.raw(qualified(table, column))
+            sql.raw(" IN (")
+            for i in 0..values.len() {
+                if i > 0 { sql.raw(", ") }
+                sql.bind(column.clone(), values.get_cloned(i) ?? Value.null())
+            }
+            sql.raw(")")
+        }
+    }
+}

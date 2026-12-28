@@ -1,0 +1,98 @@
+namespace bf_relations
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Direction {
+    Asc
+    Desc
+}
+
+pub fn Direction.sql(d: Direction) -> str {
+    match d {
+        .Asc => "ASC",
+        .Desc => "DESC",
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct OrderTerm {
+    pub column: str
+    pub direction: Direction
+}
+
+pub fn OrderTerm.asc(move column: str) -> OrderTerm { OrderTerm { column, direction: Direction.Asc } }
+
+pub fn OrderTerm.desc(move column: str) -> OrderTerm { OrderTerm { column, direction: Direction.Desc } }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BinOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fn BinOp.sql(op: BinOp) -> str {
+    match op {
+        .Eq => "=",
+        .Ne => "<>",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+    }
+}
+
+/// A condition on one column. Every arm that carries a value contributes a bind, so the SQL text
+/// never holds a caller value.
+@derive(Eq, Show)
+pub enum Filter {
+    IsNull { column: str }
+    IsNotNull { column: str }
+    Cmp { column: str, op: BinOp, value: Value }
+    In { column: str, values: Vec<Value> }
+}
+
+pub fn Filter.column(f: Filter) -> str {
+    match f {
+        .IsNull { column } => column.clone(),
+        .IsNotNull { column } => column.clone(),
+        .Cmp { column, .. } => column.clone(),
+        .In { column, .. } => column.clone(),
+    }
+}
+
+/// How one level of an eager plan is read. An empty `columns` projects the whole table; the join
+/// keys are always added, because without them a child row cannot be matched back to its parent.
+@derive(Eq, Show)
+pub struct Eager {
+    pub columns: Vec<str>
+    pub filters: Vec<Filter>
+    pub order: Vec<OrderTerm>
+    pub limit: Option<u64>
+}
+
+/// Read every column, in table order, with no filter and no limit.
+pub fn Eager.all() -> Eager { Eager { columns: [], filters: [], order: [], limit: .None } }
+
+/// Read only these columns. Join keys are added on top.
+pub fn Eager.only(move columns: Vec<str>) -> Eager {
+    Eager { columns, filters: [], order: [], limit: .None }
+}
+
+pub fn Eager.with_order(move e: Eager, move order: Vec<OrderTerm>) -> Eager {
+    e.order = order
+    e
+}
+
+pub fn Eager.with_filters(move e: Eager, move filters: Vec<Filter>) -> Eager {
+    e.filters = filters
+    e
+}
+
+/// Limit each parent independently using the specified ordering.
+pub fn Eager.per_parent(move e: Eager, n: u64) -> Eager {
+    e.limit = .Some(n)
+    e
+}

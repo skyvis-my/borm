@@ -1,0 +1,62 @@
+namespace bf_relations
+
+priv fn person(move id: i64, move label: str) -> Loaded {
+    Loaded.new(Row.new("people", ["id", "label"], [Value.int(id), Value.text(label)]))
+}
+
+priv fn loaded_tree() -> Loaded {
+    let root = person(1, "root")
+    root.children.push(LoadedChild {
+        relation: "tags",
+        cardinality: Cardinality.Many,
+        rows: [person(2, "a"), person(3, "b")],
+    })
+    root.children.push(LoadedChild {
+        relation: "boss",
+        cardinality: Cardinality.One,
+        rows: [],
+    })
+    root
+}
+
+test "a bare loaded row has a row and no relations" {
+    let solo = person(7, "solo")
+    assert solo.row.table == "people"
+    assert solo.value("label") == Value.text("solo")
+    assert solo.children.is_empty()
+    assert solo.has("tags") == false
+    assert solo.child("tags").is_none()
+    assert one_err(solo, "tags") == "not_loaded"
+    assert many_err(solo, "tags") == "not_loaded"
+}
+
+test "a level is found by relation name, in the order it was attached" {
+    let tree = loaded_tree()
+    assert tree.has("tags")
+    assert tree.has("boss")
+    assert tree.child_index("tags") == .Some(0)
+    assert tree.child_index("boss") == .Some(1)
+    let .Some(tags) = tree.child("tags") else {
+        fail RelationsError.NotLoaded { path: ["tags"] }
+    }
+    assert tags.count() == 2
+    assert tags.cardinality is .Many
+    assert tags.relation == "tags"
+    let .Some(boss) = tree.child("boss") else {
+        fail RelationsError.NotLoaded { path: ["boss"] }
+    }
+    assert boss.count() == 0
+    assert one_err(tree, "ghost") == "not_loaded"
+}
+
+test "one and many refuse the other cardinality instead of guessing" {
+    let tree = loaded_tree()
+    let tags = tree.many("tags")?
+    assert tags.len() == 2
+    assert tags[0].value("label") == Value.text("a")
+    assert tags[1].value("id") == Value.int(3)
+    assert one_err(tree, "tags") == "cardinality_mismatch"
+    assert many_err(tree, "boss") == "cardinality_mismatch"
+    assert tree.one("boss")?.is_none()
+    assert one_err(tree, "boss") == "ok"
+}

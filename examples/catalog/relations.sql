@@ -1,0 +1,4 @@
+CREATE TABLE authors(id BIGINT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE posts(id BIGINT PRIMARY KEY, author_id BIGINT REFERENCES authors);
+INSERT INTO authors VALUES (1,'Ada'),(2,'Ben'),(3,'Cara');
+INSERT INTO posts VALUES (11,1),(12,1),(13,1),(21,2),(22,2),(23,2),(31,NULL);

@@ -1,0 +1,87 @@
+namespace bf_relations
+
+/// Attach every planned level to the rows above it.
+///
+/// `rows[i]` is what level `i` returned, with `rows[0]` the root read. Levels are walked from the
+/// deepest down, so a level's own children are already attached before it is matched to its parent.
+/// That order visits a parent's levels from the last declared to the first, so each level is sealed
+/// on its way up: its child lists are reversed into declaration order, exactly once.
+pub fn Plan.assemble(p: Plan, rows: Vec<Vec<Row>>) -> Vec<Loaded> fails { RelationsError } {
+    let n = p.stage_count()
+    let loaded: Vec<Vec<Loaded>> = []
+    for i in 0..n {
+        let .Some(stage) = p.stage_at(i) else {
+            fail RelationsError.UnknownStage { index: i }
+        }
+        let list: Vec<Loaded> = []
+        if i >= rows.len() {
+            loaded.push(list)
+            continue
+        }
+        for r in rows[i].view_of() {
+            if r.table != stage.table {
+                fail RelationsError.WrongTable { path: stage.path.clone(), wanted: stage.table.clone(), got: r.table.clone() }
+            }
+            list.push(Loaded.new(r.clone()))
+        }
+        loaded.push(list)
+    }
+
+    for step in 0..n {
+        let i = n - 1 - step
+        if i == 0 { break }
+        let .Some(stage) = p.stage_at(i) else {
+            fail RelationsError.UnknownStage { index: i }
+        }
+        let kids = seal(std.mem.replace(mut loaded[i], []))
+        let buckets = bucket_rows(kids.view_of(), stage.own_keys.view_of())
+        let parents = std.mem.replace(mut loaded[stage.parent], [])
+        for parent in mut parents {
+            let matched: Vec<Loaded> = []
+            if !parent.row.has_null(stage.parent_keys.view_of()) {
+                let slots = buckets.get_cloned(key_tag(parent.row.key(stage.parent_keys.view_of()))) ?? []
+                for at in slots.view_of() {
+                    let .Some(kid) = kids.get_cloned(at) else { continue }
+                    matched.push(kid)
+                }
+            }
+            if stage.cardinality is .One && matched.len() > 1 {
+                fail RelationsError.DuplicateRows { path: stage.path.clone(), got: matched.len() }
+            }
+            parent.children.push(LoadedChild {
+                relation: stage.relation.clone(),
+                cardinality: stage.cardinality,
+                rows: matched,
+            })
+        }
+        loaded[stage.parent] = parents
+    }
+    if n == 0 { return [] }
+    seal(std.mem.replace(mut loaded[0], []))
+}
+
+/// Put one level's child lists into declaration order. A level is sealed once, on the way up, so
+/// the reversal is bounded by how many levels sit under each row.
+priv fn seal(move list: Vec<Loaded>) -> Vec<Loaded> {
+    for row in mut list {
+        row.children.reverse()
+    }
+    list
+}
+
+/// Child row indexes grouped by the tag of their join key, in the order the rows arrived. A row
+/// with a null key is dropped: it cannot match a parent under SQL's three-valued logic.
+priv fn bucket_rows(kids: [Loaded], keys: [str]) -> Map<str, Vec<u64>> {
+    let out = Map.new<str, Vec<u64>>()
+    let at = 0
+    for kid in kids {
+        if !kid.row.has_null(keys) {
+            let tag = key_tag(kid.row.key(keys))
+            let slot = out.remove(tag) ?? []
+            slot.push(at)
+            out.insert(tag, slot)
+        }
+        at += 1
+    }
+    out
+}

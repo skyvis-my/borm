@@ -1,0 +1,69 @@
+namespace bf_relations
+
+/// A scalar that relation SQL can bind, or a row can carry back.
+///
+/// Scope is what a relation needs: join columns, filter values and projected columns. Column
+/// types and precise decoding stay with the schema and codec work areas.
+@derive(Eq, Hash, Show)
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+}
+
+pub fn Value.null() -> Value { Value.Null }
+
+pub fn Value.bool(b: bool) -> Value { Value.Bool(b) }
+
+pub fn Value.int(n: i64) -> Value { Value.Int(n) }
+
+pub fn Value.float(f: f64) -> Value { Value.Float(f) }
+
+pub fn Value.text(move s: str) -> Value { Value.Text(s) }
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// A short label for diagnostics, never for SQL.
+pub fn Value.kind_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Float(_) => "float",
+        .Text(_) => "text",
+    }
+}
+
+/// A canonical spelling of one value, used to deduplicate parent keys.
+pub fn Value.tag(v: Value) -> str {
+    match v {
+        .Null => "n",
+        .Bool(b) => if b { "b1" } else { "b0" },
+        .Int(n) => "i$n",
+        .Float(f) => "d$f",
+        .Text(s) => "t${s.len()}:$s",
+    }
+}
+
+/// A canonical spelling of one whole key tuple. The leading arity keeps a two-field
+/// composite key distinct from a single text value that happens to look like one.
+pub fn key_tag(key: [Value]) -> str {
+    let out = "k${key.len()}"
+    for v in key {
+        out.push(":")
+        out.push(v.tag())
+    }
+    out
+}
+
+test "value.tag is collision free" {
+    assert Value.text("a").tag() == "t1:a"
+    assert Value.text("a:b").tag() != Value.text("a").tag()
+    assert key_tag([Value.text("a"), Value.text("b")]) != key_tag([Value.text("a:b")])
+    assert key_tag([Value.int(1), Value.int(22)]) == "k2:i1:i22"
+    assert key_tag([]) == "k0"
+    assert Value.null().tag() == "n"
+    assert Value.bool(false).kind_name() == "bool"
+}

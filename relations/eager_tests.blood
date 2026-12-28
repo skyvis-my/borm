@@ -1,0 +1,51 @@
+namespace bf_relations
+
+test "ordering and comparison render to their SQL keyword" {
+    assert Direction.Asc.sql() == "ASC"
+    assert Direction.Desc.sql() == "DESC"
+    let up = OrderTerm.asc("id")
+    let down = OrderTerm.desc("created_at")
+    assert up.column == "id"
+    assert up.direction is .Asc
+    assert down.direction.sql() == "DESC"
+    assert up != down
+    assert BinOp.Eq.sql() == "="
+    assert BinOp.Ne.sql() == "<>"
+    assert BinOp.Lt.sql() == "<"
+    assert BinOp.Le.sql() == "<="
+    assert BinOp.Gt.sql() == ">"
+    assert BinOp.Ge.sql() == ">="
+}
+
+test "every filter names the column it constrains" {
+    let named: Vec<Filter> = [
+        Filter.IsNull { column: "body" },
+        Filter.IsNotNull { column: "title" },
+        Filter.Cmp { column: "score", op: BinOp.Ge, value: Value.int(3) },
+        Filter.In { column: "state", values: [Value.text("open"), Value.text("done")] },
+    ]
+    let columns: Vec<str> = []
+    for f in named.view_of() {
+        columns.push(f.column())
+    }
+    assert columns == ["body", "title", "score", "state"]
+}
+
+test "an eager level starts wide and is narrowed by choice" {
+    let wide = Eager.all()
+    assert wide.columns.is_empty()
+    assert wide.filters.is_empty()
+    assert wide.order.is_empty()
+    assert wide.limit.is_none()
+    let narrowed = Eager.only(["id", "body"])
+        .with_filters([Filter.IsNull { column: "body" }])
+        .with_order([OrderTerm.asc("id")])
+    assert narrowed.columns == ["id", "body"]
+    assert narrowed.filters.len() == 1
+    assert narrowed.order.len() == 1
+    assert narrowed.limit.is_none()
+    let capped = narrowed.per_parent(3)
+    assert capped.limit == .Some(3)
+    assert capped.columns == ["id", "body"]
+    assert capped.order[0].column == "id"
+}

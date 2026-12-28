@@ -1,0 +1,149 @@
+namespace bf_relations
+
+/// What a plan costs versus what was actually run.
+@derive(Eq, Show)
+pub struct Audit {
+    pub planned: u64
+    pub expected: u64
+    pub executed: u64
+    pub offenders: Vec<NplusOne>
+}
+
+/// Why a level is expected to cost more than one round trip.
+@derive(Copy, Eq, Show)
+pub enum NplusReason {
+    /// The caller ran a separate capped query per parent.
+    NotBatched
+    /// The level was asked for more statements than its budget allows.
+    RepeatedLevel
+}
+
+@derive(Eq, Show)
+pub struct NplusOne {
+    pub path: Vec<str>
+    pub reason: NplusReason
+    pub parents: u64
+    pub queries: u64
+}
+
+pub fn Audit.clean(a: Audit) -> bool { a.offenders.is_empty() }
+
+pub fn Audit.paths(a: Audit) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for o in a.offenders.view_of() {
+        out.push(o.path.clone())
+    }
+    out
+}
+
+/// Turns a dirty audit into a failure, so a test or a guard can require a batched plan.
+pub fn Audit.check(move a: Audit) -> Audit fails { RelationsError } {
+    let .Some(first) = a.offenders.get_cloned(0) else { return a }
+    fail RelationsError.NplusOne { path: first.path.clone(), queries: first.queries, reason: first.reason }
+}
+
+/// Round trips for a plan, given the rows each level returned. `issued` may be empty to audit a
+/// plan before anything runs, which reports the cost a batched plan should have.
+pub fn Plan.audit(p: Plan, rows: Vec<u64>, issued: Vec<u64>) -> Audit {
+    let offenders: Vec<NplusOne> = []
+    let expected: u64 = 0
+    for s in p.stages.view_of() {
+        let parents = rows.get_cloned(s.parent) ?? 0
+        let budget = if parents == 0 && !s.is_root() { 0 } else { 1 }
+        expected += budget
+        let got = issued.get_cloned(s.index) ?? 0
+        if got > budget {
+            offenders.push(NplusOne { path: s.path.clone(), reason: if s.per_parent() && got == parents { .NotBatched } else { .RepeatedLevel }, parents, queries: got })
+        }
+    }
+    let executed: u64 = 0
+    for n in issued.view_of() {
+        executed += n
+    }
+    Audit { planned: p.stages.len(), expected, executed, offenders }
+}
+
+/// Estimate the plan budget before any rows have been loaded.
+pub fn Plan.audit_shape(p: Plan) -> Audit {
+    let rows: Vec<u64> = []
+    let issued: Vec<u64> = []
+    for s in p.stages.view_of() {
+        rows.push(if s.is_root() { 1 } else { 0 })
+        issued.push(0)
+    }
+    p.audit(rows, issued)
+}
+
+/// A statement with every numbered placeholder folded to `_`, and a run of placeholders folded to
+/// one. Two reads of the same level then compare equal whatever keys they bound, which is what
+/// makes a repeated level visible in a log of statements.
+pub fn Query.shape_of(q: Query) -> str {
+    let body = std.bytes.Bytes.new()
+    let mark: u8 = if q.dialect is .Postgres { '$' } else { '?' }
+    let last_was_mark = false
+    let i = 0
+    loop (i = i) {
+        if i >= q.sql.len() { break }
+        let c = q.sql.byte(i)
+        if c == ',' {
+            let j = skip_spaces(q.sql, i + 1)
+            if j < q.sql.len() && q.sql.byte(j) == mark && digit_run_at(q.sql, j + 1).is_some() {
+                continue(j)
+            }
+        }
+        if c == mark && digit_run_at(q.sql, i + 1) is .Some(width) {
+            if !last_was_mark { body.push_byte('_') }
+            last_was_mark = true
+            continue(i + 1 + width)
+        }
+        body.push_byte(c)
+        last_was_mark = false
+        continue(i + 1)
+    }
+    std.bytes.Bytes.into_str_lossy(move body)
+}
+
+/// Statements that repeat a shape more than the plan allows: a level read once per parent row.
+pub fn repeated_shapes(queries: Vec<Query>) -> Vec<NplusOne> {
+    let seen = Map.new<str, u64>()
+    let paths = Map.new<str, Vec<str>>()
+    for q in queries.view_of() {
+        let shape = q.shape_of()
+        let hits = seen.get_cloned(shape.clone()) ?? 0
+        seen.insert(shape.clone(), hits + 1)
+        if !paths.contains(shape.clone()) { paths.insert(shape, q.path.clone()) }
+    }
+    let out: Vec<NplusOne> = []
+    for entry in seen.entries() {
+        let shape = entry.0.clone()
+        let count = entry.1
+        if count <= 1 { continue }
+        out.push(NplusOne {
+            path: paths.get_cloned(shape) ?? [],
+            reason: NplusReason.RepeatedLevel,
+            parents: count,
+            queries: count,
+        })
+    }
+    out
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    loop (i = i) {
+        if i >= s.len() { break i }
+        if s.byte(i) == ' ' || s.byte(i) == '\n' { continue(i + 1) }
+        break i
+    }
+}
+
+priv fn digit_run_at(s: str, from: u64) -> Option<u64> {
+    let i = from
+    loop (i = i) {
+        if i >= s.len() { break if i == from { .None } else { .Some(i - from) } }
+        if s.byte(i) < '0' || s.byte(i) > '9' {
+            break if i == from { .None } else { .Some(i - from) }
+        }
+        continue(i + 1)
+    }
+}

@@ -1,0 +1,200 @@
+namespace bf_relations
+
+/// How many related rows one parent row can reach.
+@derive(Copy, Eq, Hash, Show)
+pub enum Cardinality {
+    One
+    Many
+}
+
+pub fn Cardinality.name(c: Cardinality) -> str {
+    match c {
+        .One => "one",
+        .Many => "many",
+    }
+}
+
+/// One equality of a join condition: a column on the table that owns the relation, and the
+/// column it points at on the related table. A composite key is several pairs, in order.
+@derive(Eq, Show)
+pub struct FieldPair {
+    pub local: str
+    pub foreign: str
+}
+
+pub fn FieldPair.new(move local: str, move foreign: str) -> FieldPair { FieldPair { local, foreign } }
+
+/// A named edge between two tables. `pairs` is the whole join condition, so a plan can batch a
+/// level by turning parent key tuples into one `IN` list.
+@derive(Eq, Show)
+pub struct Relation {
+    pub name: str
+    pub from: str
+    pub to: str
+    pub cardinality: Cardinality
+    pub pairs: Vec<FieldPair>
+}
+
+/// What is wrong with a schema or an eager plan.
+@derive(Eq, Show)
+pub enum RelationsError {
+    UnknownTable { name: str }
+    UnknownColumn { table: str, column: str }
+    EmptyName { what: str }
+    DuplicateColumn { table: str, column: str }
+    DuplicateTable { name: str }
+    DuplicateRelation { table: str, name: str }
+    EmptyKey { relation: str }
+    UnknownRelation { table: str, name: str }
+    DepthExceeded { path: Vec<str>, limit: u64 }
+    MissingAncestor { path: Vec<str> }
+    DuplicatePath { path: Vec<str> }
+    NotLoaded { path: Vec<str> }
+    UnknownStage { index: u64 }
+    EmptyIn { path: Vec<str>, column: str }
+    OrderRequired { path: Vec<str> }
+    NotBatchable { path: Vec<str> }
+    KeyArity { path: Vec<str>, wanted: u64, got: u64 }
+    DuplicateRows { path: Vec<str>, got: u64 }
+    WrongTable { path: Vec<str>, wanted: str, got: str }
+    CardinalityMismatch { path: Vec<str>, declared: Cardinality, asked: Cardinality }
+    PerParentLoad { path: Vec<str>, parents: u64 }
+    NplusOne { path: Vec<str>, queries: u64, reason: NplusReason }
+}
+
+/// A stable, machine-readable name for the kind of failure, so a caller can log or match on the
+/// shape of a refusal without depending on how a field happens to display.
+pub fn RelationsError.kind_name(e: RelationsError) -> str {
+    match e {
+        .UnknownTable { .. } => "unknown_table",
+        .UnknownColumn { .. } => "unknown_column",
+        .EmptyName { .. } => "empty_name",
+        .DuplicateColumn { .. } => "duplicate_column",
+        .DuplicateTable { .. } => "duplicate_table",
+        .DuplicateRelation { .. } => "duplicate_relation",
+        .EmptyKey { .. } => "empty_key",
+        .UnknownRelation { .. } => "unknown_relation",
+        .DepthExceeded { .. } => "depth_exceeded",
+        .MissingAncestor { .. } => "missing_ancestor",
+        .DuplicatePath { .. } => "duplicate_path",
+        .NotLoaded { .. } => "not_loaded",
+        .UnknownStage { .. } => "unknown_stage",
+        .EmptyIn { .. } => "empty_in",
+        .OrderRequired { .. } => "order_required",
+        .NotBatchable { .. } => "not_batchable",
+        .KeyArity { .. } => "key_arity",
+        .DuplicateRows { .. } => "duplicate_rows",
+        .WrongTable { .. } => "wrong_table",
+        .CardinalityMismatch { .. } => "cardinality_mismatch",
+        .PerParentLoad { .. } => "per_parent_load",
+        .NplusOne { .. } => "nplus_one",
+    }
+}
+
+/// A table an eager plan can read: a name and its columns, in declaration order. The full schema
+/// description belongs to the schema work area; this is what a plan needs to resolve a join and
+/// project a level.
+@derive(Eq, Show)
+pub struct Table {
+    pub name: str
+    pub columns: Vec<str>
+}
+
+pub fn Table.has(t: Table, column: str) -> bool { t.columns.contains(column) }
+
+pub fn Table.column_at(t: Table, column: str) -> Option<u64> {
+    for i in 0..t.columns.len() {
+        if t.columns[i] == column { return .Some(i) }
+    }
+    .None
+}
+
+/// An inventory of tables and the relations declared on them. Building a plan resolves against
+/// this once, so loading rows needs no schema lookups.
+pub struct Schema {
+    priv tables: Vec<Table>
+    priv relations: Vec<Relation>
+}
+
+pub fn Schema.new() -> Schema { Schema { tables: [], relations: [] } }
+
+pub fn Schema.tables(s: Schema) -> Vec<Table> { s.tables.clone() }
+
+pub fn Schema.relations(s: Schema) -> Vec<Relation> { s.relations.clone() }
+
+/// Register a table. Fails on an empty or repeated name, or a repeated column.
+pub fn Schema.with_table(move s: Schema, move name: str, move columns: Vec<str>) -> Schema fails { RelationsError } {
+    if name.is_empty() { fail RelationsError.EmptyName { what: "table" } }
+    for c in columns.view_of() {
+        if c.is_empty() { fail RelationsError.EmptyName { what: "column" } }
+    }
+    for t in s.tables.view_of() {
+        if t.name == name { fail RelationsError.DuplicateTable { name } }
+    }
+    for i in 0..columns.len() {
+        for j in (i + 1)..columns.len() {
+            if columns[i] == columns[j] {
+                fail RelationsError.DuplicateColumn { table: name.clone(), column: columns[j].clone() }
+            }
+        }
+    }
+    s.tables.push(Table { name, columns })
+    s
+}
+
+/// Declare a relation. Both tables, both column sides and the key arity are checked here, so a
+/// plan can assume a stored relation resolves.
+pub fn Schema.with_many(move s: Schema, move name: str, move from: str, move to: str, move pairs: Vec<FieldPair>) -> Schema fails { RelationsError } {
+    s.with_edge(name, from, to, Cardinality.Many, pairs)?
+}
+
+/// The `one` side of a relation: the owning table holds the key.
+pub fn Schema.with_one(move s: Schema, move name: str, move from: str, move to: str, move pairs: Vec<FieldPair>) -> Schema fails { RelationsError } {
+    s.with_edge(name, from, to, Cardinality.One, pairs)?
+}
+
+priv fn Schema.with_edge(move s: Schema, move name: str, move from: str, move to: str, cardinality: Cardinality, move pairs: Vec<FieldPair>) -> Schema fails { RelationsError } {
+    if name.is_empty() { fail RelationsError.EmptyName { what: "relation" } }
+    if pairs.is_empty() { fail RelationsError.EmptyKey { relation: name } }
+    let .Some(src) = s.table(from) else { fail RelationsError.UnknownTable { name: from.clone() } }
+    let .Some(dst) = s.table(to) else { fail RelationsError.UnknownTable { name: to.clone() } }
+    for r in s.relations.view_of() {
+        if r.from == from && r.name == name {
+            fail RelationsError.DuplicateRelation { table: from.clone(), name }
+        }
+    }
+    for p in pairs.view_of() {
+        if !src.has(p.local) {
+            fail RelationsError.UnknownColumn { table: from.clone(), column: p.local.clone() }
+        }
+        if !dst.has(p.foreign) {
+            fail RelationsError.UnknownColumn { table: to.clone(), column: p.foreign.clone() }
+        }
+    }
+    s.relations.push(Relation { name, from, to, cardinality, pairs })
+    s
+}
+
+pub fn Schema.table(s: Schema, name: str) -> Option<Table> {
+    for t in s.tables.view_of() {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The relation `name` declared on table `from`.
+pub fn Schema.relation(s: Schema, from: str, name: str) -> Option<Relation> {
+    for r in s.relations.view_of() {
+        if r.from == from && r.name == name { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// Relations declared on a table, in declaration order.
+pub fn Schema.relations_of(s: Schema, from: str) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for r in s.relations.view_of() {
+        if r.from == from { out.push(r.clone()) }
+    }
+    out
+}
