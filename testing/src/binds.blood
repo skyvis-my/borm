@@ -1,0 +1,346 @@
+namespace bf_testing
+
+/// Ordered-placeholder scanning, validation and rewriting.
+///
+/// Bloodflow renders `$1..$n` for PostgreSQL and `?1..?n` for SQLite and D1. These helpers prove a
+/// SQL string carries exactly one placeholder per bind, in ascending order, with no bare `?`, no
+/// gaps and no repeats, and that placeholders inside string literals, quoted identifiers, comments
+/// and PostgreSQL dollar-quoted bodies are never mistaken for binds.
+///
+/// Limits: block comments do not nest, and `E'...'` PostgreSQL escape strings are scanned with
+/// standard-quote rules (a backslash does not escape the closing quote).
+@derive(Eq, Show, Copy)
+pub enum BindError {
+    UnterminatedQuoted { at: u64 },
+    UnterminatedComment { at: u64 },
+    UnterminatedDollarQuote { at: u64 },
+    BarePlaceholder { at: u64 },
+    ZeroOrdinal { at: u64 },
+    OutOfOrder { at: u64, ordinal: u64, want: u64 },
+    WrongHead { at: u64, head: u8, want: u8 },
+    CountMismatch { placeholders: u64, binds: u64 },
+}
+
+@derive(Eq, Show, Copy)
+pub struct Placeholder {
+    /// Byte offset of the leading `$` or `?`.
+    pub at: u64,
+    /// Byte offset just past the last ordinal digit.
+    pub end: u64,
+    /// Leading byte: `$` on PostgreSQL, `?` on SQLite and D1.
+    pub head: u8,
+    /// 1-based ordinal taken verbatim from the SQL text.
+    pub ordinal: u64,
+}
+
+pub const DOLLAR_BYTE: u8 = 36
+pub const QUESTION_BYTE: u8 = 63
+
+const SINGLE_QUOTE: u8 = 39
+const DOUBLE_QUOTE: u8 = 34
+const BACKTICK: u8 = 96
+const HYPHEN: u8 = 45
+const SOLIDUS: u8 = 47
+const ASTERISK: u8 = 42
+const UNDERSCORE: u8 = 95
+const NEWLINE: u8 = 10
+const ZERO: u8 = 48
+const NINE: u8 = 57
+
+@derive(Copy)
+priv struct OrdinalRun {
+    value: u64,
+    end: u64,
+}
+
+priv fn byte_at(src: str, i: u64) -> u8 {
+    if i < src.len() { src.byte(i) } else { 0u8 }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= ZERO && c <= NINE
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == UNDERSCORE
+}
+
+/// Read a decimal run starting at `i`. `value` is 0 when no digit is present.
+priv fn read_ordinal(src: str, i: u64) -> OrdinalRun {
+    loop (j: u64 = i, value: u64 = 0) {
+        let c = byte_at(src, j)
+        if !is_digit(c) { break OrdinalRun { value: value, end: j } }
+        continue(j + 1, value * 10 + (c - ZERO).to_u64())
+    }
+}
+
+/// Index just past a quoted run opening at `i`. Doubled delimiters are escapes, not terminators.
+priv fn skip_quoted(src: str, i: u64, delim: u8) -> u64 fails { BindError } {
+    let n = src.len()
+    loop (j: u64 = i + 1) {
+        if j >= n { fail BindError.UnterminatedQuoted { at: i } }
+        if byte_at(src, j) == delim {
+            if byte_at(src, j + 1) == delim {
+                continue(j + 2)
+            }
+            return j + 1
+        }
+        continue(j + 1)
+    }
+}
+
+priv fn end_of_line(src: str, i: u64) -> u64 {
+    let n = src.len()
+    loop (j: u64 = i + 2) {
+        if j >= n { return n }
+        if byte_at(src, j) == NEWLINE { return j + 1 }
+        continue(j + 1)
+    }
+}
+
+priv fn end_of_block_comment(src: str, i: u64) -> u64 fails { BindError } {
+    let n = src.len()
+    loop (j: u64 = i + 2) {
+        if j >= n { fail BindError.UnterminatedComment { at: i } }
+        if byte_at(src, j) == ASTERISK && byte_at(src, j + 1) == SOLIDUS { return j + 2 }
+        continue(j + 1)
+    }
+}
+
+priv fn tag_matches(src: str, tag_at: u64, tag_len: u64, at: u64) -> bool {
+    loop (k: u64 = 0) {
+        if k >= tag_len { return true }
+        if byte_at(src, tag_at + k) != byte_at(src, at + k) { return false }
+        continue(k + 1)
+    }
+}
+
+/// Index of the closing `$` that terminates a dollar-quote tag, or the first byte that is not part
+/// of the tag name.
+priv fn dollar_tag_end(src: str, i: u64) -> u64 {
+    loop (j: u64 = i + 1) {
+        if !is_ident_start(byte_at(src, j)) { break j }
+        continue(j + 1)
+    }
+}
+
+/// Index just past a `$tag$ ... $tag$` or `$$ ... $$` body that opens at `i`.
+priv fn end_of_dollar_quote(src: str, i: u64) -> u64 fails { BindError } {
+    let n = src.len()
+    let tag_at = i + 1
+    let tag_end = dollar_tag_end(src, i)
+    if byte_at(src, tag_end) != DOLLAR_BYTE {
+        fail BindError.BarePlaceholder { at: i }
+    }
+    let tag_len = tag_end - tag_at
+    let body = tag_end + 1
+    loop (j: u64 = body) {
+        if j >= n { fail BindError.UnterminatedDollarQuote { at: i } }
+        if byte_at(src, j) == DOLLAR_BYTE && tag_matches(src, tag_at, tag_len, j + 1) {
+            let close = j + 1 + tag_len
+            if byte_at(src, close) == DOLLAR_BYTE { return close + 1 }
+        }
+        continue(j + 1)
+    }
+}
+
+/// One bind hole in source order, numbered or bare.
+@derive(Eq, Show, Copy)
+pub struct Hole {
+    /// Byte offset of the leading `$` or `?`.
+    pub at: u64,
+    /// Byte offset just past the last ordinal digit.
+    pub end: u64,
+    /// Leading byte: `$` on PostgreSQL, `?` on SQLite and D1.
+    pub head: u8,
+    /// Ordinal written in the SQL text, or `.None` for a bare `?`.
+    pub ordinal: Option<u64>,
+}
+
+/// Every bind hole, numbered or bare, in source order.
+///
+/// This is the permissive scan: `sql` renders SQLite with unnumbered `?`, and a fixture has to see
+/// those holes to rewrite them as `?1..?n`. Use `scan_placeholders` when bare holes are an error.
+pub fn scan_holes(src: str) -> Vec<Hole> fails { BindError } {
+    let out: Vec<Hole> = []
+    let n = src.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = byte_at(src, i)
+        if c == SINGLE_QUOTE || c == DOUBLE_QUOTE || c == BACKTICK {
+            continue(skip_quoted(src, i, c)?)
+        }
+        if c == HYPHEN && byte_at(src, i + 1) == HYPHEN {
+            continue(end_of_line(src, i))
+        }
+        if c == SOLIDUS && byte_at(src, i + 1) == ASTERISK {
+            continue(end_of_block_comment(src, i)?)
+        }
+        if c == DOLLAR_BYTE {
+            let run = read_ordinal(src, i + 1)
+            if run.end > i + 1 {
+                if run.value == 0 { fail BindError.ZeroOrdinal { at: i } }
+                out.push(Hole { at: i, end: run.end, head: DOLLAR_BYTE, ordinal: .Some(run.value) })
+                continue(run.end)
+            }
+            continue(end_of_dollar_quote(src, i)?)
+        }
+        if c == QUESTION_BYTE {
+            let run = read_ordinal(src, i + 1)
+            if run.end == i + 1 {
+                out.push(Hole { at: i, end: i + 1, head: QUESTION_BYTE, ordinal: .None })
+                continue(i + 1)
+            }
+            if run.value == 0 { fail BindError.ZeroOrdinal { at: i } }
+            out.push(Hole { at: i, end: run.end, head: QUESTION_BYTE, ordinal: .Some(run.value) })
+            continue(run.end)
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// Every placeholder, in source order. A bare `?` is refused.
+pub fn scan_placeholders(src: str) -> Vec<Placeholder> fails { BindError } {
+    let holes = scan_holes(src)?
+    let out: Vec<Placeholder> = []
+    for i in 0..holes.len() {
+        let h = holes[i]
+        match h.ordinal {
+            .Some(o) => out.push(Placeholder { at: h.at, end: h.end, head: h.head, ordinal: o }),
+            .None => fail BindError.BarePlaceholder { at: h.at },
+        }
+    }
+    out
+}
+
+/// Give every bind hole in `src` its 1-based ordinal in `backend`'s syntax.
+///
+/// Holes that are already numbered must carry the ordinal their position implies, so this doubles as
+/// a normalizer: `?` renders to `?1`, `$2, $1` is refused rather than silently reordered.
+pub fn number_binds(src: str, backend: Backend) -> str fails { BindError } {
+    let want_head = if backend == Backend.Postgres { DOLLAR_BYTE } else { QUESTION_BYTE }
+    let holes = scan_holes(src)?
+    let out: str = ""
+    let cursor: u64 = 0
+    for i in 0..holes.len() {
+        let h = holes[i]
+        let want = i + 1
+        if h.head != want_head {
+            fail BindError.WrongHead { at: h.at, head: h.head, want: want_head }
+        }
+        match h.ordinal {
+            .Some(o) => if o != want { fail BindError.OutOfOrder { at: h.at, ordinal: o, want: want } },
+            .None => (),
+        }
+        out.push(src[cursor..h.at])
+        out.push(backend.placeholder(want))
+        cursor = h.end
+    }
+    out.push(src[cursor..src.len()])
+    out
+}
+
+pub fn placeholder_count(src: str) -> u64 fails { BindError } {
+    scan_placeholders(src)?.len()
+}
+
+/// Assert `src` uses `backend`'s ordered placeholders, one per bind, ascending from 1.
+pub fn check_ordered_binds(src: str, backend: Backend, bind_count: u64) fails { BindError } {
+    let want_head = if backend == Backend.Postgres { DOLLAR_BYTE } else { QUESTION_BYTE }
+    let found = scan_placeholders(src)?
+    if found.len() != bind_count {
+        fail BindError.CountMismatch { placeholders: found.len(), binds: bind_count }
+    }
+    for i in 0..found.len() {
+        let p = found[i]
+        if p.head != want_head {
+            fail BindError.WrongHead { at: p.at, head: p.head, want: want_head }
+        }
+        if p.ordinal != i + 1 {
+            fail BindError.OutOfOrder { at: p.at, ordinal: p.ordinal, want: i + 1 }
+        }
+    }
+}
+
+/// Rewrite ordered placeholders from one backend's syntax to another's, preserving ordinals.
+/// Fails unless `src` is already a well-formed ordered run in `from` syntax.
+pub fn translate_ordered_binds(src: str, from: Backend, to: Backend) -> str fails { BindError } {
+    let want_head = if from == Backend.Postgres { DOLLAR_BYTE } else { QUESTION_BYTE }
+    let found = scan_placeholders(src)?
+    let out: str = ""
+    let cursor: u64 = 0
+    for i in 0..found.len() {
+        let p = found[i]
+        if p.head != want_head {
+            fail BindError.WrongHead { at: p.at, head: p.head, want: want_head }
+        }
+        if p.ordinal != i + 1 {
+            fail BindError.OutOfOrder { at: p.at, ordinal: p.ordinal, want: i + 1 }
+        }
+        out.push(src[cursor..p.at])
+        out.push(to.placeholder(p.ordinal))
+        cursor = p.end
+    }
+    out.push(src[cursor..src.len()])
+    out
+}
+
+/// Binds accumulated in the same order their placeholders are emitted, so ordinal and position
+/// cannot drift apart.
+pub struct BindList {
+    priv values: Vec<sql.Val>,
+}
+
+pub fn BindList.new() -> BindList {
+    BindList { values: [] }
+}
+
+/// Append one bind and return its 1-based ordinal, matching `Backend.placeholder`.
+pub fn BindList.push(mut b: BindList, move v: sql.Val) -> u64 {
+    b.values.push(v)
+    b.values.len()
+}
+
+/// Append a bind and return the placeholder text for `backend` in one step.
+pub fn BindList.slot(mut b: BindList, move v: sql.Val, backend: Backend) -> str {
+    let ordinal = b.push(v)
+    backend.placeholder(ordinal)
+}
+
+pub fn BindList.len(b: BindList) -> u64 {
+    b.values.len()
+}
+
+pub fn BindList.finish(move b: BindList) -> Vec<sql.Val> {
+    b.values
+}
+
+/// A rendered statement plus its positional binds, the unit parity assertions compare.
+@derive(Eq, Show)
+pub struct Rendered {
+    pub sql: str,
+    pub binds: Vec<sql.Val>,
+}
+
+/// Render a dialect-neutral `sql.Query` for `backend`, in that backend's ordered-bind syntax.
+///
+/// `sql` emits `$1..$n` for PostgreSQL and unnumbered `?` for SQLite, so the SQLite path is numbered
+/// here before it is checked. The result is the unit a parity assertion compares. Refusals arrive as
+/// `FixtureError.Bind` or `FixtureError.Db`, so a suite carries one error type end to end; callers
+/// that want the raw rows can compose `number_binds` and `check_ordered_binds` themselves.
+pub fn render_query(q: sql.Query, backend: Backend) -> Rendered fails { FixtureError } {
+    let built = q.build(backend.dialect()) catch { e => fail FixtureError.Db(e) }
+    let binds = built.1
+    let sql_text = number_binds(built.0, backend) catch { e => fail FixtureError.Bind(e) }
+    check_ordered_binds(sql_text, backend, binds.len()) catch { e => fail FixtureError.Bind(e) }
+    Rendered { sql: sql_text, binds: binds }
+}
+
+/// Render a dialect-neutral `sql.Template` for `backend`, with `P.slots()` filled from `p`.
+///
+/// Failures arrive as `FixtureError`, the type every assertion and sample app in this package
+/// reports, so a caller does not have to name two error rows to render one statement.
+pub fn render<P: sql.Params>(t: sql.Template<P>, p: P, backend: Backend) -> Rendered fails { FixtureError } {
+    render_query(t.bind(p), backend)?
+}

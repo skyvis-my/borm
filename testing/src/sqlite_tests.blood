@@ -1,0 +1,143 @@
+namespace bf_testing
+
+/// Whether the fixture file is still there. A failed stat counts as absent.
+priv fn visible(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError => false }
+}
+
+const QUESTION_OFFSET: u64 = 37
+
+test "tempfile fixture materialises its file on first write and deletes it on close" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-sqlite")?
+        errdefer { SqliteFixture.close(move f) }
+        let path = f.path.clone()
+        assert path.ends_with("fixture.sqlite")
+        assert !visible(path)
+        f.bootstrap()?
+        assert visible(path)
+        SqliteFixture.close(move f)
+        assert !visible(path)
+    }
+}
+
+test "bootstrap applies the synthetic schema" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-schema")?
+        errdefer { SqliteFixture.close(move f) }
+        let applied = f.bootstrap()?
+        assert applied == 5
+        assert f.has_table(USERS)?
+        assert f.has_table(POSTS)?
+        assert f.has_table(COMMENTS)?
+        assert !f.has_table("bf_no_such_table")?
+        SqliteFixture.close(move f)
+    }
+}
+
+test "ordered ?1 ?2 binds round-trip in position order" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-binds")?
+        errdefer { SqliteFixture.close(move f) }
+        f.bootstrap()?
+        let binds = BindList.new()
+        let ins = "INSERT INTO ${USERS} (email, name) VALUES (${binds.slot(sql.Val.Text("ada@example.com"), Backend.Sqlite)}, ${binds.slot(sql.Val.Text("Ada"), Backend.Sqlite)})"
+        let touched = f.exec_ordered(ins, binds.finish())?
+        assert touched == 1
+        let rows = f.query_ordered("SELECT id, email, name FROM ${USERS} WHERE email = ?1", [sql.Val.Text("ada@example.com")])?
+        assert rows.len() == 1
+        match rows.cell(0, 1) {
+            .Some(v) => match v {
+                bsqlite.OwnedVal.Text(b) => assert b.to_str()? == "ada@example.com"
+                _ => std.test.fail_msg("text bind landed in the wrong column")
+            }
+            .None => std.test.fail_msg("no row returned")
+        }
+        SqliteFixture.close(move f)
+    }
+}
+
+test "a bare placeholder is refused before any sqlite call" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-bare")?
+        errdefer { SqliteFixture.close(move f) }
+        match try f.exec_ordered("SELECT * FROM bf_users WHERE email = ?", [sql.Val.Text("x")]) {
+            .Err(FixtureError.Bind(BindError.BarePlaceholder { at })) => assert at == QUESTION_OFFSET
+            _ => std.test.fail_msg("bare ? reached the database")
+        }
+        SqliteFixture.close(move f)
+    }
+}
+
+test "bind count mismatch is refused" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-count")?
+        errdefer { SqliteFixture.close(move f) }
+        match try f.exec_ordered("UPDATE bf_users SET name = ?1 WHERE email = ?2", [sql.Val.Text("x")]) {
+            .Err(FixtureError.Bind(BindError.CountMismatch { placeholders, binds })) => {
+                assert placeholders == 2
+                assert binds == 1
+            }
+            _ => std.test.fail_msg("count mismatch reached the database")
+        }
+        SqliteFixture.close(move f)
+    }
+}
+
+test "unique constraint failures surface as sqlite errors" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-uniq")?
+        errdefer { SqliteFixture.close(move f) }
+        f.bootstrap()?
+        let one = [sql.Val.Text("dup@example.com"), sql.Val.Text("One")]
+        assert f.exec_ordered("INSERT INTO ${USERS} (email, name) VALUES (?1, ?2)", one)? == 1
+        let two = [sql.Val.Text("dup@example.com"), sql.Val.Text("Two")]
+        match try f.exec_ordered("INSERT INTO ${USERS} (email, name) VALUES (?1, ?2)", two) {
+            .Err(FixtureError.Sqlite(_)) => ()
+            _ => std.test.fail_msg("duplicate email was accepted")
+        }
+        let live = f.scalar_i64("SELECT COUNT(*) FROM ${USERS} WHERE email = ?1", [sql.Val.Text("dup@example.com")])?
+        assert live == .Some(1)
+        SqliteFixture.close(move f)
+    }
+}
+
+test "scoped with() tears the fixture down" {
+    provide { std.sys.Host } {
+        let count = SqliteFixture.with<i64, FixtureError>("bf-scoped", |mut f| -> i64 {
+            f.bootstrap()?
+            let one = [sql.Val.Text("s@example.com"), sql.Val.Text("S")]
+            f.exec_ordered("INSERT INTO ${USERS} (email, name) VALUES (?1, ?2)", one)?
+            match (f.scalar_i64("SELECT COUNT(*) FROM ${USERS}", []))? {
+                .Some(n) => n
+                .None => 0
+            }
+        })?
+        assert count == 1
+    }
+}
+
+test "coverage never books a sqlite run as d1 evidence" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-cov")?
+        errdefer { SqliteFixture.close(move f) }
+        assert f.coverage(Backend.Sqlite) == Coverage.Live
+        assert f.coverage(Backend.D1) == Coverage.SqliteStandIn
+        assert f.coverage(Backend.Postgres) == Coverage.NotRun
+        match try assert_d1_evidence(f.coverage(Backend.D1)) {
+            .Err(FixtureError.Mismatch { label, .. }) => assert label == "d1 coverage"
+            _ => std.test.fail_msg("sqlite stand-in was accepted as D1 evidence")
+        }
+        assert_d1_evidence(Coverage.Live)?
+        SqliteFixture.close(move f)
+    }
+}
+
+test "ext values are refused rather than guessed" {
+    let ext = sql.Val.Ext { dialect: sql.Dialect.Postgres, tag: 1700, binary: false, bytes: [] }
+    assert to_owned_val(ext).is_none()
+    match try to_owned_vals([ext]) {
+        .Err(BindError.BarePlaceholder { at }) => assert at == 0
+        _ => std.test.fail_msg("ext value was converted")
+    }
+}

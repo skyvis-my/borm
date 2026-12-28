@@ -1,0 +1,65 @@
+namespace bf_testing
+
+// Parity assertions over rendered statements. Every helper here reports `FixtureError` rather than
+// trapping, so a parity suite can collect results across backends and report all of them, and so
+// the same helper works in a test, an example and a CLI.
+
+/// Textual form of a value, for mismatch messages.
+pub fn shown<T: std.Show>(v: T) -> str {
+    std.text.show(v)
+}
+
+/// First difference between `got` and `want`, or `.None` when they agree.
+pub fn diff_rendered(label: str, got: Rendered, want: Rendered) -> Option<FixtureError> {
+    if got.sql != want.sql {
+        return .Some(FixtureError.Mismatch { label: label.clone(), got: shown(got.sql), want: shown(want.sql) })
+    }
+    if got.binds != want.binds {
+        return .Some(FixtureError.Mismatch { label: label.clone(), got: shown(got.binds), want: shown(want.binds) })
+    }
+    .None
+}
+
+/// Require two rendered statements to agree exactly, in SQL text and in bind order.
+pub fn assert_rendered(label: str, got: Rendered, want: Rendered) fails { FixtureError } {
+    match diff_rendered(label, got, want) {
+        .Some(e) => fail e
+        .None => ()
+    }
+}
+
+/// Require `pg` and `sqlite` to be the same statement in each backend's ordered-bind syntax.
+///
+/// Bind values must agree position for position; only the placeholder spelling may differ. This is
+/// the shape a per-dialect parity baseline has, where one query is rendered twice.
+pub fn assert_dialect_parity(label: str, pg: Rendered, sqlite: Rendered) fails { FixtureError } {
+    check_ordered_binds(pg.sql, Backend.Postgres, pg.binds.len()) catch { e => fail FixtureError.Bind(e) }
+    check_ordered_binds(sqlite.sql, Backend.Sqlite, sqlite.binds.len()) catch { e => fail FixtureError.Bind(e) }
+    if pg.binds != sqlite.binds {
+        fail FixtureError.Mismatch { label: label.clone(), got: shown(pg.binds), want: shown(sqlite.binds) }
+    }
+    let rewritten = translate_ordered_binds(pg.sql, Backend.Postgres, Backend.Sqlite) catch { e => fail FixtureError.Bind(e) }
+    if rewritten != sqlite.sql {
+        fail FixtureError.Mismatch { label: label.clone(), got: shown(rewritten), want: shown(sqlite.sql) }
+    }
+}
+
+/// Require a D1 statement and a SQLite statement to agree, and report what that agreement is worth.
+///
+/// D1 takes `?1`-style ordered binds like SQLite, so matching text only shows the statement is
+/// portable. It is not evidence about D1 semantics, hence the returned `Coverage.SqliteStandIn`.
+pub fn d1_sqlite_parity(label: str, d1: Rendered, sqlite: Rendered) -> Coverage fails { FixtureError } {
+    let _ = label
+    check_ordered_binds(d1.sql, Backend.D1, d1.binds.len()) catch { e => fail FixtureError.Bind(e) }
+    assert_rendered(label, d1, sqlite)?
+    Coverage.SqliteStandIn
+}
+
+/// Refuse a claim that a run covered D1 when it did not.
+pub fn assert_d1_evidence(coverage: Coverage) fails { FixtureError } {
+    match coverage {
+        Coverage.Live => ()
+        Coverage.SqliteStandIn => fail FixtureError.Mismatch { label: "d1 coverage", got: shown(Coverage.SqliteStandIn), want: shown(Coverage.Live) }
+        Coverage.NotRun => fail FixtureError.Mismatch { label: "d1 coverage", got: shown(Coverage.NotRun), want: shown(Coverage.Live) }
+    }
+}

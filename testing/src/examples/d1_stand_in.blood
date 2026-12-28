@@ -1,0 +1,82 @@
+namespace bf_testing.examples.d1_stand_in
+
+/// Sample app: why a green SQLite run says nothing about D1.
+///
+/// `blood run bf_testing.examples.d1_stand_in` renders one statement for D1 and for SQLite, shows
+/// that the two spellings are identical, then asks what the SQLite fixture proved. The answer is
+/// `Coverage.SqliteStandIn`, and `assert_d1_evidence` refuses to accept it as D1 coverage. That
+/// refusal is the point of the example: a local file database cannot stand in for a Worker binding,
+/// and the helpers are built so a suite cannot accidentally claim it did.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match try run() {
+            .Ok(code) => code
+            .Err(e) => {
+                tell("d1 stand-in example failed: ${std.text.show(e)}")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bf_testing.FixtureError } {
+    let d1 = render(bf_testing.Backend.D1)?
+    let sqlite = render(bf_testing.Backend.Sqlite)?
+    tell("d1 sql:     ${d1.sql}")
+    tell("sqlite sql: ${sqlite.sql}")
+    let stand_in = bf_testing.d1_sqlite_parity("lookup", d1, sqlite)?
+    tell("parity: same text, ${sqlite.binds.len()} ordered binds, so the statement is portable")
+    tell("coverage: ${std.text.show(stand_in)}")
+    match try bf_testing.assert_d1_evidence(stand_in) {
+        .Ok(_) => {
+            tell("unexpected: a SQLite stand-in was accepted as D1 evidence")
+            return 1u8
+        }
+        .Err(e) => tell("refused: ${e.detail()}")
+    }
+    check_invariants(d1, sqlite)?
+    let rows = run_on_sqlite(sqlite)?
+    tell("summary: ${rows} row on SQLite, D1 still unproven")
+    0u8
+}
+
+/// The rules this example relies on, asserted rather than narrated.
+priv fn check_invariants(d1: bf_testing.Rendered, sqlite: bf_testing.Rendered) fails { bf_testing.FixtureError } {
+    assert d1.sql == sqlite.sql
+    assert bf_testing.parity_touches_d1(bf_testing.Backend.D1, bf_testing.Backend.Sqlite)
+    assert !bf_testing.parity_touches_d1(bf_testing.Backend.Sqlite, bf_testing.Backend.Sqlite)
+    assert bf_testing.coverage_for(bf_testing.Backend.Sqlite, bf_testing.Backend.D1) == bf_testing.Coverage.SqliteStandIn
+    assert bf_testing.coverage_for(bf_testing.Backend.D1, bf_testing.Backend.D1) == bf_testing.Coverage.Live
+    assert bf_testing.coverage_for(bf_testing.Backend.Sqlite, bf_testing.Backend.Postgres) == bf_testing.Coverage.NotRun
+    bf_testing.assert_d1_evidence(bf_testing.Coverage.Live)?
+}
+
+/// Run the D1-spelled statement on a real throwaway file database.
+priv fn run_on_sqlite(move stmt: bf_testing.Rendered) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bf_testing.FixtureError } {
+    bf_testing.SqliteFixture.with<u64, bf_testing.FixtureError>("bf-d1-standin", |mut g| -> u64 {
+        let applied = g.bootstrap()?
+        tell("live: ${applied} schema statements applied to a temp file")
+        let binds = bf_testing.BindList.new()
+        let insert = "INSERT INTO ${bf_testing.USERS} (email, name, active) VALUES (${binds.slot(sql.Val.Text("ada@example.com"), bf_testing.Backend.Sqlite)}, ${binds.slot(sql.Val.Text("Ada"), bf_testing.Backend.Sqlite)}, ${binds.slot(sql.Val.Int(1), bf_testing.Backend.Sqlite)})"
+        let written = g.exec_ordered(insert, binds.finish())?
+        let slots = bf_testing.placeholder_count(insert) catch { e => fail bf_testing.FixtureError.Bind(e) }
+        tell("live: ${written} row through ${slots} ordered ?n binds")
+        let rows = g.query_ordered(stmt.sql, stmt.binds)?.len()
+        tell("live: the D1-spelled statement found ${rows} matching row")
+        tell("live: coverage for D1 is ${std.text.show(g.coverage(bf_testing.Backend.D1))}")
+        rows
+    })?
+}
+
+/// Render the canonical lookup for `backend`, binds included.
+priv fn render(backend: bf_testing.Backend) -> bf_testing.Rendered fails { bf_testing.FixtureError } {
+    let binds = bf_testing.BindList.new()
+    let text = bf_testing.lookup_by_email(backend, mut binds, "ada@example.com")
+    let r = bf_testing.Rendered { sql: text, binds: binds.finish() }
+    bf_testing.check_ordered_binds(r.sql, backend, r.binds.len()) catch { e => fail bf_testing.FixtureError.Bind(e) }
+    r
+}
+
+priv fn tell(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}

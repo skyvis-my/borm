@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native sqlite-native oracle catalog compound introspection schema-diff d1-admin eager host-check
+check: native sqlite-native oracle catalog compound introspection schema-diff migrations fixtures d1-admin eager host-check
 	tools/negative
 
 native: toolchain
@@ -94,3 +94,16 @@ sqlite-native: toolchain
 .PHONY: schema-diff
 schema-diff:
 	tools/with-postgres python3 -m unittest discover -t . -s diff
+
+.PHONY: migrations fixtures
+migrations: ddl
+	tools/with-postgres python3 -m unittest acceptance.test_migrations
+	python3 -W error::ResourceWarning -m unittest discover -s migrate/tests -t .
+
+fixtures: toolchain
+	mkdir -p build
+	testing/scripts/negative.sh
+	blood build bf_testing.examples.onboarding.main -o build/onboarding
+	blood build bf_testing.examples.d1_stand_in.main -o build/d1-stand-in
+	./build/d1-stand-in
+	tools/with-postgres --tcp tools/run-fixture

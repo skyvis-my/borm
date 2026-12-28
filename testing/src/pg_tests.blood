@@ -1,0 +1,155 @@
+namespace bf_testing
+
+// PostgreSQL fixture tests. Everything except the last two runs without a server: the gate that
+// decides whether to connect at all is pure text, and it is the part that could otherwise point a
+// test run at somebody's real database.
+
+const GOOD_URL: str = "postgres://svc:hunter2@127.0.0.1:5432/bf_fixture_parity"
+const PLAIN_URL: str = "postgres://127.0.0.1:5432/bf_fixture_plain"
+const PROD_URL: str = "postgres://svc:hunter2@db.internal:5432/billing"
+const SCHEMALESS: str = "postgres://127.0.0.1:5432"
+
+test "database name is read from the url text" {
+    assert pg_database_of(GOOD_URL) == .Some("bf_fixture_parity")
+    assert pg_database_of("postgresql://127.0.0.1/bf_x?sslmode=disable") == .Some("bf_x")
+    assert pg_database_of(SCHEMALESS).is_none()
+    assert pg_database_of("postgres://127.0.0.1/").is_none()
+    assert pg_database_of("postgres://127.0.0.1/?opt=1").is_none()
+    assert pg_database_of("mysql://127.0.0.1/bf_fixture_x").is_none()
+}
+
+test "only a prefixed database passes the disposable gate" {
+    assert assert_disposable_pg(GOOD_URL)? == "bf_fixture_parity"
+    assert assert_disposable_pg(PLAIN_URL)? == "bf_fixture_plain"
+    match try assert_disposable_pg(PROD_URL) {
+        .Err(PgRefusal.NotDisposable { database, want_prefix }) => {
+            assert database == "billing"
+            assert want_prefix == FIXTURE_DB_PREFIX
+        }
+        _ => std.test.fail_msg("a production-shaped database was accepted")
+    }
+    match try assert_disposable_pg(SCHEMALESS) {
+        .Err(PgRefusal.MissingDatabase { .. }) => ()
+        _ => std.test.fail_msg("a database-less url was accepted")
+    }
+    match try assert_disposable_pg("sqlite:///tmp/x.db") {
+        .Err(PgRefusal.WrongScheme { .. }) => ()
+        _ => std.test.fail_msg("a non-postgres url was accepted")
+    }
+}
+
+test "a refusal never carries the password" {
+    match try assert_disposable_pg(PROD_URL) {
+        .Err(r) => {
+            let text = pg_refusal_text(r)
+            assert !text.contains("hunter2")
+            assert text.contains("billing")
+        }
+        .Ok(_) => std.test.fail_msg("PROD_URL should be refused")
+    }
+    assert redact_url(GOOD_URL) == "postgres://***@127.0.0.1:5432/bf_fixture_parity"
+    assert redact_url(PLAIN_URL) == PLAIN_URL
+    assert redact_url("not a url") == "not a url"
+}
+
+test "pg_plan reads the environment and connects to nothing" {
+    provide { std.sys.Env.Empty } {
+        match pg_plan() {
+            .Skip { reason } => {
+                assert reason == PgRefusal.Unset { env: PG_URL_ENV }
+                assert pg_refusal_text(reason).contains(PG_URL_ENV)
+            }
+            .Connect { .. } => std.test.fail_msg("pg_plan wants to connect with no environment")
+        }
+    }
+    let blank = std.sys.EnvMap.from([(PG_URL_ENV, "")])?
+    provide { std.sys.Env.Fixed(blank) } {
+        assert pg_plan() == PgPlan.Skip { reason: PgRefusal.Empty { env: PG_URL_ENV } }
+    }
+    let prod = std.sys.EnvMap.from([(PG_URL_ENV, PROD_URL)])?
+    provide { std.sys.Env.Fixed(prod) } {
+        assert pg_plan() == PgPlan.Skip { reason: PgRefusal.NotDisposable { database: "billing", want_prefix: FIXTURE_DB_PREFIX } }
+    }
+    let good = std.sys.EnvMap.from([(PG_URL_ENV, PLAIN_URL)])?
+    provide { std.sys.Env.Fixed(good) } {
+        assert pg_plan() == PgPlan.Connect { url: PLAIN_URL }
+    }
+}
+
+test "connecting is refused before the socket for a non-disposable url" {
+    provide { std.sys.Host } {
+        match try PgFixture.connect(PROD_URL) {
+            .Err(FixtureError.Unsupported(text)) => {
+                assert text.contains(FIXTURE_DB_PREFIX)
+                assert !text.contains("hunter2")
+            }
+            .Err(e) => std.test.fail_msg("wrong refusal: ${std.text.show(e)}")
+            .Ok(f) => {
+                PgFixture.close(move f)
+                std.test.fail_msg("PgFixture.connect reached the network for a refused url")
+            }
+        }
+    }
+}
+
+test "coverage rules keep d1 and postgres honest" {
+    assert coverage_for(Backend.Postgres, Backend.Postgres) == Coverage.Live
+    assert coverage_for(Backend.Postgres, Backend.Sqlite) == Coverage.NotRun
+    assert coverage_for(Backend.Postgres, Backend.D1) == Coverage.NotRun
+    assert coverage_for(Backend.Sqlite, Backend.Sqlite) == Coverage.Live
+    assert coverage_for(Backend.Sqlite, Backend.Postgres) == Coverage.NotRun
+    assert coverage_for(Backend.Sqlite, Backend.D1) == Coverage.SqliteStandIn
+    assert coverage_for(Backend.D1, Backend.D1) == Coverage.Live
+    assert coverage_for(Backend.D1, Backend.Sqlite) == Coverage.NotRun
+}
+
+test "postgres fixture mirrors the sqlite parity baseline" {
+    provide { std.sys.Host } {
+        match pg_plan() {
+            .Skip { reason } => {
+                assert pg_refusal_text(reason).contains(PG_URL_ENV) || pg_refusal_text(reason).contains(FIXTURE_DB_PREFIX)
+                std.test.skip(pg_refusal_text(reason))
+            }
+            .Connect { url } => {
+                let f = PgFixture.connect(url)?
+                errdefer { PgFixture.close(move f) }
+                assert f.bootstrap()? == 5
+                assert f.coverage(Backend.Postgres) == Coverage.Live
+                assert f.coverage(Backend.D1) == Coverage.NotRun
+                let binds = BindList.new()
+                let insert = "INSERT INTO ${USERS} (email, name) VALUES (${binds.slot(sql.Val.Text("pg@example.com"), Backend.Postgres)}, ${binds.slot(sql.Val.Text("PG"), Backend.Postgres)})"
+                assert f.exec_ordered(insert, binds.finish())? == 1
+                let found = f.scalar("SELECT email FROM ${USERS} WHERE email = $1", [sql.Val.Text("pg@example.com")])?
+                assert found == .Some("pg@example.com")
+                let rendered = render_query(lookup_query(), Backend.Postgres)?
+                assert f.row_count(rendered)? == 0
+                assert f.reset()? == 3
+                PgFixture.close(move f)
+            }
+        }
+    }
+}
+
+test "postgres fixture refuses sqlite binds without sending them" {
+    provide { std.sys.Host } {
+        match pg_plan() {
+            .Skip { reason } => {
+                assert pg_refusal_text(reason).contains(PG_URL_ENV) || pg_refusal_text(reason).contains(FIXTURE_DB_PREFIX)
+                std.test.skip(pg_refusal_text(reason))
+            }
+            .Connect { url } => {
+                let f = PgFixture.connect(url)?
+                errdefer { PgFixture.close(move f) }
+                match try f.exec_ordered("SELECT 1 FROM ${USERS} WHERE email = ?1", [sql.Val.Text("x")]) {
+                    .Err(FixtureError.Bind(BindError.WrongHead { want, .. })) => assert want == DOLLAR_BYTE
+                    _ => std.test.fail_msg("a sqlite bind reached the postgres fixture")
+                }
+                match try f.exec_ordered("SELECT 1 FROM ${USERS} WHERE email = $1", [sql.Val.Bytes([1u8, 2u8])]) {
+                    .Err(FixtureError.Bind(_)) => ()
+                    _ => std.test.fail_msg("a bytes bind reached the postgres fixture")
+                }
+                PgFixture.close(move f)
+            }
+        }
+    }
+}

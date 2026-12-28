@@ -1,0 +1,107 @@
+namespace bf_testing.examples.onboarding
+
+/// Sample app: the shortest path from nothing to a parity report.
+///
+/// `blood run bf_testing.examples.onboarding` creates a disposable SQLite database in a temp
+/// directory, writes the synthetic schema, reads it back through ordered `?1` binds, and renders the
+/// same statement for PostgreSQL to show that one query has two spellings. Set `BLOODFLOW_PG_URL` to
+/// a `bf_fixture_…` database and it repeats the run against a real server; unset, the PostgreSQL line
+/// says the fixture is unset, which is the honest answer rather than a silent pass.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match try run() {
+            .Ok(code) => code
+            .Err(e) => {
+                say("bf_testing onboarding failed: ${std.text.show(e)}")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bf_testing.PgHost } fails { bf_testing.FixtureError } {
+    say("bloodflow bf_testing ${bf_testing.version()}")
+    let pg = render_for(bf_testing.Backend.Postgres)?
+    let sqlite = render_for(bf_testing.Backend.Sqlite)?
+    bf_testing.assert_dialect_parity("onboarding lookup", pg, sqlite)?
+    say("parity: $$1..$$n and ?1..?n are one statement, ${pg.binds.len()} binds")
+    let q = bf_testing.lookup_query()
+    let interp_pg = bf_testing.render_query(q, bf_testing.Backend.Postgres)?
+    let interp_sqlite = bf_testing.render_query(q, bf_testing.Backend.Sqlite)?
+    bf_testing.assert_dialect_parity("interpolated lookup", interp_pg, interp_sqlite)?
+    let params = bf_testing.lookup_params()
+    let tmpl = bf_testing.render(bf_testing.lookup_template(), params, bf_testing.Backend.Postgres)?
+    let tmpls = bf_testing.render(bf_testing.lookup_template(), params, bf_testing.Backend.Sqlite)?
+    bf_testing.assert_dialect_parity("canonical template", tmpl, tmpls)?
+    assert tmpl.sql == interp_pg.sql
+    say("template: ${tmpl.binds.len()} derived slots, one statement spelled ${bf_testing.Backend.Postgres.placeholder_head()}n and ${bf_testing.Backend.Sqlite.placeholder_head()}n")
+    say("interpolated: ${interp_pg.binds.len()} inline values, same text as the template on both backends")
+    run_sqlite(sqlite)?
+    run_postgres(pg)?
+    0u8
+}
+
+/// Render the canonical lookup for one backend through the `sql` layer's own bind ordering.
+priv fn render_for(backend: bf_testing.Backend) -> bf_testing.Rendered fails { bf_testing.FixtureError } {
+    let binds = bf_testing.BindList.new()
+    let text = bf_testing.lookup_by_email(backend, mut binds, "ada@example.com")
+    let slots = binds.len()
+    let r = bf_testing.Rendered { sql: text, binds: binds.finish() }
+    bf_testing.check_ordered_binds(r.sql, backend, slots) catch { e => fail bf_testing.FixtureError.Bind(e) }
+    r
+}
+
+/// Write and read the synthetic statement in a temp directory.
+priv fn run_sqlite(move want: bf_testing.Rendered) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bf_testing.FixtureError } {
+    say("sqlite: running the rendered statement against a throwaway file")
+    let rows = bf_testing.SqliteFixture.with<u64, bf_testing.FixtureError>("bf-onboarding", |mut f| -> u64 {
+        let applied = f.bootstrap()?
+        say("  schema: ${applied} statements applied")
+        let binds = bf_testing.BindList.new()
+        let insert = "INSERT INTO ${bf_testing.USERS} (email, name, active) VALUES (${binds.slot(sql.Val.Text("ada@example.com"), bf_testing.Backend.Sqlite)}, ${binds.slot(sql.Val.Text("Ada"), bf_testing.Backend.Sqlite)}, ${binds.slot(sql.Val.Int(1), bf_testing.Backend.Sqlite)})"
+        let slots = binds.len()
+        let written = f.exec_ordered(insert, binds.finish())?
+        say("  insert: ${written} row through ${slots} ordered ?n binds")
+        assert f.has_table(bf_testing.USERS)?
+        match f.scalar_i64("SELECT COUNT(*) FROM ${bf_testing.USERS}", [])? {
+            .Some(n) => say("  check: ${n} row in ${bf_testing.USERS}")
+            .None => fail bf_testing.FixtureError.Missing("count")
+        }
+        let found = f.query_ordered(want.sql, want.binds)?
+        say("  readback: ${found.len()} row for the same statement as the postgres rendering")
+        found.len()
+    })?
+    rows
+}
+
+/// Repeat against PostgreSQL, but only if the environment names a disposable fixture database.
+priv fn run_postgres(move pg: bf_testing.Rendered) -> () needs { std.sys.Env, std.sys.Stdio, bf_testing.PgHost } fails { bf_testing.FixtureError } {
+    match bf_testing.pg_plan() {
+        .Skip { reason } => say("postgres: ${bf_testing.pg_refusal_text(reason)}")
+        .Connect { url } => {
+            let f = bf_testing.PgFixture.connect(url)?
+            errdefer { bf_testing.PgFixture.close(move f) }
+            say("postgres: applying the synthetic schema to ${f.database}")
+            let applied = f.bootstrap()?
+            say("  schema: ${applied} statements applied")
+            let binds = bf_testing.BindList.new()
+            let insert = "INSERT INTO ${bf_testing.USERS} (email, name, active) VALUES (${binds.slot(sql.Val.Text("ada@example.com"), bf_testing.Backend.Postgres)}, ${binds.slot(sql.Val.Text("Ada"), bf_testing.Backend.Postgres)}, ${binds.slot(sql.Val.Int(1), bf_testing.Backend.Postgres)})"
+            let slots = binds.len()
+            let written = f.exec_ordered(insert, binds.finish())?
+            say("  insert: ${written} row through ${slots} ordered $$n binds")
+            say("  coverage: postgres ${std.text.show(f.coverage(bf_testing.Backend.Postgres))}, d1 ${std.text.show(f.coverage(bf_testing.Backend.D1))}")
+            match f.scalar("SELECT COUNT(*) FROM ${bf_testing.USERS}", [])? {
+                .Some(n) => say("  check: ${n} row in ${bf_testing.USERS}")
+                .None => fail bf_testing.FixtureError.Missing("count")
+            }
+            let rows = f.row_count(pg)?
+            say("  readback: ${rows} row for the same statement as the sqlite rendering")
+            let _ = f.reset()?
+            bf_testing.PgFixture.close(move f)
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}

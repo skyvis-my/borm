@@ -1,0 +1,80 @@
+namespace bf_testing
+
+/// Backend a fixture or a rendered SQL string targets.
+///
+/// `D1` is kept distinct from `Sqlite` on purpose: a SQLite run is not evidence about
+/// a real Cloudflare D1 Worker binding, and nothing here lets a caller conflate them.
+@derive(Eq, Show, Copy)
+pub enum Backend {
+    Postgres,
+    Sqlite,
+    D1,
+}
+
+/// How much of a backend a fixture actually exercised.
+@derive(Eq, Show, Copy)
+pub enum Coverage {
+    /// Statements really ran against this backend.
+    Live,
+    /// Only the SQLite stand-in ran; claims about `D1` stay unproven.
+    SqliteStandIn,
+    /// Nothing ran (server unreachable, or the suite is opt-in).
+    NotRun,
+}
+
+pub const PG_PLACEHOLDER_HEAD: str = "$"
+
+pub const SQLITE_PLACEHOLDER_HEAD: str = "?"
+
+/// The `sql.Dialect` whose rendering rules this backend follows.
+/// `D1` renders `?1`-style ordered binds like SQLite; it differs in host semantics, not placeholder syntax.
+pub fn Backend.dialect(b: Backend) -> sql.Dialect {
+    match b {
+        Backend.Postgres => .Postgres,
+        Backend.Sqlite => .Sqlite,
+        Backend.D1 => .Sqlite,
+    }
+}
+
+/// Leading placeholder character this backend accepts.
+pub fn Backend.placeholder_head(b: Backend) -> str {
+    if b == Backend.Postgres { PG_PLACEHOLDER_HEAD } else { SQLITE_PLACEHOLDER_HEAD }
+}
+
+/// Ordered placeholder for a 1-based ordinal: `$n` on Postgres, `?n` on SQLite and D1.
+/// Ordinals below 1 are refused by the caller-side checks, not silently here.
+pub fn Backend.placeholder(b: Backend, ordinal: u64) -> str {
+    let s = b.placeholder_head()
+    std.text.push_u64(mut s, ordinal)
+    s
+}
+
+/// What a live run against `live` proves about `about`.
+///
+/// A run covers its own backend. A SQLite run is a stand-in for D1 — same `?1` bind syntax,
+/// different host semantics — and it covers nothing else. No combination here upgrades a stand-in
+/// into evidence.
+pub fn coverage_for(live: Backend, about: Backend) -> Coverage {
+    if live == about { return Coverage.Live }
+    if live == Backend.Sqlite && about == Backend.D1 { return Coverage.SqliteStandIn }
+    Coverage.NotRun
+}
+
+/// True only for a real D1 target, never for a local SQLite file.
+pub fn Backend.is_d1(b: Backend) -> bool {
+    b == Backend.D1
+}
+
+/// True when a backend takes `?`-prefixed ordered binds.
+pub fn Backend.is_sqlite_family(b: Backend) -> bool {
+    b == Backend.Sqlite || b == Backend.D1
+}
+
+/// True when a parity pair spans a D1 target on one side and another backend on the other.
+///
+/// Touching D1 is not the same as proving anything about it: see `d1_sqlite_parity`, which reports
+/// such a pair as `Coverage.SqliteStandIn`.
+pub fn parity_touches_d1(from: Backend, to: Backend) -> bool {
+    let involves_d1 = from == Backend.D1 || to == Backend.D1
+    involves_d1 && from != to
+}

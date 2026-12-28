@@ -1,0 +1,88 @@
+namespace bf_testing
+
+// Parity suite. One logical statement is rendered for every backend and compared, so the contract
+// under test is "the same query, spelled two ways". Where a database is available the same rendered
+// text is then executed, so parity is checked against real statements, not a golden file.
+
+test "one query renders $1 for postgres and ?1 for sqlite" {
+    let q = lookup_query()
+    let pg = render_query(q, Backend.Postgres)?
+    let sqlite = render_query(q, Backend.Sqlite)?
+    assert pg.sql == "SELECT id, email, name FROM bf_users WHERE email = $1 AND active = $2 LIMIT $3"
+    assert sqlite.sql == "SELECT id, email, name FROM bf_users WHERE email = ?1 AND active = ?2 LIMIT ?3"
+    assert pg.binds.len() == 3
+    assert_dialect_parity("lookup", pg, sqlite)?
+}
+
+test "d1 and sqlite agree on text and that agreement is only text" {
+    let q = lookup_query()
+    let sqlite = render_query(q, Backend.Sqlite)?
+    let d1 = render_query(q, Backend.D1)?
+    let coverage = d1_sqlite_parity("lookup d1", d1, sqlite)?
+    assert coverage == Coverage.SqliteStandIn
+    assert parity_touches_d1(Backend.Sqlite, Backend.D1)
+    match try assert_d1_evidence(coverage) {
+        .Err(FixtureError.Mismatch { label, .. }) => assert label == "d1 coverage"
+        _ => std.test.fail_msg("a sqlite stand-in was booked as D1 evidence")
+    }
+}
+
+test "template parity matches query parity" {
+    let t = lookup_template()
+    let p = lookup_params()
+    let pg = render(t, p, Backend.Postgres)?
+    let sqlite = render(t, p, Backend.Sqlite)?
+    assert_dialect_parity("template lookup", pg, sqlite)?
+    assert pg.sql == render_query(lookup_query(), Backend.Postgres)?.sql
+    assert sqlite.sql == render_query(lookup_query(), Backend.Sqlite)?.sql
+}
+
+test "generated DDL differs by dialect and binds differ by nothing" {
+    let pg_ddl = ParityUser.create_table_sql(sql.Dialect.Postgres)
+    let lite_ddl = ParityUser.create_table_sql(sql.Dialect.Sqlite)
+    assert pg_ddl.contains("BIGINT")
+    assert lite_ddl.contains("INTEGER")
+    assert scan_placeholders(pg_ddl)?.is_empty()
+    assert scan_placeholders(lite_ddl)?.is_empty()
+    check_ordered_binds(pg_ddl, Backend.Postgres, 0)?
+    check_ordered_binds(lite_ddl, Backend.Sqlite, 0)?
+}
+
+test "the renderer cannot tell d1 from sqlite, which is why stand-ins are labelled" {
+    assert Backend.D1.dialect() == sql.Dialect.Sqlite
+    let d1_caps = Backend.D1.dialect().caps()
+    let sqlite_caps = Backend.Sqlite.dialect().caps()
+    assert d1_caps.dollar_params == sqlite_caps.dollar_params
+    assert d1_caps.quote_byte == sqlite_caps.quote_byte
+    assert !Backend.D1.dialect().caps().dollar_params
+    assert sql.Dialect.Postgres.caps().dollar_params
+    assert Backend.Postgres.placeholder_head() == PG_PLACEHOLDER_HEAD
+    assert Backend.D1.placeholder_head() == SQLITE_PLACEHOLDER_HEAD
+}
+
+test "sqlite fixture runs the rendered statement" {
+    provide { std.sys.Host } {
+        let f = SqliteFixture.tempfile("bf-parity")?
+        errdefer { SqliteFixture.close(move f) }
+        f.bootstrap()?
+        let binds = BindList.new()
+        let insert = "INSERT INTO ${USERS} (email, name, active) VALUES (${binds.slot(sql.Val.Text("ada@example.com"), Backend.Sqlite)}, ${binds.slot(sql.Val.Text("Parity"), Backend.Sqlite)}, ${binds.slot(sql.Val.Int(1), Backend.Sqlite)})"
+        assert binds.len() == 3
+        assert f.exec_ordered(insert, binds.finish())? == 1
+        let sqlite = render_query(lookup_query(), Backend.Sqlite)?
+        let rows = f.query_ordered(sqlite.sql, sqlite.binds)?
+        assert rows.len() == 1
+        let pg = render_query(lookup_query(), Backend.Postgres)?
+        match try f.exec_ordered(pg.sql, pg.binds) {
+            .Err(FixtureError.Bind(BindError.WrongHead { want, .. })) => assert want == QUESTION_BYTE
+            _ => std.test.fail_msg("a postgres statement reached the sqlite fixture")
+        }
+        SqliteFixture.close(move f)
+    }
+}
+
+test "returning is available on both fixture backends" {
+    assert sql.Dialect.Postgres.caps().has_returning
+    assert sql.Dialect.Sqlite.caps().has_returning
+    assert Backend.D1.dialect().caps().has_returning
+}

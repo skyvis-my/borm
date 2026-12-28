@@ -1,0 +1,260 @@
+namespace bf_testing
+
+// Opt-in, disposable PostgreSQL fixture.
+//
+// `PG_URL_ENV` names the only database this package will connect to. It is never defaulted: unset
+// means "not configured", reported as `Coverage.NotRun`, and a database whose name does not start
+// with `FIXTURE_DB_PREFIX` is refused before a socket is opened, so a mistyped environment value
+// cannot point a parity run at a real schema.
+
+/// Environment variable naming the disposable PostgreSQL database.
+pub const PG_URL_ENV: str = "BLOODFLOW_PG_URL"
+
+/// A PostgreSQL database may only be written to when its name starts with this prefix.
+pub const FIXTURE_DB_PREFIX: str = "bf_fixture_"
+
+/// Host services one live PostgreSQL statement consumes, named once so fixture signatures stay short.
+pub bundle PgHost = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+/// Why a PostgreSQL target was refused, decided from the URL text alone.
+@derive(Eq, Show)
+pub enum PgRefusal {
+    /// `PG_URL_ENV` is not set. This is the normal state on a machine with no test server.
+    Unset { env: str },
+    /// `PG_URL_ENV` is set but blank.
+    Empty { env: str },
+    /// The URL carries no database name.
+    MissingDatabase { url: str },
+    /// The database is not prefixed for fixture use.
+    NotDisposable { database: str, want_prefix: str },
+    /// The URL is not a `postgres` or `postgresql` URL.
+    WrongScheme { url: str },
+}
+
+/// What the environment says about the PostgreSQL fixture, without touching the network.
+@derive(Eq, Show)
+pub enum PgPlan {
+    /// Configured and disposable: safe to connect.
+    Connect { url: str },
+    /// Not configured, or refused. `Skip` is a test skip, never a test failure.
+    Skip { reason: PgRefusal },
+}
+
+/// Text form of a refusal, for skip messages and error details.
+pub fn pg_refusal_text(r: PgRefusal) -> str {
+    match r {
+        PgRefusal.Unset { env } => "postgres fixture unset: set ${env} to a ${FIXTURE_DB_PREFIX}… database to enable it"
+        PgRefusal.Empty { env } => "postgres fixture blank: ${env}"
+        PgRefusal.MissingDatabase { url } => "postgres fixture url has no database name: ${url}"
+        PgRefusal.WrongScheme { url } => "postgres fixture needs a postgres URL: ${url}"
+        PgRefusal.NotDisposable { database, want_prefix } => "postgres fixture refuses ${database}: expected the ${want_prefix} prefix"
+    }
+}
+
+/// Raw value of `PG_URL_ENV`.
+pub fn pg_url_from_env() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(PG_URL_ENV)
+}
+
+/// Scheme of a PostgreSQL URL: 11 for both `postgres://` and `postgresql://`, 0 for anything else.
+priv fn pg_scheme_len(url: str) -> u64 {
+    if url.starts_with("postgresql://") { 13u64 } else if url.starts_with("postgres://") { 11u64 } else { 0u64 }
+}
+
+/// URL with its `user:password@` userinfo replaced by `***`, so a refusal can be logged or shown in
+/// a skip message without leaking a credential. A URL with no userinfo is returned unchanged.
+pub fn redact_url(url: str) -> str {
+    let scheme = pg_scheme_len(url)
+    if scheme == 0 { return url.clone() }
+    let at = url.find_from("@", scheme) catch { std.NotFound => return url.clone() }
+    let out: str = ""
+    out.push(url[0..scheme])
+    out.push("***@")
+    out.push(url[at + 1..url.len()])
+    out
+}
+
+/// Database name inside a PostgreSQL URL, or `.None` when the URL has none.
+///
+/// Pure text scan: no DNS lookup, no connection.
+pub fn pg_database_of(url: str) -> Option<str> {
+    let scheme = pg_scheme_len(url)
+    if scheme == 0 { return .None }
+    let path_at = url.find_from("/", scheme) catch { std.NotFound => return .None }
+    let name_at = path_at + 1
+    let end = url.find_from("?", name_at) catch { std.NotFound => url.len() }
+    if end <= name_at { return .None }
+    .Some(url[name_at..end].clone())
+}
+
+/// Require `url` to name a disposable fixture database, returning the database name.
+pub fn assert_disposable_pg(url: str) -> str fails { PgRefusal } {
+    if pg_scheme_len(url) == 0 { fail PgRefusal.WrongScheme { url: redact_url(url) } }
+    match pg_database_of(url) {
+        .Some(name) => {
+            if !name.starts_with(FIXTURE_DB_PREFIX) {
+                fail PgRefusal.NotDisposable { database: name.clone(), want_prefix: FIXTURE_DB_PREFIX }
+            }
+            name
+        }
+        .None => fail PgRefusal.MissingDatabase { url: redact_url(url) }
+    }
+}
+
+/// Read the environment and apply the disposable-database gate.
+pub fn pg_plan() -> PgPlan needs { std.sys.Env } {
+    match pg_url_from_env() {
+        .None => PgPlan.Skip { reason: PgRefusal.Unset { env: PG_URL_ENV } }
+        .Some(url) => {
+            if url.is_empty() { return PgPlan.Skip { reason: PgRefusal.Empty { env: PG_URL_ENV } } }
+            match try assert_disposable_pg(url) {
+                .Ok(name) => { let _ = name; PgPlan.Connect { url: url.clone() } }
+                .Err(e) => PgPlan.Skip { reason: e }
+            }
+        }
+    }
+}
+
+/// Disposable PostgreSQL database: a pool against one prefixed fixture database.
+pub linear struct PgFixture {
+    priv pool: sql.pg.Pool
+    pub url: str
+    pub database: str
+}
+
+/// Connect to `url`, refusing anything that is not a disposable fixture database.
+pub fn PgFixture.connect(url: str) -> PgFixture needs { PgHost } fails { FixtureError } {
+    let database = assert_disposable_pg(url) catch { e => fail FixtureError.Unsupported(pg_refusal_text(e)) }
+    let pool = sql.pg.Pool.open_url(url) catch { e => fail FixtureError.Db(e) }
+    PgFixture { pool: pool, url: url.clone(), database: database }
+}
+
+/// Open the configured fixture, or `.None` when the environment declines one.
+pub fn PgFixture.open() -> Option<PgFixture> needs { std.sys.Env, PgHost } fails { FixtureError } {
+    match pg_plan() {
+        .Skip { .. } => .None
+        .Connect { url } => .Some(PgFixture.connect(url)?)
+    }
+}
+
+pub fn PgFixture.backend() -> Backend {
+    Backend.Postgres
+}
+
+/// What this fixture proves about `about`.
+///
+/// An open pool means statements can run against PostgreSQL, so `Postgres` is `Coverage.Live`;
+/// SQLite is not driven from here, and D1 is never covered by a PostgreSQL run.
+pub fn PgFixture.coverage(f: PgFixture, about: Backend) -> Coverage {
+    let _ = f
+    coverage_for(Backend.Postgres, about)
+}
+
+/// Positional binds for the extended-query protocol, in `$1..$n` order.
+///
+/// `sql.Val.Bytes` and `sql.Val.Ext` are refused: encoding them needs per-type OIDs, and a fixture
+/// that guessed a wire format would produce parity results nobody can trust.
+pub fn to_pg_params(vals: [sql.Val]) -> Vec<pg.Param> fails { BindError } {
+    let out: Vec<pg.Param> = []
+    for i in 0..vals.len() {
+        match vals[i] {
+            sql.Val.Null => out.push(pg.Param.null()),
+            sql.Val.Bool(x) => out.push(pg.Param.text(if x { "true" } else { "false" })),
+            sql.Val.Int(x) => out.push(pg.Param.text(std.text.show(x))),
+            sql.Val.Real(x) => out.push(pg.Param.text(std.text.show(x))),
+            sql.Val.Text(x) => out.push(pg.Param.text(x)),
+            sql.Val.Bytes(_) => fail BindError.ZeroOrdinal { at: i },
+            sql.Val.Ext {..} => fail BindError.ZeroOrdinal { at: i },
+        }
+    }
+    out
+}
+
+/// Borrow the leased connection, run `body`, and return or discard the lease on every path.
+priv fn PgFixture.on_lease<T, E>(mut f: PgFixture, body: |mut sql.pg.Lease| -> T from { body } fails E) -> T needs { PgHost } fails { FixtureError, E } {
+    let lease = f.pool.acquire() catch { e => fail FixtureError.Db(e) }
+    errdefer { sql.pg.Pool.discard(f.pool, move lease) }
+    let out = body(mut lease)?
+    sql.pg.Pool.release(f.pool, move lease)
+    out
+}
+
+/// Run one statement with no binds and report the rows it affected.
+pub fn PgFixture.exec(mut f: PgFixture, stmt: str) -> i64 needs { PgHost } fails { FixtureError } {
+    f.on_lease<i64, FixtureError>(|mut lease| -> i64 {
+        lease.conn.exec(stmt, [], 0u64, pg.PrepareMode.Auto) catch { e => fail FixtureError.Pg(e) }
+    })?
+}
+
+/// Execute one statement carrying ordered `$1..$n` placeholders.
+///
+/// The placeholder scan runs before the pool is touched, so a statement with a bare `?`, a repeat or
+/// a gap fails without sending anything to the server.
+pub fn PgFixture.exec_ordered(mut f: PgFixture, stmt: str, binds: [sql.Val]) -> i64 needs { PgHost } fails { FixtureError } {
+    check_ordered_binds(stmt, Backend.Postgres, binds.len()) catch { e => fail FixtureError.Bind(e) }
+    let params = to_pg_params(binds) catch { e => fail FixtureError.Bind(e) }
+    f.on_lease<i64, FixtureError>(|mut lease| -> i64 {
+        lease.conn.exec(stmt, params, 0u64, pg.PrepareMode.Auto) catch { e => fail FixtureError.Pg(e) }
+    })?
+}
+
+/// Query one statement and return the first column of the first row as text.
+pub fn PgFixture.scalar(mut f: PgFixture, stmt: str, binds: [sql.Val]) -> Option<str> needs { PgHost } fails { FixtureError } {
+    check_ordered_binds(stmt, Backend.Postgres, binds.len()) catch { e => fail FixtureError.Bind(e) }
+    let params = to_pg_params(binds) catch { e => fail FixtureError.Bind(e) }
+    let result = f.on_lease<pg.QueryResult, FixtureError>(|mut lease| -> pg.QueryResult {
+        lease.conn.query(stmt, params, 0u64, pg.PrepareMode.Auto) catch { e => fail FixtureError.Pg(e) }
+    })?
+    let row = match result.rows.get_cloned(0) {
+        .Some(r) => r
+        .None => return .None
+    }
+    match row.get_cloned(0) {
+        .Some(.Some(bytes)) => match try std.text.from_utf8(bytes) {
+            .Ok(text) => .Some(text)
+            .Err(_) => .None
+        }
+        _ => .None
+    }
+}
+
+/// Drop leftover fixture tables. Unlike a temp-file SQLite database, a fixture schema on a shared
+/// server outlives the run, so bootstrap clears it first rather than failing on `CREATE TABLE`.
+pub fn PgFixture.reset(mut f: PgFixture) -> u64 needs { PgHost } fails { FixtureError } {
+    f.apply(teardown_statements(Backend.Postgres))?
+}
+
+/// How many rows `r` returns on this server. Row counts, not row contents, are what the parity
+/// suite compares across backends: the same statement must be accepted the same way.
+pub fn PgFixture.row_count(mut f: PgFixture, r: Rendered) -> u64 needs { PgHost } fails { FixtureError } {
+    check_ordered_binds(r.sql, Backend.Postgres, r.binds.len()) catch { e => fail FixtureError.Bind(e) }
+    let params = to_pg_params(r.binds) catch { e => fail FixtureError.Bind(e) }
+    let result = f.on_lease<pg.QueryResult, FixtureError>(|mut lease| -> pg.QueryResult {
+        lease.conn.query(r.sql, params, 0u64, pg.PrepareMode.Auto) catch { e => fail FixtureError.Pg(e) }
+    })?
+    result.rows.len()
+}
+
+/// Apply the synthetic schema on a clean slate, returning the number of statements applied.
+pub fn PgFixture.bootstrap(mut f: PgFixture) -> u64 needs { PgHost } fails { FixtureError } {
+    let _ = f.reset()?
+    f.apply(schema_statements(Backend.Postgres))?
+}
+
+/// Run statements in order, failing on the first one that does not apply.
+pub fn PgFixture.apply(mut f: PgFixture, stmts: [str]) -> u64 needs { PgHost } fails { FixtureError } {
+    let count: u64 = 0
+    for i in 0..stmts.len() {
+        let _ = f.exec(stmts[i])?
+        count += 1
+    }
+    count
+}
+
+/// Close the pool.
+pub fn PgFixture.close(move f: PgFixture) needs { std.sys.Net, std.sys.Poll } {
+    let PgFixture { pool, url, database } = move f
+    sql.pg.Pool.close(pool)
+    let _ = url
+    let _ = database
+}

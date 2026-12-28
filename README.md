@@ -62,6 +62,19 @@ columns, keys and indexes. It does not compare views, triggers or sequences.
 Run `make schema-diff` for disposable PostgreSQL and SQLite tests.
 `make pg-matrix` also checks live plans on each supported PostgreSQL major.
 
+## Apply migrations
+
+Use [the migration engine](migrate/README.md) with an existing SQLite or
+psycopg connection. Run `make migrations` to exercise adoption of an existing
+catalog, upgrades, replay, checksum drift and recovery from a failed migration.
+
+## Try the fixtures
+
+Run `make fixtures` for the [onboarding example](testing/README.md) and
+seven compile-time rejection checks. The example uses disposable PostgreSQL
+and SQLite databases. The D1 stand-in demonstrates why a passing SQLite
+test alone cannot establish Worker compatibility.
+
 ## Native SQLite
 
 Run `make sqlite-native` for the [SQLite adapter](sqlite/README.md) and the

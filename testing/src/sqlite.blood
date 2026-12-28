@@ -1,0 +1,151 @@
+namespace bf_testing
+
+/// Convert an application-level `sql.Val` into its SQLite-native representation.
+///
+/// `sql.Val.Ext` carries a dialect-specific tag and is refused here rather than guessed, so a
+/// caller cannot silently write a PostgreSQL-only value into a SQLite fixture.
+pub fn to_owned_val(v: sql.Val) -> Option<bsqlite.OwnedVal> {
+    match v {
+        sql.Val.Null => .Some(bsqlite.OwnedVal.Null),
+        sql.Val.Bool(x) => .Some(bsqlite.OwnedVal.Int(if x { 1 } else { 0 })),
+        sql.Val.Int(x) => .Some(bsqlite.OwnedVal.Int(x)),
+        sql.Val.Real(x) => .Some(bsqlite.OwnedVal.Real(x)),
+        sql.Val.Text(x) => .Some(bsqlite.OwnedVal.Text(std.bytes.of_str(x))),
+        sql.Val.Bytes(x) => .Some(bsqlite.OwnedVal.Blob(x.clone())),
+        sql.Val.Ext {..} => .None,
+    }
+}
+
+/// Positional binds for `Database.*_params`, in the same order as `?1..?n` in the statement.
+pub fn to_owned_vals(vals: [sql.Val]) -> Vec<bsqlite.OwnedVal> fails { BindError } {
+    let out: Vec<bsqlite.OwnedVal> = []
+    for i in 0..vals.len() {
+        match to_owned_val(vals[i]) {
+            .Some(o) => out.push(o),
+            .None => fail BindError.BarePlaceholder { at: i },
+        }
+    }
+    out
+}
+
+/// Disposable SQLite database: a real SQLite file inside a private temp directory.
+///
+/// Everything the fixture writes lives under a `std.r#test.TempDir`, so it cannot leak into the
+/// checkout, and `close` removes the directory. Teardown is best-effort: the OS reclaims the parent
+/// temp root regardless, so a removal failure is not surfaced to callers.
+///
+/// This is SQLite. It is never evidence about D1 — see `SqliteFixture.coverage`.
+pub linear struct SqliteFixture {
+    priv db: bsqlite.Database
+    priv dir: std.r#test.TempDir
+    pub path: str
+}
+
+/// Create a temp directory and open a throwaway database inside it.
+pub fn SqliteFixture.tempfile(prefix: str) -> SqliteFixture needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { FixtureError } {
+    let dir = std.r#test.TempDir.with_prefix(prefix) catch { e => fail FixtureError.Io(e) }
+    errdefer { SqliteFixture.dispose_dir(dir) }
+    let file = dir.join("fixture.sqlite") catch { e => fail FixtureError.Io(e) }
+    let db = bsqlite.Database.open_rw(file) catch { e => fail FixtureError.Sqlite(e) }
+    SqliteFixture { db: db, dir: dir, path: file }
+}
+
+/// Remove the temp directory. `close` paths cannot fail, so a refusal is reported to stderr instead:
+/// a leftover directory under TMPDIR is not a reason to hide that teardown did not happen.
+priv fn SqliteFixture.dispose_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    let left = dir.path().clone()
+    std.r#test.TempDir.close(dir) catch { e =>
+        std.sys.Stdio.eprintln("bf_testing: teardown left ${left} behind: ${std.text.show(e)}")
+    }
+}
+
+pub fn SqliteFixture.backend() -> Backend {
+    Backend.Sqlite
+}
+
+/// What this fixture proves about `about`.
+///
+/// A SQLite fixture runs live against SQLite, is never live against PostgreSQL, and is only a
+/// stand-in against D1. Callers that report D1 coverage must see `Coverage.SqliteStandIn` here.
+pub fn SqliteFixture.coverage(f: SqliteFixture, about: Backend) -> Coverage {
+    let _ = f
+    coverage_for(Backend.Sqlite, about)
+}
+
+/// Apply the synthetic schema, returning the number of statements applied.
+pub fn SqliteFixture.bootstrap(mut f: SqliteFixture) -> u64 needs { std.sys.Fs } fails { FixtureError } {
+    let stmts = schema_statements(Backend.Sqlite)
+    f.apply(stmts)?
+}
+
+/// Run statements in order, failing on the first one that does not apply.
+/// Returns the number of statements applied, not the rows they reported.
+pub fn SqliteFixture.apply(mut f: SqliteFixture, stmts: [str]) -> u64 needs { std.sys.Fs } fails { FixtureError } {
+    let count: u64 = 0
+    for i in 0..stmts.len() {
+        let _ = f.exec(stmts[i])?
+        count += 1
+    }
+    count
+}
+
+/// Execute one statement with no binds. Returns the rows the statement reported.
+pub fn SqliteFixture.exec(mut f: SqliteFixture, stmt: str) -> u64 needs { std.sys.Fs } fails { FixtureError } {
+    let out = f.db.exec(stmt) catch { e => fail FixtureError.Sqlite(e) }
+    out.rows
+}
+
+/// Execute one statement carrying ordered `?1..?n` placeholders.
+///
+/// The placeholder scan runs first, so a statement that repeats an ordinal, skips one, or uses a
+/// bare `?` fails before any SQLite call is made.
+pub fn SqliteFixture.exec_ordered(mut f: SqliteFixture, stmt: str, binds: [sql.Val]) -> i64 needs { std.sys.Fs } fails { FixtureError } {
+    let params = prepared(stmt, binds)?
+    let n = f.db.exec_params(stmt, params) catch { e => fail FixtureError.Sqlite(e) }
+    n
+}
+
+/// Query with ordered `?1..?n` placeholders.
+pub fn SqliteFixture.query_ordered(mut f: SqliteFixture, stmt: str, binds: [sql.Val]) -> bsqlite.RowSet needs { std.sys.Fs } fails { FixtureError } {
+    let params = prepared(stmt, binds)?
+    let rows = f.db.query_params(stmt, params) catch { e => fail FixtureError.Sqlite(e) }
+    rows
+}
+
+priv fn prepared(stmt: str, binds: [sql.Val]) -> Vec<bsqlite.OwnedVal> fails { FixtureError } {
+    check_ordered_binds(stmt, Backend.Sqlite, binds.len()) catch { e => fail FixtureError.Bind(e) }
+    to_owned_vals(binds) catch { e => fail FixtureError.Bind(e) }
+}
+
+/// First column of the first row as i64, for cheap `COUNT(*)`-style checks.
+pub fn SqliteFixture.scalar_i64(mut f: SqliteFixture, stmt: str, binds: [sql.Val]) -> Option<i64> needs { std.sys.Fs } fails { FixtureError } {
+    let rows = f.query_ordered(stmt, binds)?
+    match rows.cell(0, 0) {
+        .Some(v) => match v {
+            bsqlite.OwnedVal.Int(x) => .Some(x)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// `TRUE` when a table exists in this database, for asserting that a fixture really applied.
+pub fn SqliteFixture.has_table(mut f: SqliteFixture, name: str) -> bool needs { std.sys.Fs } fails { FixtureError } {
+    let rows = f.query_ordered("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1", [sql.Val.Text(name.clone())])?
+    !rows.is_empty()
+}
+
+/// Run `body` against a fresh fixture and tear it down on every exit path.
+pub fn SqliteFixture.with<T, E>(prefix: str, body: |mut SqliteFixture| -> T from { body } fails E) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { FixtureError, E } {
+    let f = SqliteFixture.tempfile(prefix)?
+    defer { SqliteFixture.close(move f) }
+    body(mut f)?
+}
+
+/// Close the database and remove the temp directory.
+pub fn SqliteFixture.close(move f: SqliteFixture) needs { std.sys.Fs, std.sys.Stdio } {
+    let SqliteFixture { db, dir, path } = move f
+    bsqlite.Database.close(db)
+    SqliteFixture.dispose_dir(dir)
+    let _ = path
+}
