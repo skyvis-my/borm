@@ -41,7 +41,7 @@ for(const p of all('article p')){
 }
 first.querySelector('p').after($('#demo').content.cloneNode(true));
 for(const el of all('.sample code'))el.innerHTML=highlight(el.textContent,el.closest('.sample').querySelector('.cap').firstChild.textContent);
-function menu(open){$('#sidebar').classList.toggle('open',open);$('#menu').setAttribute('aria-expanded',open)}
+function menu(open){$('#sidebar').classList.toggle('open',open);$('#menu').setAttribute('aria-expanded',open);if(open)$('#sidebar [aria-current]').focus()}
 $('#menu').onclick=()=>menu(!$('#sidebar').classList.contains('open'));
 let active;
 function currentHeading(){
@@ -73,13 +73,14 @@ const search=$('#search'),results=$('#matches'),modal=$('dialog');
 function matches(){
  const q=search.value.trim(),list=q?rankDocs(q,entries):entries.filter(e=>!e.heading);
  results.replaceChildren(...list.slice(0,18).map(e=>link(e.hash,e.title+(e.heading?'  /  '+e.heading:''))));
+ $('#found').textContent=results.childElementCount+' matches';
  if(!results.childElementCount)results.textContent='No matching guides'
 }
 search.oninput=matches;
 $('#find').onclick=()=>{menu(false);search.value='';matches();modal.showModal();search.focus()};
 $('#close').onclick=()=>modal.close();
 document.addEventListener('keydown',e=>{
- if(e.key==='Escape')menu(false);
+ if(e.key==='Escape'&&$('#sidebar').classList.contains('open')){menu(false);$('#menu').focus()}
  if((e.key==='/'&&!e.target.matches('textarea,input'))||((e.ctrlKey||e.metaKey)&&e.key==='k')){e.preventDefault();$('#find').click()}
  if(!modal.open)return;
  if(e.target===search&&e.key==='Enter')results.querySelector('a')?.click();
@@ -91,7 +92,7 @@ document.addEventListener('click',e=>{
  const a=e.target.closest('a');
  if(!e.target.closest('#sidebar,#menu'))menu(false);
  if(a?.classList.contains('back')){e.preventDefault();window.scrollTo(0,0);$('#content').focus();return}
- if(a){if(modal.open)modal.close();menu(false);if(a.hash&&a.hash===location.hash&&a.pathname===location.pathname){e.preventDefault();show()}}
+ if(a){if(modal.open)modal.close();if(a.closest('nav,dialog,.pager'))$('#content').focus({preventScroll:true});menu(false);if(a.hash&&a.hash===location.hash&&a.pathname===location.pathname){e.preventDefault();show()}}
 });
 for(const b of all('.copy'))b.onclick=async()=>{
  const element=b.closest('.sample')?.querySelector('code')||$('#sql');
@@ -116,10 +117,10 @@ function display(schema=false){
  const data=schema?{columns:['projects','Type'],rows:[['id','INTEGER PRIMARY KEY'],['name','TEXT'],['stars','INTEGER']]}:last;
  const out=$('#output');out.replaceChildren();$('#count').textContent='';
  if(!data)return;
- if(data.error){const p=document.createElement('p');p.textContent=data.error;out.append(p);return}
+ if(data.error){const p=document.createElement('p');p.setAttribute('role','alert');p.textContent=data.error;out.append(p);return}
  const table=document.createElement('table');
  for(const [i,row] of [data.columns,...data.rows].entries()){
- const tr=table.insertRow();for(const v of row){const cell=document.createElement(i?'td':'th');cell.textContent=v??'NULL';tr.append(cell)}
+ const tr=table.insertRow();for(const v of row){const cell=document.createElement(i?'td':'th');if(!i)cell.scope='col';cell.textContent=v??'NULL';tr.append(cell)}
  }
  out.append(table);$('#count').textContent=schema?'4 sample rows':data.rows.length+(data.rows.length===1?' row':' rows')
 }
