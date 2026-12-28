@@ -35,3 +35,11 @@ Use Python 3.13 for the reference checks. The last command also needs Blood
 0.0.23 installed. The negative compiler test prints an expected type error.
 The PostgreSQL and SQLite reference tests execute checked-in migrations from
 both Drizzle versions. No Cloudflare credentials are required for those tests.
+
+## PostgreSQL versions
+
+Run `make pg-matrix` to test PostgreSQL 17, 18 and 19. The runner finds
+Homebrew and Debian installations or accepts `PG17_BIN`, `PG18_BIN` and
+`PG19_BIN`. Each variable names the directory containing that major's
+server and client binaries. See [version-aware queries](docs/postgres.md)
+for the native API, fallback behavior and concurrency limits.

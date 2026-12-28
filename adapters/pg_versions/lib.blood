@@ -1,0 +1,106 @@
+namespace bf_pg_versions
+
+@derive(Copy, Eq, Show)
+pub enum Profile { Portable, Pg17, Pg18, Pg19 }
+
+/// Accept stable server_version strings, including vendor suffixes after a space.
+pub fn profile(version: str) -> Profile {
+    let parts = version.split(" ")[0].split(".")
+    if parts.len() != 2 || parts[1].is_empty() { return .Portable }
+    for c in parts[1].chars() {
+        if c < 48 || c > 57 { return .Portable }
+    }
+    match parts[0] {
+        "17" => .Pg17,
+        "18" => .Pg18,
+        "19" => .Pg19,
+        _ => .Portable,
+    }
+}
+
+/// Call at connection setup. ParameterStatus is already available locally.
+pub fn detect(conn: pg.Conn) -> Profile {
+    match conn.server_param("server_version") {
+        .Some(v) => profile(v),
+        .None => .Portable,
+    }
+}
+
+/// Precompute per connection profile and table. Both binds use the target
+/// column types. The key must be unique, non-null and immutable.
+pub struct Plans {
+    pub merge_action: Option<str>
+    pub change: str
+    pub insert_or_get: str
+    pub lookup_on_conflict: Option<str>
+}
+
+pub fn plans(p: Profile, table: bf_mutations.Table, key: str, value: str) -> Plans fails { bf_mutations.BuildError } {
+    if key == value { fail .DuplicateColumn { column: key.clone() } }
+    let d = bf_mutations.Dialect.Postgres
+    let t = table.qualified(d)?
+    let k = d.quote(key)?
+    let v = d.quote(value)?
+    let merge_action: Option<str> = if p == .Portable { .None } else {
+        .Some("MERGE INTO $t AS dst USING (SELECT 1) AS src ON dst.$k = $1 WHEN MATCHED THEN UPDATE SET $v = $2 WHEN NOT MATCHED THEN INSERT ($k, $v) VALUES ($1, $2) RETURNING merge_action(), dst.$v")
+    }
+    let change = if p == .Pg18 || p == .Pg19 {
+        "UPDATE $t AS dst SET $v = $2 WHERE dst.$k = $1 RETURNING old.$v, new.$v"
+    } else {
+        "WITH prior AS (SELECT $k AS pk, $v AS val FROM $t WHERE $k = $1 FOR UPDATE) UPDATE $t AS dst SET $v = $2 FROM prior WHERE dst.$k = prior.pk RETURNING prior.val, dst.$v"
+    }
+    let base = "INSERT INTO $t ($k, $v) VALUES ($1, $2) ON CONFLICT ($k)"
+    let insert_or_get = if p == .Pg19 {
+        "$base DO SELECT RETURNING $v"
+    } else {
+        "$base DO NOTHING RETURNING $v"
+    }
+    let lookup_on_conflict: Option<str> = if p == .Pg19 { .None } else {
+        .Some("SELECT $v FROM $t WHERE $k = $1")
+    }
+    Plans { merge_action, change, insert_or_get, lookup_on_conflict }
+}
+
+/// An empty result can occur after a concurrent delete or invisible row.
+/// The caller owns transaction isolation and retry policy.
+pub fn get_or_insert(mut conn: pg.Conn, plan: Plans, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let result = conn.query(plan.insert_or_get, params, 0, .None)?
+    if result.rows.is_empty() {
+        if plan.lookup_on_conflict is .Some(sql) {
+            return conn.query(sql, params[0..1], 0, .None)?
+        }
+    }
+    result
+}
+
+test "only stable tested majors select optimized SQL" {
+    assert profile("17.12 (Homebrew)") == .Pg17
+    assert profile("18.7") == .Pg18
+    assert profile("19.0") == .Pg19
+    assert profile("19beta1") == .Portable
+    assert profile("19.0rc1") == .Portable
+    assert profile("20.0") == .Portable
+    assert profile("") == .Portable
+}
+
+test "profiles restrict syntax and preserve identifier quoting" {
+    let table = bf_mutations.Table { name: "odd\"name", schema: .Some("app") }
+    let fallback = plans(.Portable, table, "id", "value")?
+    assert fallback.merge_action.is_none()
+    assert fallback.lookup_on_conflict.is_some()
+    assert fallback.change.contains("FOR UPDATE")
+    let a = plans(.Pg17, table, "id", "value")?
+    assert a.merge_action.is_some()
+    assert a.change == fallback.change
+    let b = plans(.Pg18, table, "id", "value")?
+    assert b.change.contains("RETURNING old.")
+    assert b.insert_or_get == a.insert_or_get
+    assert b.lookup_on_conflict.is_some()
+    let c = plans(.Pg19, table, "id", "value")?
+    assert c.change == b.change
+    assert c.insert_or_get.contains("DO SELECT RETURNING")
+    assert c.insert_or_get.contains("\"app\".\"odd\"\"name\"")
+    assert c.lookup_on_conflict.is_none()
+    let invalid = try plans(.Pg19, table, "id", "id")
+    assert invalid.is_err()
+}

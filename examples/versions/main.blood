@@ -1,0 +1,32 @@
+namespace version_probe
+
+priv fn cell(r: pg.QueryResult, index: u64, expected: str) {
+    assert r.rows.len() == 1
+    assert r.rows[0][index] == .Some(std.bytes.of_str(expected))
+}
+
+pub fn main() fails { pg.Error, NotFound, bf_mutations.BuildError } {
+    provide { std.sys.Host } {
+        let conn = pg.connect(pg.Config.from_url(std.os.env("BLOODFLOW_TEST_URL")?)?)?
+        defer conn.close()
+        let p = bf_pg_versions.detect(conn)
+        assert p == bf_pg_versions.profile(std.os.env("EXPECTED_VERSION")?)
+        let plan = bf_pg_versions.plans(p, bf_mutations.Table { name: "notices" }, "id", "title")?
+        let id = pg.Param.text("100")
+        let first = bf_pg_versions.get_or_insert(mut conn, plan, [id.clone(), pg.Param.text("first")])?
+        cell(first, 0, "first")
+        let existing = bf_pg_versions.get_or_insert(mut conn, plan, [id.clone(), pg.Param.text("ignored")])?
+        cell(existing, 0, "first")
+        let change = conn.query(plan.change, [id.clone(), pg.Param.text("second")], 0, .None)?
+        cell(change, 0, "first")
+        cell(change, 1, "second")
+        if plan.merge_action is .Some(stmt) {
+            let updated = conn.query(stmt, [id.clone(), pg.Param.text("third")], 0, .None)?
+            cell(updated, 0, "UPDATE")
+            cell(updated, 1, "third")
+            let created = conn.query(stmt, [pg.Param.text("101"), pg.Param.text("fourth")], 0, .None)?
+            cell(created, 0, "INSERT")
+            cell(created, 1, "fourth")
+        }
+    }
+}
