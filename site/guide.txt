@@ -1,5 +1,5 @@
 # quickstart|Start here|Quickstart
-Bloodflow is a typed SQL toolkit for Blood. Run a query here, then connect your own project to PostgreSQL, SQLite or Cloudflare D1.
+Bloodflow is a typed SQL toolkit for Blood. Run Blood code here, then connect your own project to PostgreSQL, SQLite or Cloudflare D1.
 ## Work from the checkout
 The toolkit is in private development. You need access to the Bloodflow source checkout, and there is no public Bloodflow package to install. The public Pages repository contains the website only.
 Use Blood 0.0.25, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.
@@ -415,18 +415,23 @@ Run make pg-matrix from the checkout. The probe pins an expected major to the ru
 # sqlite||SQLite
 Use the in-process bsqlite engine for a local database. Keep the connection alive until all queries finish and close it on every exit.
 ## Open a database
-The example runs inside a provided memory filesystem. An in-memory database disappears when its connection closes.
+The playground uses an in-memory database. The full example below requires Blood 0.0.25 and the bf_sqlite package locally. Place the close in defer so failed queries also release the connection. The database disappears when the connection closes, but returned rows own their values.
 ~~~Blood
 provide { std.sys.MemFs } {
     let db = bf_sqlite.Conn.open_memory()?
     defer bf_sqlite.Conn.close(move db)
-    db.script("CREATE TABLE notes (id INTEGER PRIMARY KEY)")?
-    db.run("INSERT INTO notes VALUES (?1)", [bf_sqlite.Value.int(42)])?
-    let result = db.all("SELECT id FROM notes", [])?
-    let row = result.one()?
-    assert row.int(0)? == 42
+    db.script("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, done)")?
+    let id = db.insert("INSERT INTO notes (title, done) VALUES (?1, ?2)",
+        [bf_sqlite.Value.text("O'Brien"), bf_sqlite.Value.bool(true)])?
+    assert id == 1
+    let rows = db.all("SELECT id, title, done FROM notes WHERE id = ?1", [bf_sqlite.Value.int(id)])?
+    let row = rows.one()?
+    assert row.int(0)? == 1
+    assert row.text(1)? == "O'Brien"
+    assert row.boolean(2)? == true
 }
 ~~~
+Choose insert for a row ID, run for a write, all for a result set, first for an optional row or scalar for the first cell. Calling one() on a result with multiple rows returns Error.Ambiguous.
 ## Bind by position
 Use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with bloodflow.sqlite.params.
 ## Check compatibility

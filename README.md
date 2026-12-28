@@ -1,6 +1,6 @@
 # Bloodflow
 
-[Documentation](https://skyvis-my.github.io/bloodflow-site/) · [Run SQL in your browser](https://skyvis-my.github.io/bloodflow-site/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/bloodflow-site/overview.html#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
+[Documentation](https://skyvis-my.github.io/bloodflow-site/) · [Run Blood in your browser](https://skyvis-my.github.io/bloodflow-site/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/bloodflow-site/overview.html#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
 
 Bloodflow is an experimental database toolkit for **Blood 0.0.25**. Build
 typed queries for PostgreSQL, [MySQL 8](mysql/README.md), SQLite and Cloudflare D1, generate binders
@@ -201,14 +201,20 @@ exact numeric text, UUIDs, dates, timestamps, binary values, JSON and arrays.
 
 Run `make site` from the checkout root with Blood 0.0.25 and `wasm-ld` on PATH.
 Serve `build/site/` over HTTP. Open the root for the [guides](site/guide.txt) and
-the SQL editor, or `overview.html` for the animated overview and benchmarks.
+the Blood and SQL editors, or `overview.html` for the animated overview and benchmarks.
 The older `docs/` URLs redirect to the corresponding guide.
 
-The [Blood demo](site/play/demo.blood) compiles to standalone WebAssembly.
-Each run starts a fresh worker, seeds four projects in memory and executes
-your SELECT through `bf_sqlite`. SQL stays in the browser. The editor accepts
-SQL, not arbitrary Blood source. Run `node site/test-play.mjs` after the build
-to check the generated module, including malformed queries and output limits.
+The [browser compiler](site/blood-compiler.js) translates a subset of Blood
+0.0.25 directly to WebAssembly in a fresh worker. A public function with
+one `i64` argument receives each project's star count from the
+[Bloodflow SQLite adapter](site/play/demo.blood). A zero-argument function
+runs once without a database. The SQL tab accepts a SELECT on the same sample data.
+
+The browser supports `i64`, `bool`, local bindings, arithmetic, comparisons,
+branches, loops and private helper functions declared before use. Use the
+full toolchain for packages, strings, structs, effects and standard library calls.
+Run `node site/test-play.mjs` after building to exercise the database module,
+then `node site/test-compiler.mjs` to compare browser examples with native Blood.
 
 The [Blood generator](site/main.blood) reads the benchmark reports and renders
 the [documentation shell](site/docs.html) and [overview](site/template.html).
