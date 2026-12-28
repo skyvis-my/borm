@@ -38,6 +38,7 @@ priv struct Column {
 }
 
 priv struct Index {
+    invalid: bool = false,
     name: str,
     columns: Vec<str>,
     unique: bool,
@@ -72,6 +73,7 @@ priv struct Table {
     indexes: Vec<Index>,
     foreign: Vec<ForeignKey>,
     checks: Vec<MyCheck> = [],
+    sqlite_checks: Vec<SqliteCheck> = [],
     triggers: Vec<Trigger> = [],
 }
 
@@ -500,6 +502,10 @@ priv fn read_indexes(raw: std.json.Value, table: str, where: str, dialect: Diale
         let kind = if unique { "unique" } else { "index" }
         let name = if explicit.is_empty() { truncate_name("${table}_${std.text.join(lower_names(columns), "_")}_$kind") } else { explicit }
         let index = Index {
+            invalid: dialect == .Postgres && (
+                !read_bool(pick(item, ["valid"]), "$path.valid", true)? ||
+                !read_bool(pick(item, ["ready"]), "$path.ready", true)?
+            ),
             name: name.clone(),
             columns: columns.clone(),
             unique: unique,
@@ -787,6 +793,7 @@ priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_nam
     }
     Table {
         checks: if dialect == .MySQL { mysql_checks(raw)? } else { [] },
+        sqlite_checks: if dialect == .SQLite { read_sqlite_checks(pick(raw, ["checkConstraints", "checks"]), name, "$where.\"checkConstraints\"")? } else { [] },
         triggers: triggers,
         name: name,
         schema_name: if dialect == .Postgres { schema_name } else { "" },

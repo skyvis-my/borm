@@ -1,0 +1,205 @@
+/// Run configuration, the arm labels and the harness failure type. All knobs come from the
+/// environment so one binary serves the interleaved matrix and the one-arm-per-process runs that an
+/// external RSS sampler needs, without recompiling.
+namespace bf_stream
+
+@derive(Eq, Show)
+pub enum StreamError {
+    /// Missing or malformed run configuration.
+    Config(str),
+    /// `pkg/pg` driver failure that stopped the run.
+    Driver(pg.Error),
+    /// Statement planning refused by `bf_postgres`.
+    Plan(str),
+    /// Result-file I/O.
+    Io(std.sys.IoError),
+    /// Arms did not do equal work, so a ratio between them would not mean anything.
+    UnequalWork(str),
+}
+
+/// Short machine-readable discriminator, recorded with every failed cell.
+pub fn StreamError.kind(e: StreamError) -> str {
+    match e {
+        StreamError.Config(_) => "config",
+        StreamError.Driver(_) => "driver",
+        StreamError.Plan(_) => "plan",
+        StreamError.Io(_) => "io",
+        StreamError.UnequalWork(_) => "unequal_work",
+    }
+}
+
+/// Human-readable detail. Never contains credentials: `pg.Error`'s `Show` carries no password.
+pub fn StreamError.detail(e: StreamError) -> str {
+    match e {
+        StreamError.Config(s) => s.clone(),
+        StreamError.Driver(x) => "$x",
+        StreamError.Plan(s) => s.clone(),
+        StreamError.Io(x) => "$x",
+        StreamError.UnequalWork(s) => s.clone(),
+    }
+}
+
+/// stdout, with the one failure type `main` reports.
+pub fn out(s: str) -> () needs { std.sys.Stdio } fails { StreamError } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail StreamError.Io(e) }
+}
+
+/// stderr line for progress and mismatch reporting, so a record file stays parseable.
+pub fn note(s: str) -> () needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+/// Process resident set, or 0 when the host cannot report it.
+pub fn rss() -> u64 {
+    match std.perf.rss_bytes() { .Some(v) => v, .None => 0u64 }
+}
+
+/// High-water mark for the whole process. Only attributable to one arm when the process ran one arm.
+pub fn peak_rss() -> u64 {
+    match std.perf.peak_rss_bytes() { .Some(v) => v, .None => 0u64 }
+}
+
+/// The three read paths under comparison, all existing `bf_postgres` surface.
+@derive(Copy, Eq, Show)
+pub enum Arm {
+    /// `Cursor.open` + `Cursor.fold`: one `FETCH` round trip per `batch` rows.
+    Cursor,
+    /// `query`: the whole result set is materialised before the first row is folded.
+    Buffered,
+    /// `copy_out_stream`: `COPY ... TO STDOUT` payloads handed over as they arrive.
+    Copy,
+}
+
+/// Record label.
+pub fn Arm.name(a: Arm) -> str {
+    match a {
+        .Cursor => "cursor_fold",
+        .Buffered => "buffered",
+        .Copy => "copy_stream",
+    }
+}
+
+/// `BF_STREAM_MODE` spelling.
+pub fn Arm.parse(s: str) -> Option<Arm> {
+    match s {
+        "cursor" => .Some(Arm.Cursor),
+        "buffered" => .Some(Arm.Buffered),
+        "copy" => .Some(Arm.Copy),
+        _ => .None,
+    }
+}
+
+/// Which arms this process measures. One arm per process is what makes an external RSS sample
+/// attributable to a path rather than to whichever path ran last.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// All three, interleaved within each iteration.
+    All,
+    /// Exactly one, repeated.
+    Only(Arm),
+}
+
+/// Arms to schedule, in reporting order.
+pub fn Mode.arms(m: Mode) -> Vec<Arm> {
+    match m {
+        .All => [Arm.Cursor, Arm.Buffered, Arm.Copy],
+        .Only(a) => [a],
+    }
+}
+
+pub fn Mode.label(m: Mode) -> str {
+    match m {
+        .All => "all",
+        .Only(a) => Arm.name(a),
+    }
+}
+
+pub struct Config {
+    /// Connection string for the disposable PostgreSQL instance.
+    pub url: str,
+    /// Directory for raw result files.
+    pub out_dir: str,
+    /// Measurement rounds.
+    pub rounds: u64,
+    /// Timed iterations per (round, arm) cell.
+    pub iterations: u64,
+    /// Untimed iterations per cell, run first.
+    pub warmup: u64,
+    /// Rows in the streamed table.
+    pub rows: u64,
+    /// Rows per `FETCH` for the cursor arm.
+    pub batch: u64,
+    /// Deterministic ordering seed.
+    pub seed: u64,
+    /// Arms this process measures.
+    pub mode: Mode,
+    /// Provenance, supplied by the script. Absent means `unknown`, never guessed.
+    pub pg: str,
+    pub blood: str,
+    pub host: str,
+    pub git_sha: str,
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { StreamError } {
+    let url = match std.sys.Env.var("BF_PG_URL") {
+        .Some(v) => v.clone(),
+        .None => fail StreamError.Config("BF_PG_URL is unset. Run tools/bench-stream under tools/with-postgres."),
+    }
+    if !url.contains("@127.0.0.1:") || !url.ends_with("/bf_stream?sslmode=disable") {
+        fail StreamError.Config("use the disposable bf_stream database that tools/bench-stream creates")
+    }
+    let mode: Mode = match std.sys.Env.var("BF_STREAM_MODE") {
+        .None => Mode.All,
+        .Some(raw) => {
+            if raw == "all" { Mode.All } else {
+                match Arm.parse(raw) {
+                    .Some(a) => Mode.Only(a),
+                    .None => fail StreamError.Config("BF_STREAM_MODE must be all, cursor, buffered or copy, got '$raw'"),
+                }
+            }
+        }
+    }
+    let rows: u64 = env_num("BF_STREAM_ROWS", 20000u64)?
+    if rows < 1u64 || rows > 5000000u64 {
+        fail StreamError.Config("BF_STREAM_ROWS must be between 1 and 5000000, got $rows")
+    }
+    let batch: u64 = env_num("BF_STREAM_BATCH", 1000u64)?
+    if batch < 1u64 || batch > 100000u64 {
+        fail StreamError.Config("BF_STREAM_BATCH must be between 1 and 100000, got $batch")
+    }
+    Config {
+        url: url,
+        out_dir: env_str("BF_STREAM_OUT", "build/stream"),
+        rounds: env_num("BF_STREAM_ROUNDS", 3u64)?,
+        iterations: env_num("BF_STREAM_ITERATIONS", 20u64)?,
+        warmup: env_num("BF_STREAM_WARMUP", 3u64)?,
+        rows: rows,
+        batch: batch,
+        seed: env_num("BF_STREAM_SEED", 20261229u64)?,
+        mode: mode,
+        pg: env_str("BF_PG_VERSION", "unknown"),
+        blood: env_str("BF_BLOOD_VERSION", "unknown"),
+        host: env_str("BF_STREAM_HOST", "unknown"),
+        git_sha: env_str("BF_STREAM_GIT_SHA", "unknown"),
+    }
+}
+
+pub fn Config.describe(c: Config) -> str {
+    "mode=${Mode.label(c.mode)} rounds=${c.rounds} iterations=${c.iterations} warmup=${c.warmup} rows=${c.rows} batch=${c.batch} seed=${c.seed} pg=${c.pg} blood=${c.blood} git=${c.git_sha}"
+}
+
+priv fn env_str(name: str, dflt: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.clone(),
+        .None => dflt,
+    }
+}
+
+/// A set-but-unparseable knob is a configuration mistake: silently benchmarking at the default size
+/// after a typo would make every label on the run wrong.
+priv fn env_num(name: str, dflt: u64) -> u64 needs { std.sys.Env } fails { StreamError } {
+    match std.sys.Env.var(name) {
+        .Some(v) => try {
+            std.num.parse_u64(v)?
+        } catch { _ => fail StreamError.Config("environment variable $name is not a u64: '$v'") },
+        .None => dflt,
+    }
+}

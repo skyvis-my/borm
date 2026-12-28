@@ -1,0 +1,164 @@
+namespace bf_diff
+
+/// A SQLite table whose whole structure is an id and an age, plus whatever `checkConstraints` a case adds.
+priv fn sqlite_table(checks: str) -> str {
+    "{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id integer\",\"age integer\"],\"primaryKey\":[\"id\"]$checks}]}"
+}
+
+/// The same table with `age` retyped, which SQLite can only do by rebuilding the table.
+priv fn sqlite_retyped(checks: str) -> str {
+    "{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":false},{\"name\":\"age\",\"type\":\"text\"}],\"primaryKey\":[\"id\"]$checks}]}"
+}
+
+priv fn steps_of(before: str, after: str) -> Vec<Change> fails { Error } {
+    decode_steps(plan(before, after, "{}")?)?
+}
+
+/// The plan's refusal, or "OK" when it accepted the change, so a case can name the advice it owes the reader.
+priv fn refusal(before: str, after: str) -> str {
+    match try plan(before, after, "{}") {
+        .Ok(_) => "OK"
+        .Err(error) => message(error)
+    }
+}
+
+priv fn step_sql(steps: [Change], kind: str) -> str {
+    for change in steps {
+        if change.kind == kind { return change.sql.clone() }
+    }
+    ""
+}
+
+priv fn step_reason(steps: [Change], kind: str) -> str {
+    for change in steps {
+        if change.kind == kind { return change.reason.clone() }
+    }
+    ""
+}
+
+priv fn all_sql(steps: [Change]) -> str {
+    let out: Vec<str> = []
+    for change in steps {
+        out.push(change.sql.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether rebuilding the table loses anything the operator has to agree to.
+priv fn destructive_rebuild(steps: [Change]) -> bool {
+    let lost = false
+    for change in steps {
+        if change.kind.starts_with("rebuild_") { lost = lost || change.destructive }
+    }
+    lost
+}
+
+test "SQLite table definitions carry their CHECK rules in every documented shape" {
+    let empty = "{\"dialect\":\"sqlite\",\"tables\":[]}"
+    let shapes = [
+        ("[{\"name\":\"ck_age\",\"definition\":\"CHECK (age > 18)\"}]", "CONSTRAINT `ck_age` CHECK (age > 18)"),
+        ("[{\"name\":\"ck_age\",\"definition\":\"CHECK((age > 18))\"}]", "CONSTRAINT `ck_age` CHECK (age > 18)"),
+        ("[{\"name\":\"ck_age\",\"definition\":\"check  (  age > 18  )\"}]", "CONSTRAINT `ck_age` CHECK (age > 18)"),
+        ("[\"age > 18\"]", "CHECK (age > 18)"),
+        ("[{\"definition\":\"age > 18\"}]", "CHECK (age > 18)"),
+        ("[{\"name\":\"ck_age\",\"value\":\"(age > 18)\"}]", "CONSTRAINT `ck_age` CHECK (age > 18)"),
+        ("[{\"name\":\"ck_age\",\"expr\":\"age > 18\"}]", "CONSTRAINT `ck_age` CHECK (age > 18)"),
+        ("{\"ck_age\":\"age > 18\"}", "CONSTRAINT `ck_age` CHECK (age > 18)"),
+        ("{\"ck_age\":{\"definition\":\"CHECK (age > 18)\"}}", "CONSTRAINT `ck_age` CHECK (age > 18)"),
+    ]
+    for shape in shapes {
+        let steps = steps_of(empty, sqlite_table(",\"checkConstraints\":${shape.0}"))?
+        assert step_sql(steps, "create_table").contains(shape.1)
+    }
+    // one clause per rule, in document order, after the columns and their key
+    let rules = "[{\"name\":\"ck_age\",\"definition\":\"CHECK (age > 18)\"},{\"name\":\"ck_high\",\"definition\":\"CHECK (age < 200)\"}]"
+    assert step_sql(steps_of(empty, sqlite_table(",\"checkConstraints\":$rules"))?, "create_table") ==
+        "CREATE TABLE `t` (\n\t`id` INTEGER PRIMARY KEY,\n\t`age` INTEGER,\n\tCONSTRAINT `ck_age` CHECK (age > 18),\n\tCONSTRAINT `ck_high` CHECK (age < 200)\n)"
+    let composite = "{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id integer\",\"age integer\"],\"primaryKey\":[\"id\",\"age\"],\"checkConstraints\":[\"age > 18\"]}]}"
+    assert step_sql(steps_of(empty, composite)?, "create_table").contains("PRIMARY KEY (`id`, `age`),\n\tCHECK (age > 18)")
+}
+
+test "A SQLite rebuild restates CHECK rules and refuses the ones it would lose" {
+    let age = ",\"checkConstraints\":[{\"name\":\"ck_age\",\"definition\":\"CHECK (age > 18)\"}]"
+    let both = ",\"checkConstraints\":[{\"name\":\"ck_age\",\"definition\":\"CHECK (age > 18)\"},{\"name\":\"ck_high\",\"definition\":\"CHECK (age < 200)\"}]"
+    let carried = steps_of(sqlite_table(age), sqlite_retyped(age))?
+    assert step_sql(carried, "rebuild_create").contains("CONSTRAINT `ck_age` CHECK (age > 18)")
+    assert step_sql(carried, "rebuild_copy").contains("INSERT INTO `new_t`")
+    assert !destructive_rebuild(carried)
+    assert !step_reason(carried, "rebuild_create").contains("CHECK constraints")
+    assert step_sql(steps_of(sqlite_table(both), sqlite_retyped(both))?, "rebuild_create")
+        .contains("CONSTRAINT `ck_age` CHECK (age > 18),\n\tCONSTRAINT `ck_high` CHECK (age < 200)")
+    // a rule the rebuilt table does not restate stops the plan instead of quietly loosening the table
+    let lost = refusal(sqlite_table(age), sqlite_retyped(""))
+    assert lost.contains("ck_age")
+    assert lost.contains("does not restate them")
+    assert lost.contains("\"checkConstraints\"")
+    assert lost.contains("custom SQL")
+    // and it names only the rule that went missing
+    let partial = refusal(sqlite_table(both), sqlite_retyped(age))
+    assert partial.contains("ck_high")
+    assert !partial.contains("ck_age")
+    // SQLite can neither drop nor rename a check, so a rule carried under a new name is still the same rule
+    assert steps_of(sqlite_table(age), sqlite_table(",\"checkConstraints\":[{\"name\":\"age_floor\",\"definition\":\"CHECK (age > 18)\"}]"))?.is_empty()
+    // extra parentheses around a rule are grouping, not a second opinion about what the rule says
+    assert steps_of(sqlite_table(",\"checkConstraints\":[\"CHECK ((age > 18))\"]"), sqlite_table(",\"checkConstraints\":[\"CHECK (age > 18)\"]"))?.is_empty()
+}
+
+test "A changed CHECK expression rebuilds the table so the copied rows have to fit it" {
+    let low = ",\"checkConstraints\":[{\"name\":\"ck_age\",\"definition\":\"CHECK (age > 18)\"}]"
+    let high = ",\"checkConstraints\":[{\"name\":\"ck_age\",\"definition\":\"CHECK (age > 21)\"}]"
+    let steps = steps_of(sqlite_table(low), sqlite_table(high))?
+    let rebuilt = step_sql(steps, "rebuild_create")
+    assert rebuilt.contains("CONSTRAINT `ck_age` CHECK (age > 21)")
+    assert !rebuilt.contains("18")
+    assert !destructive_rebuild(steps)
+    let reason = step_reason(steps, "rebuild_create")
+    assert reason.contains("CHECK constraints on t change")
+    assert reason.contains("enforces ck_age")
+    assert reason.contains("makes the swap fail")
+    // a rule no table had before needs a rebuild too, since SQLite cannot add one in place
+    assert !steps_of(sqlite_table(""), sqlite_table(low))?.is_empty()
+    // an unnamed rule whose text changed cannot be told from a removed one
+    let vague = refusal(sqlite_table(",\"checkConstraints\":[\"age > 18\"]"), sqlite_table(",\"checkConstraints\":[\"age > 21\"]"))
+    assert vague.contains("age > 18")
+    assert vague.contains("without a name")
+}
+
+test "SQLite CHECK parsing refuses anything a rebuilt table could not carry" {
+    let empty = "{\"dialect\":\"sqlite\",\"tables\":[]}"
+    let cases = [
+        ("[\"(age > 18\"]", "unbalanced parentheses"),
+        ("[\"age > 18) DROP\"]", "closes more parentheses"),
+        ("[\"age > 18; DROP TABLE t\"]", "single CHECK expression"),
+        ("[\"age > 18 -- keep\"]", "single CHECK expression"),
+        ("[\"age > 18 /* keep */\"]", "single CHECK expression"),
+        ("[\"CHECK ()\"]", "must state an expression"),
+        ("[\"   \"]", "must state an expression"),
+        ("[\"\"]", "must state an expression"),
+        ("[5]", "must be a string"),
+        ("\"age > 18\"", "must be a list or object"),
+        ("[{\"name\":\"ck\",\"definition\":\"age > 18\",\"validated\":false}]", "is not validated"),
+        ("[{\"name\":\"ck_age\",\"definition\":\"age > 18\"},{\"name\":\"CK_AGE\",\"definition\":\"age < 200\"}]", "twice"),
+        ("{\"a\":{\"name\":\"ck\",\"definition\":\"age > 18\"}}", "disagrees with the check name"),
+    ]
+    for case in cases {
+        assert refusal(empty, sqlite_table(",\"checkConstraints\":${case.0}")).contains(case.1)
+    }
+    // a literal stays a literal: punctuation and spacing inside quotes survive, and text that differs only
+    // inside a literal is a different rule, so a rebuild cannot trade one for the other
+    let odd = ",\"checkConstraints\":[{\"name\":\"ck_tag\",\"definition\":\"CHECK (tag = 'a;-- b')\"}]"
+    assert step_sql(steps_of(empty, sqlite_table(odd))?, "create_table").contains("CHECK (tag = 'a;-- b')")
+    assert refusal(sqlite_table(",\"checkConstraints\":[\"tag = 'a;-- b'\"]"), sqlite_table(",\"checkConstraints\":[\"tag = 'A;-- b'\"]")).contains("does not restate")
+    assert refusal(sqlite_table(",\"checkConstraints\":[\"tag = 'a;-- b'\"]"), sqlite_table(",\"checkConstraints\":[\"tag = 'a; b'\"]")).contains("does not restate")
+}
+
+test "CHECK preservation stays inside SQLite" {
+    let mysql = steps_of("{\"dialect\":\"mysql\",\"tables\":[]}",
+        "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id integer\",\"age integer\"],\"primaryKey\":[\"id\"],\"checkConstraints\":[{\"name\":\"ck_age\",\"definition\":\"(age > 18)\"}]}]}")?
+    assert step_sql(mysql, "create_table").contains("CONSTRAINT `ck_age` CHECK ((age > 18))")
+    assert !all_sql(mysql).contains("PRAGMA foreign_keys")
+    let postgres = steps_of("{\"dialect\":\"postgresql\",\"tables\":[]}",
+        "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[\"id integer\",\"age integer\"],\"primaryKey\":[\"id\"],\"checkConstraints\":[{\"name\":\"ck_age\",\"definition\":\"age > 18\"}]}]}")?
+    assert !all_sql(postgres).contains("PRAGMA foreign_keys")
+    assert !all_sql(postgres).contains("new_t")
+}

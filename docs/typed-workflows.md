@@ -11,7 +11,7 @@ and keeps explicit result declarations for expressions it cannot infer. For dyna
 SQL, `bf_select.row1` through `row12` preserve the projected types in order.
 `bf_expressions.Filters` collects optional predicates before rendering.
 
-The [blog group](../codegen/fixtures/codegen.json) enables both `pg_codecs` and
+The [blog group](../codegen/fixtures/codegen.json) enables `pg_codecs`, `pg_wire` and
 `write_models`. Run the following after editing its SQL or schema.
 
 ```sh

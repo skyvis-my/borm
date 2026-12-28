@@ -165,6 +165,11 @@ priv fn canonical_index(raw: std.json.Value) -> std.json.Value fails { Error } {
     for item in array_field(raw, "columns")? { cols.push(canonical_index_column(item)?) }
     put(mut out, "columns", arr(cols))
     put(mut out, "unique", bool_field(raw, "unique", false)?)
+    // Healthy indexes keep the original snapshot shape. A failed concurrent
+    // build must survive a pull and subsequent offline diff.
+    for key in ["valid", "ready"] {
+        if !truth(bool_field(raw, key, true)?) { put(mut out, key, b(false)) }
+    }
     copy_present(mut out, raw, ["where", "method", "keyParts"])
     add_true(mut out, raw, "concurrently")
     add_map(mut out, raw, "with", false)?
@@ -214,13 +219,13 @@ priv fn canonical_fk(raw: std.json.Value) -> std.json.Value fails { Error } {
     out
 }
 
-priv fn canonical_constraint(raw: std.json.Value, kind: str) -> std.json.Value fails { Error } {
+priv fn canonical_constraint(raw: std.json.Value, kind: str, sqlite: bool) -> std.json.Value fails { Error } {
     object_required(raw, kind)?
-    require_text(raw, "name", kind)?
+    if !(sqlite && kind == "checkConstraints" && get(raw, "name").is_null()) { require_text(raw, "name", kind)? }
     let out = obj()
     copy_fields(mut out, raw, ["name"])
     if kind == "checkConstraints" {
-        put(mut out, "value", s(first_text(raw, ["value", "definition"], kind)?))
+        put(mut out, "value", s(first_text(raw, ["value", "definition", "expression", "expr"], kind)?))
         if get(raw, "validated").as_bool() == .Some(false) { put(mut out, "validated", b(false)) }
     } else {
         put(mut out, "columns", string_array(raw, "columns")?)
@@ -243,7 +248,7 @@ priv fn require_columns(item: std.json.Value, known: Set<str>, context: str) fai
     }
 }
 
-priv fn canonical_table(raw: std.json.Value) -> std.json.Value fails { Error } {
+priv fn canonical_table(raw: std.json.Value, sqlite: bool) -> std.json.Value fails { Error } {
     object_required(raw, "table")?
     require_text(raw, "name", "table")?
     optional_text(raw, "schema", "table")?
@@ -267,7 +272,7 @@ priv fn canonical_table(raw: std.json.Value) -> std.json.Value fails { Error } {
             let normalized = match kind {
                 "indexes" => canonical_index(item)?,
                 "foreignKeys" => canonical_fk(item)?,
-                _ => canonical_constraint(item, kind)?
+                _ => canonical_constraint(item, kind, sqlite)?
             }
             let name = field(normalized, "name")
             if kind == "indexes" {
@@ -407,7 +412,7 @@ priv fn canonical_schema(raw: std.json.Value) -> std.json.Value fails { Error } 
         let items: Vec<std.json.Value> = []
         for raw_item in array_field(raw, kind)? {
             let item = match kind {
-                "tables" => canonical_table(raw_item)?,
+                "tables" => canonical_table(raw_item, dialect == "sqlite")?,
                 "renames" => canonical_rename(raw_item)?,
                 _ => canonical_other(raw_item, kind)?
             }

@@ -350,6 +350,50 @@ test "MySQL CLI output uses anonymous markers and binds repeated owned values in
         assert standard.contains("SELECT ?2 AS first, ?1 AS second, ?2 AS third")
     }
 }
+// The direct path is opt-in per run or per group, and its output is checked the same way as the rest:
+// a group with `--pg-wire` gets one decoder per query whose whole projection has a pinned wire type, and
+// a query it cannot type keeps only the cell-based `decode_pg_*`.
+test "--pg-wire writes direct decoders for the projections it can type, and skips the rest" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/tables", r#"{"tables":[{"name":"docs","columns":["n integer","label text null","body json null","stamp timestamptz","addr inet null"]}]}"#)?
+        std.sys.write_text("/queries", r#"[{"name":"kept","sql":"SELECT n, label, body, stamp FROM docs","columns":[]},{"name":"dropped","sql":"SELECT addr FROM docs","columns":[]}]"#)?
+        assert run(["generate", "--group", "demo", "--tables", "/tables", "--queries", "/queries", "--out", "/build/demo", "--pg-wire", "--on-unknown", "text"]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning[pg_wire_unsupported]: 'dropped'")
+        let wire = std.sys.Fs.read_text("/build/demo/pg_wire.blood")?
+        assert wire.contains("pub fn decode_pg_wire_kept(columns: [bf_codecs.Column], mut values: Vec<Option<Vec<u8>>>) -> PgKeptRow fails { bf_codecs.Bad } {")
+        assert wire.contains("if values.len() != 4 {")
+        assert wire.contains("n: pg_wire_i32(columns, mut values, 0)?,")
+        assert wire.contains("label: pg_wire_opt_text(columns, mut values, 1)?,")
+        assert wire.contains("body: if columns[2].oid == 3802 { pg_wire_opt_jsonb(columns, mut values, 2)? } else { pg_wire_opt_json(columns, mut values, 2)? },")
+        assert !wire.contains("decode_pg_wire_dropped")
+        // Nothing generic stands between the payloads and the fields.
+        assert !wire.contains("bf_codecs.Cell")
+        assert !wire.contains("Row.described")
+        assert !wire.contains("borm_codegen.Row")
+        assert wire.contains("std.mem.take(mut values[at])")
+        assert wire.contains("priv fn pg_wire_text_of(move raw: Vec<u8>")
+        let native = std.sys.Fs.read_text("/build/demo/pg_codecs.blood")?
+        assert native.contains("pub struct PgKeptRow")
+        assert native.contains("pub fn decode_pg_dropped")
+    }
+}
+
+test "--pg-wire is a group setting too, and its output is guarded by check and by a name claim" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/queries", r#"[{"name":"answer","sql":"SELECT 42 AS value","columns":["value:integer"]}]"#)?
+        std.sys.write_text("/wire.json", r#"{"groups":[{"name":"demo","queries":["/queries"],"out":"/build/demo","pg_wire":true}]}"#)?
+        assert run(["generate", "--config", "/wire.json"]) == 0
+        assert std.sys.Fs.exists("/build/demo/pg_wire.blood")?
+        assert std.sys.Fs.exists("/build/demo/pg_codecs.blood")?
+        std.sys.Fs.remove("/build/demo/pg_wire.blood")?
+        assert run(["generate", "--config", "/wire.json", "--check"]) == 2
+        std.sys.write_text("/plain.json", r#"{"groups":[{"name":"plain","queries":["/queries"],"out":"/build/plain"}]}"#)?
+        assert run(["generate", "--config", "/plain.json"]) == 0
+        assert !(std.sys.Fs.exists("/build/plain/pg_wire.blood")?)
+        assert !(std.sys.Fs.exists("/build/plain/pg_codecs.blood")?)
+    }
+}
+
 test "CTE and derived tables retain nullable fields and LEFT JOIN widens the derived key" {
     let diags = Diagnostics {}
     let tables = sample_tables(mut diags)?

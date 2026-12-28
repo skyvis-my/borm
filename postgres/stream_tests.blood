@@ -350,3 +350,28 @@ priv fn expect_failed(move made: Fold<u64>) -> (u64, u64, u64, pg.Error, pg.Conn
         .Failed{ acc, rows, batches, conn, error } => (acc, rows, batches, error, conn)
     }
 }
+
+test "cursor refusal preserves a caller transaction and savepoint" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let stmt = Stmt.of("SELECT 1")?
+        let conn = test_conn()?
+        let start: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut conn, "BEGIN; SAVEPOINT caller")
+        if start is .Err(_) {
+            pg.Conn.close(move conn)
+            fail pg.Error.Protocol("savepoint setup failed")
+        }
+        match Cursor.open(move conn, stmt, [], 1) {
+            .Failed { conn: back, error } => {
+                defer pg.Conn.close(move back)
+                assert error is .Protocol(_)
+                let _ = raw(mut back, "ROLLBACK TO caller; COMMIT")?
+                assert is_usable(back)
+            }
+            .Opened(cur) => {
+                pg.Conn.close(cur.abort())
+                assert false
+            }
+        }
+    }
+}

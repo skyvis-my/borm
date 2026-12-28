@@ -1,0 +1,66 @@
+"""Compare five fresh benchmark runs with identical workloads and rotated adapters."""
+import json
+import sys
+from collections import Counter
+from contextlib import ExitStack
+from pathlib import Path
+
+if len(sys.argv) != 2:
+    raise SystemExit("Usage: python3 tools/rotation-report RUN_DIRECTORY")
+root = Path(sys.argv[1])
+runs = [root / str(i) for i in range(5)]
+configs = [json.loads((p / "manifest.json").read_text()) for p in runs]
+base = configs[0]
+arms = {a["name"] for a in base["arms"]}
+workloads = {w["name"] for w in base["workloads"]}
+count = base["rounds"] * base["iterations"] * len(workloads) * 5
+for shift, config in enumerate(configs):
+    if (count <= 0 or config["arm_shift"] != shift or config["samples"] != count
+            or config["failures"] or config["gaps"] or len(arms) != 5):
+        raise SystemExit(f"Invalid manifest for shift {shift}")
+    for key in ("arm_order", "git_sha", "blood", "postgres", "host", "rounds", "iterations",
+                "warmup", "seed", "arms", "workloads", "users", "orders_per_user", "pool_max_size"):
+        if config[key] != base[key]:
+            raise SystemExit(f"Shift {shift} differs in {key}")
+
+elapsed = Counter()
+slowest = {}
+seen = set()
+with ExitStack() as stack:
+    streams = [stack.enter_context((p / "samples.jsonl").open()) for p in runs]
+    for index, lines in enumerate(zip(*streams, strict=True)):
+        records = [json.loads(line) for line in lines]
+        keys = {(r["round"], r["iter"], r["workload"]) for r in records}
+        if len(keys) != 1 or {r["arm"] for r in records} != arms:
+            raise SystemExit(f"Unbalanced execution slot at record {index}")
+        key = keys.pop()
+        if index % 5 == 0:
+            if (key in seen or key[2] not in workloads or not 0 <= key[0] < base["rounds"]
+                    or not base["warmup"] <= key[1] < base["warmup"] + base["iterations"]):
+                raise SystemExit(f"Invalid cell {key}")
+            seen.add(key)
+            cell = key
+            orders = [set() for _ in runs]
+        for shift, r in enumerate(records):
+            arm = r["arm"]
+            if key != cell or arm in orders[shift] or not r["ok"] or r["total_ns"] <= 0:
+                raise SystemExit(f"Invalid record {index} in shift {shift}")
+            orders[shift].add(arm)
+            elapsed[key[2], arm] += r["total_ns"]
+            slot = (key[2], shift)
+            slowest[slot] = max(slowest.get(slot, (0,)), (r["total_ns"], arm, *key[:2], index % 5))
+if len(seen) * 5 != count or index + 1 != count:
+    raise SystemExit("Incomplete rotation")
+
+print("# Five-run position control\n")
+print(f"{count * 5:,} successful calls. Each adapter occupied each execution slot once. "
+      "Rates divide total typed raw time by total Borm time across all five runs. "
+      "Individual run gates still apply. Positions start at zero.\n")
+for w in sorted(workloads):
+    rate = elapsed[w, "pg_raw_typed"] / elapsed[w, "bf_postgres"]
+    print(f"## {w} ({rate:.2%} throughput)\n")
+    print("| Shift | Slowest adapter | Round | Iteration | Position | ms |\n|---|---|---|---|---|---|")
+    for shift in range(5):
+        ns, arm, rd, it, pos = slowest[w, shift]
+        print(f"| {shift} | {arm} | {rd} | {it} | {pos} | {ns / 1e6:.3f} |")
+    print()

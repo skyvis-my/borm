@@ -13,6 +13,37 @@ pub fn main() fails { bf_codecs.Bad, NotFound, pg.Error, std.Malformed, bf_sqlit
     let .Text { v } = params.view()[0] else { fail pg.Error.Codec("expected email") }
     let fixture = "TABLE users(id bigint, email text); INSERT INTO users VALUES (42, 'o''brien@example.test'), (43, 'other@example.test');"
     provide { std.sys.Host } {
+        // Stream three batches through the generated decoder. Keep only the sum.
+        let stmt = bf_postgres.Stmt.of("SELECT n::bigint AS id, 'a@example.test'::text AS email FROM generate_series(1,5) n") catch {
+            _ => fail pg.Error.Protocol("invalid stream fixture")
+        }
+        let source = bf_postgres.connect(std.os.env("BORM_TEST_URL")?)?
+        match bf_postgres.Cursor.open(move source, stmt, [], 2) {
+            .Failed { conn: back, error } => {
+                back.close()
+                fail error
+            }
+            .Opened(cur) => {
+                let read = cur.read_described<borm_codegen.gen.blog.PgChangeEmailRow, i64, bf_codecs.Bad>(
+                    0, 0, |columns, mut values| try borm_codegen.gen.blog.decode_pg_wire_change_email(columns, mut values),
+                    |mut sum, move item| {
+                        if item.email != "a@example.test" { return .Stop }
+                        sum += item.id
+                        .Next
+                    })
+                match move read {
+                    .Done { acc, rows, batches, end, conn: back } => {
+                        defer back.close()
+                        assert acc == 15 && rows == 5 && batches == 3 && end is .Exhausted
+                        assert bf_postgres.is_usable(back)
+                    }
+                    .Failed { conn: back, .. } => {
+                        back.close()
+                        fail pg.Error.Codec("generated stream read failed")
+                    }
+                }
+            }
+        }
         let conn = bf_postgres.connect(std.os.env("BORM_TEST_URL")?)?
         defer conn.close()
         let _ = bf_postgres.raw(mut conn, "CREATE TEMP ${fixture}")?

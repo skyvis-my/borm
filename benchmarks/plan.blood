@@ -12,7 +12,6 @@ namespace bf_bench
 /// One statement: text, ordered binds, and the decoder to apply to its result.
 pub struct Spec {
     pub stmt: bf_postgres.Stmt,
-    pub text: str,
     pub binds: Binds,
     /// Literal chunks between the placeholders (`binds.len() + 1` of them), so the `pkg/sql` builder
     /// can rebuild this exact statement instead of a second, independently written query.
@@ -31,7 +30,7 @@ pub enum SpecKind {
 
 pub fn Spec.kind(s: Spec) -> SpecKind {
     if s.shape == Shape.Affected { return SpecKind.Exec }
-    if s.text.starts_with("SELECT") { return SpecKind.Select }
+    if s.stmt.sql.starts_with("SELECT") { return SpecKind.Select }
     SpecKind.Returning
 }
 
@@ -56,9 +55,9 @@ pub fn Spec.check_render(s: Spec) -> () fails { BenchError } {
     let (text, vals) = try {
         q.build(sql.Dialect.Postgres)?
     } catch { e => fail BenchError.Sql(e) }
-    if text != s.text {
+    if text != s.stmt.sql {
         fail BenchError.UnequalWork(
-            "sql render differs from plan text: ${head(text, 120u64)} != ${head(s.text, 120u64)}",
+            "sql render differs from plan text: ${head(text, 120u64)} != ${head(s.stmt.sql, 120u64)}",
         )
     }
     if vals.len() != s.binds.len() {
@@ -130,7 +129,7 @@ pub fn Workload.all() -> Vec<Workload> {
 /// Number of round trips a correct run needs: one per statement, except `d1_batch`, which must fold
 /// its statements into a single round trip, and `tx5`, which wraps its statements in one transaction.
 pub fn Plan.round_trips(p: Plan, w: Workload) -> u64 {
-    if w == Workload.D1Batch { 1u64 } else { p.statements }
+    if w == Workload.D1Batch { 1u64 } else if p.tx { p.statements + 2u64 } else { p.statements }
 }
 
 /// Total bound values across the plan, for the manifest and the `$1..$n` self-check.
@@ -224,19 +223,19 @@ priv fn wide_plan(cfg: Config) -> Plan fails { BenchError } {
 
 priv fn insert_one_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
     let id = insert_id(iter, cfg)
-    let d = Draft.new()
+    let d = Draft.with_capacity(6)
     d.lit("INSERT INTO bf_user(id, name, email, score, active, meta) VALUES (")
     d.bind_int(id)
     d.lit(", ")
-    d.bind_text(user_name(id))
+    d.bind(Bind.Text(user_name(id)))
     d.lit(", ")
-    d.bind_text("u${id}@example.invalid")
+    d.bind(Bind.Text("u${id}@example.invalid"))
     d.lit(", ")
     d.bind_int(score_of(id))
     d.lit(", ")
     d.bind_bool(active_of(id))
     d.lit(", ")
-    d.bind_json(user_meta(id))
+    d.bind(Bind.Json(user_meta(id)))
     d.lit(") ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email, score = EXCLUDED.score, active = EXCLUDED.active, meta = EXCLUDED.meta RETURNING ")
     d.lit(USER_COLS)
     single(move d, Shape.User)?
@@ -244,7 +243,10 @@ priv fn insert_one_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
 
 priv fn insert_bulk_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
     let rows: u64 = if cfg.bulk_rows == 0u64 { 1u64 } else { cfg.bulk_rows }
-    let d = Draft.new()
+    if rows > bf_postgres.MAX_TRACKED_PARAMS / 6 {
+        fail BenchError.Config("bulk insert needs six binds per row and exceeds the planner limit")
+    }
+    let d = Draft.with_capacity(rows * 6)
     d.lit("INSERT INTO bf_order(id, user_id, amount, status, created_ns, payload) VALUES ")
     for k in 0u64..rows {
         if k > 0u64 { d.lit(", ") }
@@ -260,7 +262,7 @@ priv fn insert_bulk_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
         d.lit(", ")
         d.bind_int(1700000000000000000i64 + id * 1000000i64)
         d.lit(", ")
-        d.bind_json(order_payload(id))
+        d.bind(Bind.Json(order_payload(id)))
         d.lit(")")
     }
     d.lit(" ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, amount = EXCLUDED.amount, status = EXCLUDED.status, created_ns = EXCLUDED.created_ns, payload = EXCLUDED.payload RETURNING id AS v")
@@ -438,12 +440,8 @@ priv fn user_select() -> Draft {
 
 priv fn spec_of(shape: Shape, move d: Draft) -> Spec fails { BenchError } {
     let parts = d.split()?
-    let (text, binds) = Draft.finish(move d)?
-    let stmt = bf_postgres.plan(text, binds.len()) catch {
-        _ => fail BenchError.Bind("invalid benchmark statement")
-    }
-    Spec { text, binds, parts, shape, stmt }
-
+    let (stmt, binds) = Draft.finish(move d)?
+    Spec { binds, parts, shape, stmt }
 }
 
 priv fn single(move d: Draft, shape: Shape) -> Plan fails { BenchError } {
@@ -521,14 +519,7 @@ priv fn order_payload(id: i64) -> str {
 
 /// `repeat('x', n)` from the seed script.
 priv fn repeat_x(n: i64) -> str {
-    let s: str = ""
-    let count: u64 = if n < 0i64 { 0u64 } else { n.to_u64() }
-    let i: u64 = 0u64
-    while i < count {
-        s.push("x")
-        i += 1u64
-    }
-    s
+    std.text.repeat("x", if n < 0 { 0u64 } else { n.to_u64() })
 }
 
 /// `'u' || lpad(i::text, 7, '0')` from the seed script, so an upsert does not rename a seeded row.

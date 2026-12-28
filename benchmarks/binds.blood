@@ -52,9 +52,9 @@ pub fn Binds.json(mut b: Binds, v: str) { b.items.push(Bind.Json(v.clone())) }
 pub fn Binds.bool(mut b: Binds, v: bool) { b.items.push(Bind.Bool(v)) }
 pub fn Binds.null(mut b: Binds) { b.items.push(Bind.Null) }
 
-pub fn Binds.get(b: Binds, i: u64) -> Bind fails { BenchError } {
-    match b.items.get_cloned(i) {
-        .Some(v) => move v,
+pub fn Binds.get(b: Binds, i: u64) -> view Bind fails { BenchError } {
+    match b.items.get_view(i) {
+        .Some(v) => v,
         .None => fail BenchError.Bind("bind index $i out of range"),
     }
 }
@@ -277,6 +277,9 @@ pub struct Draft {
 }
 
 pub fn Draft.new() -> Draft { Draft { text: "", binds: Binds.new(), slots: Vec.new<Slot>() } }
+pub fn Draft.with_capacity(count: u64) -> Draft {
+    Draft { text: "", binds: Binds.with_capacity(count), slots: Vec.with_capacity<Slot>(count) }
+}
 pub fn Draft.count(d: Draft) -> u64 { d.binds.len() }
 
 /// Append fixed SQL text.
@@ -287,7 +290,7 @@ pub fn Draft.lit(mut d: Draft, s: str) { d.text.push(s) }
 priv fn Draft.ord(mut d: Draft) {
     let at: u64 = d.text.len()
     d.text.push("$")
-    d.text.push(std.text.show(d.binds.len()))
+    std.text.push_u64(mut d.text, d.binds.len())
     d.slots.push(Slot { at: at, len: d.text.len() - at })
 }
 
@@ -370,7 +373,7 @@ pub fn Draft.check_sql_render(d: Draft) -> (str, u64) fails { BenchError } {
     let (text, vals) = try {
         q.build(sql.Dialect.Postgres)?
     } catch { e => fail BenchError.Sql(e) }
-    let want = d.text.clone()
+    let want = d.text
     if text != want {
         fail BenchError.UnequalWork(
             "sql render differs from draft: ${head(text, 120u64)} != ${head(want, 120u64)}",
@@ -382,9 +385,11 @@ pub fn Draft.check_sql_render(d: Draft) -> (str, u64) fails { BenchError } {
     (text, vals.len())
 }
 
-/// Freeze the draft: verify the `$1..$n` invariant, then hand back the rendered text and binds.
-pub fn Draft.finish(move d: Draft) -> (str, Binds) fails { BenchError } {
-    check_ordered(d.text, d.binds.len())?
+/// Freeze the draft into a validated, keyed statement and its ordered binds.
+pub fn Draft.finish(move d: Draft) -> (bf_postgres.Stmt, Binds) fails { BenchError } {
     let Draft { text, binds, .. } = move d
-    (move text, move binds)
+    let stmt = bf_postgres.Stmt.ordered(move text, binds.len()) catch {
+        e => fail BenchError.Bind("invalid benchmark statement: ${std.text.show(e)}")
+    }
+    (move stmt, move binds)
 }

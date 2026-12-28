@@ -1,0 +1,139 @@
+namespace bf_introspect
+
+priv fn object_keys(value: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if value is .Object { keys } {
+        for key in keys.view_of() {
+            names.push(key.clone())
+        }
+    }
+    names
+}
+
+priv fn every_index(model: str) -> Vec<std.json.Value> fails { Error } {
+    let entries: Vec<std.json.Value> = []
+    for table in items(parse(model)?, "tables") {
+        for index in items(table, "indexes") {
+            entries.push(index.clone())
+        }
+    }
+    entries
+}
+
+/// A reported build state is information, never a schema error.
+priv fn flags_reject(model: str) -> bool fails { Error } {
+    for issue in array(parse(validate(model)?)?) {
+        let path = text(issue, "path")
+        if text(issue, "level") == "error" && (path.ends_with(".valid") || path.ends_with(".ready")) {
+            return true
+        }
+    }
+    false
+}
+
+test "PostgreSQL catalog query projects index validity and never filters on it" {
+    let sql = postgres_query("public", [])?
+    assert sql.contains("'valid', i.indisvalid, 'ready', i.indisready")
+    assert sql.contains("JOIN pg_index i ON i.indrelid = t.oid")
+    for column in ["i.indisvalid", "i.indisready"] {
+        assert sql.split(column).len() == 2
+        assert !sql.contains("WHERE $column")
+        assert !sql.contains("AND $column")
+    }
+}
+
+priv fn pg_index_model(flags: str) -> str {
+    """
+{"dialect":"postgres","tables":[{"name":"t","schema":"public","columns":[{"name":"c","type":"integer","nullable":false,"default":null}],"primaryKey":[],"indexes":[{"name":"ix","columns":["c"],"unique":true,"primary":false,"origin":"explicit","partial":false,"predicate":null,"method":"btree","expressions":false,"constraint":null,"definition":"CREATE UNIQUE INDEX ix ON public.t USING btree (c)"$flags}],"foreignKeys":[],"checkConstraints":[]}]}
+"""
+}
+
+priv fn sole_index(model: str) -> std.json.Value fails { Error } {
+    let table = items(parse(model)?, "tables")[0].clone()
+    items(table, "indexes")[0].clone()
+}
+
+test "index validity flags extend the model without replacing the catalog contract" {
+    let legacy = sole_index(pg_index_model(""))?
+    assert field(legacy, "valid").is_null()
+    assert field(legacy, "ready").is_null()
+
+    let healthy = sole_index(pg_index_model(",\"valid\":true,\"ready\":true"))?
+    assert field(healthy, "valid").as_bool() == .Some(true)
+    assert field(healthy, "ready").as_bool() == .Some(true)
+
+    let broken = sole_index(pg_index_model(",\"valid\":false,\"ready\":false"))?
+    assert field(broken, "valid").as_bool() == .Some(false)
+    assert field(broken, "ready").as_bool() == .Some(false)
+    assert flag(broken, "unique")
+    assert text(broken, "origin") == "explicit"
+    assert !text(broken, "definition").is_empty()
+
+    let clean = pg_index_model("")
+    assert validate(clean)? == "[]"
+    assert_valid(clean)?
+    let usable = pg_index_model(",\"valid\":true,\"ready\":true")
+    assert validate(usable)? == "[]"
+    assert_valid(usable)?
+    let unusable = pg_index_model(",\"valid\":false,\"ready\":false")
+    assert_valid(unusable)?
+    assert !flags_reject(unusable)?
+}
+
+@tag("postgres")
+test "PostgreSQL catalog keeps an invalid index visible with its build state" {
+    provide { std.sys.Host } {
+        let admin = std.sys.Env.var("BORM_TEST_DSN") ?? ""
+        if !admin.starts_with("host=/tmp/borm-pg.") { return }
+        let tmp = std.r#test.TempDir.with_prefix("bf_pg_index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let name = "${std.path.file_name(tmp.path())?}_indexes"
+        let dsn = "$admin dbname=$name"
+        pg_exec(admin, "CREATE DATABASE ${quote(name)}")?
+        defer {
+            let _ = pg_exec(admin, "DROP DATABASE ${quote(name)}") ?? ""
+        }
+        pg_exec(dsn, POSTGRES_DDL)?
+
+        let healthy = pull("postgres", dsn, "")?
+        assert_valid(healthy)?
+        assert validate(healthy)? == "[]"
+        let entries = every_index(healthy)?
+        assert !entries.is_empty()
+        for entry in entries {
+            assert field(entry, "valid").as_bool() == .Some(true)
+            assert field(entry, "ready").as_bool() == .Some(true)
+            let keys = object_keys(entry)
+            assert keys.len() > 2
+            assert keys[0] == "name"
+            assert keys[keys.len() - 2] == "valid"
+            assert keys[keys.len() - 1] == "ready"
+        }
+        let posts = named(items(parse(healthy)?, "tables"), "posts")?
+        let px = named(items(posts, "indexes"), "px")?
+        let px_json = px.encode()
+        assert px_json.ends_with(",\"valid\":true,\"ready\":true}")
+
+        pg_exec(dsn, "CREATE TABLE marks (id integer, mark text); INSERT INTO marks(id, mark) VALUES (1, 'dup'), (2, 'dup');")?
+        let build = try pg_exec(dsn, "CREATE UNIQUE INDEX CONCURRENTLY marks_mark ON marks (mark)")
+        assert build.is_err()
+
+        let model = pull("postgres", dsn, "")?
+        assert pull("postgres", dsn, "")? == model
+        assert_valid(model)?
+        assert !flags_reject(model)?
+        let marks = named(items(parse(model)?, "tables"), "marks")?
+        let broken = named(items(marks, "indexes"), "marks_mark")?
+        assert field(broken, "valid").as_bool() == .Some(false)
+        assert field(broken, "ready").is_bool()
+        assert !flag(broken, "primary")
+        assert flag(broken, "unique")
+        assert text(broken, "origin") == "explicit"
+        assert field(broken, "columns").encode() == "[\"mark\"]"
+        assert text(broken, "method") == "btree"
+        assert text(broken, "definition").contains("CREATE UNIQUE INDEX marks_mark ON")
+        assert std.text.join(object_keys(broken), ",") == std.text.join(object_keys(px), ",")
+        let rebuilt = named(items(parse(model)?, "tables"), "posts")?
+        assert named(items(rebuilt, "indexes"), "px")?.encode() == px_json
+    }
+}

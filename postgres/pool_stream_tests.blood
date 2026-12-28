@@ -1,0 +1,333 @@
+namespace bf_postgres
+
+test "a pooled fold drains into the pool and the next fold reuses the session" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        let owner: (u32, bool) = seed(mut pool, "pstream1")?
+        assert owner.1
+        let seq: Stmt = Stmt.of("SELECT n, n * 2 AS doubled FROM generate_series(1, $1) AS n ORDER BY n")?
+        let made: Folded<u64> = pool.fold(seq, [bind.i64(500)], 64, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0) + fold_cell(row, 1)
+            .Next
+        })?
+        let (sum, rows, batches) = expect_pooled(move made, .Exhausted, .Pooled)?
+        assert sum == 375750
+        assert rows == 500
+        // Eight fetches of 64 rows, not five hundred round trips.
+        assert batches == 8
+        let again: Folded<u64> = pool.fold(seq, [bind.i64(20)], 8, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (total, rows_again, trips) = expect_pooled(move again, .Exhausted, .Pooled)?
+        let now: (u32, bool) = leased_state(mut pool)?
+        // One connection served both reads: the fold returned it to the idle set instead of retiring it.
+        assert total == 210
+        assert rows_again == 20
+        assert trips == 3
+        assert now.0 == owner.0
+        assert now.1
+        assert pool.created == 1
+        assert pool.broken == 0
+        assert pool.reset_failures == 0
+        // Four acquires off one connection: the seeding lease, both folds and the probe of the session.
+        assert pool.stats().misses == 1
+        assert pool.stats().hits == 3
+        assert pool.stats().in_use == 0
+        assert pool.stats().idle == 1
+        assert pool.is_open()
+    }
+}
+
+test "a pooled fold that stops early hands back a connection with nothing open" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        let owner: (u32, bool) = seed(mut pool, "pstream2")?
+        let seq: Stmt = Stmt.of("SELECT n FROM generate_series(1, $1) AS n ORDER BY n")?
+        let first: Folded<Vec<u64>> = pool.fold(seq, [bind.i64(400)], 5, Vec<u64>.new(), 0, |mut acc: Vec<u64>, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc.push(fold_cell(row, 0))
+            if acc.len() >= 3 { .Stop } else { .Next }
+        })?
+        let seen: Vec<u64> = match move first {
+            .Done{ acc, rows, batches, end, handed } => {
+                assert end is .Early
+                assert handed is .Pooled
+                assert rows == 3
+                assert batches == 1
+                assert acc.len() == 3
+                assert acc[0] == 1
+                assert acc[2] == 3
+                acc
+            },
+            .Failed{ acc, rows, batches, error, handed } => {
+                let _ = (acc, rows, batches, handed)
+                fail error
+            }
+        }
+        assert seen[0] == 1
+        // Stopping at row three of a five-row batch abandoned the rest of the read, and the same
+        // connection streams again with nothing left over from the cursor it gave up on.
+        let again: Folded<u64> = pool.fold(seq, [bind.i64(7)], 4, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (total, rows, trips) = expect_pooled(move again, .Exhausted, .Pooled)?
+        let now: (u32, bool) = leased_state(mut pool)?
+        assert total == 28
+        assert rows == 7
+        assert trips == 2
+        assert now.0 == owner.0
+        assert now.1
+        assert pool.created == 1
+        assert pool.broken == 0
+    }
+}
+
+test "a pooled fold bounded by a row cap stops at the cap" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        let _ = seed(mut pool, "pstream3")?
+        let seq: Stmt = Stmt.of("SELECT n FROM generate_series(1, $1) AS n ORDER BY n")?
+        let made: Folded<u64> = pool.fold(seq, [bind.i64(50)], 8, 0, 5, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (sum, rows, batches) = expect_pooled(move made, .Capped, .Pooled)?
+        assert sum == 15
+        assert rows == 5
+        assert batches == 1
+        assert pool.created == 1
+        assert pool.broken == 0
+        assert pool.stats().idle == 1
+    }
+}
+
+test "a pooled fold whose fetch fails reports the fault and keeps the connection" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        let owner: (u32, bool) = seed(mut pool, "pstream4")?
+        assert owner.1
+        // Rows 1..4 read cleanly; row 5 divides by zero, so the fault lands mid-stream, inside the
+        // cursor's own block.
+        let seq: Stmt = Stmt.of("SELECT CASE WHEN n = 5 THEN 1 / (n - 5) ELSE n END FROM generate_series(1, $1) AS n")?
+        let made: Folded<u64> = pool.fold(seq, [bind.i64(12)], 2, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (sum, rows, batches, error, handed) = expect_pooled_fault(move made)
+        assert sum == 10
+        assert rows == 4
+        assert batches == 2
+        assert is_sqlstate(error, "22012")
+        // A server-side fault the fold rolled back is not a broken connection. The hand-back could not
+        // tell the two apart from driver state alone, so it probed, and the probe answered.
+        assert handed is .Pooled
+        assert pool.created == 1
+        assert pool.broken == 0
+        assert pool.reset_failures == 0
+        assert pool.stats().in_use == 0
+        assert pool.stats().idle == 1
+        // The faulted read left nothing pending: the next fold runs on the same backend and reads.
+        let again: Folded<u64> = pool.fold(seq, [bind.i64(4)], 3, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (total, again_rows, again_batches) = expect_pooled(move again, .Exhausted, .Pooled)?
+        let now: (u32, bool) = leased_state(mut pool)?
+        assert total == 10
+        assert again_rows == 4
+        assert again_batches == 2
+        assert now.0 == owner.0
+        assert now.1
+        assert pool.created == 1
+    }
+}
+
+test "a refused cursor declaration still returns the lease" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        let owner: (u32, bool) = seed(mut pool, "pstream5")?
+        let seq: Stmt = Stmt.of("SELECT n FROM generate_series(1, $1) AS n")?
+        // A zero batch is refused before `BEGIN` goes out and an arity mismatch before `DECLARE`, so the
+        // connection never entered a block — but the slot has to come back either way.
+        let zero: Folded<u64> = pool.fold(seq, [bind.i64(3)], 0, 7, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (acc, error) = expect_refusal(move zero)
+        assert error is .Protocol(_)
+        assert acc == 7
+        let short: Folded<u64> = pool.fold(seq, [], 2, 7, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (kept, mismatch) = expect_refusal(move short)
+        assert kept == 7
+        assert mismatch is .Protocol(_)
+        let now: (u32, bool) = leased_state(mut pool)?
+        assert now.0 == owner.0
+        assert now.1
+        assert pool.created == 1
+        assert pool.broken == 0
+        assert pool.stats().in_use == 0
+        assert pool.stats().idle == 1
+        let works: Folded<u64> = pool.fold(seq, [bind.i64(4)], 3, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (total, rows, trips) = expect_pooled(move works, .Exhausted, .Pooled)?
+        assert total == 10
+        assert rows == 4
+        assert trips == 2
+    }
+}
+
+test "a pooled fold reports a connection the session reset could not clean as retired" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let held: pg.Conn = test_conn()?
+        defer pg.Conn.close(move held)
+        setup(mut held, "pstream6")?
+        // The read itself succeeds; only the hand-back fails. A session the pool cannot clean is retired
+        // rather than handed on, and `Folded` says so without a counter read.
+        let pool: Pool = Pool.open_reset(url, pool.Config { max_size: 1 }, Reset.Custom("DISCARD NOPE"))?
+        defer move pool.close()
+        let seq: Stmt = Stmt.of("SELECT n FROM generate_series(1, $1) AS n")?
+        let made: Folded<u64> = pool.fold(seq, [bind.i64(9)], 4, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (sum, rows, batches) = expect_pooled(move made, .Exhausted, .Retired)?
+        assert sum == 45
+        assert rows == 9
+        assert batches == 3
+        assert pool.reset_failures == 1
+        assert pool.broken == 1
+        assert pool.stats().idle == 0
+        let again: Folded<u64> = pool.fold(seq, [bind.i64(3)], 4, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (total, cap_rows, cap_batches) = expect_pooled(move again, .Exhausted, .Retired)?
+        assert total == 6
+        assert cap_rows == 3
+        assert cap_batches == 1
+        assert pool.created == 2
+        assert pool.broken == 2
+    }
+}
+
+test "a pooled fold that cannot lease reports the pool error and holds nothing" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        let _ = seed(mut pool, "pstream7")?
+        let seq: Stmt = Stmt.of("SELECT n FROM generate_series(1, $1) AS n")?
+        let held: Lease = pool.acquire()?
+        // `pool.Error.Full` is the only refusal that bumps `rejected_full`, so it identifies the failure
+        // without a second row to catch, and no cursor was declared to unwind.
+        let made: Option<Folded<u64>> = try pool.fold<u64>(seq, [bind.i64(9)], 4, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })
+        let rejects: u64 = pool.stats().rejected_full
+        let busy: u64 = pool.stats().in_use
+        let declared: u64 = pool.created
+        pool.release(move held)
+        assert made.is_none()
+        assert rejects == 1
+        assert busy == 1
+        assert declared == 1
+        let works: Folded<u64> = pool.fold(seq, [bind.i64(4)], 3, 0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+            acc += fold_cell(row, 0)
+            .Next
+        })?
+        let (total, rows, _) = expect_pooled(move works, .Exhausted, .Pooled)?
+        assert total == 10
+        assert rows == 4
+        assert pool.created == 1
+    }
+}
+
+/// Column `col` of a streamed row as a `u64`, `0` when the cell is absent, `NULL` or unparseable.
+priv fn fold_cell(row: Vec<Option<Vec<u8>>>, col: u64) -> u64 {
+    match row.get_view(col) {
+        .Some(.Some(bytes)) => {
+            let made: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+            match move made {
+                .Ok(text) => (pg.decode_i64(text) ?? 0).to_u64(),
+                .Err(_) => 0
+            }
+        },
+        _ => 0
+    }
+}
+
+/// Seeds the fixture tables on a lease and reports its backend pid with whether the session was idle.
+priv fn seed(mut p: Pool, who: str) -> (u32, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+    p.with<(u32, bool), pg.Error>(|mut c: pg.Conn| -> (u32, bool) {
+        setup(mut c, who)?
+        (c.backend_pid(), pg.Conn.tx_status(c) is .Idle)
+    })?
+}
+
+/// Takes a lease purely to read the pooled session from the inside, then hands it back.
+priv fn leased_state(mut p: Pool) -> (u32, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+    let lease: Lease = p.acquire()?
+    let state: (u32, bool) = (lease.pid(), lease.health().is_reusable())
+    p.release(move lease)
+    state
+}
+
+/// A fold that ended cleanly: accumulator, rows read, fetches taken, checked against `end` and `handed`.
+priv fn expect_pooled(move made: Folded<u64>, end: FoldEnd, handed: HandBack) -> (u64, u64, u64) fails { pg.Error } {
+    match move made {
+        .Done{ acc, rows, batches, end: reached, handed: back } => {
+            assert reached == end
+            assert back == handed
+            (acc, rows, batches)
+        },
+        .Failed{ acc, rows, batches, error, handed: back } => {
+            let _ = (acc, rows, batches, back)
+            fail error
+        }
+    }
+}
+
+/// A fold that ended in a fault, before its lease went back: partial fold, the error and the verdict.
+priv fn expect_pooled_fault(move made: Folded<u64>) -> (u64, u64, u64, pg.Error, HandBack) {
+    match move made {
+        .Done{ acc, rows, batches, end, handed } => {
+            let _ = (acc, rows, batches, end, handed)
+            assert false
+        },
+        .Failed{ acc, rows, batches, error, handed } => (acc, rows, batches, error, handed)
+    }
+}
+
+/// A fold the cursor refused before reading a row: the untouched accumulator and the reason.
+priv fn expect_refusal(move made: Folded<u64>) -> (u64, pg.Error) {
+    let (acc, rows, batches, error, handed) = expect_pooled_fault(move made)
+    assert rows == 0
+    assert batches == 0
+    assert handed is .Pooled
+    (acc, error)
+}

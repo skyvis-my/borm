@@ -1,0 +1,61 @@
+/// Table export: one `COPY ... TO STDOUT` streamed to a caller-owned sink, in the format asked for.
+///
+/// `copy_out` collects every `CopyData` payload before it answers, so an export costs memory equal to the
+/// table. `export_table_stream` hands each payload to the sink as a borrow and keeps nothing, and it quotes
+/// every identifier itself, so a table name that arrived over the wire cannot steer the statement.
+namespace bf_postgres
+
+/// The row format `export_table_stream` asks the server for.
+@derive(Copy, Eq, Show)
+pub enum ExportFormat {
+    /// `FORMAT csv`: comma-separated, with quoting on the fields that need it.
+    Csv,
+    /// `FORMAT text`: tab-separated, with backslash escapes and `\N` for null.
+    Text,
+    /// `FORMAT binary`: the server's native payload, signature header and trailer included.
+    Binary
+}
+
+/// Streams `table(columns)` out through `COPY ... TO STDOUT` in `format` and returns the rows counted.
+///
+/// Empty `columns` exports the whole table in declared order; otherwise the list is the projection, and
+/// the table name and each column go through `pg.quote_ident`, so they are quoted rather than joined.
+/// `sink` receives a borrow of one wire payload at a time: chunks end where the server's buffer ended, not
+/// where a row did, so a sink that wants whole rows must carry the remainder across calls, and must copy a
+/// chunk to keep it. A `Binary` payload begins with the `PGCOPY` signature and ends with the trailer, which
+/// is what `copy_in` reloads with `FROM STDIN WITH (FORMAT binary)`.
+///
+/// A failing sink stops the stream: `copy_out_stream` drains the rest of the `COPY` to `ReadyForQuery` — or
+/// closes the connection if draining fails — and the sink's own error is what propagates.
+pub fn export_table_stream(mut conn: pg.Conn, table: str, columns: [str], format: ExportFormat, sink: |[u8]| -> () from { sink } fails E) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    let sql: str = export_stmt(table, columns, format)?
+    copy_out_stream(mut conn, sql, sink)?
+}
+
+/// The `FORMAT` keyword the server accepts for this format.
+priv fn ExportFormat.keyword(f: ExportFormat) -> str {
+    match f {
+        .Csv => "csv",
+        .Text => "text",
+        .Binary => "binary"
+    }
+}
+
+/// Builds the export statement, quoting every identifier rather than trusting the caller's spelling.
+priv fn export_stmt(table: str, columns: [str], format: ExportFormat) -> str fails { pg.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("COPY ")
+    out.push_str(pg.quote_ident(table)?)
+    if columns.len() > 0 {
+        out.push_str(" (")
+        for i in 0..columns.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(pg.quote_ident(columns[i])?)
+        }
+        out.push_str(")")
+    }
+    out.push_str(" TO STDOUT WITH (FORMAT ")
+    out.push_str(ExportFormat.keyword(format))
+    out.push_str(")")
+    out.to_str() catch { err => fail pg.Error.Codec("bf_postgres: export statement is not utf8") }
+}

@@ -8,6 +8,10 @@
 //
 // Wire format mirrors d1/src/{codec,envelope,response}.blood: little-endian, u32 lengths,
 // i64 as two's-complement bits, cells tagged 0..4 and addressed by (result, row, column).
+//
+// Cost of the byte-shaping is kept at one buffer per envelope. A 2000-row answer used to build
+// three typed arrays per cell and copy them twice; it now lands directly in one growable buffer,
+// which is also why `bytes()` hands back a view rather than a copy.
 
 export const REQ_MAGIC = 0x31524642 // "BFR1"
 export const RESP_MAGIC = 0x31534642 // "BFS1"
@@ -37,54 +41,71 @@ export const Code = {
 }
 export const CodeName = Object.fromEntries(Object.entries(Code).map(([k, v]) => [v, k]))
 
-const encode = (s) => new TextEncoder().encode(s)
+// One codec for the whole module. A TextEncoder per string measured larger than the encode.
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+const encode = (s) => encoder.encode(s)
 
 class Writer {
-  constructor() {
-    this.parts = []
+  constructor(cap = 512) {
+    this.buf = new Uint8Array(cap)
+    this.dv = new DataView(this.buf.buffer)
     this.len = 0
-    this.dvScratch = new DataView(new ArrayBuffer(8))
+  }
+  room(n) {
+    const need = this.len + n
+    if (need <= this.buf.length) return
+    let cap = this.buf.length || 16
+    while (cap < need) cap *= 2
+    const buf = new Uint8Array(cap)
+    buf.set(this.buf.subarray(0, this.len))
+    this.buf = buf
+    this.dv = new DataView(buf.buffer)
   }
   byte(v) {
-    this.parts.push(Uint8Array.of(v & 0xff))
-    this.len += 1
+    this.room(1)
+    this.buf[this.len++] = v & 0xff
   }
   u32(v) {
-    const b = new Uint8Array(4)
-    new DataView(b.buffer).setUint32(0, v >>> 0, true)
-    this.parts.push(b)
+    this.room(4)
+    this.dv.setUint32(this.len, v >>> 0, true)
     this.len += 4
   }
   i64(v) {
-    this.dvScratch.setBigInt64(0, BigInt(v), true)
-    const b = new Uint8Array(8)
-    b.set(new Uint8Array(this.dvScratch.buffer, 0, 8))
-    this.parts.push(b)
+    this.room(8)
+    this.dv.setBigInt64(this.len, BigInt(v), true)
     this.len += 8
   }
   f64(v) {
-    this.dvScratch.setFloat64(0, v, true)
-    const b = new Uint8Array(8)
-    b.set(new Uint8Array(this.dvScratch.buffer, 0, 8))
-    this.parts.push(b)
+    this.room(8)
+    this.dv.setFloat64(this.len, v, true)
     this.len += 8
   }
   span(bytes) {
-    this.u32(bytes.length)
-    this.parts.push(bytes)
-    this.len += bytes.length
+    this.room(4 + bytes.length)
+    this.dv.setUint32(this.len, bytes.length >>> 0, true)
+    this.buf.set(bytes, this.len + 4)
+    this.len += 4 + bytes.length
   }
   text(s) {
-    this.span(encode(s))
+    // UTF-8 needs at most three bytes per UTF-16 code unit (a surrogate pair costs two units and
+    // yields four bytes), so 3*len always fits and encodeInto can run once, into the envelope.
+    this.room(4 + s.length * 3)
+    const { written } = encoder.encodeInto(s, this.buf.subarray(this.len + 4))
+    this.dv.setUint32(this.len, written >>> 0, true)
+    this.len += 4 + written
+  }
+  // A JS array of numbers, widened to bytes in place. Element assignment applies the same ToUint8
+  // conversion -- including the TypeError on a bigint -- that Uint8Array.from did.
+  numberArray(a) {
+    this.room(4 + a.length)
+    const o = this.len + 4
+    for (let i = 0; i < a.length; i++) this.buf[o + i] = a[i]
+    this.dv.setUint32(this.len, a.length >>> 0, true)
+    this.len += 4 + a.length
   }
   bytes() {
-    const out = new Uint8Array(this.len)
-    let p = 0
-    for (const part of this.parts) {
-      out.set(part, p)
-      p += part.length
-    }
-    return out
+    return this.buf.subarray(0, this.len)
   }
 }
 
@@ -103,11 +124,12 @@ function cellWriter(w, v) {
   } else if (typeof v === "string") {
     w.byte(TAG.TEXT), w.text(v)
   } else if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) {
-    const b = ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v)
+    // Only a non-Uint8 view needs normalising; re-wrapping a Uint8Array allocated a view per cell.
+    const b = v instanceof Uint8Array ? v : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v)
     w.byte(TAG.BLOB), w.span(b)
   } else if (Array.isArray(v)) {
     // Verified: this workerd build hands BLOB columns back as a plain Array of numbers.
-    w.byte(TAG.BLOB), w.span(Uint8Array.from(v))
+    w.byte(TAG.BLOB), w.numberArray(v)
   } else {
     w.byte(TAG.TEXT), w.text(String(v))
   }
@@ -117,56 +139,55 @@ function cellWriter(w, v) {
 export function decodeRequest(bytes) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let p = 0
-  const u8 = () => bytes[p++]
-  const u32 = () => {
-    const v = dv.getUint32(p, true)
-    p += 4
-    return v
-  }
-  const i64 = () => {
-    const v = Number(dv.getBigInt64(p, true))
-    p += 8
-    return v
-  }
-  const span = () => {
-    const n = u32()
-    const s = bytes.subarray(p, p + n)
-    p += n
-    return s
-  }
-  const magic = u32()
+  const magic = dv.getUint32(0, true)
   if (magic !== REQ_MAGIC) throw new Error(`bf_d1 host: bad request magic 0x${magic.toString(16)}`)
-  const version = u8()
+  p = 4
+  const version = bytes[p++]
   if (version !== WIRE_VERSION) throw new Error(`bf_d1 host: wire version ${version}`)
-  const mode = u8()
-  const stmtCount = u32()
-  const rowsReadLimit = u32()
-  const hasBookmark = u8() === 1
-  const bookmark = hasBookmark ? new TextDecoder().decode(span()) : null
-  const statements = []
+  const mode = bytes[p++]
+  const stmtCount = dv.getUint32(p, true)
+  p += 4
+  const rowsReadLimit = dv.getUint32(p, true)
+  p += 4
+  const hasBookmark = bytes[p++] === 1
+  let bookmark = null
+  if (hasBookmark) {
+    const n = dv.getUint32(p, true)
+    p += 4
+    bookmark = decoder.decode(bytes.subarray(p, p + n))
+    p += n
+  }
+  const statements = new Array(stmtCount)
   for (let i = 0; i < stmtCount; i++) {
-    const sql = new TextDecoder().decode(span())
-    const returns = u8()
-    const bindCount = u32()
-    const values = []
+    const n = dv.getUint32(p, true)
+    p += 4
+    const sql = decoder.decode(bytes.subarray(p, p + n))
+    p += n
+    const returns = bytes[p++]
+    const bindCount = dv.getUint32(p, true)
+    p += 4
+    const values = new Array(bindCount)
     for (let k = 0; k < bindCount; k++) {
-      const tag = u8()
-      if (tag === TAG.NULL) values.push(null)
-      else if (tag === TAG.INT) values.push(i64())
-      else if (tag === TAG.REAL) values.push(f64Bits(dv.getBigUint64(p, true))), p += 8
-      else if (tag === TAG.TEXT) values.push(new TextDecoder().decode(span()))
-      else if (tag === TAG.BLOB) values.push(Uint8Array.from(span()).buffer)
-      else throw new Error(`bf_d1 host: unknown bind tag ${tag}`)
+      const tag = bytes[p++]
+      if (tag === TAG.NULL) values[k] = null
+      else if (tag === TAG.INT) (values[k] = Number(dv.getBigInt64(p, true))), (p += 8)
+      else if (tag === TAG.REAL) (values[k] = dv.getFloat64(p, true)), (p += 8)
+      else if (tag === TAG.TEXT) {
+        const len = dv.getUint32(p, true)
+        p += 4
+        values[k] = decoder.decode(bytes.subarray(p, p + len))
+        p += len
+      } else if (tag === TAG.BLOB) {
+        const len = dv.getUint32(p, true)
+        p += 4
+        // D1 wants an owned ArrayBuffer here, so this copy is the value, not the view.
+        values[k] = bytes.subarray(p, p + len).slice().buffer
+        p += len
+      } else throw new Error(`bf_d1 host: unknown bind tag ${tag}`)
     }
-    statements.push({ sql, returns, values })
+    statements[i] = { sql, returns, values }
   }
   return { mode, rowsReadLimit, bookmark, statements, consumed: p, length: bytes.length }
-}
-
-function f64Bits(bits) {
-  const scratch = new DataView(new ArrayBuffer(8))
-  scratch.setBigUint64(0, bits, true)
-  return scratch.getFloat64(0, true)
 }
 
 /// Turns D1's answers into a response envelope bf_d1 can decode positionally.
@@ -202,7 +223,18 @@ export class BfD1 {
   constructor(instance, importedCount) {
     this.ex = instance.exports
     this.importedCount = importedCount
-    this.mem = () => new Uint8Array(this.ex.memory.buffer)
+    this._buffer = null
+    this._view = null
+  }
+
+  /// A view over linear memory, rebuilt only when the heap grew and detached the old buffer.
+  mem() {
+    const buffer = this.ex.memory.buffer
+    if (buffer !== this._buffer) {
+      this._buffer = buffer
+      this._view = new Uint8Array(buffer)
+    }
+    return this._view
   }
 
   /// Takes either a compiled `WebAssembly.Module` (what a Worker gets from importing a
@@ -222,18 +254,19 @@ export class BfD1 {
   }
 
   /// Two-pass convention: ask for the size with an empty view, allocate exactly, redo.
-  sized(name, args) {
-    const call = (ptr, len) => this.ex[name](...args.slice(0, -2), ptr, len)
-    const need = call(0, 0)
+  /// `a0` is the export's leading scalar argument, if it has one.
+  sized(name, a0) {
+    const ex = this.ex
+    const need = a0 === undefined ? ex[name](0, 0) : ex[name](a0 | 0, 0, 0)
     if (need < 0) return { error: CodeName[-1 - need] ?? `code${-1 - need}`, need }
     if (need === 0) return { bytes: new Uint8Array(0) }
-    const ptr = this.ex.blood_alloc(need, 16) >>> 0
+    const ptr = ex.blood_alloc(need, 16) >>> 0
     try {
-      const written = call(ptr, need)
+      const written = a0 === undefined ? ex[name](ptr, need) : ex[name](a0 | 0, ptr, need)
       if (written < 0) return { error: CodeName[-1 - written] ?? `code${-1 - written}`, need: written }
       return { bytes: this.mem().slice(ptr, ptr + written) }
     } finally {
-      this.ex.blood_free(ptr, need)
+      ex.blood_free(ptr, need)
     }
   }
 
@@ -241,7 +274,7 @@ export class BfD1 {
     return this.ex.bf_d1_case_count()
   }
   caseName(c) {
-    return new TextDecoder().decode(this.sized("bf_d1_case_name", [c, 0, 0]).bytes ?? new Uint8Array())
+    return decoder.decode(this.sized("bf_d1_case_name", c).bytes ?? new Uint8Array(0))
   }
   expectsPreflight(c) {
     return this.ex.bf_d1_case_preflight_only(c) === 1
@@ -252,11 +285,11 @@ export class BfD1 {
 
   /// Builds the request for a harness case. Returns { bytes } or { error } for a rejection.
   caseRequest(c, a0 = 0, bookmark = null) {
-    const bm = bookmark ? encode(bookmark) : new Uint8Array(0)
-    return this.callWithSlice(bm, (ptr, len) => ["bf_d1_case_request", [c, a0 | 0, ptr, len]])
+    const bm = bookmark ? encode(bookmark) : null
+    return this.callWithSlice("bf_d1_case_request", [c, a0 | 0], bm)
   }
   rollbackRequest() {
-    return this.sized("bf_d1_rollback_request", [0, 0])
+    return this.sized("bf_d1_rollback_request")
   }
   rollbackVerify(respBytes) {
     return this.verifyWith(respBytes, "bf_d1_rollback_verify", [])
@@ -265,58 +298,63 @@ export class BfD1 {
     return this.verifyWith(respBytes, "bf_d1_case_verify", [c, a0 | 0])
   }
   sqlRequest(sqlText, a0 = 0) {
+    const ex = this.ex
     const sql = encode(sqlText)
-    const ptr = this.ex.blood_alloc(sql.length, 16) >>> 0
+    const ptr = sql.length > 0 ? ex.blood_alloc(sql.length, 16) >>> 0 : 0
     try {
-      this.mem().set(sql, ptr)
-      const call = (o, n) => this.ex.bf_d1_sql_request(ptr, sql.length, a0 | 0, o, n)
+      if (ptr) this.mem().set(sql, ptr)
+      const call = (out, len) => ex.bf_d1_sql_request(ptr, sql.length, a0 | 0, out, len)
       const need = call(0, 0)
       if (need < 0) return { error: CodeName[-1 - need] }
-      const p2 = this.ex.blood_alloc(need, 16) >>> 0
+      const p2 = ex.blood_alloc(need, 16) >>> 0
       try {
         const written = call(p2, need)
         return written < 0 ? { error: CodeName[-1 - written] } : { bytes: this.mem().slice(p2, p2 + written) }
       } finally {
-        this.ex.blood_free(p2, need)
+        ex.blood_free(p2, need)
       }
     } finally {
-      this.ex.blood_free(ptr, sql.length)
+      if (ptr) ex.blood_free(ptr, sql.length)
     }
   }
 
-  callWithSlice(slice, makeCall) {
+  /// Hands `slice` to an export as its (ptr, len) tail and reads the envelope it writes back.
+  callWithSlice(name, head, slice) {
+    const ex = this.ex
+    const slen = slice?.length ?? 0
     let sptr = 0
-    if (slice.length > 0) {
-      sptr = this.ex.blood_alloc(slice.length, 16) >>> 0
+    if (slen > 0) {
+      sptr = ex.blood_alloc(slen, 16) >>> 0
       this.mem().set(slice, sptr)
     }
     try {
-      const [name, head] = makeCall(sptr, slice.length)
-      const call = (ptr, len) => this.ex[name](...head, ptr, len)
+      const [a0, a1] = head
+      const call = a1 === undefined ? (ptr, len) => ex[name](a0, sptr, slen, ptr, len) : (ptr, len) => ex[name](a0, a1, sptr, slen, ptr, len)
       const need = call(0, 0)
       if (need < 0) return { error: CodeName[-1 - need] ?? `code${-1 - need}` }
       if (need === 0) return { bytes: new Uint8Array(0) }
-      const ptr = this.ex.blood_alloc(need, 16) >>> 0
+      const ptr = ex.blood_alloc(need, 16) >>> 0
       try {
         const written = call(ptr, need)
         if (written < 0) return { error: CodeName[-1 - written] ?? `code${-1 - written}` }
         return { bytes: this.mem().slice(ptr, ptr + written) }
       } finally {
-        this.ex.blood_free(ptr, need)
+        ex.blood_free(ptr, need)
       }
     } finally {
-      if (sptr) this.ex.blood_free(sptr, slice.length)
+      if (sptr) ex.blood_free(sptr, slen)
     }
   }
 
   verifyWith(respBytes, name, head) {
-    if (respBytes.length === 0) return this.ex[name](...head, 0, 0)
-    const ptr = this.ex.blood_alloc(respBytes.length, 16) >>> 0
+    const ex = this.ex
+    if (respBytes.length === 0) return ex[name](...head, 0, 0)
+    const ptr = ex.blood_alloc(respBytes.length, 16) >>> 0
     try {
       this.mem().set(respBytes, ptr)
-      return this.ex[name](...head, ptr, respBytes.length)
+      return ex[name](...head, ptr, respBytes.length)
     } finally {
-      this.ex.blood_free(ptr, respBytes.length)
+      ex.blood_free(ptr, respBytes.length)
     }
   }
 }
@@ -329,45 +367,38 @@ function project(st, res) {
   }
   const names = raw.length > 0 ? Object.keys(raw[0]) : []
   const wantsNames = st.returns === RETURNS.ROWS_NAMED
-  return {
-    metaOnly: false,
-    names: wantsNames,
-    colNames: names,
-    rows: raw.map((row) => names.map((n) => row[n])),
-    meta: res?.meta ?? {}
+  const width = names.length
+  const rows = new Array(raw.length)
+  for (let i = 0; i < raw.length; i++) {
+    const row = raw[i]
+    const out = new Array(width)
+    for (let c = 0; c < width; c++) out[c] = row[names[c]]
+    rows[i] = out
   }
+  return { metaOnly: false, names: wantsNames, colNames: names, rows, meta: res?.meta ?? {} }
 }
 
 /// Runs one request envelope against a D1 binding. Returns the response envelope plus the
 /// round-trip count, which is the number the performance contract is stated in.
 export async function execute(db, requestBytes, hooks = {}) {
   const req = decodeRequest(requestBytes)
+  const atomic = req.mode === MODE.ATOMIC
   const session = req.bookmark ? db.withSession(req.bookmark) : db.withSession()
-  const prepared = req.statements.map((st) => session.prepare(st.sql).bind(...st.values))
+  const prepared = new Array(req.statements.length)
+  for (let i = 0; i < prepared.length; i++) {
+    const st = req.statements[i]
+    prepared[i] = session.prepare(st.sql).bind(...st.values)
+  }
   const priorBookmark = req.bookmark
   const results = []
   let roundTrips = 0
-  const failed = (message, extra) => ({
-    bytes: encodeResponse({
-      results,
-      ok: false,
-      error: message,
-      errCode: Code.HostRejected,
-      bookmark: safeBookmark(session),
-      priorBookmark
-    }),
-    roundTrips: req.mode === MODE.ATOMIC ? 1 : Math.max(roundTrips, 1),
-    request: req,
-    bookmark: safeBookmark(session),
-    error: message,
-    ...extra
-  })
+  let failure = null
   try {
-    if (req.mode === MODE.ATOMIC) {
+    if (atomic) {
       // One call, one implicit transaction: any failure rolls the whole batch back.
       const batch = await session.batch(prepared)
       roundTrips = 1
-      batch.forEach((res, i) => results.push(project(req.statements[i], res)))
+      for (let i = 0; i < batch.length; i++) results.push(project(req.statements[i], batch[i]))
     } else {
       // Verified: this binding's batch() takes one argument and has no noTransaction mode,
       // so independence can only be had as one await per statement. Reported, not hidden.
@@ -376,6 +407,7 @@ export async function execute(db, requestBytes, hooks = {}) {
           results.push(project(req.statements[i], await prepared[i].all()))
         } catch (e) {
           results.push({ metaOnly: false, names: false, colNames: [], rows: [], meta: {}, failed: e })
+          if (failure === null) failure = e
         }
         roundTrips++
       }
@@ -383,26 +415,33 @@ export async function execute(db, requestBytes, hooks = {}) {
   } catch (e) {
     const message = String(e?.message ?? e)
     hooks.onFailure?.(message)
-    return failed(message)
+    return rejectEnvelope(req, results, message, roundTrips, session, priorBookmark)
   }
   // One statement in an independent batch that failed on its own: the envelope says ok
   // because the batch as a whole completed, and the caller sees the per-result outcome.
-  const anyFailed = results.some((r) => r.failed)
-  if (anyFailed) {
-    const first = results.find((r) => r.failed)
-    return failed(String(first.failed?.message ?? first.failed), { partial: true })
+  if (failure !== null) {
+    return rejectEnvelope(req, results, String(failure?.message ?? failure), roundTrips, session, priorBookmark, true)
   }
+  const bookmark = safeBookmark(session)
   return {
-    bytes: encodeResponse({
-      results,
-      ok: true,
-      bookmark: safeBookmark(session),
-      priorBookmark
-    }),
+    bytes: encodeResponse({ results, ok: true, bookmark, priorBookmark }),
     roundTrips,
     request: req,
-    bookmark: safeBookmark(session)
+    bookmark
   }
+}
+
+function rejectEnvelope(req, results, message, roundTrips, session, priorBookmark, partial = false) {
+  const bookmark = safeBookmark(session)
+  const out = {
+    bytes: encodeResponse({ results, ok: false, error: message, errCode: Code.HostRejected, bookmark, priorBookmark }),
+    roundTrips: req.mode === MODE.ATOMIC ? 1 : Math.max(roundTrips, 1),
+    request: req,
+    bookmark,
+    error: message
+  }
+  if (partial) out.partial = true
+  return out
 }
 
 function safeBookmark(session) {

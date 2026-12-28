@@ -1,0 +1,318 @@
+namespace bf_postgres
+
+/// 40 rows over the `bf_types_*` shape, including the cells each path renders differently: `NULL` in two
+/// columns and text carrying tab, newline, backslash, quote and comma.
+priv fn bulk_rows() -> Vec<Vec<pg.Param>> {
+    let tricky: str = "tab\there\nnewline\\backslash\"quote,and"
+    let rows: Vec<Vec<pg.Param>> = []
+    for i in 0..40u64 {
+        let label: Option<str> = if i % 7 == 0 { .None } else if i % 5 == 0 { .Some(tricky.clone()) } else { .Some("row ${i}") }
+        let score: Option<i64> = if i % 3 == 0 { .None } else { .Some(i.to_i64() * 100) }
+        rows.push([bind.i64(i.to_i64()), bind.opt_text(label), bind.flag(i % 2 == 0), bind.opt_i64(score)])
+    }
+    rows
+}
+
+test "the selector switches to COPY at the configured threshold" {
+    let cols: u64 = 4
+    let at: Bulk = Bulk { copy_at: 8u64, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+    assert at.select(cols, 7, .Text)?.via is .Values
+    assert at.select(cols, 8, .Text)?.via is .Copy
+    let big: BulkPlan = at.select(cols, 400, .Text)?
+    assert big.via is .Copy
+    assert big.chunk == 400
+    assert big.statements == 1
+    let eager: Bulk = Bulk { copy_at: 0u64, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+    assert eager.select(cols, 1, .Text)?.via is .Copy
+    let never: Bulk = Bulk { copy_at: std.u64.MAX, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+    assert never.select(cols, 10_000, .Text)?.via is .Values
+    let empty: BulkPlan = at.select(cols, 0, .Text)?
+    assert empty.via is .Values
+    assert empty.chunk == 0
+    assert empty.statements == 0
+    assert empty.binds == 0
+}
+
+test "binary and NUL cells are told apart before anything is chosen" {
+    assert BulkCells.of([]) is .Text
+    assert BulkCells.of([[]]) is .Text
+    assert BulkCells.of([[bind.i64(1), bind.null(), bind.text("a")]]) is .Text
+    assert BulkCells.of([[bind.text("a"), bind.raw(pg.INT8, true, .Some([0u8]))]]) is .Binary
+    // NUL inside a *binary* payload is legal, so the scan skips it, but the binary cell itself still
+    // rules COPY out: the answer is .Binary, not .Text.
+    assert BulkCells.of([[bind.raw(pg.INT8, true, .Some([0u8])), bind.text("a"), bind.null()]]) is .Binary
+    assert BulkCells.of([[bind.i64(1)], [bind.raw(pg.UNSPECIFIED, false, .Some([4u8, 0u8]))]]) is .Nul
+    let eager: Bulk = Bulk { copy_at: 0u64, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+    assert eager.select(2, 2, .Binary)?.via is .Values
+    assert eager.select(2, 2, .Binary)?.chunk == 2
+    let refused: Result<BulkPlan, pg.Error> = try eager.select(2, 2, .Nul)
+    match move refused {
+        .Err(err) => assert err is .Unsupported(_),
+        .Ok(plan) => assert false
+    }
+}
+
+test "the bind helpers all hand COPY something it can render" {
+    assert BulkCells.of([[bind.i64(-7), bind.u64(8), bind.i32(9), bind.i16(10), bind.text("s"), bind.flag(true), bind.bytea([0u8, 255u8]), bind.null(), bind.opt_text(.None)]]) is .Text
+    assert !bind.i64(-7).binary
+    assert !bind.text("s").binary
+    assert !bind.bytea([0u8]).binary
+    assert bind.null().bytes.is_none()
+    assert int8(7).binary
+    assert BulkCells.of([[bind.i64(1), int8(7)]]) is .Binary
+}
+
+test "a binary payload does not hide a NUL in a later cell" {
+    let cols: Vec<str> = ["k", "v"]
+    let after: Vec<Vec<pg.Param>> = [[bind.text("fine"), int8(1)], [bind.text("bad"), bind.raw(pg.UNSPECIFIED, false, .Some([9u8, 0u8]))]]
+    let before: Vec<Vec<pg.Param>> = [[bind.text("bad"), bind.raw(pg.UNSPECIFIED, false, .Some([0u8, 9u8]))], [bind.text("fine"), int8(2)]]
+    let eager: Bulk = Bulk { copy_at: 0u64, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulkn")?
+        let bind_path: Result<BulkLoad, pg.Error> = try Bulk.new().insert(mut conn, "bf_kv_bulkn", cols.view_of(), move after)
+        let copy_path: Result<BulkLoad, pg.Error> = try eager.insert(mut conn, "bf_kv_bulkn", cols.view_of(), move before)
+        let kept: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_kv_bulkn")?[0], 0, 0)?
+        match move bind_path {
+            .Err(err) => assert err is .Unsupported(_),
+            .Ok(load) => assert false
+        }
+        match move copy_path {
+            .Err(err) => assert err is .Unsupported(_),
+            .Ok(load) => assert false
+        }
+        assert kept == 3
+    }
+}
+
+test "the bind ceiling sets rows per statement and the statement count" {
+    let tight: Bulk = Bulk { copy_at: std.u64.MAX, rows_per_stmt: 0u64, max_binds: 10u64 }
+    let nine: BulkPlan = tight.select(4, 9, .Text)?
+    assert nine.chunk == 2
+    assert nine.statements == 5
+    assert nine.binds == 8
+    let single: BulkPlan = tight.select(1, 9, .Text)?
+    assert single.chunk == 9
+    assert single.statements == 1
+    assert single.binds == 9
+    let over: Bulk = Bulk { copy_at: std.u64.MAX, rows_per_stmt: 11u64, max_binds: 10u64 }
+    assert (try over.select(4, 30, .Text)).is_err()
+    assert (try tight.select(11, 30, .Text)).is_err()
+    assert (try tight.select(0, 30, .Text)).is_err()
+    let packed: Bulk = Bulk { copy_at: std.u64.MAX, rows_per_stmt: 3u64, max_binds: 100u64 }
+    assert packed.select(4, 30, .Text)?.statements == 10
+    assert packed.select(4, 1, .Text)?.chunk == 1
+    assert packed.select(4, 1, .Text)?.statements == 1
+    assert packed.select(4, 1, .Binary)?.binds == 4
+    let protocol: Bulk = Bulk { copy_at: 8u64, rows_per_stmt: 0u64, max_binds: std.u64.MAX }
+    let huge: BulkPlan = protocol.select(3, 100_000, .Binary)?
+    assert huge.chunk == MAX_BINDS / 3u64
+    assert huge.statements == 10
+    assert huge.binds == (MAX_BINDS / 3u64) * 3u64
+}
+
+test "a small default load ships one statement sized to its own rows" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulks")?
+        let cols: Vec<str> = ["k", "v", "note"]
+        let first: BulkLoad = bulk_insert(mut conn, "bf_kv_bulks", cols.view_of(), [
+            [bind.text("x"), bind.i64(1), bind.text("one")],
+            [bind.text("y"), bind.i64(2), bind.null()],
+            [bind.text("z"), bind.i64(3), bind.opt_text(.None)]
+        ])?
+        let cached_one: u64 = cached_stmts(conn)
+        let second: BulkLoad = bulk_insert(mut conn, "bf_kv_bulks", cols.view_of(), [
+            [bind.text("w"), bind.i64(4), bind.text("four")]
+        ])?
+        let cached_two: u64 = cached_stmts(conn)
+        let total: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_kv_bulks")?[0], 0, 0)?
+        let note: str = cell(raw(mut conn, "SELECT note FROM bf_kv_bulks WHERE k = 'x'")?[0], 0, 0)?
+        let nulled: Option<str> = cell_opt(raw(mut conn, "SELECT note FROM bf_kv_bulks WHERE k = 'y'")?[0], 0, 0)?
+        assert first.plan.via is .Values
+        assert first.plan.chunk == 3
+        assert first.plan.statements == 1
+        assert first.plan.binds == 9
+        assert first.inserted == 3
+        assert second.plan.chunk == 1
+        assert second.inserted == 1
+        assert cached_one <= 1
+        assert cached_two <= 2
+        assert total == 7
+        assert note == "one"
+        assert nulled.is_none()
+        assert is_usable(conn)
+    }
+}
+
+test "bulk insert lands every row and reads back what it bound" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulka")?
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let load: BulkLoad = Bulk.new().insert(mut conn, "bf_types_bulka", cols.view_of(), bulk_rows())?
+        assert load.plan.via is .Copy
+        assert load.plan.statements == 1
+        assert load.plan.binds == 0
+        assert load.inserted == 40
+        let counted: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_types_bulka")?[0], 0, 0)?
+        let plain: str = cell(raw(mut conn, "SELECT label FROM bf_types_bulka WHERE id = 6")?[0], 0, 0)?
+        let tricky: str = cell(raw(mut conn, "SELECT label FROM bf_types_bulka WHERE id = 10")?[0], 0, 0)?
+        let scored: i64 = i64_cell(raw(mut conn, "SELECT score FROM bf_types_bulka WHERE id = 1")?[0], 0, 0)?
+        let nulls: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_types_bulka WHERE label IS NULL")?[0], 0, 0)?
+        let flags: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_types_bulka WHERE flag")?[0], 0, 0)?
+        assert counted == 40
+        assert plain == "row 6"
+        assert tricky == "tab\there\nnewline\\backslash\"quote,and"
+        assert scored == 100
+        assert nulls == 6
+        assert flags == 20
+    }
+}
+
+test "the COPY and bind paths load the same rows" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulke")?
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let read: str = "COPY (SELECT id, label, flag, score FROM bf_types_bulke ORDER BY id) TO STDOUT WITH (FORMAT text)"
+        let copied_by: Bulk = Bulk { copy_at: 1u64, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+        let bound_by: Bulk = Bulk { copy_at: std.u64.MAX, rows_per_stmt: 6u64, max_binds: MAX_BINDS }
+        let copied: BulkLoad = copied_by.insert(mut conn, "bf_types_bulke", cols.view_of(), bulk_rows())?
+        let through_copy: str = join_chunks(copy_out(mut conn, read)?)?
+        let _ = raw(mut conn, "TRUNCATE bf_types_bulke")?
+        let bound: BulkLoad = bound_by.insert(mut conn, "bf_types_bulke", cols.view_of(), bulk_rows())?
+        let through_binds: str = join_chunks(copy_out(mut conn, read)?)?
+        assert copied.plan.via is .Copy
+        assert copied.inserted == 40
+        assert bound.plan.via is .Values
+        assert bound.plan.chunk == 6
+        assert bound.plan.statements == 7
+        assert bound.plan.binds == 24
+        assert bound.inserted == 40
+        assert through_copy == through_binds
+        assert through_copy.contains("tab\\there\\nnewline\\\\backslash\"quote,and")
+    }
+}
+
+test "binary binds ship on the values path and survive the round trip" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulkb")?
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let rows: Vec<Vec<pg.Param>> = [
+            [int8(1000), bind.text("one"), bind.flag(true), bind.null()],
+            [int8(2000), bind.text("two"), bind.flag(false), int8(3000)]
+        ]
+        let load: BulkLoad = Bulk.new().insert(mut conn, "bf_types_bulkb", cols.view_of(), move rows)?
+        assert load.plan.via is .Values
+        assert load.plan.binds == 8
+        assert load.inserted == 2
+        let score: i64 = i64_cell(query_sql(mut conn, "SELECT score FROM bf_types_bulkb WHERE id = $1", [int8(2000)])?, 0, 0)?
+        let label: str = cell(query_sql(mut conn, "SELECT label FROM bf_types_bulkb WHERE id = $1", [int8(1000)])?, 0, 0)?
+        assert score == 3000
+        assert label == "one"
+    }
+}
+
+test "identifiers are quoted, never interpolated" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulki")?
+        let nasty: str = "bf\"; drop table bf_kv_bulki; --"
+        let cols: Vec<str> = ["a x", "v;1"]
+        let _ = raw(mut conn, "create table \"bf\"\"; drop table bf_kv_bulki; --\" (\"a x\" text, \"v;1\" bigint)")?
+        let copied_by: Bulk = Bulk { copy_at: 0u64, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+        let bound_by: Bulk = Bulk { copy_at: std.u64.MAX, rows_per_stmt: 1u64, max_binds: MAX_BINDS }
+        let copied: BulkLoad = copied_by.insert(mut conn, nasty, cols.view_of(), [[bind.text("p"), bind.i64(1)], [bind.text("q"), bind.i64(2)]])?
+        let bound: BulkLoad = bound_by.insert(mut conn, nasty, cols.view_of(), [[bind.text("r"), bind.i64(3)]])?
+        let kept: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_kv_bulki")?[0], 0, 0)?
+        let back: str = cell(raw(mut conn, "SELECT \"a x\" FROM \"bf\"\"; drop table bf_kv_bulki; --\" WHERE \"v;1\" = 2")?[0], 0, 0)?
+        let total: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM \"bf\"\"; drop table bf_kv_bulki; --\"")?[0], 0, 0)?
+        assert copied.plan.via is .Copy
+        assert copied.inserted == 2
+        assert bound.inserted == 1
+        assert kept == 3
+        assert back == "q"
+        assert total == 3
+    }
+}
+
+test "validation stops a load that cannot be shipped before the wire" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulk")?
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let ragged: Vec<Vec<pg.Param>> = [[bind.i64(1), bind.text("a"), bind.flag(true), bind.null()], [bind.i64(2)]]
+        let first: Result<BulkLoad, pg.Error> = try Bulk.new().insert(mut conn, "bf_types_bulk", cols.view_of(), move ragged)
+        let short: Vec<Vec<pg.Param>> = [[]]
+        let none: Vec<str> = []
+        let second: Result<BulkLoad, pg.Error> = try Bulk.new().insert(mut conn, "bf_types_bulk", none.view_of(), move short)
+        let rows: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_types_bulk")?[0], 0, 0)?
+        let usable: bool = is_usable(conn)
+        match move first {
+            .Err(err) => assert err is .Protocol(_),
+            .Ok(load) => assert false
+        }
+        match move second {
+            .Err(err) => assert err is .Protocol(_),
+            .Ok(load) => assert false
+        }
+        assert rows == 0
+        assert usable
+    }
+}
+
+test "only the caller's transaction makes a chunked load atomic" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "bulkj")?
+        let cols: Vec<str> = ["id", "label", "flag", "score"]
+        let once: Bulk = Bulk { copy_at: std.u64.MAX, rows_per_stmt: 1u64, max_binds: MAX_BINDS }
+        let spilled: Vec<Vec<pg.Param>> = [
+            [bind.i64(5), bind.text("five"), bind.flag(true), bind.null()],
+            [bind.i64(6), bind.text("six"), bind.flag(true), bind.null()],
+            [bind.i64(5), bind.text("again"), bind.flag(false), bind.null()]
+        ]
+        let made: Result<BulkLoad, pg.Error> = try once.insert(mut conn, "bf_types_bulkj", cols.view_of(), move spilled)
+        let loose: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_types_bulkj")?[0], 0, 0)?
+        let usable: bool = is_usable(conn)
+        let held: Vec<Vec<pg.Param>> = [
+            [bind.i64(7), bind.text("seven"), bind.flag(true), bind.null()],
+            [bind.i64(8), bind.text("eight"), bind.flag(true), bind.null()],
+            [bind.i64(7), bind.text("again"), bind.flag(false), bind.null()]
+        ]
+        let _ = raw(mut conn, "BEGIN")?
+        let blocked: Result<BulkLoad, pg.Error> = try once.insert(mut conn, "bf_types_bulkj", cols.view_of(), move held)
+        let _ = raw(mut conn, "ROLLBACK")?
+        let after: i64 = i64_cell(raw(mut conn, "SELECT count(*) FROM bf_types_bulkj")?[0], 0, 0)?
+        assert made.is_err()
+        assert loose == 2
+        assert usable
+        assert blocked.is_err()
+        assert after == 2
+    }
+}
+
+/// Binary `int8` bind: the wire form `pg` sends with format code 1, which COPY text cannot carry.
+priv fn int8(value: i64) -> pg.Param {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    buf.push_u64_be(value.to_u64())
+    bind.raw(pg.INT8, true, .Some(move buf.into_vec()))
+}

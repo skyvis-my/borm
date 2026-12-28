@@ -1,0 +1,105 @@
+namespace bf_postgres
+
+@budget(max_heap_allocs: 0)
+priv fn rebind_short(mut p: TextParams) {
+    p.reset()
+    p.push_int(-7)
+    p.push_text("é")
+    p.push_bool(false)
+}
+
+test "reusing parameter storage replaces payloads and hides unused slots" {
+    let p = TextParams.new()
+    p.push_text("previous long value")
+    p.push_int(std.i64.MIN)
+    p.push_text("unused")
+    assert p.params()[1].bytes == .Some(std.bytes.of_str("-9223372036854775808"))
+    rebind_short(mut p)
+    assert p.params().len() == 3
+    assert p.params()[2].bytes == .Some(std.bytes.of_str("f"))
+    assert p.params()[0].bytes == .Some(std.bytes.of_str("-7"))
+    assert p.params()[1].bytes == .Some(std.bytes.of_str("é"))
+    p.reset()
+    assert p.params().len() == 0
+    p.push_bool(true)
+    assert p.params()[0].bytes == .Some(std.bytes.of_str("t"))
+    p.reset()
+    p.push_null()
+    assert p.params()[0].bytes.is_none()
+    p.reset()
+    p.push_text("")
+    p.push_null()
+    p.push_text("a much longer replacement for the previously hidden slot")
+    assert p.params()[0].bytes == .Some(Vec.new<u8>())
+    for param in p.params() {
+        assert param.oid == pg.UNSPECIFIED
+        assert !param.binary
+    }
+    assert p.params()[1].bytes.is_none()
+    assert p.params()[2].bytes == .Some(std.bytes.of_str("a much longer replacement for the previously hidden slot"))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_reserved_slots(mut p: TextParams) {
+    for i in 0..600 { p.push_null() }
+}
+
+test "reserving a bulk statement avoids slot growth during binding" {
+    let p = TextParams.new()
+    p.push_int(42)
+    p.reset_for(600)
+    assert p.params().len() == 0
+    fill_reserved_slots(mut p)
+    assert p.params().len() == 600
+    assert p.params()[0].bytes.is_none()
+    p.reset_for(1)
+    p.push_int(7)
+    assert p.params().len() == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replace_nullable(mut p: TextParams) {
+    p.reset()
+    p.push_null()
+    p.push_null()
+    assert p.params()[0].bytes.is_none() && p.params()[1].bytes.is_none()
+    p.reset()
+    p.push_text("new")
+}
+
+test "a nullable parameter reuses its former payload without exposing stale bytes" {
+    let p = TextParams.new()
+    p.push_text("longer previous value")
+    p.push_null()
+    replace_nullable(mut p)
+    assert p.params().len() == 1
+    assert p.params()[0].bytes == .Some(std.bytes.of_str("new"))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repeat_first_integer(mut p: TextParams) {
+    p.reset_for(1)
+    p.push_int(std.i64.MIN)
+}
+
+test "repeated first integers survive resets and invalidate on every type change" {
+    let p = TextParams.new()
+    p.push_int(std.i64.MIN)
+    p.push_int(7)
+    repeat_first_integer(mut p)
+    assert p.params().len() == 1
+    assert p.params()[0].bytes == .Some(std.bytes.of_str("-9223372036854775808"))
+    for i in 0..3 {
+        p.reset()
+        if i == 0 { p.push_null() }
+        else if i == 1 { p.push_text("7") }
+        else { p.push_bool(true) }
+        p.reset()
+        p.push_int(std.i64.MIN)
+        assert p.params().len() == 1
+        assert p.params()[0].bytes == .Some(std.bytes.of_str("-9223372036854775808"))
+    }
+    p.reset()
+    p.push_int(std.i64.MAX)
+    assert p.params()[0].bytes == .Some(std.bytes.of_str("9223372036854775807"))
+}

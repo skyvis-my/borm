@@ -40,6 +40,78 @@ type the number names, `describe()` for a diagnostic, and predicates such as
 `not_null()`, `unsigned()` and `binary()` for the bits. A statement with no result
 set reports no columns.
 
+## Streaming rows
+
+`Conn.stream` reads one statement through a callback, a row at a time, so peak
+memory is a row rather than the result set. The callback borrows a
+[`Row`](stream.blood) and answers `Flow.Next` for another row or `Flow.Stop` to
+end the read. The call returns `StreamInfo { rows, stopped }`, where `rows`
+counts the rows the callback saw — including the one a stop was taken on — and
+`stopped` says whether the statement still had more to give.
+
+```blood
+let ids: Vec<i64> = []
+let read = db.stream("SELECT `id`, `title` FROM notices ORDER BY `id`", [],
+    bf_mysql.StreamConfig {},
+    |row: view bf_mysql.Row| -> bf_mysql.Flow {
+        ids.push(row.i64(0) ?? 0)
+        if ids.len() >= 10 { .Stop } else { .Next }
+    })?
+```
+
+`StreamConfig { prefetch }` chooses how the rows arrive. The default `0` runs
+without a cursor: the server answers execution with the whole result in one
+response, and the rows are read off it one at a time, so a read that runs to the
+end pays no round trip per row. A stop then has to consume the rows the server
+already sent, because they sit between here and the next reply. `prefetch` of 1
+or more opens a read-only cursor that delivers that many rows per request, which
+caps what is unread client side at one block and lets a stop tell the server to
+drop the rest instead of reading it, at the cost of one round trip per block.
+Choose a cursor for a read likely to stop before the end, or a result too large
+to leave sitting on the wire.
+
+A statement that reports no result set fails `Error.NoResultSet` *before* it
+runs, from the prepared statement's own metadata. Streaming an `INSERT`,
+`UPDATE` or `DELETE` therefore refuses instead of performing the write; use
+`Conn.run` for a mutation.
+
+The statement is released on every way out of a call — a stop, a decoder that
+rejected a row, a server fault mid-read — so the same `Conn` takes another
+`run` or `stream` immediately afterwards with nothing left open.
+
+`Row.cells` is the shape one entry of `ResultSet.rows` already has, so a decoder
+written against `Conn.run` reads a stream unchanged. Read a row with `cell`,
+`bytes`, `text`, `i64`, `u64` and `f64`, each with an `opt_` form that reports
+SQL NULL as `.None`, and `column` for the metadata MySQL gave that position.
+`is_null` distinguishes a SQL NULL from an empty payload, and from an index past
+the end, which the readers refuse as `Bad.Missing`. A reader that cannot parse
+its cell refuses it as `Bad.Null`, `Bad.Utf8` or `Bad.Number` naming the column.
+Nothing in a row outlives the call, so copy a value to keep it.
+
+`Conn.stream_as<T, E>` puts a decoder in the middle: `decode` borrows the row and
+answers a `T` or fails with the caller's own `E`, and `on_row` takes the `T` by
+value. A row's bytes are dropped as soon as it decodes, so a read that keeps only
+a key stays cheap whatever the result set holds, and a row `decode` refuses ends
+the read with `E` coming back through the call after the unread remainder is
+released.
+
+```blood
+let titles: Vec<str> = []
+let typed = db.stream_as<str, bf_mysql.Bad>(
+    "SELECT `title` FROM notices WHERE `id` > ?", [.Int(40)],
+    bf_mysql.StreamConfig { prefetch: 64 },
+    |row: view bf_mysql.Row| -> str { row.text(0)? },
+    |move title: str| -> bf_mysql.Flow {
+        titles.push(title)
+        .Next
+    })?
+```
+
+Both fetch shapes are exercised end to end in the example, over rows up to 48 KB
+whose payloads straddle and exceed the driver's 64-byte fetch scratch, an empty
+payload and a NULL, with further work on the same connection after every early
+stop.
+
 Run `make mysql-native` with MySQL 8.0 installed. The harness uses
 `/opt/homebrew/opt/mysql@8.0/bin` by default. Set `MYSQL_80_BIN` for another
 installation. It creates a private socket-only server, runs the

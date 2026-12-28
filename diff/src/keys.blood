@@ -197,6 +197,28 @@ priv struct IndexPair {
     new: u64,
 }
 
+/// Whether the live PostgreSQL index cannot be used: a build that stopped early leaves
+/// `indisvalid` or `indisready` false. An invalid unique index can still enforce uniqueness.
+priv fn unusable(dialect: Dialect, index: Index) -> bool {
+    dialect == .Postgres && index.invalid
+}
+
+/// Whether the target asks for something the unusable index cannot already provide. A declared
+/// index that is itself unusable is matched by the live one, so the plan does not churn on it.
+priv fn needs_rebuild(dialect: Dialect, current: Index, declared: Index) -> bool {
+    unusable(dialect, current) && !declared.invalid
+}
+
+priv fn drop_unusable(mut changes: Vec<Change>, dialect: Dialect, table: Table, index: Index, why: str) {
+    step(mut changes, "contract", "drop_index", table.name, "DROP INDEX IF EXISTS ${qualify(dialect, table, index.name)}", index.unique, why)
+}
+
+priv fn rebuild_unusable(mut changes: Vec<Change>, dialect: Dialect, table: Table, current: Index, declared: Index) {
+    drop_unusable(mut changes, dialect, table, current,
+        "index '${current.name}' on ${table.name} is not valid or not ready and must be dropped before '${declared.name}' can be built in its place")
+    create_index(mut changes, dialect, table, declared, "index '${declared.name}' is rebuilt on ${table.name} to replace the unusable '${current.name}'")
+}
+
 priv fn change_indexes(mut changes: Vec<Change>, dialect: Dialect, source: Table, target: Table) {
     let relabelled: Vec<IndexPair> = []
     let renamed_old: Set<u64> = Set.new()
@@ -215,7 +237,9 @@ priv fn change_indexes(mut changes: Vec<Change>, dialect: Dialect, source: Table
     for pair in relabelled {
         let old = source.indexes[pair.old].clone()
         let new = target.indexes[pair.new].clone()
-        if dialect == .MySQL {
+        if needs_rebuild(dialect, old, new) {
+            rebuild_unusable(mut changes, dialect, target, old, new)
+        } else if dialect == .MySQL {
             step(mut changes, "post", "rename_index", target.name,
                 "${alter_table(dialect, target)} RENAME INDEX ${quote(dialect, old.name)} TO ${quote(dialect, new.name)}", false,
                 "rename index ${old.name} without rebuilding it")
@@ -235,7 +259,9 @@ priv fn change_indexes(mut changes: Vec<Change>, dialect: Dialect, source: Table
         let index = target.indexes[i].clone()
         if find_index_name(source.indexes, index.name) is .Some(j) {
             let old = source.indexes[j].clone()
-            if index_signature(old) != index_signature(index) {
+            if needs_rebuild(dialect, old, index) {
+                rebuild_unusable(mut changes, dialect, target, old, index)
+            } else if index_signature(old) != index_signature(index) {
                 let note = if old.unique { "; until the replacement exists nothing prevents duplicate values" } else { "" }
                 drop_index(mut changes, dialect, target, old,
                     "index '${old.name}' no longer matches the schema and is rebuilt as '${index.name}'$note", old.unique)
@@ -253,6 +279,11 @@ priv fn change_indexes(mut changes: Vec<Change>, dialect: Dialect, source: Table
     for i in 0..source.indexes.len() {
         let index = source.indexes[i].clone()
         if !renamed_old.contains(i) && find_index_name(target.indexes, index.name).is_none() {
+            if unusable(dialect, index) {
+                drop_unusable(mut changes, dialect, target, index,
+                    "index '${index.name}' on ${target.name} is not valid or not ready and was removed from the desired schema")
+                continue
+            }
             let note = if index.unique {
                 ", removing the guarantee that (${std.text.join(index.columns, ", ")}) stays unique"
             } else {

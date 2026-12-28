@@ -11,13 +11,23 @@ pub fn report(data: std.json.Value, human: str) -> Report {
 }
 
 /// Keep unsupported commands away from the SQLite and PostgreSQL executors.
-priv const MYSQL_COMMANDS: str = "pull push migrate status baseline recover check export plan diff generate explain"
+/// `drift` compares the live MySQL catalog against the schema or a snapshot; `--against replay`
+/// still needs a scratch apply the MySQL path does not have, so it is refused below.
+priv const MYSQL_COMMANDS: str = "pull push migrate status baseline recover check export plan diff generate explain drift"
 
-priv fn mysql_guard(command: str, dialect: str) fails { Error } {
-    if dialect == "mysql" && !MYSQL_COMMANDS.split(" ").contains(command) {
+priv fn mysql_guard(args: Args, dialect: str) fails { Error } {
+    if dialect != "mysql" { return }
+    let command = args.command
+    if !MYSQL_COMMANDS.split(" ").contains(command) {
         fail Error {
             code: 3, message: "borm $command does not support MySQL",
             hint: "MySQL commands: ${std.text.join(MYSQL_COMMANDS.split(" "), ", ")}. Review `borm plan` before generating a migration.",
+        }
+    }
+    if command == "drift" && args.pick("against", "snapshot") == "replay" {
+        fail Error {
+            code: 3, message: "borm drift --against replay does not support MySQL",
+            hint: "Compare MySQL with `--against schema` or `--against snapshot`; replay is available for SQLite and PostgreSQL.",
         }
     }
 }
@@ -32,7 +42,7 @@ priv fn dispatch(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.
     if (args.command != "generate" || args.has("dry-run")) && generation_pending(p) {
         fail failure("migration publication is incomplete. Run borm generate to recover before reading migration history")
     }
-    mysql_guard(args.command, p.dialect)?
+    mysql_guard(args, p.dialect)?
     match args.command {
         "studio" => return studio(args)?,
         "benchmark" => return benchmark(args)?,

@@ -1,0 +1,128 @@
+namespace bf_postgres
+
+@derive(Copy)
+priv enum ChunkFault {
+    Out
+}
+
+test "copy_in_stream loads the chunks a producer emits" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "cisin1")?
+        let keys: Vec<str> = ["s1", "s2", "s3"]
+        let at: u64 = 0
+        let chunks: u64 = 0
+        let loaded: u64 = copy_in_stream(mut conn, "COPY bf_kv_cisin1 (k, v, note) FROM STDIN WITH (FORMAT text)") { mut buf =>
+            if at >= keys.len() { return false }
+            buf.push_str(keys[at])
+            buf.push_byte('\t')
+            buf.push_u64(at + 1)
+            buf.push_byte('\t')
+            buf.push_str("chunk ${at} tab\\there")
+            buf.push_byte('\n')
+            at += 1
+            chunks += 1
+            true
+        }?
+        assert loaded == 3
+        assert chunks == 3
+        assert total(mut conn, "bf_kv_cisin1")? == 6
+        assert cell(query_sql(mut conn, "SELECT note FROM bf_kv_cisin1 WHERE k = $1", [bind.text("s2")])?, 0, 0)? == "chunk 1 tab\there"
+        assert i64_cell(query_sql(mut conn, "SELECT v FROM bf_kv_cisin1 WHERE k = $1", [bind.text("s3")])?, 0, 0)? == 3
+    }
+}
+
+test "a producer that fails ends the stream with nothing loaded" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "cisin2")?
+        let at: u64 = 0
+        let loaded: u64 = copy_in_stream(mut conn, "COPY bf_kv_cisin2 (k, v, note) FROM STDIN WITH (FORMAT text)") { mut buf =>
+            if at == 0 {
+                buf.push_str("f1\t1\tfirst\n")
+                at = 1
+                return true
+            }
+            fail ChunkFault.Out
+        } catch { ChunkFault.Out => 999, _ => ? }
+        assert loaded == 999
+        assert total(mut conn, "bf_kv_cisin2")? == 3
+        assert is_usable(conn)
+    }
+}
+
+test "the connection streams again after a producer failure" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "cisin3")?
+        let first: u64 = 0
+        let failed: u64 = copy_in_stream(mut conn, "COPY bf_kv_cisin3 (k, v, note) FROM STDIN WITH (FORMAT text)") { mut buf =>
+            if first == 0 {
+                buf.push_str("r1\t1\tno\n")
+                first = 1
+                return true
+            }
+            fail ChunkFault.Out
+        } catch { ChunkFault.Out => 999, _ => ? }
+        assert failed == 999
+        assert i64_cell(query_sql(mut conn, "SELECT 42::bigint", [])?, 0, 0)? == 42
+        let at: u64 = 0
+        let loaded: u64 = copy_in_stream(mut conn, "COPY bf_kv_cisin3 (k, v, note) FROM STDIN WITH (FORMAT text)") { mut buf =>
+            if at == 0 { buf.push_str("r2\t2\t"); at = 1; return true }
+            if at == 1 { buf.push_str("again\n"); at = 2; return true }
+            false
+        }?
+        assert loaded == 1
+        assert total(mut conn, "bf_kv_cisin3")? == 4
+        assert cell(query_sql(mut conn, "SELECT note FROM bf_kv_cisin3 WHERE k = $1", [bind.text("r2")])?, 0, 0)? == "again"
+    }
+}
+
+test "a payload the server rejects loads nothing and leaves the connection usable" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "cisin4")?
+        let at: u64 = 0
+        let fault: Option<pg.Error> = .None
+        let loaded: u64 = copy_in_stream(mut conn, "COPY bf_kv_cisin4 (k, v, note) FROM STDIN WITH (FORMAT text)") { mut buf =>
+            if at == 0 { buf.push_str("n1\t1\tfine\n"); at = 1; return true }
+            if at == 2 { return false }
+            buf.push_str("n2\t\\N\tnull into a not null column\n")
+            at = 2
+            true
+        } catch { err => {
+            fault = .Some(move err)
+            999
+        } }
+        assert loaded == 999
+        let rejected: pg.Error = match move fault {
+            .Some(err) => err,
+            .None => fail pg.Error.Codec("bf_postgres: the stream did not report a rejection")
+        }
+        assert not_null_violation(rejected)
+        assert total(mut conn, "bf_kv_cisin4")? == 3
+        assert is_usable(conn)
+        let done: u64 = copy_in_stream(mut conn, "COPY bf_kv_cisin4 (k, v, note) FROM STDIN WITH (FORMAT text)") { mut buf =>
+            if at == 3 { return false }
+            at = 3
+            buf.push_str("n3\t3\tfine\n")
+            true
+        }?
+        assert done == 1
+        assert total(mut conn, "bf_kv_cisin4")? == 4
+        assert cell(query_sql(mut conn, "SELECT note FROM bf_kv_cisin4 WHERE k = $1", [bind.text("n3")])?, 0, 0)? == "fine"
+    }
+}
+
+/// Rows in a fixture table, so a test can show what a stream did and did not load.
+priv fn total(mut conn: pg.Conn, table: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    i64_cell(query_sql(mut conn, "SELECT count(*) FROM ${table}", [])?, 0, 0)?
+}

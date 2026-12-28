@@ -1,0 +1,293 @@
+/// Tests for adaptive prepared-statement admission.
+///
+/// The decision logic is tested against the counters it reads, without a connection, so the controller
+/// is exercised on every run. The paths that need a backend are guarded by `configured()` like the rest
+/// of the suite, and they assert what reached the *server* (`cached_stmts`) rather than what the sketch
+/// believed — that is the only place cache pollution is observable.
+namespace bf_postgres
+
+test "a statement earns the cache only after it repeats" {
+    let a = Adaptive.new()
+    let stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1")?
+    assert a.threshold == DEFAULT_ADMISSION_THRESHOLD
+    assert a.policy(stmt) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    assert a.policy(stmt) == Policy { stmt_id: stmt.id.hash, prepare: pg.PrepareMode.Auto }
+    assert a.policy(stmt) == Policy { stmt_id: stmt.id.hash, prepare: pg.PrepareMode.Auto }
+    assert a.prepared == 1u64
+    assert a.one_shot == 1u64
+    assert a.hits == 1u64
+    assert a.decisions == 3u64
+}
+
+test "a single pass of cold sql prepares nothing at all" {
+    let a = Adaptive.new()
+    for i in 0..3000u64 {
+        let stmt: Stmt = Stmt.of("SELECT ${i}::bigint + $1")?
+        assert a.policy(stmt) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    }
+    assert a.prepared == 0u64
+    assert a.one_shot == 3000u64
+    assert a.threshold == DEFAULT_ADMISSION_THRESHOLD
+}
+
+test "a cold flood cannot evict the hot set from the sketch" {
+    let a = Adaptive.new()
+    // `window` is only ever compared, never multiplied, so MAX freezes the threshold for this test
+    // without any overflow risk.
+    a.window = std.u64.MAX
+    let hot: Vec<Stmt> = []
+    for i in 0..24u64 {
+        hot.push(Stmt.of("SELECT note FROM bf_kv_adm WHERE k = $1 AND v > -${i}")?)
+    }
+    for s in hot {
+        let _ = a.policy(s)
+        assert a.policy(s) == Policy { stmt_id: s.id.hash, prepare: pg.PrepareMode.Auto }
+    }
+    assert a.prepared == 24u64
+    for i in 0..3000u64 {
+        let cold: Stmt = Stmt.of("UPDATE bf_kv_adm SET v = v + ${i} WHERE k = $1")?
+        assert a.policy(cold) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    }
+    assert a.prepared == 24u64
+    assert a.one_shot == 3024u64
+    for s in hot {
+        assert a.policy(s) == Policy { stmt_id: s.id.hash, prepare: pg.PrepareMode.Auto }
+    }
+}
+
+/// A table too small for the working set refuses the overflow rather than cycling through it, so the
+/// statements it did admit keep their slots no matter how much other SQL passes through.
+test "a saturated sketch refuses rather than displacing what it admitted" {
+    let a = Adaptive.with_sets(ADMISSION_MIN_SETS, 128u64)
+    a.window = std.u64.MAX
+    let hot: Vec<Stmt> = []
+    for i in 0..24u64 {
+        hot.push(Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1 AND v > -${i}")?)
+    }
+    let earned: u64 = 0
+    for s in hot {
+        let _ = a.policy(s)
+        if a.policy(s) == (Policy { stmt_id: s.id.hash, prepare: pg.PrepareMode.Auto }) { earned += 1u64 }
+    }
+    assert earned > 0u64
+    assert earned < 24u64
+    assert a.blocked > 0u64
+    for i in 0..3000u64 {
+        let cold: Stmt = Stmt.of("DELETE FROM bf_kv_adm WHERE v = ${i} AND k = $1")?
+        let _ = a.policy(cold)
+    }
+    let kept: u64 = 0
+    for s in hot {
+        if a.policy(s) == (Policy { stmt_id: s.id.hash, prepare: pg.PrepareMode.Auto }) { kept += 1u64 }
+    }
+    assert kept == earned
+}
+
+test "aging demotes statements that stopped being used" {
+    let a = Adaptive.new()
+    a.window = std.u64.MAX
+    let stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1")?
+    let _ = a.policy(stmt)
+    assert a.policy(stmt) == Policy { stmt_id: stmt.id.hash, prepare: pg.PrepareMode.Auto }
+    let prepared: u64 = a.prepared
+    let hits: u64 = a.hits
+    for i in 0..ADMISSION_AGE_EVERY {
+        let cold: Stmt = Stmt.of("SELECT ${i}::bigint")?
+        let _ = a.policy(cold)
+    }
+    assert a.decisions >= ADMISSION_AGE_EVERY
+    assert a.policy(stmt) == Policy { stmt_id: stmt.id.hash, prepare: pg.PrepareMode.Auto }
+    assert a.prepared == prepared + 1u64
+    assert a.hits == hits
+}
+
+test "a full cache raises the threshold and reuse with headroom lowers it" {
+    let full = Adaptive.new()
+    full.live = full.cap
+    full.window = 8u64
+    for i in 0..8u64 {
+        let stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1 AND v <> ${i}")?
+        let _ = full.policy(stmt)
+        assert full.policy(stmt) == Policy { stmt_id: stmt.id.hash, prepare: pg.PrepareMode.Auto }
+    }
+    assert full.displaced == 8u64
+    assert full.threshold == DEFAULT_ADMISSION_THRESHOLD + 1u64
+    let later: Stmt = Stmt.of("SELECT note FROM bf_kv_adm WHERE k = $1")?
+    assert full.policy(later) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    assert full.policy(later) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    assert full.policy(later) == Policy { stmt_id: later.id.hash, prepare: pg.PrepareMode.Auto }
+
+    let spare = Adaptive.new()
+    spare.window = 8u64
+    let hot: Stmt = Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1")?
+    assert spare.policy(hot) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    for i in 0..40u64 {
+        assert spare.policy(hot) == Policy { stmt_id: hot.id.hash, prepare: pg.PrepareMode.Auto }
+    }
+    assert spare.threshold == MIN_ADMISSION_THRESHOLD
+    assert spare.displaced == 0u64
+    let fresh: Stmt = Stmt.of("SELECT note FROM bf_kv_adm WHERE v > $1")?
+    assert fresh.id != hot.id
+    assert spare.policy(fresh) == Policy { stmt_id: fresh.id.hash, prepare: pg.PrepareMode.Auto }
+}
+
+test "a driver configured not to cache never prepares" {
+    let a = Adaptive.new()
+    a.cap = 0u64
+    let stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1")?
+    for i in 0..32u64 {
+        assert a.policy(stmt) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    }
+    assert a.prepared == 0u64
+    assert a.hits == 0u64
+    assert a.one_shot == 32u64
+}
+
+test "a cleared session resets the evidence it was built on" {
+    let a = Adaptive.new()
+    a.note(100u32, 0u64)
+    assert a.resets == 0u64
+    a.note(100u32, 4u64)
+    assert a.resets == 0u64 && a.live == 4u64
+    let stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1")?
+    let _ = a.policy(stmt)
+    assert a.policy(stmt) == Policy { stmt_id: stmt.id.hash, prepare: pg.PrepareMode.Auto }
+    a.note(100u32, 0u64)
+    assert a.resets == 1u64 && a.live == 0u64
+    assert a.threshold == DEFAULT_ADMISSION_THRESHOLD
+    assert a.policy(stmt) == Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+    a.note(200u32, 0u64)
+    assert a.resets == 2u64
+    a.note(200u32, 9u64)
+    assert a.resets == 2u64 && a.live == 9u64
+}
+
+/// Admission is bookkeeping over two counters, so a decision must not touch the heap.
+@budget(max_heap_allocs: 0)
+priv fn decide_only(mut a: Adaptive, stmt: Stmt, rounds: u64) -> u64 {
+    let warm: u64 = 0
+    for i in 0..rounds {
+        if a.policy(stmt).prepare is .Auto { warm += 1u64 }
+    }
+    warm
+}
+
+test "deciding costs no allocation" {
+    let a = Adaptive.new()
+    let stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_adm WHERE k = $1")?
+    assert decide_only(mut a, stmt, 64u64) == 63u64
+}
+
+test "admission leaves cold sql unprepared and prepares a hot statement once" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "admw")?
+        let a = Adaptive.new()
+        for i in 0..40u64 {
+            let cold: Stmt = Stmt.of("SELECT ${i}::bigint + $1")?
+            let res: pg.QueryResult = a.query(mut conn, cold, [bind.i64(1)])?
+            assert nrows(res) == 1u64
+        }
+        assert cached_stmts(conn) == 0u64
+        assert a.prepared == 0u64
+        let hot: Stmt = Stmt.of("SELECT v, note FROM bf_kv_admw WHERE k = $1")?
+        assert i64_cell(a.query(mut conn, hot, [bind.text("a")])?, 0, 0)? == 1
+        assert cached_stmts(conn) == 0u64
+        assert a.live == 0u64
+        for i in 0..6u64 {
+            assert i64_cell(a.query(mut conn, hot, [bind.text("a")])?, 0, 0)? == 1
+        }
+        assert cached_stmts(conn) == 1u64
+        assert a.live == 1u64
+        assert a.resets == 0u64
+        assert a.prepared == 1u64
+        assert a.hits > 0u64
+    }
+}
+
+test "the one-shot and cached paths bind the same parameters" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "admx")?
+        let a = Adaptive.new()
+        a.cap = 0u64
+        let stmt: Stmt = Stmt.of("SELECT v, note, $2::text AS tag FROM bf_kv_admx WHERE k = $1")?
+        for key in ["a", "b", "c"] {
+            let cold: pg.QueryResult = a.query(mut conn, stmt, [bind.text(key), bind.text("probe")])?
+            let warm: pg.QueryResult = query(mut conn, stmt, [bind.text(key), bind.text("probe")])?
+            assert cell_opt(cold, 0u64, 1u64)? == cell_opt(warm, 0u64, 1u64)?
+            assert cell(cold, 0u64, 0u64)? == cell(warm, 0u64, 0u64)?
+            assert cell(cold, 0u64, 2u64)? == "probe"
+        }
+        assert cell_opt(a.query(mut conn, stmt, [bind.text("b"), bind.text("n")])?, 0u64, 1u64)?.is_none()
+        assert cell_opt(query(mut conn, stmt, [bind.text("b"), bind.text("n")])?, 0u64, 1u64)?.is_none()
+        assert cached_stmts(conn) == 1u64
+        assert a.prepared == 0u64
+        let typed: Stmt = Stmt.of("SELECT v FROM bf_kv_admx WHERE k = $1 AND v = $2 AND note IS NOT DISTINCT FROM $3")?
+        assert i64_cell(a.query(mut conn, typed, [bind.text("a"), bind.i64(1), bind.opt_text(.Some("first"))])?, 0, 0)? == 1
+        assert nrows(a.query(mut conn, typed, [bind.text("b"), bind.i64(2), bind.null()])?) == 1u64
+        assert nrows(a.query(mut conn, typed, [bind.text("b"), bind.i64(2), bind.text("nope")])?) == 0u64
+        assert cached_stmts(conn) == 1u64
+    }
+}
+
+test "a cleared prepared cache is detected and the statements re-earn entry" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "admc")?
+        let a = Adaptive.new()
+        let stmt: Stmt = Stmt.of("SELECT v FROM bf_kv_admc WHERE k = $1")?
+        for i in 0..4u64 {
+            assert i64_cell(a.query(mut conn, stmt, [bind.text("c")])?, 0, 0)? == 3
+        }
+        assert cached_stmts(conn) == 1u64
+        assert a.live == 1u64
+        clear_cache(mut conn)
+        assert cached_stmts(conn) == 0u64
+        assert i64_cell(a.query(mut conn, stmt, [bind.text("a")])?, 0, 0)? == 1
+        assert a.resets == 1u64
+        assert a.threshold == DEFAULT_ADMISSION_THRESHOLD
+        assert a.live == 0u64
+        assert cached_stmts(conn) == 0u64
+        assert i64_cell(a.query(mut conn, stmt, [bind.text("b")])?, 0, 0)? == 2
+        assert cached_stmts(conn) == 1u64
+        assert a.live == 1u64
+    }
+}
+
+test "a four-entry prepared cache thrashes without losing rows" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let cfg: pg.Config = pg.Config.from_url(url_or_fail()?)?
+        cfg.max_cached_stmts = 4u64
+        let conn: pg.Conn = open(cfg)?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "adms")?
+        let a = Adaptive.for_cap(4u64)
+        assert a.cap == 4u64
+        let stmts: Vec<Stmt> = []
+        for i in 0..10u64 {
+            stmts.push(Stmt.of("SELECT v FROM bf_kv_adms WHERE k = $1 AND v > -${i}")?)
+        }
+        for round in 0..30u64 {
+            let idx: u64 = round % 3u64
+            let key: str = if idx == 0u64 { "a" } else if idx == 1u64 { "b" } else { "c" }
+            let want: i64 = idx.to_i64() + 1i64
+            for s in stmts {
+                assert i64_cell(a.query(mut conn, s, [bind.text(key)])?, 0, 0)? == want
+            }
+        }
+        assert cached_stmts(conn) == 4u64
+        assert a.live == 4u64
+        assert a.displaced > 0u64
+        assert a.threshold > MIN_ADMISSION_THRESHOLD
+        assert a.prepared < 40u64
+        assert is_usable(conn)
+    }
+}

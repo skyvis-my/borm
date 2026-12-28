@@ -1,0 +1,170 @@
+namespace bf_sqlite
+
+@derive(Eq, Show)
+priv struct Donor {
+    id: i64,
+    name: str,
+    grams: f64,
+}
+
+@derive(Eq, Show)
+priv enum Bad {
+    Absent(u64),
+    Rejected(str),
+}
+
+test "a typed stream decodes every row into owned model values" {
+    provide { std.sys.MemFs } {
+        let c = donors()?
+        defer Conn.close(move c)
+        let kept = kept(Conn.stream_all(mut c, READ, [], donor_of))?
+        assert kept.len() == 4u64
+        assert kept[0] == Donor { id: 1, name: "unit", grams: 4_821.0 }
+        assert kept[3].name == "whole"
+        assert Conn.scalar(mut c, "SELECT count(*) FROM donor", [])? == .Some(Value.int(4))
+    }
+}
+
+test "a consumer stop ends the walk and leaves the connection usable" {
+    provide { std.sys.MemFs } {
+        let c = donors()?
+        defer Conn.close(move c)
+        let reached: Vec<i64> = []
+        let info = kept(Conn.stream_each(mut c, READ, [], donor_of, |move d: Donor| -> Result<Flow, Bad> {
+            reached.push(d.id)
+            if d.id == 2 { .Ok(.Stop) } else { .Ok(.Next) }
+        }))?
+        assert info.stopped && info.rows == 2u64
+        assert reached.len() == 2u64 && reached[0] == 1 && reached[1] == 2
+        assert kept(Conn.stream_all(mut c, READ, [], donor_of))?.len() == 4u64
+    }
+}
+
+test "a decoder refusal surfaces the caller's error and fetches no later row" {
+    provide { std.sys.MemFs } {
+        let c = donors()?
+        defer Conn.close(move c)
+        let reached: Vec<i64> = []
+        assert rejected(Conn.stream_all(mut c, READ, [], |row: view Row| -> Result<Donor, Bad> {
+            match donor_of(row) {
+                .Ok(d) => {
+                    reached.push(d.id)
+                    if d.name.len() > 6 { .Err(Bad.Rejected(d.name)) } else { .Ok(d) }
+                },
+                .Err(e) => .Err(e),
+            }
+        }), Bad.Rejected("apheresis"))
+        assert reached.len() == 3u64 && reached[2] == 3
+        assert Conn.scalar(mut c, "SELECT count(*) FROM donor", [])? == .Some(Value.int(4))
+    }
+}
+
+test "a consumer refusal is parked, released, and never reaches the values" {
+    provide { std.sys.MemFs } {
+        let c = donors()?
+        defer Conn.close(move c)
+        let reached: Vec<i64> = []
+        let once = Sql.of(READ, [])?
+        assert rejected(Conn.stream_each_sql(mut c, once, donor_of, |move d: Donor| -> Result<Flow, Bad> {
+            reached.push(d.id)
+            if d.grams < 1_000.0 { .Err(Bad.Rejected(d.name)) } else { .Ok(.Next) }
+        }), Bad.Rejected("whole"))
+        assert reached.len() == 4u64
+        assert Conn.total_changes(c) == 4i64
+    }
+}
+
+test "scan and engine failures stay on the Sql side of the carrier" {
+    provide { std.sys.MemFs } {
+        let c = donors()?
+        defer Conn.close(move c)
+        assert engine(Conn.stream_all(mut c, "SELECT id, name, grams FROM donor WHERE id = ?1", [], donor_of), Error.Arity { expected: 1, given: 0 })
+        let gone = Sql.text("SELECT id, name, grams FROM missing")?
+        assert engine(Conn.stream_first_sql(mut c, gone, donor_of), Error.NotFound)
+        assert Conn.scalar(mut c, "SELECT count(*) FROM donor", [])? == .Some(Value.int(4))
+    }
+}
+
+test "the head read decodes one row and never fetches the rest" {
+    provide { std.sys.MemFs } {
+        let c = donors()?
+        defer Conn.close(move c)
+        let reached: Vec<i64> = []
+        let head = kept(Conn.stream_first(mut c, "SELECT id, name, grams FROM donor ORDER BY id DESC", [], |row: view Row| -> Result<Donor, Bad> {
+            match donor_of(row) {
+                .Ok(d) => {
+                    reached.push(d.id)
+                    .Ok(d)
+                },
+                .Err(e) => .Err(e),
+            }
+        }))?
+        assert head == .Some(Donor { id: 4, name: "whole", grams: 470.0 })
+        assert reached.len() == 1u64
+        assert kept(Conn.stream_first(mut c, "SELECT id, name, grams FROM donor WHERE id = ?1", [Value.int(99)], donor_of))? == .None
+    }
+}
+
+priv const READ: str = "SELECT id, name, grams FROM donor ORDER BY id"
+
+/// Four rows ordered by id, with one long name and one light weight to refuse on.
+priv fn donors() -> Conn needs { std.sys.Fs } fails { Error } {
+    let held = Conn.open_memory()?
+    let made: Result<Exec, Error> = try Conn.script(mut held, """
+        CREATE TABLE donor (id INTEGER PRIMARY KEY, name TEXT, grams REAL);
+        INSERT INTO donor (id, name, grams) VALUES
+            (1, 'unit', 4821.0), (2, 'plasma', 2500.0), (3, 'apheresis', 1750.0), (4, 'whole', 470.0);
+    """)
+    match move made {
+        .Ok(out) => {
+            let _ = out.total_changes
+            held
+        },
+        .Err(e) => {
+            Conn.close(move held)
+            fail e
+        },
+    }
+}
+
+priv fn donor_of(row: view Row) -> Result<Donor, Bad> {
+    let id: Option<i64> = match Row.get(row, 0) { .Some(v) => Value.as_i64(v), .None => .None }
+    let name: Option<str> = match Row.get(row, 1) { .Some(v) => Value.as_text(v), .None => .None }
+    let grams: Option<f64> = match Row.get(row, 2) { .Some(v) => Value.as_f64(v), .None => .None }
+    match (move id, move name, move grams) {
+        (.Some(i), .Some(n), .Some(g)) => .Ok(Donor { id: i, name: n, grams: g }),
+        _ => .Err(Bad.Absent(0)),
+    }
+}
+
+/// What a walk kept. A refusal fails the test, and an engine failure surfaces as `Bad.Absent(0)`
+/// because these calls are not expected to hit one.
+priv fn kept<T>(move r: Result<T, WalkFail<Bad>>) -> T fails { Bad } {
+    match move r {
+        .Ok(v) => v,
+        .Err(w) => match move w {
+            .Row(e) => fail e,
+            .Sql(_) => fail Bad.Absent(0),
+        },
+    }
+}
+
+priv fn rejected<T>(move r: Result<T, WalkFail<Bad>>, want: Bad) -> bool {
+    match move r {
+        .Ok(_) => false,
+        .Err(w) => match move w {
+            .Row(e) => e == want,
+            .Sql(_) => false,
+        },
+    }
+}
+
+priv fn engine<T>(move r: Result<T, WalkFail<Bad>>, want: Error) -> bool {
+    match move r {
+        .Ok(_) => false,
+        .Err(w) => match move w {
+            .Sql(e) => e == want,
+            .Row(_) => false,
+        },
+    }
+}

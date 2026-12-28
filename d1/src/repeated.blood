@@ -1,0 +1,333 @@
+namespace bf_d1.repeated
+
+/// One prepared statement and the bind sets that run against it.
+///
+/// D1's own bulk shape is `prepare(sql).batch(bindings)`: the text is analyzed once and each
+/// binding list is one more execution of it. `Rows` is that shape on the Blood side. `prepare`
+/// is the only place this type reads SQL text; the scan result is kept in `params`, so the
+/// hundredth bind set costs the same integer arithmetic as the first and chunk boundaries,
+/// plans and rejections are all decided without walking the text again.
+///
+/// The output is an ordinary `bf_d1.Batch`, so the shared preflight, the wire envelope and the
+/// atomic-or-independent choice apply unchanged: this is a builder in front of those rules, not
+/// a second set of them. What it replaces is the probe work a caller would otherwise do to learn
+/// how many bind sets fit one round trip, which is `bf_d1.preflight` per attempt, and per attempt
+/// per statement. The send path still validates every statement's bind list, but preflight scans
+/// text once per run of identical SQL and every statement here carries the same text, so a chunk
+/// costs one scan end to end rather than one per bind set.
+pub struct Rows {
+    /// Private on purpose: `params` is the analysis of *this* text, and an assignment here would
+    /// leave the cached scan describing a different statement.
+    priv sql: str
+    priv params: bf_d1.sql.Params
+    /// Bind sets, each one statement. `set[N - 1]` feeds placeholder `?N`, exactly as in
+    /// `Statement`, and the sets stay put until a batch takes them.
+    priv sets: Vec<Vec<bf_d1.Value>>
+    /// Index of the first set not yet handed to a batch.
+    pub sent: u32
+    pub returns: bf_d1.Returns
+    pub mode: bf_d1.BatchMode
+    pub bookmark: Option<str>
+    pub rows_read_limit: u32
+    pub limits: bf_d1.Limits
+    /// SQL analyses this builder has done: one per `prepare`, never one per bind set.
+    pub scans: u32
+}
+
+/// A repeated read: every bind set's rows come back positionally.
+pub fn Rows.prepare(move sql: str) -> Rows fails { bf_d1.D1Error } {
+    Rows.made(move sql, bf_d1.Returns.Rows)?
+}
+
+/// A repeated write: only `changes` / `last_row_id` come back, for any set.
+pub fn Rows.meta(move sql: str) -> Rows fails { bf_d1.D1Error } {
+    Rows.made(move sql, bf_d1.Returns.Meta)?
+}
+
+priv fn Rows.made(move sql: str, returns: bf_d1.Returns) -> Rows fails { bf_d1.D1Error } {
+    // Both scans belong to the prepare, which happens once. Everything after this point reads
+    // `params` or the stored values.
+    if bf_d1.sql.statement_count(sql) != 1 {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "one statement per prepare")
+    }
+    let params = bf_d1.sql.check(sql)?
+    Rows {
+        sql: move sql,
+        params: params,
+        sets: [],
+        sent: 0,
+        returns: returns,
+        mode: bf_d1.BatchMode.Atomic,
+        bookmark: .None,
+        rows_read_limit: 0,
+        limits: bf_d1.Limits.default(),
+        scans: 1
+    }
+}
+
+/// The prepared text. Reading it goes through here because the field cannot move: the scan
+/// cached beside it is only valid while the text is the one it was taken from.
+pub fn Rows.text(r: Rows) -> view str from { r } {
+    r.sql
+}
+
+/// How many values each bind set must carry: the highest placeholder index in the text.
+/// A placeholder that repeats costs one value, not one per occurrence.
+pub fn Rows.arity(r: Rows) -> u32 {
+    r.params.max_index
+}
+
+pub fn Rows.asking_rows_named(mut r: Rows) {
+    r.returns = bf_d1.Returns.RowsNamed
+}
+
+pub fn Rows.independent(mut r: Rows) {
+    r.mode = bf_d1.BatchMode.Independent
+}
+
+pub fn Rows.continue_from(mut r: Rows, move bookmark: str) {
+    r.bookmark = .Some(move bookmark)
+}
+
+pub fn Rows.scan_limit(mut r: Rows, n: u32) {
+    r.rows_read_limit = n
+}
+
+/// Replaces the guardrails. Values already accepted are checked again against the new limits
+/// when the next chunk is cut (`fit`), so narrowing them after the fact cannot smuggle an
+/// oversized bind past the boundary.
+pub fn Rows.with_limits(mut r: Rows, limit: bf_d1.Limits) {
+    r.limits = limit
+}
+
+pub fn Rows.set_count(r: Rows) -> u32 {
+    r.sets.len().to_u32()
+}
+
+/// Sets not yet handed to a batch.
+pub fn Rows.remaining(r: Rows) -> u32 {
+    if r.sent.to_u64() >= r.sets.len() {
+        return 0
+    }
+    (r.sets.len() - r.sent.to_u64()).to_u32()
+}
+
+pub fn Rows.drained(r: Rows) -> bool {
+    r.sent.to_u64() >= r.sets.len()
+}
+
+/// Accepts one bind set for the prepared text.
+///
+/// Arity is compared against the cached scan rather than a fresh one, and the per-value rules
+/// are the same two preflight applies: a Text or Blob within `max_bind_bytes`, and a value the
+/// JS boundary would rewrite refused outright. `add` is where a caller learns a row is wrong;
+/// the same checks run again over the unsent sets at chunk time, because the limits can move.
+pub fn Rows.add(mut r: Rows, move set: Vec<bf_d1.Value>) fails { bf_d1.D1Error } {
+    if set.len() != r.params.max_index.to_u64() {
+        fail bf_d1.D1Error.with_detail(.PreflightBindCount, "bind set does not match ?NNN indexes")
+    }
+    for v in set {
+        if v.text_len() > r.limits.max_bind_bytes.to_u64() {
+            fail bf_d1.D1Error.with_detail(.PreflightBindSize, "bind value too large")
+        }
+        if !bf_d1.representable(v) {
+            fail bf_d1.D1Error.with_detail(.PreflightBindValue, "bind cannot round-trip through D1")
+        }
+    }
+    r.sets.push(move set)
+}
+
+/// How many of the unsent sets fit in the next round trip. Bounded by `max_statements` and by
+/// the encoded size staying within `max_request_bytes`; either bound, once passed, stays passed,
+/// because both grow with every set added. Zero means no set fits at all, which `plan` and
+/// `next_batch` report as a rejection instead of an empty answer.
+pub fn Rows.chunk(r: Rows) -> u32 fails { bf_d1.D1Error } {
+    let (count, _, _) = fit(r, r.sent)?
+    count
+}
+
+/// What preflight would report for the next chunk, computed from the cached scan and the stored
+/// values. Fields mean the same thing as `bf_d1.preflight`'s, and tests pin that equality:
+/// a caller can size a host buffer and count round trips from here without materializing
+/// statements or re-reading SQL text. A chunk of zero is not a plan, so it fails the way the
+/// batch it stands for would.
+pub fn Rows.plan(r: Rows) -> bf_d1.Plan fails { bf_d1.D1Error } {
+    let (count, bytes, binds) = fit(r, r.sent)?
+    if count == 0 {
+        fail r.stuck()
+    }
+    bf_d1.Plan {
+        statements: count,
+        binds: binds,
+        max_index: r.params.max_index,
+        sql_bytes: (count.to_u64() * r.sql.len()).to_u32(),
+        // `bytes` is a fitting prefix's size, so it is at most `max_request_bytes`, a u32.
+        wire_bytes: bytes.to_u32(),
+        reading: if r.returns == bf_d1.Returns.Meta { 0 } else { count }
+    }
+}
+
+/// The next chunk as a batch, with those sets marked sent. Each call is one round trip and,
+/// unless `independent` was asked for, one atomic unit; a chunk boundary is a transaction
+/// boundary, which is the one guarantee a repeated builder cannot give across the whole set list.
+pub fn Rows.next_batch(mut r: Rows) -> bf_d1.Batch fails { bf_d1.D1Error } {
+    let (count, _, _) = fit(r, r.sent)?
+    if count == 0 {
+        fail r.stuck()
+    }
+    Rows.emit(mut r, count)
+}
+
+/// Why no bind set fits the next round trip. The statement ceiling is the caller's own setting,
+/// so which bound bit is reported rather than blaming the size of a batch that was never sized.
+priv fn Rows.stuck(r: Rows) -> bf_d1.D1Error {
+    if r.limits.max_statements == 0 {
+        return bf_d1.D1Error.with_detail(.PreflightStatementCount, "batch too large")
+    }
+    bf_d1.D1Error.with_detail(.PreflightRequestSize, "one bind set does not fit a request envelope")
+}
+
+/// Every unsent set in one batch, i.e. one atomic round trip. Fails with the code preflight
+/// would report for that batch, rather than quietly sending a prefix the caller did not ask for.
+pub fn Rows.batch(mut r: Rows) -> bf_d1.Batch fails { bf_d1.D1Error } {
+    let n = r.remaining()
+    if n == 0 {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "empty batch")
+    }
+    if n > r.limits.max_statements {
+        fail bf_d1.D1Error.with_detail(.PreflightStatementCount, "batch too large")
+    }
+    let (count, _, _) = fit(r, r.sent)?
+    if count != n {
+        fail bf_d1.D1Error.with_detail(.PreflightRequestSize, "request envelope too large")
+    }
+    Rows.emit(mut r, n)
+}
+
+/// Database calls to drain the remaining sets. The host awaits one call per
+/// statement in independent mode, even when one envelope contains many.
+pub fn Rows.round_trips(r: Rows) -> u32 fails { bf_d1.D1Error } {
+    let at: u32 = r.sent
+    let trips: u32 = 0
+    while (at.to_u64()) < r.sets.len() {
+        let (count, _, _) = fit(r, at)?
+        if count == 0 {
+            fail r.stuck()
+        }
+        at += count
+        trips += if r.mode == bf_d1.BatchMode.Independent { count } else { 1u32 }
+    }
+    trips
+}
+
+/// Runs the next chunk and advances the session, so a bulk write keeps read-your-writes ordering
+/// across chunk boundaries without the caller threading bookmarks by hand.
+pub fn Rows.send_next(mut r: Rows, move s: bf_d1.Session) -> (bf_d1.Session, bf_d1.Response) needs { bf_d1.Exchange } fails { bf_d1.D1Error } {
+    // Include the session position when sizing the chunk, before consuming
+    // its bind sets. run_in uses that same position for the actual request.
+    if s.bookmark is .Some(position) { r.continue_from(position.clone()) }
+    let b = r.next_batch()?
+    bf_d1.run_in(move s, mut b)?
+}
+
+/// The per-statement checks `bf_d1.preflight` makes, transcribed in its order, over the sets from
+/// `from` on: same first-breached rule, so the same input gets the same code from either path.
+/// Returns how many of those sets fit one round trip, the exact encoded size of that prefix, and
+/// its bind count.
+priv fn fit(r: Rows, from: u32) -> (u32, u64, u32) fails { bf_d1.D1Error } {
+    if (from.to_u64()) >= r.sets.len() {
+        fail bf_d1.D1Error.with_detail(.PreflightSql, "empty batch")
+    }
+    let room = r.limits.max_request_bytes.to_u64()
+    let framing: u64 = 4 + r.sql.len() + 1 + 4
+    let total = Rows.header(r)
+    let count: u32 = 0
+    let bytes = total
+    let binds: u32 = 0
+    let chunk_binds: u32 = 0
+    let at = from.to_u64()
+    while at < r.sets.len() && count < r.limits.max_statements {
+        let set = r.sets[at]
+        if r.params.max_index > r.limits.max_binds {
+            fail bf_d1.D1Error.with_detail(.PreflightBindCount, "too many bind indexes")
+        }
+        if set.len() != r.params.max_index.to_u64() {
+            fail bf_d1.D1Error.with_detail(.PreflightBindCount, "binds do not match ?NNN indexes")
+        }
+        if r.sql.len() > r.limits.max_statement_bytes.to_u64() {
+            fail bf_d1.D1Error.with_detail(.PreflightStatementCount, "statement too large")
+        }
+        let size = framing + bind_bytes(set)
+        for v in set {
+            if v.text_len() > r.limits.max_bind_bytes.to_u64() {
+                fail bf_d1.D1Error.with_detail(.PreflightBindSize, "bind value too large")
+            }
+            if !bf_d1.representable(v) {
+                fail bf_d1.D1Error.with_detail(.PreflightBindValue, "bind cannot round-trip through D1")
+            }
+        }
+        total += size
+        binds += set.len().to_u32()
+        if total <= room {
+            count += 1
+            bytes = total
+            chunk_binds = binds
+        } else {
+            // The next call validates this set in its own envelope. Walking
+            // the entire remaining queue per chunk would be quadratic.
+            break
+        }
+        at += 1
+    }
+    (count, bytes, chunk_binds)
+}
+
+priv fn bind_bytes(set: [bf_d1.Value]) -> u64 {
+    let out: u64 = 0
+    for v in set {
+        out += bf_d1.bind_size(v)
+    }
+    out
+}
+
+/// Bytes ahead of the first statement: magic, version, mode, count, scan limit, bookmark flag
+/// and, when there is one, the bookmark itself. Mirrors `bf_d1.request_size`.
+priv fn Rows.header(r: Rows) -> u64 {
+    let fixed: u64 = 4 + 1 + 1 + 4 + 4 + 1
+    match r.bookmark {
+        .Some(s) => fixed + 4 + s.len()
+        .None => fixed
+    }
+}
+
+/// Moves `n` sets into statements that share one text, and carries the builder's mode, bookmark,
+/// scan limit and guardrails onto the batch. The values are taken, not copied: once a set is in
+/// a batch it has no reason to be held twice.
+priv fn Rows.emit(mut r: Rows, n: u32) -> bf_d1.Batch {
+    let b = bf_d1.Batch.new()
+    if r.mode == bf_d1.BatchMode.Independent {
+        b.independent()
+    }
+    match r.bookmark {
+        .Some(bm) => b.continue_from(bm.clone())
+        .None => ()
+    }
+    b.with_limits(r.limits)
+    b.scan_limit(r.rows_read_limit)
+    let end = r.sent.to_u64() + n.to_u64()
+    let at = r.sent.to_u64()
+    while at < end {
+        let mine: Vec<bf_d1.Value> = std.mem.replace(mut r.sets[at], [])
+        b.add(Rows.statement(move mine, r.returns, r.sql.clone()))
+        at += 1
+    }
+    r.sent += n
+    b
+}
+
+priv fn Rows.statement(move binds: Vec<bf_d1.Value>, returns: bf_d1.Returns, move sql: str) -> bf_d1.Statement {
+    let st = bf_d1.Statement.new(move sql)
+    st.returns = returns
+    st.binds = move binds
+    st
+}

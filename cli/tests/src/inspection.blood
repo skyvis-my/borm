@@ -2,6 +2,7 @@ namespace bf_cli_checks
 
 fn drift_and_pull(p: Project) needs { std.sys.Process, std.sys.Fs }
 fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    mysql_drift_guard(p)?
     init(p)?
     let _ = json_run(p, 0, ["generate", "--name", "core"])?
     let _ = json_run(p, 0, ["migrate"])?
@@ -29,6 +30,25 @@ fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
     let _ = sqlite(p, "dev.db", "DROP TABLE hand_edit; ALTER TABLE users ADD COLUMN hand_added TEXT")?
     let column_drift = json_run(p, 4, ["drift", "--against", "schema"])?
     expect(column_drift.encode().contains("hand_added"), "schema drift omitted the changed column")?
+}
+
+/// MySQL drift compares the live catalog against the schema or a snapshot. Replay applies
+/// migrations to a scratch database and stays refused. No reachable database is configured, so
+/// schema and snapshot pass the guard and then fail at URL resolution rather than as unsupported.
+fn mysql_drift_guard(p: Project) needs { std.sys.Fs, std.sys.Process }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    let root = std.path.join(p.root, "mysql-drift")
+    std.sys.Fs.make_dir_all(root)?
+    let q = Project { binary: p.binary.clone(), root: root }
+    let _ = json_run(q, 0, ["init", "--dialect", "mysql", "--no-example"])?
+    let replay = json_run(q, 3, ["drift", "--against", "replay"])?
+    let refusal = replay.get("error")?.as_str() ?? ""
+    expect(refusal.contains("replay") && refusal.contains("MySQL"), "MySQL replay guard did not refuse --against replay")?
+    for against in ["schema", "snapshot"] {
+        let reached = json_run(q, 1, ["drift", "--against", "$against"])?
+        let message = reached.get("error")?.as_str() ?? ""
+        expect(!message.contains("does not support MySQL"), "MySQL $against drift is still blocked by the guard")?
+    }
 }
 
 fn explain_and_studio(p: Project) needs { std.sys.Process, std.sys.Fs }

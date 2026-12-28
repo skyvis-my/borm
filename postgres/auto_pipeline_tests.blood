@@ -1,0 +1,212 @@
+namespace bf_postgres
+
+/// Answers a windowed `auto_query` in submission order: one `Query` slot per bind set, rows read back
+/// without copying each result set out of the vector.
+priv struct ApScan {
+    answers: u64,
+    execs: u64,
+    queries: u64,
+    errored: bool,
+    cells: Vec<str>,
+    codes: Vec<str>,
+}
+
+priv fn ap_scan(move results: Vec<pg.PipelineResult>) -> ApScan fails { pg.Error } {
+    let out: ApScan = ApScan { answers: 0, execs: 0, queries: 0, errored: false, cells: [], codes: [] }
+    for item in move results {
+        out.answers += 1
+        match move item {
+            .Exec { rows_affected } => {
+                out.execs += 1
+                let _ = rows_affected
+            },
+            .Query(q) => {
+                out.queries += 1
+                out.cells.push(ap_first_text(q)?)
+            },
+            .Error(se) => {
+                out.errored = true
+                out.codes.push(se.code.clone())
+            },
+            .Aborted => {
+                out.errored = true
+                out.codes.push("ABORTED")
+            }
+        }
+    }
+    out
+}
+
+priv fn ap_first_text(res: pg.QueryResult) -> str fails { pg.Error } {
+    match res.rows.get_view(0) {
+        .Some(cells) => match cells.get_view(0) {
+            .Some(.Some(bytes)) => text_of(bytes)?,
+            _ => ""
+        },
+        .None => ""
+    }
+}
+
+test "auto exec runs one statement per bind set, in order, over windows" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "ap1")?
+        assert cached_stmts(conn) == 0
+        let bump: Stmt = Stmt.of("UPDATE bf_kv_ap1 SET v = v + $1 WHERE k = $2")?
+        let sets: Vec<Vec<pg.Param>> = []
+        sets.push([bind.i64(1), bind.text("a")])
+        sets.push([bind.i64(2), bind.text("b")])
+        sets.push([bind.i64(3), bind.text("c")])
+        sets.push([bind.i64(10), bind.text("a")])
+        // window 1 forces four separate Sync batches, so ordering is checked across round trips.
+        let results: Vec<pg.PipelineResult> = auto_exec(mut conn, bump, move sets, 1)?
+        let held: u64 = cached_stmts(conn)
+        let report: ApScan = ap_scan(move results)?
+        let a: i64 = i64_cell(query_sql(mut conn, "SELECT v FROM bf_kv_ap1 WHERE k = $1", [bind.text("a")])?, 0, 0)?
+        let b: i64 = i64_cell(query_sql(mut conn, "SELECT v FROM bf_kv_ap1 WHERE k = $1", [bind.text("b")])?, 0, 0)?
+        let c: i64 = i64_cell(query_sql(mut conn, "SELECT v FROM bf_kv_ap1 WHERE k = $1", [bind.text("c")])?, 0, 0)?
+        assert report.answers == 4
+        assert report.execs == 4
+        assert !report.errored
+        assert report.codes.len() == 0
+        // The same statement reused across every window is prepared once; the count is read before the
+        // read-back queries add their own statement to the cache.
+        assert held == 1
+        assert a == 12
+        assert b == 4
+        assert c == 6
+    }
+}
+
+test "auto query returns one result set per bind set, ordered across windows" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "ap2")?
+        let read: Stmt = Stmt.of("SELECT v FROM bf_kv_ap2 WHERE k = $1")?
+        let small: Vec<pg.PipelineResult> = auto_query(mut conn, read, query_sets(), 2)?
+        let tiny: Vec<pg.PipelineResult> = auto_query(mut conn, read, query_sets(), 1)?
+        let wide: Vec<pg.PipelineResult> = auto_query(mut conn, read, query_sets(), 0)?
+        let clamped: Vec<pg.PipelineResult> = auto_query(mut conn, read, query_sets(), std.u64.MAX)?
+        let by2: ApScan = ap_scan(move small)?
+        let by1: ApScan = ap_scan(move tiny)?
+        let one: ApScan = ap_scan(move wide)?
+        let max: ApScan = ap_scan(move clamped)?
+        assert by2.cells == ["1", "2", "3"]
+        // The window only bounds how many operations share a Sync; it never reorders the answers.
+        assert by1.cells == by2.cells
+        assert one.cells == by2.cells
+        assert max.cells == by2.cells
+        assert by2.queries == 3
+        assert by2.execs == 0
+        assert !by2.errored
+    }
+}
+
+priv fn query_sets() -> Vec<Vec<pg.Param>> {
+    let sets: Vec<Vec<pg.Param>> = []
+    sets.push([bind.text("a")])
+    sets.push([bind.text("b")])
+    sets.push([bind.text("c")])
+    sets
+}
+
+test "auto pipeline refuses an off-arity bind set before anything reaches the wire" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "ap3")?
+        let wipe: Stmt = Stmt.of("DELETE FROM bf_kv_ap3 WHERE k = $1")?
+        let sets: Vec<Vec<pg.Param>> = []
+        sets.push([bind.text("a")])
+        sets.push([bind.text("b"), bind.i64(7)])
+        let arity: bool = try {
+            let sent: Vec<pg.PipelineResult> = auto_exec(mut conn, wipe, move sets, 4)?
+            let _ = sent.len()
+            false
+        } catch {
+            PlanError.Arity { placeholders: 1, binds: 2 } => true,
+            _ => ?
+        }
+        let prepared: u64 = cached_stmts(conn)
+        let left: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_ap3", [])?, 0, 0)?
+        assert arity
+        assert left == 3
+        // Read before the count query, which would otherwise add its own statement to the cache.
+        assert prepared == 0
+        assert is_usable(conn)
+    }
+}
+
+test "auto pipeline stops at the first failing window and never sends later ones" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "ap4")?
+        let insert: Stmt = Stmt.of("INSERT INTO bf_kv_ap4 (k, v) VALUES ($1, $2)")?
+        let sets: Vec<Vec<pg.Param>> = []
+        sets.push([bind.text("x"), bind.i64(1)])
+        sets.push([bind.text("x"), bind.i64(2)])
+        sets.push([bind.text("y"), bind.i64(3)])
+        let results: Vec<pg.PipelineResult> = auto_exec(mut conn, insert, move sets, 1)?
+        let report: ApScan = ap_scan(move results)?
+        let xs: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_ap4 WHERE k = $1", [bind.text("x")])?, 0, 0)?
+        let ys: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_ap4 WHERE k = $1", [bind.text("y")])?, 0, 0)?
+        // The first window commits x=1; the second hits a unique violation; the third is never sent.
+        assert report.answers == 2
+        assert report.execs == 1
+        assert report.errored
+        assert report.codes[0] == UNIQUE_VIOLATION
+        assert xs == 1
+        assert ys == 0
+        assert is_usable(conn)
+    }
+}
+
+test "auto exec checked propagates the first server error and halts" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "ap5")?
+        let insert: Stmt = Stmt.of("INSERT INTO bf_kv_ap5 (k, v) VALUES ($1, $2)")?
+        let sets: Vec<Vec<pg.Param>> = []
+        sets.push([bind.text("p"), bind.i64(1)])
+        sets.push([bind.text("p"), bind.i64(2)])
+        sets.push([bind.text("q"), bind.i64(3)])
+        let first: bool = try {
+            let sent: Vec<pg.PipelineResult> = auto_exec_checked(mut conn, insert, move sets, 1)?
+            let _ = sent.len()
+            false
+        } catch {
+            pg.Error.Server(e) => e.code == UNIQUE_VIOLATION,
+            _ => ?
+        }
+        let ps: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_ap5 WHERE k = $1", [bind.text("p")])?, 0, 0)?
+        let qs: i64 = i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_ap5 WHERE k = $1", [bind.text("q")])?, 0, 0)?
+        assert first
+        assert ps == 1
+        assert qs == 0
+        assert is_usable(conn)
+    }
+}
+
+test "auto pipeline with no bind sets sends nothing" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "ap6")?
+        let read: Stmt = Stmt.of("SELECT v FROM bf_kv_ap6 WHERE k = $1")?
+        let results: Vec<pg.PipelineResult> = auto_query(mut conn, read, [], 2)?
+        let report: ApScan = ap_scan(move results)?
+        assert report.answers == 0
+        assert cached_stmts(conn) == 0
+        assert is_usable(conn)
+    }
+}

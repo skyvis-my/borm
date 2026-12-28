@@ -1,0 +1,260 @@
+namespace bf_postgres
+
+/// One cell in a test `COPY` binary stream: null, empty payload, or bytes. Mirrors what the parser emits
+/// as `Option<Vec<u8>>`, so a test can encode rows in the same shape it asserts on.
+priv enum C { N, E, V(Vec<u8>) }
+
+priv fn txt(s: str) -> C { .V(std.bytes.of_str(s)) }
+
+priv fn put_i16(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn put_i32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 24) & 0xFF).to_u8())
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+/// Writes the fixed header: signature, 32-bit flags, 32-bit header-extension length, then the extension.
+priv fn put_header(mut out: std.bytes.Bytes, flags: u64, ext: Vec<u8>) {
+    out.push_bytes([0x50, 0x47, 0x43, 0x4f, 0x50, 0x59, 0x0a, 0xff, 0x0d, 0x0a, 0x00])
+    put_i32(mut out, flags)
+    put_i32(mut out, ext.len())
+    out.push_bytes(ext)
+}
+
+/// Encodes rows into a complete binary `COPY` payload (header, tuples, `-1` trailer).
+priv fn encode(move rows: Vec<Vec<C>>, ext: Vec<u8>, flags: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_header(mut out, flags, ext)
+    for row in move rows {
+        put_i16(mut out, row.len())
+        for c in move row {
+            match move c {
+                .N => put_i32(mut out, 0xFFFFFFFF)
+                .E => put_i32(mut out, 0)
+                .V(b) => { put_i32(mut out, b.len()); out.push_bytes(b) }
+            }
+        }
+    }
+    put_i16(mut out, 0xFFFF)
+    out.into_vec()
+}
+
+priv fn drop_last(b: Vec<u8>, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len() - n)
+    for i in 0..b.len() - n {
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn is_null(row: [Option<Vec<u8>>], at: u64) -> bool {
+    match row[at] { .None => true, _ => false }
+}
+
+/// Payload length of a present cell, or -1 when the cell is null — so null and empty stay distinct.
+priv fn cell_len(row: [Option<Vec<u8>>], at: u64) -> i64 {
+    match row[at] { .Some(v) => v.len().to_i64(), .None => -1 }
+}
+
+priv fn eq_bytes(row: [Option<Vec<u8>>], at: u64, want: [u8]) -> bool {
+    match row[at] {
+        .Some(v) => {
+            if v.len() != want.len { return false }
+            for i in 0..v.len() {
+                if v[i] != want[i] { return false }
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn cols(n: u64) -> Vec<bf_codecs.Column> {
+    let out: Vec<bf_codecs.Column> = []
+    for i in 0..n {
+        out.push(bf_codecs.Column { label: "c${i}", oid: 25, format_code: 0 })
+    }
+    out
+}
+
+test "decodes header, tuples and trailer into row frames" {
+    let stream: Vec<u8> = encode([[txt("alice"), .V([10, 20, 30, 40])], [txt("bob"), .E]], [], 0)
+    let frames: Vec<Vec<Option<Vec<u8>>>> = decode_copy_binary(stream.view_of())?
+    assert frames.len() == 2
+    assert frames[0].len() == 2 && frames[1].len() == 2
+    assert eq_bytes(frames[0], 0, std.bytes.of_str("alice").view_of())
+    assert eq_bytes(frames[0], 1, [10, 20, 30, 40])
+    assert eq_bytes(frames[1], 0, std.bytes.of_str("bob").view_of())
+    // An empty payload stays Some([]); it is not a null.
+    assert cell_len(frames[1], 1) == 0
+}
+
+test "null and empty stay distinguishable" {
+    let stream: Vec<u8> = encode([[.N, .E, txt("x")]], [], 0)
+    let frames: Vec<Vec<Option<Vec<u8>>>> = decode_copy_binary(stream.view_of())?
+    assert frames.len() == 1
+    assert is_null(frames[0], 0)
+    assert cell_len(frames[0], 1) == 0
+    assert eq_bytes(frames[0], 2, std.bytes.of_str("x").view_of())
+}
+
+test "an empty table decodes to zero rows" {
+    let stream: Vec<u8> = encode([], [], 0)
+    let frames: Vec<Vec<Option<Vec<u8>>>> = decode_copy_binary(stream.view_of())?
+    assert frames.len() == 0
+}
+
+test "a header extension is skipped before the first tuple" {
+    let stream: Vec<u8> = encode([[txt("ok")]], [0x00, 0x01, 0x00, 0x05], 0)
+    let frames: Vec<Vec<Option<Vec<u8>>>> = decode_copy_binary(stream.view_of())?
+    assert frames.len() == 1
+    assert eq_bytes(frames[0], 0, std.bytes.of_str("ok").view_of())
+}
+
+test "reads big-endian field lengths wider than a byte" {
+    // A 300-byte payload forces the length into the 0x012C range, exercising the two high bytes.
+    let long: Vec<u8> = Vec.filled<u8>(300, 7)
+    let stream: Vec<u8> = encode([[.V(long.clone()), txt("end")]], [], 0)
+    let frames: Vec<Vec<Option<Vec<u8>>>> = decode_copy_binary(stream.view_of())?
+    assert cell_len(frames[0], 0) == 300
+    assert eq_bytes(frames[0], 0, long.view_of())
+    assert eq_bytes(frames[0], 1, std.bytes.of_str("end").view_of())
+}
+
+test "reassembles tuples that straddle chunk boundaries" {
+    let stream: Vec<u8> = encode([[txt("hello"), .V([1, 2, 3, 4, 5])], [txt("hi"), .N]], [], 0)
+    let r: FrameReader = FrameReader.new()
+    let frames: Vec<Vec<Option<Vec<u8>>>> = []
+    // Feed one byte at a time: every read must report Pending until the tuple is whole.
+    let total: u64 = stream.len()
+    for i in 0..total {
+        r.feed(stream.view_of()[i..i + 1])
+        let more: bool = true
+        while more {
+            match r.next()? {
+                .Row(row) => frames.push(move row)
+                .End => more = false
+                .Pending => more = false
+            }
+        }
+    }
+    r.finish()?
+    assert r.is_done()
+    assert frames.len() == 2
+    assert eq_bytes(frames[0], 0, std.bytes.of_str("hello").view_of())
+    assert eq_bytes(frames[0], 1, [1, 2, 3, 4, 5])
+    assert is_null(frames[1], 1)
+}
+
+test "one chunk can carry several whole tuples" {
+    let stream: Vec<u8> = encode([[txt("a")], [txt("b")], [txt("c")]], [], 0)
+    let r: FrameReader = FrameReader.new()
+    r.feed(stream.view_of())
+    let n: u64 = 0
+    let more: bool = true
+    while more {
+        match r.next()? {
+            .Row(row) => { assert row.len() == 1; n += 1 }
+            .End => more = false
+            .Pending => more = false
+        }
+    }
+    r.finish()?
+    assert n == 3
+}
+
+test "exposes the header flag word" {
+    let stream: Vec<u8> = encode([[txt("v")]], [], 0x1234)
+    let r: FrameReader = FrameReader.new()
+    r.feed(stream.view_of())
+    // The header parses within the first read, so flags are available even before the row is drained.
+    match r.next()? {
+        .Row(row) => assert row.len() == 1
+        .End => assert false
+        .Pending => assert false
+    }
+    assert r.flags() == 0x1234
+}
+
+test "rejects a payload that is not binary COPY" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    put_i32(mut out, 0)
+    put_i32(mut out, 0)
+    let bad: Vec<u8> = out.into_vec()
+    let err: Result<Vec<Vec<Option<Vec<u8>>>>, pg.Error> = try decode_copy_binary(bad.view_of())
+    assert err is .Err(pg.Error.Protocol(_))
+}
+
+test "a huge field length waits for bytes instead of over-allocating" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_header(mut out, 0, [])
+    put_i16(mut out, 1)
+    put_i32(mut out, 0x7FFF_FFFF)  // claims a 2GB payload it never sends
+    let stream: Vec<u8> = out.into_vec()
+    // Fully buffered, so the missing payload is reported rather than left hanging as Pending forever.
+    let err: Result<Vec<Vec<Option<Vec<u8>>>>, pg.Error> = try decode_copy_binary(stream.view_of())
+    assert err is .Err(pg.Error.Protocol(_))
+}
+
+test "rejects a negative field length that is not the null marker" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_header(mut out, 0, [])
+    put_i16(mut out, 1)
+    put_i32(mut out, 0x8000_0000)
+    let err: Result<Vec<Vec<Option<Vec<u8>>>>, pg.Error> = try decode_copy_binary(out.into_vec().view_of())
+    assert err is .Err(pg.Error.Protocol(_))
+}
+
+test "rejects a field count that is neither a valid count nor the trailer" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_header(mut out, 0, [])
+    put_i16(mut out, 0x8000)
+    let err: Result<Vec<Vec<Option<Vec<u8>>>>, pg.Error> = try decode_copy_binary(out.into_vec().view_of())
+    assert err is .Err(pg.Error.Protocol(_))
+}
+
+test "a stream cut off before the trailer fails to finish" {
+    let full: Vec<u8> = encode([[txt("a")], [txt("b")]], [], 0)
+    let cut: Vec<u8> = drop_last(full, 2)  // drop the int16 trailer
+    let r: FrameReader = FrameReader.new()
+    r.feed(cut.view_of())
+    let seen: u64 = 0
+    let more: bool = true
+    while more {
+        match r.next()? {
+            .Row(_) => seen += 1
+            .End => more = false
+            .Pending => more = false
+        }
+    }
+    assert seen == 2
+    let err: Result<(), pg.Error> = try r.finish()
+    assert err is .Err(pg.Error.Protocol(_))
+}
+
+test "bytes left after the trailer are refused" {
+    let stream: Vec<u8> = encode([[txt("a")]], [], 0)
+    let extra: std.bytes.Bytes = std.bytes.Bytes.from_vec(stream.clone())
+    extra.push_byte(9)
+    let err: Result<Vec<Vec<Option<Vec<u8>>>>, pg.Error> = try decode_copy_binary(extra.into_vec().view_of())
+    assert err is .Err(pg.Error.Protocol(_))
+}
+
+test "a decoded frame feeds the field codecs" {
+    let stream: Vec<u8> = encode([[txt("carol"), .N, .E]], [], 0)
+    let frames: Vec<Vec<Option<Vec<u8>>>> = decode_copy_binary(stream.view_of())?
+    let frame: Vec<Option<Vec<u8>>> = std.mem.take(mut frames[0])
+    // Bridge the frame through bf_codecs exactly as a text-format pg row would be.
+    let row: bf_codecs.Row = bf_codecs.Row.described(cols(3).view_of(), mut frame)?
+    assert bf_codecs.Row.len(row) == 3
+    assert !bf_codecs.Row.is_null(row, 0)
+    assert bf_codecs.Row.is_null(row, 1)
+    assert !bf_codecs.Row.is_null(row, 2)
+    assert bf_codecs.Row.text(row, 0)? == "carol"
+}

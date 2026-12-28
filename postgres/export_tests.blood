@@ -1,0 +1,191 @@
+namespace bf_postgres
+
+@derive(Copy, Eq)
+priv enum SinkHalt { Stop, Other }
+
+test "export statements quote every identifier they are given" {
+    let cols: Vec<str> = ["i d", "v"]
+    let csv: str = export_stmt("a,b; drop table t", cols.view_of(), ExportFormat.Csv)?
+    assert csv == "COPY \"a,b; drop table t\" (\"i d\", \"v\") TO STDOUT WITH (FORMAT csv)"
+    let text: str = export_stmt("kv", ["k"], ExportFormat.Text)?
+    assert text == "COPY \"kv\" (\"k\") TO STDOUT WITH (FORMAT text)"
+    let bin: str = export_stmt("kv", [], ExportFormat.Binary)?
+    assert bin == "COPY \"kv\" TO STDOUT WITH (FORMAT binary)"
+    let doubled: str = export_stmt("k\"v", ["a\"b"], ExportFormat.Csv)?
+    assert doubled == "COPY \"k\"\"v\" (\"a\"\"b\") TO STDOUT WITH (FORMAT csv)"
+}
+
+test "export refuses identifiers the wire cannot carry" {
+    let empty: Result<str, pg.Error> = try export_stmt("", ["k"], ExportFormat.Csv)
+    let control: Result<str, pg.Error> = try export_stmt("kv", ["k\tv"], ExportFormat.Text)
+    let refused: u64 = match move empty {
+        .Err(err) => {
+            let _ = err
+            1
+        },
+        .Ok(sql) => {
+            let _ = sql
+            0
+        }
+    }
+    refused += match move control {
+        .Err(err) => {
+            let _ = err
+            1
+        },
+        .Ok(sql) => {
+            let _ = sql
+            0
+        }
+    }
+    assert refused == 2
+}
+
+test "csv export streams the projection it names" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "expa")?
+        let made: Vec<pg.QueryResult> = raw(mut conn, "drop table if exists \"bf Exp, csv\"; create table \"bf Exp, csv\" (\"i d\" bigint, val text)")?
+        assert made.len() == 2
+        let loaded: u64 = copy_rows(mut conn, "bf Exp, csv", ["i d", "val"], [
+            [bind.i64(1), bind.text("plain")],
+            [bind.i64(2), bind.text("has,comma and \"quote\"")],
+            [bind.i64(3), bind.null()]
+        ])?
+        assert loaded == 3
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let rows: u64 = export_table_stream(mut conn, "bf Exp, csv", ["i d", "val"], ExportFormat.Csv) { chunk =>
+            body.push_bytes(chunk)
+        }?
+        let text: str = payload_str(move body)?
+        assert rows == 3
+        assert text.split("\n").len() == 4
+        assert text.contains("1,plain")
+        assert text.contains("2,\"has,comma and \"\"quote\"\"\"")
+        assert text.contains("3,\n")
+        assert is_usable(conn)
+    }
+}
+
+test "an empty projection exports the whole table in declared order" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "expb")?
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let rows: u64 = export_table_stream(mut conn, "bf_kv_expb", [], ExportFormat.Text) { chunk =>
+            body.push_bytes(chunk)
+        }?
+        let all: str = payload_str(move body)?
+        assert rows == 3
+        assert all.split("\n").len() == 4
+        assert all.contains("a\t1\tfirst")
+        assert all.contains("b\t2\t\\N")
+        let pair: std.bytes.Bytes = std.bytes.Bytes.new()
+        let projected: u64 = export_table_stream(mut conn, "bf_kv_expb", ["k", "v"], ExportFormat.Text) { chunk =>
+            pair.push_bytes(chunk)
+        }?
+        let kept: str = payload_str(move pair)?
+        assert projected == 3
+        assert kept.contains("c\t3")
+        assert !kept.contains("third")
+    }
+}
+
+test "binary export is a payload binary copy can load back" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "expc")?
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let rows: u64 = export_table_stream(mut conn, "bf_kv_expc", [], ExportFormat.Binary) { chunk =>
+            body.push_bytes(chunk)
+        }?
+        assert rows == 3
+        let bytes: Vec<u8> = body.into_vec()
+        assert bytes.len() > 21
+        assert bytes[0] == 'P'
+        assert bytes[1] == 'G'
+        assert bytes[5] == 'Y'
+        assert bytes[6] == '\n'
+        assert bytes[7] == 255
+        assert bytes[8] == '\r'
+        assert bytes[10] == 0
+        assert bytes[bytes.len() - 1] == 255
+        assert bytes[bytes.len() - 2] == 255
+        let made: Vec<pg.QueryResult> = raw(mut conn, "drop table if exists bf_kv_expd; create table bf_kv_expd (k text primary key, v bigint not null, note text)")?
+        assert made.len() == 2
+        let chunks: Vec<Vec<u8>> = [move bytes]
+        let loaded: u64 = copy_in(mut conn, "COPY bf_kv_expd (k, v, note) FROM STDIN WITH (FORMAT binary)", chunks)?
+        assert loaded == 3
+        assert cell(query_sql(mut conn, "SELECT note FROM bf_kv_expd WHERE k = $1", [bind.text("a")])?, 0, 0)? == "first"
+        assert cell_opt(query_sql(mut conn, "SELECT note FROM bf_kv_expd WHERE k = $1", [bind.text("b")])?, 0, 0)?.is_none()
+        assert i64_cell(query_sql(mut conn, "SELECT v FROM bf_kv_expd WHERE k = $1", [bind.text("c")])?, 0, 0)? == 3
+    }
+}
+
+test "a failing sink stops the export and leaves the connection usable" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "expe")?
+        let filled: Vec<pg.QueryResult> = raw(mut conn, "insert into bf_kv_expe (k, v, note) select 'e' || i, i, repeat('z', 2000) from generate_series(1, 400) i")?
+        assert filled.len() == 1
+        let seen: u64 = 0
+        let kept: u64 = 0
+        let halted: bool = try {
+            let rows: u64 = export_table_stream(mut conn, "bf_kv_expe", [], ExportFormat.Text) { chunk =>
+                assert !chunk.is_empty()
+                seen += 1
+                kept += chunk.len()
+                if seen == 2 { fail SinkHalt.Stop }
+            }?
+            let _ = rows
+            false
+        } catch {
+            SinkHalt.Stop => true,
+            _ => ?
+        }
+        assert halted
+        assert seen == 2
+        assert kept > 0
+        assert kept < 800_000
+        assert is_usable(conn)
+        assert i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_expe", [])?, 0, 0)? == 403
+        seen = 0
+        let whole: u64 = export_table_stream(mut conn, "bf_kv_expe", [], ExportFormat.Text) { chunk =>
+            assert !chunk.is_empty()
+            seen += 1
+        }?
+        assert whole == 403
+        assert seen > 1
+    }
+}
+
+test "an identifier with a semicolon is quoted rather than executed" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn: pg.Conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "expf")?
+        let seen: u64 = 0
+        let outcome: Result<u64, pg.Error> = try export_table_stream(mut conn, "bf_kv_expf; drop table bf_types_expf", ["k"], ExportFormat.Text) { chunk =>
+            seen += chunk.len()
+        }
+        let _ = outcome
+        assert seen == 0
+        assert is_usable(conn)
+        assert i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_types_expf", [])?, 0, 0)? == 0
+        assert i64_cell(query_sql(mut conn, "SELECT count(*) FROM bf_kv_expf", [])?, 0, 0)? == 3
+    }
+}
+
+/// Owned text of a payload collected through the sink.
+priv fn payload_str(move body: std.bytes.Bytes) -> str fails { pg.Error } {
+    body.to_str() catch { err => fail pg.Error.Codec("bf_postgres: export payload is not utf8") }
+}

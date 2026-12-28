@@ -69,6 +69,10 @@ pub fn transaction_with<T>(o: BeginOptions, body: |mut Tx| -> T from { body } fa
 
 /// Run `body` inside a transaction that inherits `s`, which is how a scope carrying submission limits
 /// or a prepared-statement id opens a transaction.
+///
+/// `s` inherits more than limits: if it already runs inside a transaction, this would be a second
+/// `BEGIN` nested in the first, so it fails `Error.AlreadyInTx` before reaching the engine. A scope
+/// aimed at a transaction that has since ended, or that was poisoned, fails for that reason instead.
 pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     tx_at(s, o, body)?
 }
@@ -81,9 +85,15 @@ pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from 
 /// be left open. The scope the body receives carries a generation token that the same `defer` retires,
 /// so a copy which outlives the transaction is refused instead of being aimed at whatever transaction
 /// reuses its id.
+///
+/// The three ways `s` can already be pointing at a transaction are settled before `Db.begin`, so a
+/// refusal never reaches the engine: a poisoned transaction answers `Error.TxAborted`, a scope that
+/// outlived its transaction answers `Error.TxEnded`, and one that still names a live transaction — or a
+/// connection that already holds one — answers `Error.AlreadyInTx`.
 @inline
 pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     Scope.require_direct(s)?
+    ensure_openable(s)?
     check_interactive(s)?
     let mode: sql.TxMode = BeginOptions.tx_mode(o, s.dialect())?
     let tx_id: u64 = sql.Db.begin(mode)?

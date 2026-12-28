@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Streaming comparison: cursor fold, buffered query and COPY streaming over one seeded table.
+# `matrix` interleaves the three paths in one process; `single` runs one path per process so an
+# external RSS sampler can attribute peak memory, and a bare arm name runs just that one.
+set -euo pipefail
+mode=${1:-matrix}
+case $mode in
+  matrix|single|cursor|buffered|copy) ;;
+  *) echo "Usage: tools/bench-stream [matrix|single|cursor|buffered|copy]" >&2; exit 2 ;;
+esac
+[[ -x build/bf-stream ]] || { echo "Build it first: blood build bf_stream.main --release -o build/bf-stream" >&2; exit 1; }
+[[ "${PGDATA:-}" == /tmp/borm-pg.*/data && "$PGHOST/data" == "$PGDATA" ]]
+[[ "$BORM_TEST_URL" == */postgres\?sslmode=disable ]]
+export BF_PG_VERSION=$(psql -XAtc 'show server_version')
+createdb bf_stream
+export BF_PG_URL="${BORM_TEST_URL%/*}/bf_stream?sslmode=disable"
+export BF_STREAM_GIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo unknown) BF_BLOOD_VERSION=$(blood --version)
+export BF_STREAM_HOST="${BF_STREAM_HOST:-$(uname -sm)}"
+mkdir -p build/stream
+BF_STREAM_MODE=all build/bf-stream verify >build/stream/verify.txt
+tail -1 build/stream/verify.txt
+run_one() {
+  local label=$1 out=build/stream/$1
+  mkdir -p "$out"
+  BF_STREAM_MODE=$label BF_STREAM_OUT=$out build/bf-stream bench | tee "$out/summary.txt"
+}
+case $mode in
+  matrix) run_one all ;;
+  single) for arm in cursor buffered copy; do run_one "$arm"; done ;;
+  *) run_one "$mode" ;;
+esac

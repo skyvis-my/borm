@@ -12,17 +12,23 @@ pub service TxState {
     fn open(id: u64) -> u64
     /// The token of the transaction currently holding `id`, or `0` when none does.
     fn token(id: u64) -> u64
+    /// The transaction `tx_at` holds open right now, or `.None` when the connection holds none. One
+    /// statement is dispatched at a time, so a second open transaction is nested inside this one rather
+    /// than running beside it.
+    fn active() -> Option<u64>
 }
 
-/// One entry per driver transaction id, plus the counter the tokens come from.
+/// One entry per driver transaction id, plus the counter the tokens come from and the id of the
+/// transaction open now.
 priv struct Slots {
     gen: Map<u64, u64>,
     abort: Map<u64, bool>,
+    live: Option<u64>,
     next: u64,
 }
 
 priv fn registry() -> std.sync.Mutex<Slots> {
-    std.sync.Mutex.new(Slots { gen: Map.new(), abort: Map.new(), next: 0u64 })
+    std.sync.Mutex.new(Slots { gen: Map.new(), abort: Map.new(), live: .None, next: 0u64 })
 }
 
 pub layer TxState.Live: TxState {
@@ -40,6 +46,7 @@ pub layer TxState.Live: TxState {
         state.with(|mut s: Slots| -> () {
             let _ = s.gen.remove(id)
             let _ = s.abort.remove(id)
+            if s.live is .Some(held) && held == id { s.live = .None }
         })
     }
 
@@ -47,12 +54,17 @@ pub layer TxState.Live: TxState {
         state.with(|mut s: Slots| -> u64 {
             s.next += 1u64
             s.gen.insert(id, s.next)
+            s.live = .Some(id)
             s.next
         })
     }
 
     fn token(id: u64) -> u64 {
         state.with(|mut s: Slots| -> u64 { s.gen.lookup(id) ?? 0u64 })
+    }
+
+    fn active() -> Option<u64> {
+        state.with(|mut s: Slots| -> Option<u64> { s.live })
     }
 }
 
@@ -64,4 +76,17 @@ priv fn ensure_active(s: Scope) -> () needs { TxState } fails { Error } {
         if TxState.aborted(id) { fail Error.TxAborted { tx_id: id } }
         if s.gen != 0u64 && TxState.token(id) != s.gen { fail Error.TxEnded { tx_id: id } }
     }
+}
+
+/// Refuse to start a transaction that would be nested inside one that is still open, which is what
+/// keeps `tx_at` from sending a second `BEGIN` the engine refuses — or, on the backends that only warn,
+/// accepts and then hands the open transaction's id back, letting the nested `tx_at` claim the
+/// generation token the outer transaction is running on.
+///
+/// `ensure_active` runs first, so a scope aimed at a transaction that ended or was poisoned is answered
+/// with what happened to that transaction rather than with the one open now.
+priv fn ensure_openable(s: Scope) -> () needs { TxState } fails { Error } {
+    ensure_active(s)?
+    if TxState.active() is .Some(open) { fail Error.AlreadyInTx { tx_id: open } }
+    if s.tx() is .In(id) { fail Error.AlreadyInTx { tx_id: id } }
 }

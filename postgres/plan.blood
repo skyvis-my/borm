@@ -41,6 +41,8 @@ pub enum PlanError {
     Zero { at: u64 },
     /// A placeholder index above `MAX_TRACKED_PARAMS` cannot be validated.
     Untrackable { index: u64, limit: u64 },
+    /// An ordered builder emitted a repeated or out-of-sequence placeholder.
+    OutOfOrder { at: u64, expected: u64, found: u64 },
     /// A string literal, quoted identifier, block comment or dollar-quoted body never closed.
     Unterminated { at: u64 },
 }
@@ -72,6 +74,12 @@ pub fn Plan.uses(p: Plan, index: u64) -> bool {
 /// Fails when the statement is truncated, uses `$0`, leaves a gap in the numbering, or names a
 /// placeholder above `MAX_TRACKED_PARAMS`.
 pub fn Plan.of(sql: str) -> Plan fails { PlanError } {
+    scan_plan(sql, false)?
+}
+
+/// With ordered input, every placeholder must advance the maximum by one.
+/// Literal, comment and identifier boundaries are identical in both modes.
+priv fn scan_plan(sql: str, ordered: bool) -> Plan fails { PlanError } {
     let seen: [u64; 16] = [0u64; 16]
     let n: u64 = sql.len()
     let top: u64 = 0u64
@@ -110,6 +118,9 @@ pub fn Plan.of(sql: str) -> Plan fails { PlanError } {
             if found.found {
                 if found.index > MAX_TRACKED_PARAMS {
                     fail PlanError.Untrackable { index: found.index, limit: MAX_TRACKED_PARAMS }
+                }
+                if ordered && found.index != top + 1 {
+                    fail PlanError.OutOfOrder { at: i, expected: top + 1, found: found.index }
                 }
                 mark(mut seen, found.index)
                 if found.index > top { top = found.index }
@@ -164,6 +175,16 @@ pub fn Stmt.of(sql: str) -> Stmt fails { PlanError } {
         .None => (),
     }
     Stmt { sql: sql.clone(), id: StmtId.of(sql), arity: plan.params }
+}
+
+/// Consume builder SQL with exactly one occurrence of each parameter in
+/// bind order. General statements with repeated parameters use Stmt.of.
+@budget(max_heap_allocs: 0)
+pub fn Stmt.ordered(move sql: str, binds: u64) -> Stmt fails { PlanError } {
+    let plan = scan_plan(sql, true)?
+    plan.check(binds)?
+    let id = StmtId.of(sql)
+    Stmt { sql: move sql, id, arity: binds }
 }
 
 /// Wraps a statement whose text, key and arity are already known: no scan, no hash, no allocation.

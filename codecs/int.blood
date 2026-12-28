@@ -312,18 +312,62 @@ priv fn oct(b: u8, at: u64) -> u64 fails { Bad } {
 
 /// Up to 18 decimal digits always fit in i64. Fall back to the general
 /// parser for longer inputs, other spellings and precise error diagnostics.
+/// Wrapped byte subtraction maps bytes below '0' above 9. The 18-digit
+/// bound keeps all accumulator arithmetic within signed range.
 @inline
+@overflow(wrap)
 priv fn short_decimal(src: [u8], signed: bool) -> Option<i64> {
     if src.len == 0 { return .None }
     let start: u64 = if signed && src[0] == '-' { 1 } else { 0 }
     if src.len == start || src.len - start > 18 { return .None }
+    // Frequent short IDs and scores can be decoded in independent decimal pairs.
+    // Validate each byte before combining so a non-digit cannot carry into another pair.
+    if start == 0 {
+        if src.len == 3 {
+            let a = src[0] - '0'
+            let b = src[1] - '0'
+            let c = src[2] - '0'
+            if a <= 9 && b <= 9 && c <= 9 {
+                return .Some(a.to_i64() * 100 + (b * 10 + c).to_i64())
+            }
+        }
+        if src.len == 6 {
+            let a = src[0] - '0'
+            let b = src[1] - '0'
+            let c = src[2] - '0'
+            let d = src[3] - '0'
+            let e = src[4] - '0'
+            let f = src[5] - '0'
+            if a <= 9 && b <= 9 && c <= 9 && d <= 9 && e <= 9 && f <= 9 {
+                return .Some((a * 10 + b).to_i64() * 10000 + (c * 10 + d).to_i64() * 100 + (e * 10 + f).to_i64())
+            }
+        }
+    }
     let n: i64 = 0
-    for i in start..src.len {
-        let digit = src[i]
-        if digit < '0' || digit > '9' { return .None }
-        n = n * 10 + (digit - '0').to_i64()
+    let i = start
+    if (src.len - start) % 2 != 0 {
+        let digit = src[i] - '0'
+        if digit > 9 { return .None }
+        n = digit.to_i64()
+        i += 1
+    }
+    while i < src.len {
+        let tens = src[i] - '0'
+        let ones = src[i + 1] - '0'
+        if tens > 9 || ones > 9 { return .None }
+        n = n * 100 + (tens * 10 + ones).to_i64()
+        i += 2
     }
     .Some(if start == 1 { -n } else { n })
+}
+
+/// Parse a text integer for callers that supply their own column diagnostics.
+/// Preserve the full parser for uncommon spellings and the i64 endpoints.
+@inline
+pub fn try_text_i64(src: [u8]) -> Option<i64> {
+    if short_decimal(src, true) is .Some(n) { return .Some(n) }
+    let parsed: Option<i64> = try parse_decimal(src, .Int64, std.i64.MIN, std.i64.MAX)
+    parsed
 }
 
 /// One integer reader for the three widths: the layout differs, the range check does not.

@@ -219,3 +219,233 @@ test "a failed staging rename rolls back suspended triggers and the table swap" 
         assert sqlite_query(mut conn, "SELECT m FROM log WHERE m='watched'")?.len() == 1
     }
 }
+
+/// `t` with one row and no triggers, checks or views, so each test below adds only what it is
+/// about: `setup_audit` carries a trigger a rebuild has to recreate.
+priv fn setup_plain(mut conn: bf_sqlite.Conn) needs { std.sys.Fs } fails { Error } {
+    sqlite_exec(mut conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT)")?
+    sqlite_exec(mut conn, "INSERT INTO t VALUES (1, 'Ada')")?
+}
+
+/// The definition the catalog keeps for an object, or "" when it is gone.
+priv fn object_ddl(mut conn: bf_sqlite.Conn, kind: str, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_query(mut conn, "SELECT sql FROM sqlite_master WHERE type = '$kind' AND name = '$name'")?
+    if rows.rows.get_view(0) is .Some(row) {
+        return row.values[0].as_text() ?? ""
+    }
+    ""
+}
+
+priv fn text_at(mut conn: bf_sqlite.Conn, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_query(mut conn, sql)?
+    if rows.rows.get_view(0) is .Some(row) {
+        return row.values[0].as_text() ?? ""
+    }
+    ""
+}
+
+/// A rebuild of `t` publishing the given staging definition, optionally followed by more steps.
+priv fn staging_plan(create: str, post: str) -> str {
+    let copy = "{\"sql\":\"INSERT INTO new_t SELECT id, n FROM t\"}"
+    let swap = "{\"kind\":\"rebuild_swap\",\"sql\":\"DROP TABLE t\"}"
+    let rename = "{\"kind\":\"rebuild_rename\",\"sql\":\"ALTER TABLE new_t RENAME TO t\"}"
+    let tail = if post.is_empty() { "" } else { ",$post" }
+    "[$create,$copy,$swap,$rename$tail]"
+}
+
+priv fn staging_create(terms: str) -> str {
+    "{\"kind\":\"rebuild_create\",\"sql\":\"CREATE TABLE new_t ($terms)\"}"
+}
+
+test "SQLite rebuild preserves a view that reads the rebuilt table" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_plain(mut conn)?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT id, n FROM t WHERE n IS NOT NULL")?
+        let create = staging_create("id INTEGER PRIMARY KEY, n VARCHAR(80) NOT NULL")
+        let executed = apply_plan(mut conn, staging_plan(create, ""))?
+        assert executed.len() == 4
+        assert !conn.is_in_transaction()
+        assert object_ddl(mut conn, "table", "t")?.contains("VARCHAR(80)")
+        assert object_ddl(mut conn, "view", "named")?.contains("n IS NOT NULL")
+        sqlite_exec(mut conn, "UPDATE t SET n='Grace' WHERE id = 1")?
+        assert text_at(mut conn, "SELECT n FROM named")? == "Grace"
+        assert text_at(mut conn, "SELECT n FROM t")? == "Grace"
+        assert (sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE name='new_t'")?).is_empty()
+    }
+}
+
+test "SQLite rebuild preserves a view that reads another preserved view" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_plain(mut conn)?
+        sqlite_exec(mut conn, "CREATE VIEW top AS SELECT n FROM named")?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT id, n FROM t")?
+        let executed = apply_plan(mut conn, rebuild_plan("", ""))?
+        assert executed.len() == 4
+        assert object_ddl(mut conn, "view", "named")?.contains("FROM t")
+        assert object_ddl(mut conn, "view", "top")?.contains("FROM named")
+        assert text_at(mut conn, "SELECT n FROM top")? == "Ada"
+    }
+}
+
+test "SQLite rebuild refuses a view the rebuilt table cannot satisfy and restores pragmas" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_plain(mut conn)?
+        sqlite_exec(mut conn, "PRAGMA foreign_keys = ON")?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT id, n FROM t")?
+        let create = staging_create("id INTEGER PRIMARY KEY, name TEXT")
+        let .Err(error) = try apply_plan(mut conn, staging_plan(create, "")) else {
+            fail invalid("the swap committed a view that cannot read the rebuilt table")
+        }
+        assert message(error).contains("named")
+        assert message(error).contains("unable to read the schema")
+        assert !conn.is_in_transaction()
+        assert object_ddl(mut conn, "table", "t")?.contains("n TEXT")
+        assert text_at(mut conn, "SELECT n FROM named")? == "Ada"
+        assert (sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE name='new_t'")?).is_empty()
+        assert pragma_read(mut conn, "foreign_keys")? == 1
+    }
+}
+
+test "SQLite rebuild lets a plan that recreates the view after the swap keep its own definition" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_plain(mut conn)?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT id, n FROM t")?
+        let post = "{\"sql\":\"CREATE VIEW named AS SELECT id FROM t\"}"
+        let executed = apply_plan(mut conn, rebuild_plan("", post))?
+        assert executed.len() == 5
+        assert object_ddl(mut conn, "view", "named")? == "CREATE VIEW named AS SELECT id FROM t"
+        assert (sqlite_query(mut conn, "SELECT id FROM named")?).len() == 1
+    }
+}
+
+test "SQLite rebuild lets a plan drop a view without putting it back" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_plain(mut conn)?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT id, n FROM t")?
+        let post = "{\"sql\":\"DROP VIEW named\"}"
+        let executed = apply_plan(mut conn, rebuild_plan("", post))?
+        assert executed.len() == 5
+        assert object_ddl(mut conn, "view", "named")? == ""
+        assert text_at(mut conn, "SELECT n FROM t")? == "Ada"
+    }
+}
+
+test "a rebuild keeps a trigger the plan recreates and a view it never mentions" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT id, n FROM t")?
+        let executed = apply_plan(mut conn, rebuild_plan("", recreate_audit()))?
+        assert executed.len() == 5
+        assert host_of(mut conn, "audit")? == "t"
+        assert object_ddl(mut conn, "view", "named")?.contains("FROM t")
+        sqlite_exec(mut conn, "UPDATE t SET n='Grace' WHERE id = 1")?
+        assert (sqlite_query(mut conn, "SELECT m FROM log")?).len() == 1
+        assert text_at(mut conn, "SELECT n FROM named")? == "Grace"
+    }
+}
+
+test "SQLite rebuild carries a live CHECK constraint the staging table left out" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        sqlite_exec(mut conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT CHECK (length(n) > 2))")?
+        sqlite_exec(mut conn, "INSERT INTO t VALUES (1, 'Ada')")?
+        let create = staging_create("id INTEGER PRIMARY KEY, n TEXT")
+        let executed = apply_plan(mut conn, staging_plan(create, ""))?
+        assert executed.len() == 4
+        assert object_ddl(mut conn, "table", "t")?.contains("CHECK (length(n) > 2)")
+        assert text_at(mut conn, "SELECT n FROM t")? == "Ada"
+        assert (try sqlite_exec(mut conn, "INSERT INTO t VALUES (7, 'x')")).is_err()
+        assert (try sqlite_exec(mut conn, "INSERT INTO t VALUES (8, 'Grace')")).is_ok()
+        assert !conn.is_in_transaction()
+    }
+}
+
+test "SQLite rebuild does not restate a CHECK the staging table already declares" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        sqlite_exec(mut conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT CHECK (length(n) > 2))")?
+        sqlite_exec(mut conn, "INSERT INTO t VALUES (1, 'Ada')")?
+        let create = staging_create("id INTEGER PRIMARY KEY, n TEXT CHECK(LENGTH (n)>2)")
+        let executed = apply_plan(mut conn, staging_plan(create, ""))?
+        assert executed.len() == 4
+        assert object_ddl(mut conn, "table", "t")?.split("CHECK").len() == 2
+        assert (try sqlite_exec(mut conn, "INSERT INTO t VALUES (7, 'x')")).is_err()
+    }
+}
+
+test "SQLite rebuild refuses to carry a CHECK onto a column it removed and restores pragmas" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        sqlite_exec(mut conn, "PRAGMA foreign_keys = ON")?
+        sqlite_exec(mut conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT CHECK (n <> ''))")?
+        sqlite_exec(mut conn, "INSERT INTO t VALUES (1, 'Ada')")?
+        let create = staging_create("id INTEGER PRIMARY KEY, name TEXT")
+        let .Err(error) = try apply_plan(mut conn, staging_plan(create, "")) else {
+            fail invalid("the swap published a table that lost the live CHECK constraint")
+        }
+        assert message(error).contains("CHECK (n <> '')")
+        assert !conn.is_in_transaction()
+        assert object_ddl(mut conn, "table", "t")?.contains("CHECK (n <> '')")
+        assert (try sqlite_exec(mut conn, "INSERT INTO t VALUES (2, '')")).is_err()
+        assert text_at(mut conn, "SELECT n FROM t")? == "Ada"
+        assert (sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE name='new_t'")?).is_empty()
+        assert pragma_read(mut conn, "foreign_keys")? == 1
+    }
+}
+
+test "SQLite rebuild carries a table check and a view at once" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        sqlite_exec(mut conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT, CONSTRAINT short CHECK (length(n) < 8))")?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT n FROM t")?
+        sqlite_exec(mut conn, "INSERT INTO t VALUES (1, 'Ada')")?
+        let create = staging_create("id INTEGER PRIMARY KEY, n TEXT NOT NULL")
+        let executed = apply_plan(mut conn, staging_plan(create, ""))?
+        assert executed.len() == 4
+        assert object_ddl(mut conn, "table", "t")?.contains("CONSTRAINT short CHECK (length(n) < 8)")
+        assert text_at(mut conn, "SELECT n FROM named")? == "Ada"
+        assert (try sqlite_exec(mut conn, "INSERT INTO t VALUES (2, 'Adelaide')")).is_err()
+    }
+}
+
+test "SQLite leaves the catalog alone outside a rebuild" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_plain(mut conn)?
+        sqlite_exec(mut conn, "CREATE VIEW named AS SELECT id, n FROM t")?
+        let executed = apply_plan(mut conn, "[{\"sql\":\"ALTER TABLE t ADD COLUMN m TEXT\"}]")?
+        assert executed.len() == 1
+        assert object_ddl(mut conn, "view", "named")?.contains("FROM t")
+        assert text_at(mut conn, "SELECT n FROM named")? == "Ada"
+        assert object_ddl(mut conn, "table", "t")?.contains("m TEXT")
+    }
+}
+
+test "an explicit replacement of a named CHECK supersedes the old expression" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        sqlite_exec(mut conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT, CONSTRAINT cap CHECK (length(n) < 4))")?
+        let create = staging_create("id INTEGER PRIMARY KEY, n TEXT, CONSTRAINT cap CHECK (length(n) < 8)")
+        let _ = apply_plan(mut conn, staging_plan(create, ""))?
+        sqlite_exec(mut conn, "INSERT INTO t VALUES (1, 'Grace')")?
+        assert (try sqlite_exec(mut conn, "INSERT INTO t VALUES (2, 'Adelaide')")).is_err()
+    }
+}

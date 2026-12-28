@@ -1,0 +1,22 @@
+namespace bf_migrate
+
+test "sqlite rolls back a batch that changes data but fails to advance progress" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-stalled")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_setup.sql", "CREATE TABLE items(id INTEGER); INSERT INTO items VALUES (1);")?
+        write_file(path, "2_fill.sql", """
+            -- borm: resumable
+            -- borm: cursor=0
+            WITH batch AS (SELECT id FROM items WHERE id > :cursor)
+            UPDATE items SET id = id + 1 WHERE id IN (SELECT id FROM batch);
+            UPDATE _bloodflow_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id AND 1=0;
+            """)?
+        let result = try run("apply", "sqlite", url, path, "{}")
+        assert result is .Err(Error.BackfillNotConverged(_))
+        assert test_sql(url, "SELECT id FROM items")? == "1"
+        assert test_sql(url, "SELECT cursor FROM _bloodflow_backfill_progress")? == "0"
+    }
+}

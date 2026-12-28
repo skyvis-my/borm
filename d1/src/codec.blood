@@ -40,6 +40,64 @@ pub fn put_text(mut out: std.bytes.Bytes, s: str) {
     out.push_str(s)
 }
 
+// Absolute-offset writers. These exist so the request encoder can fill a span the caller
+// already sized -- a `mut [u8]` over host linear memory on the Worker path -- without a
+// staging buffer and a second pass over every byte. Each one is a single wide store, so a
+// fixed-width field costs one bounds check rather than one per byte.
+
+pub fn put_u8_at(mut buf: [u8], at: u64, v: u8) {
+    buf[at] = v
+}
+
+pub fn put_u16_at(mut buf: [u8], at: u64, v: u16) {
+    std.bytes.store_u16_le_slice(mut buf, at, v)
+}
+
+pub fn put_u32_at(mut buf: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut buf, at, v)
+}
+
+pub fn put_u64_at(mut buf: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut buf, at, v)
+}
+
+pub fn put_i64_at(mut buf: [u8], at: u64, v: i64) {
+    put_u64_at(mut buf, at, v.to_u64())
+}
+
+pub fn put_f64_at(mut buf: [u8], at: u64, v: f64) {
+    put_u64_at(mut buf, at, v.to_bits())
+}
+
+/// Same saturation as `put_len`: a length that does not fit is clamped down, never up, so the
+/// reader refuses the payload instead of running past the buffer looking for it.
+pub fn put_len_at(mut buf: [u8], at: u64, v: u64) {
+    if v > std.u32.MAX.to_u64() {
+        put_u32_at(mut buf, at, std.u32.MAX)
+    } else {
+        put_u32_at(mut buf, at, v.to_u32())
+    }
+}
+
+/// Copies `src` to `at` and returns the offset just past it, so a caller threads one cursor
+/// through a variable-width field instead of recomputing the length.
+pub fn put_raw_at(mut buf: [u8], at: u64, src: [u8]) -> u64 {
+    copy_at(mut buf[at..at + src.len()], src)
+    at + src.len()
+}
+
+/// Bulk copy into a span the caller has already bounded. Keeping the offset arithmetic outside
+/// the copy is what lets the whole envelope be filled in one pass, and the copy itself is
+/// `std.slice.copy_bytes` rather than a byte loop: a payload written one byte at a time costs
+/// more than the wide stores it is there to replace.
+priv fn copy_at(mut dst: [u8], src: [u8]) {
+    let _ = std.slice.copy_bytes(mut dst, src)
+}
+
+pub fn put_text_at(mut buf: [u8], at: u64, s: str) -> u64 {
+    put_raw_at(mut buf, at, s)
+}
+
 pub fn fits(buf: [u8], at: u64, need: u64) -> bool {
     need <= buf.len() && at <= buf.len() - need
 }

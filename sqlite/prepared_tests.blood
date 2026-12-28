@@ -1,0 +1,356 @@
+namespace bf_sqlite
+
+test "one compile serves every execution and the connection is whole afterwards" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE log (label TEXT, grams)")?
+        let stmt = Sql.of("INSERT INTO log VALUES (?1, ?2)", [Value.text("seed"), Value.int(0)])?
+
+        let made = Conn.prepared(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<(u64, i64, i64), Error> {
+            let first = try p.run(mut db, [Value.text("unit"), Value.int(4_821)])
+            match move first {
+                .Err(e) => return .Err(e),
+                .Ok(x) => if x.changes != 1 { return .Err(Error.Constraint) },
+            }
+            let second = try p.run(mut db, [Value.text("plasma"), Value.int(2_500)])
+            match move second {
+                .Err(e) => return .Err(e),
+                .Ok(x) => if x.total_changes != 2 { return .Err(Error.Constraint) },
+            }
+            let third = try p.insert(mut db, [Value.text("platelets"), Value.int(310)])
+            match move third {
+                .Err(e) => return .Err(e),
+                .Ok(id) => if id != 3 { return .Err(Error.Constraint) },
+            }
+            .Ok((p.runs, db.changes(), db.total_changes()))
+        })?
+        assert made.0 == 3u64
+        assert made.1 == 1i64
+        assert made.2 == 3i64
+
+        assert Conn.scalar(mut c, "SELECT count(*) FROM log", [])? == .Some(Value.int(3))
+        let top = only(Conn.first(mut c, "SELECT label FROM log ORDER BY grams DESC LIMIT 1", [])?)?
+        assert Row.text(top, 0)? == "unit"
+    }
+}
+
+test "each execution rebinds, and the column metadata is the one taken at compile time" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        let q = Sql.of("SELECT ?1 AS a, ?2 AS b", [Value.text("first"), Value.int(1)])?
+
+        let seen = Conn.prepared(mut c, q, |mut p: Prepared, mut db: bsqlite.Database| -> Result<(u64, Vec<Value>), Error> {
+            let names = p.columns()
+            if p.width() != 2u64 || names.len() != 2u64 { return .Err(Error.Column { at: 0, why: ColumnWhy.Missing }) }
+            if names[0].name != "a" || names[1].name != "b" { return .Err(Error.Column { at: 0, why: ColumnWhy.Missing }) }
+            if p.dialect().name() != "sqlite" { return .Err(Error.Unsupported) }
+
+            let text_int = try p.all(mut db, [Value.text("alpha"), Value.int(7)])
+            match move text_int {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => if rs.rows.len() != 1u64 || rs.rows[0].values != [Value.text("alpha"), Value.int(7)] {
+                    return .Err(Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+                },
+            }
+
+            let int_null = try p.first(mut db, [Value.int(42), Value.null()])
+            match move int_null {
+                .Err(e) => return .Err(e),
+                .Ok(row) => match move row {
+                    .Some(r) => if r.values != [Value.int(42), Value.Null] {
+                        return .Err(Error.Column { at: 1, why: ColumnWhy.UnexpectedNull })
+                    },
+                    .None => return .Err(Error.Column { at: 0, why: ColumnWhy.Empty }),
+                },
+            }
+
+            let real_bool = try p.scalar(mut db, [Value.real(2.5), Value.bool(true)])
+            match move real_bool {
+                .Err(e) => return .Err(e),
+                .Ok(v) => if v != .Some(Value.real(2.5)) { return .Err(Error.Column { at: 0, why: ColumnWhy.TypeMismatch }) },
+            }
+            if p.runs != 3u64 { return .Err(Error.ResourceLimit) }
+
+            let last = try p.all(mut db, [Value.text("final"), Value.blob([1u8, 2u8])])
+            match move last {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => match rs.rows.get_view(0) {
+                    .Some(row) => .Ok((p.runs, row.values.clone())),
+                    .None => .Err(Error.Column { at: 0, why: ColumnWhy.Empty }),
+                },
+            }
+        })?
+        assert seen.0 == 4u64
+        assert seen.1 == [Value.text("final"), Value.blob([1u8, 2u8])]
+        assert Conn.scalar(mut c, "SELECT typeof(?1)", [Value.text("still fine")])? == .Some(Value.text("text"))
+    }
+}
+
+test "an arity refusal is raised before the engine, so the handle still runs" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE ar (n)")?
+        let stmt = Sql.of("INSERT INTO ar VALUES (?1)", [Value.int(1)])?
+
+        let counted = Conn.prepared(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let short = try p.run(mut db, [])
+            if !refused(short, Error.Arity { expected: 1, given: 0 }) { return .Err(Error.Usage) }
+            let long = try p.run(mut db, [Value.int(1), Value.int(2)])
+            if !refused(long, Error.Arity { expected: 1, given: 2 }) { return .Err(Error.Usage) }
+            if p.runs != 0u64 { return .Err(Error.Arity { expected: 0, given: p.runs }) }
+            let good = try p.run(mut db, [Value.int(7)])
+            match move good {
+                .Err(e) => return .Err(e),
+                .Ok(x) => if x.changes != 1 { return .Err(Error.Constraint) },
+            }
+            .Ok(p.runs)
+        })?
+        assert counted == 1u64
+        assert Conn.scalar(mut c, "SELECT n FROM ar", [])? == .Some(Value.int(7))
+    }
+}
+
+test "a constraint failure is reset on the handle, and the next execution succeeds" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, """
+            CREATE TABLE pair2 (k TEXT, n);
+            CREATE UNIQUE INDEX pk2 ON pair2 (k);
+        """)?
+        let stmt = Sql.of("INSERT INTO pair2 VALUES (?1, ?2)", [Value.text("a"), Value.int(1)])?
+
+        let runs = Conn.prepared(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let kept = try p.run(mut db, [Value.text("a"), Value.int(1)])
+            match move kept {
+                .Err(e) => return .Err(e),
+                .Ok(x) => if x.changes != 1 { return .Err(Error.Constraint) },
+            }
+            let dup = try p.run(mut db, [Value.text("a"), Value.int(2)])
+            if !refused(dup, Error.Constraint) { return .Err(Error.Usage) }
+            let second = try p.run(mut db, [Value.text("b"), Value.int(3)])
+            match move second {
+                .Err(e) => return .Err(e),
+                .Ok(x) => if x.total_changes != 2 { return .Err(Error.Constraint) },
+            }
+            .Ok(p.runs)
+        })?
+        assert runs == 2u64
+        assert Conn.scalar(mut c, "SELECT sum(n) FROM pair2", [])? == .Some(Value.int(4))
+        assert !Conn.is_poisoned(c)
+    }
+}
+
+test "a body that fails still finishes the statement, leaving the connection usable" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE t (n)")?
+        Conn.script(mut c, "INSERT INTO t VALUES (1), (2), (3)")?
+        let stmt = Sql.of("SELECT n FROM t WHERE n > ?1 ORDER BY n", [Value.int(0)])?
+
+        let blew_up = try Conn.prepared<u64>(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let head = try p.first(mut db, [Value.int(0)])
+            match move head {
+                .Err(e) => return .Err(e),
+                .Ok(row) => match move row {
+                    .Some(r) => if r.values != [Value.int(1)] { return .Err(Error.Column { at: 0, why: ColumnWhy.TypeMismatch }) },
+                    .None => return .Err(Error.Column { at: 0, why: ColumnWhy.Empty }),
+                },
+            }
+            .Err(Error.Overflow)
+        })
+        assert refused(blew_up, Error.Overflow)
+
+        let after = Conn.all(mut c, "SELECT n FROM t ORDER BY n", [])?
+        assert after.len() == 3u64
+        let again = Conn.prepared(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let rows = try p.all(mut db, [Value.int(1)])
+            match move rows {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => .Ok(rs.len()),
+            }
+        })?
+        assert again == 2u64
+    }
+}
+
+test "a read stopped early can be followed by a full scan on the same handle" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE big (n)")?
+        Conn.script(mut c, "INSERT INTO big VALUES (1), (2), (3), (4), (5)")?
+        let stmt = Sql.of("SELECT n FROM big WHERE n >= ?1 ORDER BY n", [Value.int(1)])?
+
+        let tallied = Conn.prepared(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let head = try p.first(mut db, [Value.int(1)])
+            match move head {
+                .Err(e) => return .Err(e),
+                .Ok(row) => match move row {
+                    .Some(r) => if r.values != [Value.int(1)] { return .Err(Error.Column { at: 0, why: ColumnWhy.TypeMismatch }) },
+                    .None => return .Err(Error.Column { at: 0, why: ColumnWhy.Empty }),
+                },
+            }
+            let all = try p.all(mut db, [Value.int(1)])
+            match move all {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => if rs.len() != 5u64 { return .Err(Error.Ambiguous) },
+            }
+            let none = try p.first(mut db, [Value.int(9)])
+            match move none {
+                .Err(e) => return .Err(e),
+                .Ok(empty) => if empty != .None { return .Err(Error.Ambiguous) },
+            }
+            let wide = try p.all(mut db, [Value.int(3)])
+            match move wide {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => match rs.rows.get_view(2) {
+                    .Some(last) => if last.values != [Value.int(5)] { return .Err(Error.Column { at: 0, why: ColumnWhy.TypeMismatch }) },
+                    .None => return .Err(Error.Column { at: 1, why: ColumnWhy.Missing }),
+                },
+            }
+            .Ok(p.runs)
+        })?
+        assert tallied == 4u64
+    }
+}
+
+test "returning re-executes on one handle and a D1-shaped connection refuses before binding" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE ret (id INTEGER PRIMARY KEY, v TEXT)")?
+        let stmt = Sql.of("INSERT INTO ret (v) VALUES (?1) RETURNING id, v", [Value.text("x")])?
+
+        let done = Conn.prepared(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let cols = p.columns()
+            if p.width() != 2u64 || cols.len() != 2u64 || cols[0].name != "id" {
+                return .Err(Error.Column { at: 0, why: ColumnWhy.Missing })
+            }
+            let one = try p.returning(mut db, [Value.text("one")])
+            match move one {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => if rs.rows.len() != 1u64 || rs.rows[0].values != [Value.int(1), Value.text("one")] {
+                    return .Err(Error.Constraint)
+                },
+            }
+            let two = try p.returning(mut db, [Value.text("two")])
+            match move two {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => if rs.changes != 1 || rs.rows[0].values != [Value.int(2), Value.text("two")] {
+                    return .Err(Error.Constraint)
+                },
+            }
+            if p.runs != 2u64 { return .Err(Error.ResourceLimit) }
+            let three = try p.scalar(mut db, [Value.text("three")])
+            match move three {
+                .Err(e) => return .Err(e),
+                .Ok(v) => if v != .Some(Value.int(3)) { return .Err(Error.Constraint) },
+            }
+            .Ok(p.runs)
+        })?
+        assert done == 3u64
+        assert Conn.scalar(mut c, "SELECT count(*) FROM ret", [])? == .Some(Value.int(3))
+
+        let gated = Conn.open_memory_as_d1()?
+        defer Conn.close(move gated)
+        let d1 = Sql.text("SELECT 1 AS one")?
+        let walked = try Conn.prepared<u64>(mut gated, d1, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let blocked = try p.returning(mut db, [])
+            if !refused(blocked, Error.Unsupported) { return .Err(Error.Usage) }
+            if p.runs != 0u64 { return .Err(Error.ResourceLimit) }
+            let read = try p.all(mut db, [])
+            match move read {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => .Ok(rs.len()),
+            }
+        })
+        assert walked is .Ok(1u64)
+    }
+}
+
+test "a gap-and-repeat bind list fills the same slots on every execution" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE g (hi, lo, twice)")?
+        let stmt = Sql.of("INSERT INTO g VALUES (?2, ?1, ?1 + ?1)", [Value.int(1), Value.int(2)])?
+
+        let runs = Conn.prepared(mut c, stmt, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            if p.arity() != 2u64 { return .Err(Error.Arity { expected: 2, given: p.arity() }) }
+            let one = try p.run(mut db, [Value.int(3), Value.int(5)])
+            match move one {
+                .Err(e) => return .Err(e),
+                .Ok(x) => if x.changes != 1 { return .Err(Error.Constraint) },
+            }
+            let two = try p.run(mut db, [Value.int(4), Value.int(6)])
+            match move two {
+                .Err(e) => return .Err(e),
+                .Ok(x) => if x.changes != 1 { return .Err(Error.Constraint) },
+            }
+            .Ok(p.runs)
+        })?
+        assert runs == 2u64
+        let back = Conn.all(mut c, "SELECT hi, lo, twice FROM g ORDER BY hi", [])?
+        assert back.len() == 2u64
+        assert back.rows[0].values == [Value.int(5), Value.int(3), Value.int(6)]
+        assert back.rows[1].values == [Value.int(6), Value.int(4), Value.int(8)]
+    }
+}
+
+test "a refused compile does not strand the connection, and the file keeps what was written" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let file = "$dir/flow.db"
+
+        let seed = Conn.open(file)?
+        defer Conn.close(move seed)
+        Conn.script(mut seed, "CREATE TABLE donor (id INTEGER PRIMARY KEY, name TEXT)")?
+        Conn.run(mut seed, "INSERT INTO donor (name) VALUES (?1)", [Value.text("unit")])?
+
+        let ro = Conn.open_read_only(file)?
+        defer Conn.close(move ro)
+        let write = Sql.of("INSERT INTO donor (name) VALUES (?1)", [Value.text("nope")])?
+        let denied = try Conn.prepared<u64>(mut ro, write, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+            let ran = try p.run(mut db, [Value.text("nope")])
+            match move ran {
+                .Err(e) => .Err(e),
+                .Ok(_) => .Err(Error.Transaction),
+            }
+        })
+        assert refused(denied, Error.Transaction)
+        assert Conn.scalar(mut ro, "SELECT count(*) FROM donor", [])? == .Some(Value.int(1))
+
+        let again = Conn.open(file)?
+        defer Conn.close(move again)
+        let reads = Sql.of("SELECT name FROM donor WHERE id = ?1", [Value.int(1)])?
+        let twice = Conn.prepared(mut again, reads, |mut p: Prepared, mut db: bsqlite.Database| -> Result<Vec<Column>, Error> {
+            let one = try p.all(mut db, [Value.int(1)])
+            match move one {
+                .Err(e) => return .Err(e),
+                .Ok(rs) => if rs.rows.len() != 1u64 || rs.rows[0].values != [Value.text("unit")] {
+                    return .Err(Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+                },
+            }
+            let two = try p.first(mut db, [Value.int(1)])
+            match move two {
+                .Err(e) => return .Err(e),
+                .Ok(row) => match move row {
+                    .Some(r) => if r.values != [Value.text("unit")] { return .Err(Error.Column { at: 0, why: ColumnWhy.TypeMismatch }) },
+                    .None => return .Err(Error.Column { at: 0, why: ColumnWhy.Empty }),
+                },
+            }
+            .Ok(p.columns())
+        })?
+        assert twice.len() == 1u64
+        assert twice[0].name == "name"
+        assert Conn.run(mut again, "INSERT INTO donor (name) VALUES (?1)", [Value.text("plasma")])?.changes == 1
+        assert Conn.scalar(mut again, "SELECT count(*) FROM donor", [])? == .Some(Value.int(2))
+    }
+}

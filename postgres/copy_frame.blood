@@ -1,0 +1,205 @@
+/// Streaming row-frame parser for `COPY ... TO STDOUT WITH (FORMAT binary)`.
+///
+/// The driver hands COPY bytes as `CopyData` payloads that ignore row boundaries: one chunk can split a
+/// tuple and carry several, so the caller cannot decode a chunk directly. [`FrameReader`] reassembles the
+/// byte stream, validates the fixed header, and hands back each complete row as a `Vec<Option<Vec<u8>>>`
+/// — the same shape a `pg` row has — so `bf_codecs.Row.described` and the field codecs read a binary
+/// `COPY` with no changes.
+///
+/// Lengths are read from the wire but never trusted: a field's payload is only copied once those bytes are
+/// actually buffered, so a huge or corrupt length cannot force an oversized allocation or a past-the-end
+/// read, and a stream cut off mid-tuple is reported by [`FrameReader.finish`] rather than silently lost.
+/// A length of `-1` becomes `.None` (`NULL`); a zero-length field stays `.Some([])`, so a null and an
+/// empty value remain distinguishable.
+namespace bf_postgres
+
+/// Bytes before the header extension: signature (11) + flags int32 (4) + extension length int32 (4).
+priv const COPY_BINARY_HEADER_MIN: u64 = 19
+
+/// One step of [`FrameReader.next`].
+pub enum Frame {
+    /// The buffered bytes stop partway through the next row or the header; feed another chunk.
+    Pending,
+    /// One complete row, per column `NULL` or payload, ready for the field codecs.
+    Row(Vec<Option<Vec<u8>>>),
+    /// The `-1` trailer was read; the stream is complete.
+    End
+}
+
+/// Incremental parser for a binary `COPY TO` byte stream, split into rows regardless of chunk boundaries.
+pub struct FrameReader {
+    /// Bytes received but not yet turned into a row, always starting at the next unparsed byte.
+    priv buf: std.bytes.Bytes,
+    /// Whether the fixed header has been read and consumed.
+    priv header: bool,
+    /// The header's flag word, kept for callers that want to inspect future-format bits.
+    priv flags: u64,
+    /// Whether the trailer has been read.
+    priv done: bool
+}
+
+/// A parser with nothing read yet, before the header.
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader { buf: std.bytes.Bytes.new(), header: false, flags: 0, done: false }
+}
+
+/// The header's flag word, once the header has been read; `0` before that.
+pub fn FrameReader.flags(r: FrameReader) -> u64 { r.flags }
+
+/// True once the trailer has been read.
+pub fn FrameReader.is_done(r: FrameReader) -> bool { r.done }
+
+/// Appends one driver `CopyData` payload to the read buffer. Call before each [`FrameReader.next`].
+pub fn FrameReader.feed(mut r: FrameReader, chunk: [u8]) {
+    r.buf.push_bytes(chunk)
+}
+
+/// Reads the next row, or reports that more bytes are needed (`Pending`) or the stream ended (`End`).
+///
+/// Consumes only whole records: a row is taken from the front of the buffer and dropped once, and a
+/// partial one leaves the buffer untouched so the next call re-reads it after [`FrameReader.feed`] adds
+/// more. Fails only on a malformed record (bad signature, negative field count, or a negative field
+/// length that is not `-1`) — a merely incomplete one is `Pending`, not an error.
+pub fn FrameReader.next(mut r: FrameReader) -> Frame fails { pg.Error } {
+    if r.done { return .End }
+    if !r.header && !read_header(mut r)? { return .Pending }
+    read_tuple(mut r)?
+}
+
+/// Asserts the stream ran to completion: header read, trailer seen, no bytes left over.
+///
+/// Call once the driver reports the `COPY` finished. A stream that stopped before the trailer — a closed
+/// connection or a truncated payload — fails here rather than passing off a partial table as complete.
+pub fn FrameReader.finish(r: FrameReader) fails { pg.Error } {
+    if !r.header { fail pg.Error.Protocol("bf_postgres: COPY binary ended before its header") }
+    if !r.done { fail pg.Error.Protocol("bf_postgres: COPY binary ended without a trailer") }
+    if !r.buf.is_empty() { fail pg.Error.Protocol("bf_postgres: COPY binary has bytes after its trailer") }
+}
+
+/// Consumes the fixed header (signature, flags, header extension) from the front of the buffer.
+/// Returns true once the header has been read, false when more bytes are still needed.
+priv fn read_header(mut r: FrameReader) -> bool fails { pg.Error } {
+    let have: u64 = r.buf.len()
+    if have < COPY_BINARY_HEADER_MIN { return false }
+    // "PGCOPY\n\377\r\n\0": reject a payload that is not binary COPY before trusting its lengths.
+    if r.buf.byte(0) != 'P' || r.buf.byte(1) != 'G' || r.buf.byte(2) != 'C' ||
+        r.buf.byte(3) != 'O' || r.buf.byte(4) != 'P' || r.buf.byte(5) != 'Y' ||
+        r.buf.byte(6) != 0x0A || r.buf.byte(7) != 0xFF || r.buf.byte(8) != 0x0D ||
+        r.buf.byte(9) != 0x0A || r.buf.byte(10) != 0x00 {
+        fail pg.Error.Protocol("bf_postgres: COPY binary has a bad signature")
+    }
+    r.flags = be32(r.buf, 11)
+    let ext: u64 = be32(r.buf, 15)
+    if ext >= 0x80000000 { fail pg.Error.Protocol("bf_postgres: COPY binary header extension is negative") }
+    let total: u64 = COPY_BINARY_HEADER_MIN + ext
+    if have < total { return false }
+    r.buf.consume(total)
+    r.header = true
+    true
+}
+
+/// Reads one tuple: an int16 field count followed by that many int32-length fields, or the trailer.
+priv fn read_tuple(mut r: FrameReader) -> Frame fails { pg.Error } {
+    if r.buf.len() < 2 { return .Pending }
+    let count: u64 = be16(r.buf, 0)
+    if count == 0xFFFF {
+        r.buf.consume(2)
+        r.done = true
+        return .End
+    }
+    // Only -1 (the trailer) is negative in an int16 field count; any other high bit is corrupt.
+    if count >= 0x8000 { fail pg.Error.Protocol("bf_postgres: COPY binary has an invalid field count") }
+    let at: u64 = 2
+    let row: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(count)
+    for _ in 0..count {
+        if r.buf.len() - at < 4 { return .Pending }
+        let len: u64 = be32(r.buf, at)
+        at += 4
+        if len == 0xFFFFFFFF {
+            row.push(.None)
+            continue
+        }
+        // A negative length other than -1 is corrupt; a valid one is bounded by the buffer, checked next.
+        if len >= 0x80000000 { fail pg.Error.Protocol("bf_postgres: COPY binary has an invalid field length") }
+        if r.buf.len() - at < len { return .Pending }
+        let field: Vec<u8> = Vec.with_capacity<u8>(len)
+        for k in 0..len {
+            field.push(r.buf.byte(at + k))
+        }
+        at += len
+        row.push(.Some(move field))
+    }
+    r.buf.consume(at)
+    .Row(move row)
+}
+
+/// Reads a big-endian unsigned 16-bit integer at `at`.
+priv fn be16(buf: std.bytes.Bytes, at: u64) -> u64 {
+    (buf.byte(at).to_u64() << 8) | buf.byte(at + 1).to_u64()
+}
+
+/// Reads a big-endian unsigned 32-bit integer at `at`.
+priv fn be32(buf: std.bytes.Bytes, at: u64) -> u64 {
+    (be16(buf, at) << 16) | be16(buf, at + 2)
+}
+
+/// Decodes a whole buffered binary `COPY` payload into row frames, one per tuple, in order.
+///
+/// For a payload already in memory (e.g. over `pg.Conn.copy_out_chunks`). A stream that is incomplete —
+/// no trailer, or a tuple cut off at the end — fails rather than returning the rows that did parse; use
+/// [`FrameReader`] directly, or [`copy_out_binary_stream`], to consume a live stream row by row.
+pub fn decode_copy_binary(payload: [u8]) -> Vec<Vec<Option<Vec<u8>>>> fails { pg.Error } {
+    let r: FrameReader = FrameReader.new()
+    r.feed(payload)
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let reached_end: bool = false
+    while !reached_end {
+        match r.next()? {
+            .Row(row) => rows.push(move row),
+            .End => reached_end = true,
+            .Pending => fail pg.Error.Protocol("bf_postgres: COPY binary payload is incomplete")
+        }
+    }
+    r.finish()?
+    rows
+}
+
+/// Streams a `COPY ... TO STDOUT WITH (FORMAT binary)`, decoding each row and handing it to `on_row`.
+///
+/// One row frame at a time, so memory stays bounded by a chunk plus one tuple however large the table:
+/// `on_row` owns the row for the call and its buffers are not retained afterward — copy what you keep.
+/// If `on_row` fails, the driver drains the rest of the stream to `ReadyForQuery` (or closes the
+/// connection) and propagates the error. Reports rows delivered; a stream ending short of its trailer
+/// fails from [`FrameReader.finish`] after the last row.
+pub fn copy_out_binary_stream<E>(
+    mut conn: pg.Conn,
+    sql: str,
+    on_row: |move Vec<Option<Vec<u8>>>| -> () from { on_row } fails E
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    let r: FrameReader = FrameReader.new()
+    let count: u64 = pg.Conn.copy_out(mut conn, sql) { chunk =>
+        r.feed(chunk)
+        let more: bool = true
+        while more {
+            match r.next()? {
+                .Row(row) => on_row(move row)?,
+                .End => more = false,
+                .Pending => more = false
+            }
+        }
+    }?
+    r.finish()?
+    count
+}
+
+/// Streams a binary `COPY TO` and returns every decoded row in one vector.
+///
+/// Convenience over [`copy_out_binary_stream`] for a result set that fits in memory; for a large table
+/// stream with the callback so rows do not all accumulate.
+pub fn copy_out_binary(mut conn: pg.Conn, sql: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    copy_out_binary_stream<pg.Error>(mut conn, sql) { move row =>
+        rows.push(move row)
+    }?
+    rows
+}

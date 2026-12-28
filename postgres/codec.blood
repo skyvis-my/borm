@@ -24,13 +24,17 @@ priv fn required_bytes(row: Vec<Option<Vec<u8>>>, at: u64) -> [u8] fails { pg.Er
 @inline
 pub fn text_i64(row: Vec<Option<Vec<u8>>>, at: u64) -> i64 fails { pg.Error } {
     let src = required_bytes(row, at)?
-    bf_codecs.read_i64(src, .Text) catch { e => fail pg.Error.Codec("invalid integer at column $at") }
+    bf_codecs.try_text_i64(src) ?? fail pg.Error.Codec("invalid integer at column $at")
 }
 
 @inline
 pub fn text_bool(row: Vec<Option<Vec<u8>>>, at: u64) -> bool fails { pg.Error } {
     let src = required_bytes(row, at)?
-    bf_codecs.read_bool(src, .Text) catch { e => fail pg.Error.Codec("invalid boolean at column $at") }
+    if src.len == 1 {
+        if src[0] == 't' { return true }
+        if src[0] == 'f' { return false }
+    }
+    fail pg.Error.Codec("invalid boolean at column $at")
 }
 
 @inline
@@ -41,10 +45,67 @@ pub fn text_str(row: Vec<Option<Vec<u8>>>, at: u64) -> str fails { pg.Error } {
 
 /// Read the last needed column of an owned row, transferring its byte buffer
 /// to the UTF-8 decoder. Read other fields by borrowing before moving the row.
+@inline
 pub fn into_text_str(move row: Vec<Option<Vec<u8>>>, at: u64) -> str fails { pg.Error } {
-    let cell = row.swap_remove(at) catch { e => fail pg.Error.Codec("missing column $at") }
+    take_text_str(mut row, at)?
+}
+
+/// Transfer one text payload without renumbering the other columns.
+/// The slot becomes null even when UTF-8 validation fails.
+@inline
+pub fn take_text_str(mut row: Vec<Option<Vec<u8>>>, at: u64) -> str fails { pg.Error } {
+    if at >= row.len() { fail pg.Error.Codec("missing column $at") }
+    let cell = row[at].take()
     match move cell {
         .Some(data) => std.Vec.into_str(move data) catch { e => fail pg.Error.Codec("invalid UTF-8 at column $at") },
         .None => fail pg.Error.Codec("null in required column $at"),
     }
+}
+
+/// Replace the caller's typed rows, retaining vector capacity across calls.
+/// The decoder owns each row so it can transfer a text cell into its result.
+/// On failure the destination is empty, including any successfully decoded prefix.
+@inline
+pub fn decode_into<T, E>(
+    mut out: Vec<T>, move rows: Vec<Vec<Option<Vec<u8>>>>,
+    read: |move Vec<Option<Vec<u8>>>| -> T from { read } fails E,
+) fails { E } {
+    out.clear()
+    errdefer out.clear()
+    out.reserve(rows.len())
+    for row in move rows {
+        out.push(read(move row)?)
+    }
+}
+
+/// Decode and summarize rows in input order. The reader updates the
+/// accumulator and returns each value to store. An error clears the
+/// destination and discards the partial accumulator.
+@inline
+pub fn decode_fold_into<T, A, E>(
+    mut out: Vec<T>, move rows: Vec<Vec<Option<Vec<u8>>>>, move init: A,
+    read: |mut A, move Vec<Option<Vec<u8>>>| -> T from { read } fails E,
+) -> A fails { E } {
+    out.clear()
+    errdefer out.clear()
+    out.reserve(rows.len())
+    let acc = move init
+    for row in move rows {
+        out.push(read(mut acc, move row)?)
+    }
+    move acc
+}
+
+/// Reduce buffered wire rows in order without allocating a second vector
+/// of typed records. Use decode_fold_into when the records must survive.
+@inline
+pub fn decode_fold<A, E>(
+    move rows: Vec<Vec<Option<Vec<u8>>>>, move init: A,
+    step: |mut A, move Vec<Option<Vec<u8>>>| -> () from { step } fails E,
+) -> A fails { E } {
+    let acc = move init
+    for row in move rows {
+        step(mut acc, move row)?
+    }
+    move acc
 }

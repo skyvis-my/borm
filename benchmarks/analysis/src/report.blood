@@ -34,13 +34,23 @@ priv fn options_for(gates: std.json.Value, measured: Vec<str>, opts: Options) ->
         }
     }
     let metrics = get(gates, "metrics")
+    let primary = field(metrics, "primary")
+    if primary.is_empty() { primary = PRIMARY_METRIC.clone() }
+    let secondary = names(get(metrics, "secondary"))
+    if secondary.is_empty() { secondary = SECONDARY_METRICS.clone() }
     Settings {
         baseline: move baseline, floor: field(gates, "floor"), gated: move gated,
-        primary: field(metrics, "primary"), secondary: names(get(metrics, "secondary")),
+        primary: move primary, secondary: move secondary,
         limits: get(gates, "limits"), inconclusive: move inconclusive, budgets: move budgets, level: level,
         draws: opts.draws ?? (get(confidence, "bootstrap_draws").as_u64() ?? 1000),
         seed: get(confidence, "seed").as_u64() ?? 20261228,
     }
+}
+
+/// What the report records as the contract: the metrics that were actually gated, not the
+/// raw file section, so a gates file leaning on a default still shows what it produced.
+priv fn effective_metrics(setup: Settings) -> std.json.Value {
+    obj([("primary", string(setup.primary)), ("secondary", strings(setup.secondary))])
 }
 
 priv fn integrity(cells: Vec<Cell>, manifest: std.json.Value, required: Vec<str>,
@@ -111,7 +121,7 @@ priv fn analyze(move records: Vec<Record>, manifest: std.json.Value, gates: std.
     }
     let setup = options_for(gates, measured, opts)?
     let .Some(primary) = metric_index(setup.primary) else {
-        fail AnalysisError { detail: "unknown primary metric '${setup.primary}'" }
+        fail AnalysisError { detail: "unknown primary metric '${setup.primary}': expected one of ${std.text.join(METRIC_FIELDS, ", ")}" }
     }
     let required = names(get(gates, "required_workloads"))
     if required.is_empty() {
@@ -167,7 +177,7 @@ priv fn analyze(move records: Vec<Record>, manifest: std.json.Value, gates: std.
         ("schema", uint(1)), ("verdict", string(verdict)), ("identity", move identity),
         ("gates", obj([("baseline", string(setup.baseline)), ("floor", get(gates, "floor")),
                        ("gated", strings(setup.gated)), ("limits", setup.limits.clone()),
-                       ("inconclusive", setup.inconclusive.clone()), ("metrics", get(gates, "metrics")),
+                       ("inconclusive", setup.inconclusive.clone()), ("metrics", effective_metrics(setup)),
                        ("budgets", get(gates, "budgets")), ("delegated", strings(matched)),
                        ("unmatched_budgets", strings(unmatched)),
                        ("confidence", obj([("level", real(setup.level, 1e12)), ("draws", uint(setup.draws)), ("seed", uint(setup.seed))]))])),

@@ -13,7 +13,8 @@ pub fn load_worker() -> () needs {
         defer p.close()
         let lookup = plan(Workload.KeyLookup, 1u64, cfg)?
         let insert = load_insert()?
-        let warm = arm_record(a, p, lookup, Workload.KeyLookup)
+        let scratch = worker_buffers()
+        let warm = arm_record_with(mut scratch, a, p, lookup, Workload.KeyLookup)
         if !warm.ok || warm.rows != 1 { fail BenchError.UnequalWork("warmup $name") }
         out("R")?
         loop {
@@ -21,12 +22,12 @@ pub fn load_worker() -> () needs {
             let n = try { std.sys.Stdio.read_in(mut token)? } catch { e => fail BenchError.Io(e) }
             if n == 0 { break }
             if token.view_of()[0] == 87u8 {
-                let write = arm_record(a, p, insert, Workload.InsertOne)
+                let write = arm_record_with(mut scratch, a, p, insert, Workload.InsertOne)
                 if !write.ok || write.changes != 1 { fail BenchError.UnequalWork("insert $name ${write.why}") }
                 out("W")?
                 continue
             }
-            let r = arm_record(a, p, lookup, Workload.KeyLookup)
+            let r = arm_record_with(mut scratch, a, p, lookup, Workload.KeyLookup)
             if !r.ok || r.rows != 1 || r.checksum != warm.checksum || r.bytes != warm.bytes {
                 fail BenchError.UnequalWork("lookup $name ${r.why}")
             }

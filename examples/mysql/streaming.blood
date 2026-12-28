@@ -1,0 +1,235 @@
+namespace mysql_example
+
+/// Payload widths for the large-row fixture. 63, 64 and 65 straddle the driver's 64-byte fetch
+/// scratch, so the narrowest cell is copied out of the scratch while the next two need the
+/// per-column re-read every cell wider than the scratch goes through. The rest are large enough that
+/// a whole-result read is dominated by them. `.None` is a `NULL` body and `Some(0)` an empty one,
+/// kept in the same pass because the stream has to hold those apart from each other and from a
+/// missing column, and all three ride the wide path's length reporting.
+priv fn spans() -> Vec<Option<u64>> {
+    [.Some(63), .Some(64), .Some(65), .Some(4096), .Some(16384), .Some(49152), .Some(0), .None]
+}
+
+/// The byte at offset `at` of row `index`: a fill whose phase depends on the row, so a cell handed
+/// back for the wrong row, or shifted within the payload, cannot compare equal.
+priv fn fill(index: u64, at: u64) -> u8 { (97u64 + (index * 7 + at) % 26u64).to_u8() }
+
+priv fn payload(index: u64, want: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..want { out.push(fill(index, i)) }
+    out
+}
+
+/// The bodies a full read must hand back, in `id` order. `Row.cells` is deliberately the shape one
+/// entry of `ResultSet.rows` already has, so this compares directly against the buffered read.
+priv fn bodies(want: Vec<Option<u64>>) -> Vec<Option<Vec<u8>>> fails { std.Overflow, NotFound } {
+    let out: Vec<Option<Vec<u8>>> = []
+    for i in 0..want.len() {
+        if want[i] is .Some(n) { out.push(.Some(payload(i, n))) } else { out.push(.None) }
+    }
+    out
+}
+
+/// One fetch shape, end to end. `config` chooses the shape, so the same assertions run against the
+/// single-response read (`prefetch` 0) and against the read-only cursor (`prefetch` 1 and 3), which
+/// is the form that holds one row at a time and tells the server to drop the rest on a stop.
+priv fn stream_case(mut db: bf_mysql.Conn, config: bf_mysql.StreamConfig, want: Vec<Option<u64>>,
+    every: Vec<Option<Vec<u8>>>, idle: Vec<Vec<Option<Vec<u8>>>>) needs { bf_mysql.Client }
+    fails { bf_mysql.Error, bf_mysql.Bad, std.Overflow, NotFound } {
+    let keys: Vec<i64> = []
+    let seen: Vec<Option<Vec<u8>>> = []
+    let widths: Vec<u64> = []
+    let named: Vec<str> = []
+    let whole = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [], config,
+        |row: view bf_mysql.Row| -> bf_mysql.Flow {
+            keys.push(row.i64(0) ?? 0)
+            seen.push(row.opt_bytes(1) ?? .None)
+            widths.push(row.len())
+            if row.column(1) is .Some(col) { named.push(col.label.clone()) }
+            .Next
+        })?
+    assert whole == bf_mysql.StreamInfo { rows: want.len(), stopped: false }
+    assert keys == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert seen == every
+    assert widths == [2, 2, 2, 2, 2, 2, 2, 2]
+    assert named == ["body", "body", "body", "body", "body", "body", "body", "body"]
+
+    // `NULL`, an empty payload and a missing column are three different answers, and a stream has
+    // to keep them apart on the widest rows as well as the narrowest.
+    let marks: Vec<bool> = []
+    let holes: Vec<u64> = []
+    let _ = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [], config,
+        |row: view bf_mysql.Row| -> bf_mysql.Flow {
+            marks.push(row.is_null(1))
+            if (row.opt_bytes(1) ?? .None) is .Some(b) { holes.push(b.len()) } else { holes.push(0) }
+            .Next
+        })?
+    assert marks == [false, false, false, false, false, false, false, true]
+    assert holes == [63, 64, 65, 4096, 16384, 49152, 0, 0]
+    let out_of_range = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id` LIMIT 1", [], config,
+        |row: view bf_mysql.Row| -> bf_mysql.Flow {
+            // Past the end reads as no cell, which `is_null` must not report as a SQL NULL.
+            assert row.cell(9) is .None
+            assert !row.is_null(9)
+            assert (row.i64(9) ?? -7) == -7
+            .Next
+        })?
+    assert out_of_range == bf_mysql.StreamInfo { rows: 1, stopped: false }
+
+    // Early stop in the middle of the wide rows: the callback sees rows 1..5 and refuses the rest,
+    // `rows` counts the row the stop was taken on, and `stopped` tells it from a result that ran out.
+    let cut: Vec<i64> = []
+    let held: Vec<Option<Vec<u8>>> = []
+    let early = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [], config,
+        |row: view bf_mysql.Row| -> bf_mysql.Flow {
+            let id = row.i64(0) ?? 0
+            cut.push(id)
+            held.push(row.opt_bytes(1) ?? .None)
+            if id == 5 { .Stop } else { .Next }
+        })?
+    assert early == bf_mysql.StreamInfo { rows: 5, stopped: true }
+    assert cut == [1, 2, 3, 4, 5]
+    assert held == bodies(want.slice(0, 5))?
+
+    // The stop's prefix is exactly the buffered prefix, so stopping reads the same rows `LIMIT` does.
+    let first = db.run("SELECT `id`, `body` FROM bf_stream ORDER BY `id` LIMIT 5", [])?
+    assert first.rows.len() == 5
+    let all = db.run("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [])?
+    for i in 0..5 { assert first.rows[i] == all.rows[i] }
+    let picked_bodies: Vec<Option<Vec<u8>>> = []
+    for i in 0..5 { picked_bodies.push(first.rows[i][1].clone()) }
+    assert picked_bodies == held
+
+    // Safe reuse on the same connection immediately after the stop. The widest row in the fixture is
+    // read first, so a length or a cursor left half-consumed by the abandoned remainder shows up as
+    // wrong bytes here rather than as silence.
+    let back = db.run("SELECT `id`, `body`, LENGTH(`body`), `body` IS NULL FROM bf_stream WHERE `id` = ?",
+        [.Int(6)])?
+    assert back.rows[0][1] == .Some(payload(5, 49152))
+    assert back.rows[0][2] == .Some(b"49152")
+    assert back.rows[0][3] == .Some(b"0")
+    assert back.columns.len() == 4
+    let again = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [], config,
+        |_row: view bf_mysql.Row| -> bf_mysql.Flow { .Next })?
+    assert again == bf_mysql.StreamInfo { rows: want.len(), stopped: false }
+
+    // A stop on the very first row of an all-wide result, a stop taken on the widest row itself, and
+    // a stop inside a transaction: all leave the connection usable.
+    let one = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [], config,
+        |_row: view bf_mysql.Row| -> bf_mysql.Flow { .Stop })?
+    assert one == bf_mysql.StreamInfo { rows: 1, stopped: true }
+    let dropped: Vec<u64> = []
+    let at_wide = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [], config,
+        |row: view bf_mysql.Row| -> bf_mysql.Flow {
+            let cell = row.opt_bytes(1) ?? .None
+            if cell is .Some(b) { dropped.push(b.len()) } else { dropped.push(0) }
+            if (row.i64(0) ?? 0) == 6 { .Stop } else { .Next }
+        })?
+    assert at_wide == bf_mysql.StreamInfo { rows: 6, stopped: true }
+    assert dropped == [63, 64, 65, 4096, 16384, 49152]
+    db.begin()?
+    let tx = db.stream("SELECT `id`, `body` FROM bf_stream ORDER BY `id` LIMIT 3", [], config,
+        |_row: view bf_mysql.Row| -> bf_mysql.Flow { .Stop })?
+    assert tx == bf_mysql.StreamInfo { rows: 1, stopped: true }
+    db.rollback()?
+    assert open_statements(mut db)? == idle
+
+    // Typed pass: `stream_as` decodes one row, drops its bytes, and hands the value over, so a read
+    // that keeps only the key never holds a payload.
+    let picked: Vec<i64> = []
+    let decoded = db.stream_as<i64, bf_mysql.Bad>("SELECT `id`, `body` FROM bf_stream ORDER BY `id`",
+        [], config,
+        |row: view bf_mysql.Row| -> i64 { row.i64(0)? },
+        |move id: i64| -> bf_mysql.Flow {
+            picked.push(id)
+            if id == 3 { .Stop } else { .Next }
+        })?
+    assert decoded == bf_mysql.StreamInfo { rows: 3, stopped: true }
+    assert picked == [1, 2, 3]
+
+    // A `decode` that refuses a row ends the read partway through the wide rows and still releases
+    // the remainder, so the fault names a row without leaving the statement open. `try` wraps one
+    // failure type, so this fault is raised as `Error`; the `Bad` cases are pinned by the typed
+    // passes below and by the NULL, empty and out-of-range reads above.
+    let fault = try db.stream_as<u64, bf_mysql.Error>("SELECT `id`, `body` FROM bf_stream ORDER BY `id`",
+        [], config,
+        |row: view bf_mysql.Row| -> u64 {
+            let cell = row.opt_bytes(1) ?? .None
+            if (row.i64(0) ?? 0) == 5 { fail .ClientFailure }
+            if cell is .Some(b) { return b.len() }
+            0
+        },
+        |move _n: u64| -> bf_mysql.Flow { .Next })
+    assert fault is .Err(.ClientFailure)
+    assert open_statements(mut db)? == idle
+    let resumed = db.run("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [])?
+    assert resumed.rows.len() == want.len()
+    assert resumed.rows[5] == all.rows[5]
+    let typed = db.stream_as<u64, bf_mysql.Bad>("SELECT `id`, `body` FROM bf_stream ORDER BY `id`",
+        [], config,
+        |row: view bf_mysql.Row| -> u64 {
+            let cell = row.opt_bytes(1) ?? .None
+            if cell is .Some(b) { return b.len() }
+            0
+        },
+        |move _n: u64| -> bf_mysql.Flow { .Next })?
+    assert typed == bf_mysql.StreamInfo { rows: want.len(), stopped: false }
+}
+
+/// Large-row coverage over `bf_mysql.Conn.stream`, against the buffered `Conn.run` baseline the
+/// streamed rows have to agree with cell for cell, in both fetch shapes.
+priv fn stream_fixture(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
+    fails { bf_mysql.Error, bf_mysql.Bad, std.Overflow, NotFound } {
+    let _ = db.run("DROP TABLE IF EXISTS bf_stream", [])?
+    let _ = db.run("CREATE TABLE bf_stream (`id` BIGINT PRIMARY KEY, `body` LONGBLOB) ENGINE=InnoDB", [])?
+    let want = spans()
+    let total: u64 = 0
+    for i in 0..want.len() {
+        let body: sql.Val = match want[i] {
+            .Some(n) => .Bytes(payload(i, n)),
+            .None => .Null
+        }
+        assert db.run("INSERT INTO bf_stream (`id`, `body`) VALUES (?, ?)", [.Int(i.to_i64() + 1), body])?.changes == 1
+        if want[i] is .Some(n) { total += n }
+    }
+    let every = bodies(want)?
+
+    // Buffered baseline: the whole result at once, every payload byte for byte.
+    let all = db.run("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [])?
+    assert all.rows.len() == want.len()
+    assert all.columns.len() == 2
+    let held: u64 = 0
+    for i in 0..want.len() {
+        assert all.rows[i][0] == .Some(std.bytes.of_str(std.text.show(i.to_i64() + 1)))
+        assert all.rows[i][1] == every[i]
+        if want[i] is .Some(n) { held += n }
+    }
+    assert held == total
+    let sum = db.run("SELECT COUNT(*), COALESCE(SUM(LENGTH(`body`)), 0) FROM bf_stream", [])?
+    assert sum.rows == [[.Some(std.bytes.of_str(std.text.show(want.len().to_i64()))),
+        .Some(std.bytes.of_str(std.text.show(total.to_i64())))]]
+
+    let idle = open_statements(mut db)?
+    stream_case(mut db, bf_mysql.StreamConfig {}, want, every, idle)?
+    stream_case(mut db, bf_mysql.StreamConfig { prefetch: 1 }, want, every, idle)?
+    stream_case(mut db, bf_mysql.StreamConfig { prefetch: 3 }, want, every, idle)?
+
+    // A statement with no result set is refused before it runs, so streaming a write cannot perform
+    // the write. The row the update would have changed is checked to still hold its own value.
+    let write = try db.stream("UPDATE bf_stream SET `body` = ? WHERE `id` = ?", [.Bytes(payload(1, 7)), .Int(2)],
+        bf_mysql.StreamConfig {}, |_row: view bf_mysql.Row| -> bf_mysql.Flow { .Next })
+    assert write is .Err(.NoResultSet)
+    let untouched = db.run("SELECT `body` FROM bf_stream WHERE `id` = 2", [])?
+    assert untouched.rows == [[.Some(payload(1, 64))]]
+    let cursor_write = try db.stream("DELETE FROM bf_stream WHERE `id` = 1", [],
+        bf_mysql.StreamConfig { prefetch: 2 }, |_row: view bf_mysql.Row| -> bf_mysql.Flow { .Next })
+    assert cursor_write is .Err(.NoResultSet)
+    let still = db.run("SELECT COUNT(*) FROM bf_stream", [])?
+    assert still.rows == [[.Some(b"8")]]
+    let empty = db.stream("SELECT `id`, `body` FROM bf_stream WHERE `id` < 0", [],
+        bf_mysql.StreamConfig { prefetch: 4 }, |_row: view bf_mysql.Row| -> bf_mysql.Flow { .Next })?
+    assert empty == bf_mysql.StreamInfo { rows: 0, stopped: false }
+    assert open_statements(mut db)? == idle
+
+    let _ = db.run("DROP TABLE bf_stream", [])?
+}

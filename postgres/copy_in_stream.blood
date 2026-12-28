@@ -1,0 +1,27 @@
+/// Streaming `COPY ... FROM STDIN` off a producer, so only one chunk is in hand at a time.
+///
+/// `copy_in` is handed every chunk before it starts and `copy_rows` takes the whole row set, so either
+/// load costs the size of the source even though each encodes in bounded chunks. `copy_in_stream` pulls
+/// instead: the driver empties one buffer, the producer fills it, the buffer goes out as `CopyData` and is
+/// emptied again, so a payload byte lives only as long as one chunk, however many records the source holds.
+///
+/// The driver owns the failure path, and this wrapper only forwards, so it keeps that path intact. A
+/// producer that fails gets `CopyFail` on the wire and the stream is drained to `ReadyForQuery` before the
+/// producer's own error propagates: nothing loads, and the read half of the connection is left aligned.
+/// A fault on the way out or on the way back propagates as `pg.Error` instead. Either way the caller still
+/// holds `conn`, and a COPY that failed inside a transaction the caller opened leaves that transaction
+/// aborted until the caller rolls it back, so check `is_usable` before handing the connection on.
+namespace bf_postgres
+
+/// Streams pre-encoded chunks into `COPY ... FROM STDIN` and returns the rows the server loaded.
+///
+/// `next_chunk` fills the emptied buffer and answers `true` to send it as one or more `CopyData` frames, or
+/// `false` when the payload is complete; bytes written before a `false` are discarded. Payload bytes go out
+/// exactly as given, so the producer renders `COPY` text the way `copy_rows` does — tab-separated cells, one
+/// newline per record, `NULL` as `\N`, text escaped — and decides how much of it to emit per call. That
+/// buffer is the memory bound: the load costs its high-water mark rather than the size of the source. A
+/// record may span chunks, because the server reassembles the stream before it parses rows, and a chunk
+/// larger than the driver's frame limit is split across `CopyData` messages rather than refused.
+pub fn copy_in_stream(mut conn: pg.Conn, sql: str, next_chunk: |mut Vec<u8>| -> bool from { next_chunk } fails E) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    pg.Conn.copy_in(mut conn, sql, next_chunk)?
+}

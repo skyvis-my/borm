@@ -1,0 +1,80 @@
+/// Synthetic read target: one table, one projection, values reproducible from the row count, and a
+/// `label` guaranteed not to need `COPY` text escaping so one parser serves all three paths.
+namespace bf_stream
+
+/// The projection every path reads, in the column order `decode_cells` and the line parser expect.
+pub fn read_sql() -> str { "SELECT id, amount, label FROM bf_stream_rows ORDER BY id" }
+
+/// The same projection through `COPY ... TO STDOUT`, which takes no placeholders.
+pub fn copy_sql() -> str { "COPY (${read_sql()}) TO STDOUT WITH (FORMAT text)" }
+
+/// DDL plus set-based seed, as one script.
+pub fn script(rows: u64) -> str {
+    """
+DROP TABLE IF EXISTS bf_stream_rows;
+CREATE TABLE bf_stream_rows (
+    id     bigint PRIMARY KEY,
+    amount bigint,
+    label  text   NOT NULL
+);
+INSERT INTO bf_stream_rows(id, amount, label)
+SELECT i,
+       CASE WHEN (i % 97) = 0 THEN NULL ELSE (i * 31) % 1000000 END,
+       'tag_' || lpad(i::text, 8, '0') || '_' || repeat('ab', (1 + (i % 8))::int)
+FROM generate_series(1::bigint, ${rows}::bigint) AS g(i);
+ANALYZE bf_stream_rows;
+"""
+}
+
+/// Guard query: labels holding a tab, newline, carriage return or backslash would be escaped by `COPY`
+/// and arrive as different bytes than the extended protocol sends.
+pub fn escape_check() -> str {
+    "SELECT count(*) FROM bf_stream_rows WHERE position(chr(9) IN label) > 0 OR position(chr(10) IN label) > 0 OR position(chr(13) IN label) > 0 OR position(chr(92) IN label) > 0"
+}
+
+/// Create, seed, then assert the invariants the comparison rests on. A schema that did not land, or one
+/// whose labels need escaping, would make every number on the run meaningless.
+pub fn apply(mut conn: pg.Conn, rows: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { StreamError } {
+    let made: Result<Vec<pg.QueryResult>, pg.Error> = try conn.simple_query(script(rows))
+    match move made {
+        .Err(err) => fail StreamError.Driver(err),
+        .Ok(_) => ()
+    }
+    let seeded: i64 = scalar(mut conn, "SELECT count(*) FROM bf_stream_rows")?
+    if seeded != rows.to_i64() {
+        fail StreamError.UnequalWork("seeded $seeded bf_stream_rows rows, expected $rows")
+    }
+    let escaped: i64 = scalar(mut conn, escape_check())?
+    if escaped != 0i64 {
+        fail StreamError.UnequalWork("$escaped labels need COPY text escaping, so the paths would not read equal work")
+    }
+}
+
+/// Scalar integer over the raw driver, for setup assertions only, never as a measurement.
+priv fn scalar(mut conn: pg.Conn, sql: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { StreamError } {
+    let made: Result<Vec<pg.QueryResult>, pg.Error> = try conn.simple_query(sql)
+    match move made {
+        .Err(err) => fail StreamError.Driver(err),
+        .Ok(all) => {
+            for res in move all {
+                let pg.QueryResult { rows, .. } = move res
+                for row in move rows {
+                    for cell in move row {
+                        match move cell {
+                            .Some(v) => return count_value(v)?,
+                            .None => fail StreamError.UnequalWork("count column is null")
+                        }
+                    }
+                }
+            }
+            fail StreamError.UnequalWork("count query returned no rows")
+        }
+    }
+}
+
+priv fn count_value(move data: Vec<u8>) -> i64 fails { StreamError } {
+    match parse_span(data.view_of(), 0u64, data.len()) {
+        .Some(v) => v,
+        .None => fail StreamError.UnequalWork("count column is not decimal")
+    }
+}

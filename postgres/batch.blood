@@ -85,3 +85,20 @@ pub fn failed(results: [pg.PipelineResult]) -> bool {
     }
     false
 }
+
+/// Execute once and propagate the first failed entry as a driver error.
+/// Callers that need individual error slots should use Batch.run instead.
+/// This leaves transaction ownership and recovery with the caller.
+pub fn Batch.run_checked(move b: Batch, mut conn: pg.Conn) -> Vec<pg.PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let count = b.len()
+    let results = Batch.run(move b, mut conn)?
+    if results.len() != count { fail pg.Error.Protocol("pipeline result count mismatch") }
+    for result in results {
+        match result {
+            .Error(e) => fail pg.Error.Server(e.clone()),
+            .Aborted => fail pg.Error.Protocol("pipeline aborted"),
+            _ => (),
+        }
+    }
+    move results
+}

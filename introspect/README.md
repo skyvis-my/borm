@@ -61,7 +61,10 @@ PostgreSQL 17–19 matrix.
 ## Catalog scope
 
 SQLite keeps CHECK expressions, index predicates and generated expressions in
-stored SQL. A SQLite or D1 host executor can use the same catalog query
+stored SQL. Pull reads the checks a stored table definition declares into
+`checkConstraints`, keeping the clause text as the definition writes it, so a
+table without stored SQL and a virtual table report a null list. A SQLite or D1
+host executor can use the same catalog query
 provided it supports the required SQLite functions and pragmas. The tests
 use a local SQLite executable. The model covers table structure and
 column-associated sequences. Views, standalone sequences, definitions of

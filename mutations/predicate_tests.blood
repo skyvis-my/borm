@@ -183,6 +183,66 @@ test "an empty membership list is refused instead of rendering IN ()" {
     assert got.err() == .Some(BuildError.EmptyList { column: "id" })
 }
 
+/// The suggestion each list operator gets, spelled once so the assertions below compare the whole error.
+priv fn in_fix() -> str { "a list of non-null values, or is_null for the null rows" }
+priv fn not_in_fix() -> str { "is_not_null, with a list of non-null values" }
+
+test "a null member of a membership list is refused with an operator-specific suggestion" {
+    let got = try sql_of(Predicate.list(.In, "id", [Value.Int(1), Value.Null, Value.Int(3)]))
+    assert got.err() == .Some(BuildError.NullListMember {
+        column: "id", op: .In, index: 1, instead: in_fix()
+    })
+    let away = try sql_of(Predicate.list(.NotIn, "id", [Value.Null, Value.Int(2)]))
+    assert away.err() == .Some(BuildError.NullListMember {
+        column: "id", op: .NotIn, index: 0, instead: not_in_fix()
+    })
+    let only = try sql_of(Predicate.list(.In, "id", [Value.Null]))
+    assert only.err() == .Some(BuildError.NullListMember { column: "id", op: .In, index: 0, instead: in_fix() })
+}
+
+test "a null membership member is refused on a nullable column and in both dialects" {
+    let lite = try (Delete { table: users(), filters: [Predicate.list(.In, "nick", [Value.Text("a"), Value.Null])] }).build(.Sqlite)
+    assert lite.err() == .Some(BuildError.NullListMember { column: "nick", op: .In, index: 1, instead: in_fix() })
+    let pg = try (Delete { table: users(), filters: [Predicate.list(.NotIn, "nick", [Value.Null])] }).build(.Postgres)
+    assert pg.err() == .Some(BuildError.NullListMember { column: "nick", op: .NotIn, index: 0, instead: not_in_fix() })
+    let kept = (Delete { table: users(), filters: [Predicate.list(.In, "nick", [Value.Text("a"), Value.Text("b")])] }).build(.Sqlite)?
+    assert kept.sql == "DELETE FROM \"app\".\"users\" WHERE \"nick\" IN (?1, ?2)"
+}
+
+test "a null membership member is refused however the list is nested" {
+    let both = try sql_of(Predicate.And([Predicate.is_null("nick"), Predicate.list(.In, "id", [Value.Int(1), Value.Null])]))
+    assert both.err() == .Some(BuildError.NullListMember { column: "id", op: .In, index: 1, instead: in_fix() })
+    let negated = try sql_of(Predicate.not(Predicate.list(.NotIn, "id", [Value.Null])))
+    assert negated.err() == .Some(BuildError.NullListMember { column: "id", op: .NotIn, index: 0, instead: not_in_fix() })
+    let deep = try sql_of(Predicate.Not(Predicate.Or([Predicate.list(.In, "score", [Value.Float(1.0)]), Predicate.list(.In, "id", [Value.Null])])))
+    assert deep.err() == .Some(BuildError.NullListMember { column: "id", op: .In, index: 0, instead: in_fix() })
+}
+
+test "a null membership member is refused whether or not the table is checked" {
+    let gone = try sql_of(Predicate.list(.In, "nope", [Value.Null]))
+    assert gone.err() == .Some(BuildError.NullListMember { column: "nope", op: .In, index: 0, instead: in_fix() })
+    let wrong = try sql_of(Predicate.list(.In, "id", [Value.Text("x"), Value.Null]))
+    assert wrong.err() == .Some(BuildError.NullListMember { column: "id", op: .In, index: 1, instead: in_fix() })
+    let bare = try (Delete { table: anonymous(), filters: [Predicate.list(.NotIn, "whatever", [Value.Int(1), Value.Null])] }).build(.Sqlite)
+    assert bare.err() == .Some(BuildError.NullListMember { column: "whatever", op: .NotIn, index: 1, instead: not_in_fix() })
+    let unchecked = (Delete { table: anonymous(), filters: [Predicate.list(.In, "whatever", [Value.Int(1)])] }).build(.Sqlite)?
+    assert unchecked.sql == "DELETE FROM \"audit\" WHERE \"whatever\" IN (?1)"
+}
+
+test "an upsert guard refuses a null membership member like any other filter" {
+    let got = try (Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a@b.c")]]
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["email"])
+            sets: [Assignment.set("nick", Value.Text("n"))]
+            check: .Some(Predicate.list(.NotIn, "id", [Value.Int(7), Value.Null]))
+        })
+    }).build(.Postgres)
+    assert got.err() == .Some(BuildError.NullListMember { column: "id", op: .NotIn, index: 1, instead: not_in_fix() })
+}
+
 test "an empty group is refused instead of rendering AND over nothing" {
     let got = try sql_of(Predicate.And([]))
     assert got.err() == .Some(BuildError.EmptyGroup)

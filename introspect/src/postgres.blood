@@ -86,13 +86,16 @@ WITH tables AS (
     ) s ON true
     WHERE a.attnum > 0 AND NOT a.attisdropped
 ), indexes AS (
+    -- No filter on the build state: an index left invalid by an interrupted CONCURRENTLY or REINDEX
+    -- build has to stay visible, or a caller rebuilding this schema silently adopts it as healthy.
     SELECT t.oid, ic.relname AS name, i.indisprimary, keys.names,
            json_build_object(
                'name', ic.relname, 'columns', keys.names, 'unique', i.indisunique, 'primary', i.indisprimary,
                'origin', CASE WHEN i.indisprimary THEN 'primary' WHEN con.contype = 'u' THEN 'unique' ELSE 'explicit' END,
                'partial', i.indpred IS NOT NULL, 'predicate', pg_get_expr(i.indpred, i.indrelid),
                'method', am.amname, 'expressions', keys.expressions,
-               'constraint', con.conname, 'definition', pg_get_indexdef(i.indexrelid)
+               'constraint', con.conname, 'definition', pg_get_indexdef(i.indexrelid),
+               'valid', i.indisvalid, 'ready', i.indisready
            ) AS entry
     FROM tables t JOIN pg_index i ON i.indrelid = t.oid
     JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam

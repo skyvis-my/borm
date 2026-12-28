@@ -188,6 +188,269 @@ priv fn is_trigger_ddl(sql: str) -> bool {
     !trigger_ref(sql).is_empty()
 }
 
+/// True when `names` holds `value`, ignoring ASCII case, as a whole identifier.
+priv fn holds(names: [str], value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    for name in names {
+        if same_name(name, value) {
+            return true
+        }
+    }
+    false
+}
+
+/// One atom read out of a statement by `atoms_of`: an identifier or keyword with its quotes
+/// removed, a string literal kept whole, or a single punctuation character. `from` and `to` index
+/// the source so a fragment can be handed back exactly as the database stored it.
+priv struct Atom {
+    text: str = "",
+    from: u64 = 0,
+    to: u64 = 0,
+    name: bool = false,
+}
+
+/// Bytes that continue a name. Any byte at or above 0x80 counts, so a name carries whole UTF-8
+/// characters and every slice this scanner cuts lands on a character boundary.
+priv fn name_byte(c: u8) -> bool {
+    c >= 128 || c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn space_byte(c: u8) -> bool {
+    c == ' ' || (c >= 9 && c <= 13)
+}
+
+/// Split a statement into atoms, dropping whitespace and comments and reading quoted names and
+/// string literals whole. An unterminated quote or block comment is refused: SQL whose extent
+/// cannot be known cannot be told apart from a constraint that is not there.
+priv fn atoms_of(sql: str) -> Vec<Atom> fails { Error } {
+    let out: Vec<Atom> = []
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        if space_byte(c) {
+            i += 1
+            continue
+        }
+        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            while i < n && sql.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            let end: u64 = i + 2
+            let closed = false
+            while end + 1 < n {
+                if sql.byte(end) == '*' && sql.byte(end + 1) == '/' {
+                    closed = true
+                    end += 2
+                    break
+                }
+                end += 1
+            }
+            if !closed { fail invalid("unterminated block comment in: $sql") }
+            i = end
+            continue
+        }
+        if c == '\'' {
+            let from = i
+            i += 1
+            let closed = false
+            while i < n {
+                if sql.byte(i) == '\'' {
+                    if i + 1 < n && sql.byte(i + 1) == '\'' {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { fail invalid("unterminated string literal in: $sql") }
+            out.push(Atom { text: sql[from..i].clone(), from, to: i, name: false })
+            continue
+        }
+        if c == '"' || c == '`' || c == '[' {
+            let close: u8 = if c == '[' { ']' } else { c }
+            let from = i + 1
+            i += 1
+            let to: u64 = 0
+            let closed = false
+            while i < n {
+                if sql.byte(i) == close {
+                    if close != ']' && i + 1 < n && sql.byte(i + 1) == close {
+                        i += 2
+                        continue
+                    }
+                    to = i
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { fail invalid("unterminated quoted name in: $sql") }
+            out.push(Atom { text: sql[from..to].clone(), from, to, name: true })
+            continue
+        }
+        if name_byte(c) {
+            let from = i
+            while i < n && name_byte(sql.byte(i)) {
+                i += 1
+            }
+            out.push(Atom { text: sql[from..i].clone(), from, to: i, name: true })
+            continue
+        }
+        out.push(Atom { text: sql[i..i + 1].clone(), from: i, to: i + 1, name: false })
+        i += 1
+    }
+    out
+}
+
+/// Names a statement uses, lowercased, with string literals left out. A name that only matches a
+/// column or an alias is harmless here: the applier hands the view back exactly as it found it.
+priv fn used_names(sql: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let list = atoms_of(sql)?
+    for atom in list {
+        if atom.name {
+            push_name(mut out, std.text.lower(atom.text))
+        }
+    }
+    out
+}
+
+/// Index of the atom closing the parenthesised group that opens at `open`, or .None when the
+/// group never closes.
+priv fn close_paren(list: [Atom], open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i: u64 = open
+    while i < list.len() {
+        let atom = list[i]
+        if !atom.name {
+            if atom.text == "(" { depth += 1 }
+            if atom.text == ")" {
+                if depth == 1 {
+                    return .Some(i)
+                }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The first balanced parenthesised group in a statement, as atom indexes, or [] when the
+/// statement has none. For a CREATE TABLE this is the column list.
+priv fn paren_span(list: [Atom]) -> Vec<u64> {
+    let open = for at in 0..list.len() {
+        if !list[at].name && list[at].text == "(" {
+            break at
+        }
+    } else { list.len() }
+    if open >= list.len() {
+        return []
+    }
+    if close_paren(list, open) is .Some(end) {
+        return [open, end]
+    }
+    []
+}
+
+/// The `CHECK (...)` groups a table definition declares, in source order and copied verbatim.
+/// Only a CHECK sitting at the top level of the column list counts, so a string literal or a
+/// nested call that happens to spell the keyword is not a constraint a rebuild has to carry.
+priv fn check_groups(ddl: str) -> Vec<str> fails { Error } {
+    let list = atoms_of(ddl)?
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < list.len() {
+        let atom = list[i]
+        if !atom.name {
+            if atom.text == "(" { depth += 1 }
+            if atom.text == ")" {
+                if depth == 0 { fail invalid("unbalanced parentheses in: $ddl") }
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if depth == 1 && std.text.lower(atom.text) == "check" {
+            if list.get_view(i + 1) is .Some(next) {
+                if !next.name && next.text == "(" {
+                    let .Some(stop) = close_paren(list, i + 1) else {
+                        fail invalid("unterminated CHECK constraint in: $ddl")
+                    }
+                    let start = if i >= 2 && same_name(list[i - 2].text, "constraint") { list[i - 2].from } else { atom.from }
+                    out.push(ddl[start..list[stop].to].clone())
+                    i = stop + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// A CHECK constraint judged without spacing, identifier case or quoting, so a rebuild that
+/// restates the same constraint in its own style is not mistaken for a lost one. String literals
+/// stay verbatim, because their case and spacing are data. The leading keyword is dropped, so the
+/// expression alone keys the same.
+priv fn check_key(group: str) -> str fails { Error } {
+    let list = atoms_of(group)?
+    let parts: Vec<str> = []
+    let prev_name = false
+    let at: u64 = if list.len() >= 3 && same_name(list[0].text, "constraint") { 3 } else { 1 }
+    while at < list.len() {
+        let atom = list[at]
+        if atom.name {
+            if prev_name { parts.push(" ") }
+            parts.push(std.text.lower(atom.text))
+        } else {
+            parts.push(atom.text.clone())
+        }
+        prev_name = atom.name
+        at += 1
+    }
+    std.text.join(parts, "")
+}
+
+priv fn check_name(group: str) -> str fails { Error } {
+    let list = atoms_of(group)?
+    if list.len() >= 3 && same_name(list[0].text, "constraint") {
+        return std.text.lower(list[1].text)
+    }
+    ""
+}
+
+/// Copy constraints onto the end of a CREATE TABLE column list, verbatim, so a staging table can
+/// take on what the live table enforced.
+priv fn append_checks(ddl: str, groups: [str]) -> str fails { Error } {
+    let list = atoms_of(ddl)?
+    let span = paren_span(list)
+    if span.len() != 2 {
+        fail invalid("cannot carry a CHECK constraint into '$ddl': the statement has no balanced column list to extend")
+    }
+    let close = list[span[1]]
+    let head = ddl[0..close.from].clone()
+    let tail = ddl[close.from..ddl.len()].clone()
+    let trimmed = head.trim()
+    let sep = if trimmed.ends_with("(") || trimmed.ends_with(",") { "" } else { "," }
+    let items: Vec<str> = []
+    for group in groups {
+        items.push(group.clone())
+    }
+    "$head$sep\n\t${std.text.join(items, ",\n\t")}$tail"
+}
+
 /// Tables a rebuild destroys: named by a rebuild step, plus every bare DROP TABLE in the
 /// same plan, because hand-written recipes leave the later steps unlabelled.
 priv fn rebuild_targets(steps: [InputStep]) -> Vec<str> {
@@ -332,6 +595,299 @@ priv fn verify_carried(mut conn: bf_sqlite.Conn, carried: [Carry]) needs { std.s
     }
 }
 
+/// A live view the swap takes away from, with the catalog definition that puts it back.
+priv struct CarryView {
+    name: str = "",
+    ddl: str = "",
+}
+
+/// A CHECK constraint the live table enforced and the rebuild statement left out, copied into the
+/// statement at `slot` so the published table keeps enforcing it.
+priv struct CarryCheck {
+    table: str = "",
+    slot: u64 = 0,
+    groups: Vec<str> = [],
+}
+
+/// Every DROP TABLE in the plan counts here, labelled or not, because a view left dangling by any
+/// of them makes the staging rename fail, not just the views hanging off the table being rebuilt.
+priv fn view_targets(steps: [InputStep]) -> Vec<str> {
+    let out = rebuild_targets(steps)
+    for step in steps {
+        push_name(mut out, object_after(words_of(step.sql), "drop", "table"))
+    }
+    out
+}
+
+/// True when the step takes a table away from the database's views: a DROP TABLE naming one, or
+/// the staging rename that publishes a rebuilt one.
+priv fn destroys_target(sql: str, targets: [str]) -> bool {
+    let words = words_of(sql)
+    let dropped = object_after(words, "drop", "table")
+    if !dropped.is_empty() {
+        return holds(targets, dropped)
+    }
+    holds(targets, renamed_into(words))
+}
+
+/// The views the catalog holds, in definition order. A view whose definition is missing is kept
+/// name-only, so the closure can still see it and the restore can refuse to guess.
+priv fn live_views(mut conn: bf_sqlite.Conn) -> Vec<CarryView> needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_query(mut conn, "SELECT name, sql FROM sqlite_master WHERE type = 'view'")?
+    let out: Vec<CarryView> = []
+    for row in rows.rows {
+        let name = row.values[0].as_text() ?? ""
+        if name.is_empty() {
+            continue
+        }
+        out.push(CarryView { name: name.clone(), ddl: row.values[1].as_text() ?? "" })
+    }
+    out
+}
+
+priv fn holds_view(views: [CarryView], name: str) -> bool {
+    for view in views {
+        if same_name(view.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Views the rebuild has to hand back, in creation order: every view naming a table the swap
+/// destroys, then the views naming those views, because SQLite parses a view body when it renames
+/// and refuses to publish a staging table while any view in the database no longer resolves.
+priv fn dependent_views(mut conn: bf_sqlite.Conn, targets: [str]) -> Vec<CarryView> needs { std.sys.Fs } fails { Error } {
+    let views = live_views(mut conn)?
+    let held: Vec<str> = []
+    for target in targets {
+        push_name(mut held, std.text.lower(target))
+    }
+    let kept: Set<str> = Set.new()
+    let carried: Vec<CarryView> = []
+    let grew = true
+    while grew {
+        grew = false
+        for view in views {
+            let key = std.text.lower(view.name)
+            if kept.contains(key) {
+                continue
+            }
+            for word in used_names(view.ddl)? {
+                if holds(held, word) {
+                    kept.insert(key.clone())
+                    push_name(mut held, key)
+                    carried.push(view.clone())
+                    grew = true
+                    break
+                }
+            }
+        }
+    }
+    let placed: Set<str> = Set.new()
+    let out: Vec<CarryView> = []
+    while out.len() < carried.len() {
+        let before = out.len()
+        for view in carried {
+            let key = std.text.lower(view.name)
+            if placed.contains(key) || waits_for(view, kept, placed)? {
+                continue
+            }
+            placed.insert(key)
+            out.push(view.clone())
+        }
+        if out.len() == before {
+            fail invalid("the database's views read each other in a cycle, so the rebuild cannot put them back in order")
+        }
+    }
+    out
+}
+
+/// True when the view reads another view the rebuild carried that has not been recreated yet.
+priv fn waits_for(view: CarryView, kept: Set<str>, placed: Set<str>) -> bool fails { Error } {
+    let key = std.text.lower(view.name)
+    for word in used_names(view.ddl)? {
+        if same_name(word, key) {
+            continue
+        }
+        if kept.contains(std.text.lower(word)) && !placed.contains(std.text.lower(word)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Take the carried views out before the swap. SQLite lets DROP TABLE destroy a table its views
+/// read and only reports the damage afterwards, when the rename or the next reader fails, so the
+/// definitions are held here, inside the same transaction, until the rebuilt table is published.
+priv fn suspend_views(mut conn: bf_sqlite.Conn, views: [CarryView]) needs { std.sys.Fs } fails { Error } {
+    let at = views.len()
+    while at > 0 {
+        at -= 1
+        let triggers = existing_triggers(mut conn, views[at].name)?
+        if !triggers.is_empty() {
+            fail invalid("cannot suspend view '${views[at].name}' without losing its triggers: ${std.text.join(triggers, ", ")}")
+        }
+        let quoted = views[at].name.replace("\"", "\"\"")
+        sqlite_exec(mut conn, "DROP VIEW IF EXISTS \"$quoted\"")?
+    }
+}
+
+/// Put the carried views back, then read each one the way the next client will. A definition the
+/// rebuild cannot satisfy is a broken dependency, and refusing it here rolls the swap back instead
+/// of committing a view that errors on every query.
+priv fn restore_views(mut conn: bf_sqlite.Conn, views: [CarryView], steps: [InputStep]) needs { std.sys.Fs } fails { Error } {
+    let removed: Vec<str> = []
+    for step in steps {
+        push_name(mut removed, std.text.lower(object_after(words_of(step.sql), "drop", "view")))
+    }
+    let present = live_views(mut conn)?
+    for view in views {
+        if holds_view(present, view.name) || holds(removed, std.text.lower(view.name)) {
+            continue
+        }
+        if view.ddl.is_empty() {
+            fail invalid("cannot preserve the view '${view.name}': sqlite_master holds no definition for it, so the rebuild has nothing to recreate")
+        }
+        match try conn.run(view.ddl, []) {
+            .Ok(_) => {},
+            .Err(err) => fail invalid("rebuilding could not put the view '${view.name}' back: ${bf_sqlite.Error.message(err)}; restate it against the rebuilt table or move the rebuild to custom SQL"),
+        }
+    }
+    let back = live_views(mut conn)?
+    for view in views {
+        if !holds_view(back, view.name) {
+            continue
+        }
+        let detail = view_breakage(mut conn, view.name)?
+        if !detail.is_empty() {
+            fail invalid("rebuilding left the view '${view.name}' unable to read the schema: $detail; the swap only preserves a view whose columns still resolve, so restate it after the swap or move the rebuild to custom SQL")
+        }
+    }
+}
+
+/// Why reading the view fails, or "" when it resolves. Preparing the read resolves the stored body
+/// against the current schema without touching a row, which is all the catalog defers.
+priv fn view_breakage(mut conn: bf_sqlite.Conn, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let quoted = name.replace("\"", "\"\"")
+    match try conn.all("SELECT * FROM \"$quoted\" LIMIT 0", []) {
+        .Ok(_) => "",
+        .Err(err) => bf_sqlite.Error.message(err),
+    }
+}
+
+/// The DDL a live table carries, or .None when the database has no such table. SQLite exposes a
+/// CHECK constraint nowhere else, so this text is what the rebuild is measured against.
+priv fn live_table_ddl(mut conn: bf_sqlite.Conn, table: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_query(mut conn, "SELECT name, sql FROM sqlite_master WHERE type = 'table'")?
+    for row in rows.rows {
+        if same_name(row.values[0].as_text() ?? "", table) {
+            let ddl = row.values[1].as_text() ?? ""
+            if ddl.is_empty() {
+                fail invalid("cannot preserve the CHECK constraints of '$table': sqlite_master holds no definition for it")
+            }
+            return .Some(ddl.clone())
+        }
+    }
+    .None
+}
+
+/// Index of the CREATE TABLE whose result the plan publishes as `name`: it either carries that
+/// name outright or is renamed into it later. The last one before the swap wins, because a table
+/// defined twice is the definition SQLite keeps.
+priv fn publish_slot(steps: [InputStep], name: str) -> Option<u64> {
+    let staging: Vec<str> = []
+    let swap = steps.len()
+    for at in 0..steps.len() {
+        let words = words_of(steps[at].sql)
+        if same_name(renamed_into(words), name) {
+            push_name(mut staging, object_after(words, "alter", "table"))
+            swap = at
+        }
+    }
+    let last: Option<u64> = .None
+    for at in 0..swap {
+        let made = object_after(words_of(steps[at].sql), "create", "table")
+        if made.is_empty() {
+            continue
+        }
+        if same_name(made, name) || holds(staging, made) {
+            last = .Some(at)
+        }
+    }
+    last
+}
+
+/// Copy the CHECK constraints the live table enforces and the rebuild statement leaves out into
+/// that statement, before any step runs. SQLite has no ALTER TABLE ... ADD CONSTRAINT, so the swap
+/// is the last opportunity to protect rules omitted from a hand-written plan.
+priv fn carry_checks(mut conn: bf_sqlite.Conn, mut steps: Vec<InputStep>) -> Vec<CarryCheck> needs { std.sys.Fs } fails { Error } {
+    let carried: Vec<CarryCheck> = []
+    let targets = rebuild_targets(steps.view_of())
+    for table in targets {
+        let .Some(live) = live_table_ddl(mut conn, table)? else { continue }
+        let groups = check_groups(live)?
+        if groups.is_empty() {
+            continue
+        }
+        let .Some(slot) = publish_slot(steps.view_of(), table) else {
+            fail invalid("rebuilding '$table' keeps the CHECK constraint(s) ${std.text.join(groups, ", ")} that SQLite cannot add once a table exists, and this plan has no CREATE TABLE for '$table' to add them to. Declare them in the new definition or move the rebuild to custom SQL.")
+        }
+        let declared: Vec<str> = []
+        let replaced: Set<str> = Set.new()
+        for group in check_groups(steps[slot].sql)? {
+            declared.push(check_key(group)?)
+            let label = check_name(group)?
+            if !label.is_empty() { replaced.insert(label) }
+        }
+        let missing: Vec<str> = []
+        for group in groups {
+            let key = check_key(group)?
+            if !declared.contains(key) && !replaced.contains(check_name(group)?) {
+                missing.push(group.clone())
+                declared.push(key)
+            }
+        }
+        if missing.is_empty() {
+            continue
+        }
+        let patched = append_checks(steps[slot].sql, missing.view_of())?
+        steps[slot].sql = patched
+        carried.push(CarryCheck { table: table.clone(), slot, groups: missing })
+    }
+    carried
+}
+
+/// The table the swap published has to enforce every constraint that was carried into it. Reading
+/// the catalog again catches a plan that defines the table a second time after the patch, while the
+/// swap can still be rolled back.
+priv fn verify_checks(mut conn: bf_sqlite.Conn, carried: [CarryCheck]) needs { std.sys.Fs } fails { Error } {
+    for want in carried {
+        let .Some(live) = live_table_ddl(mut conn, want.table)? else { fail invalid("missing rebuilt table '${want.table}'") }
+        let held: Vec<str> = []
+        for group in check_groups(live)? {
+            held.push(check_key(group)?)
+        }
+        for group in want.groups {
+            if !held.contains(check_key(group)?) {
+                fail invalid("rebuilding '${want.table}' published a table with no $group constraint: the swap took away the CHECK the old table enforced again. Declare it in the definition the swap publishes or move the rebuild to custom SQL.")
+            }
+        }
+    }
+}
+
+/// A staging table that took on a live check fails to build when the rebuild dropped or renamed the
+/// column the constraint names. The driver only reports that column, so say which checks the
+/// applier carried and why they appeared.
+priv fn carried_check(err: Error, carried: [CarryCheck], at: u64) -> Error {
+    for want in carried {
+        if want.slot == at {
+            return invalid("${message(err)}; rebuilding '${want.table}' had to carry ${std.text.join(want.groups, ", ")} from the old table, so restate those constraints in the new definition over the columns that survive, or move the rebuild to custom SQL")
+        }
+    }
+    err.clone()
+}
+
 priv fn exec_step(mut conn: bf_sqlite.Conn, sql: str) needs { std.sys.Fs } fails { Error } {
     match try conn.run(sql, []) {
         .Ok(_) => {},
@@ -381,29 +937,58 @@ priv fn is_session_pragma(name: str) -> bool {
     name == "foreign_keys" || name == "legacy_alter_table"
 }
 
-priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool, rebuild: bool) needs { std.sys.Fs } fails { Error } {
+priv fn run_work(mut conn: bf_sqlite.Conn, mut steps: Vec<InputStep>, nested: bool, rebuild: bool) needs { std.sys.Fs } fails { Error } {
     sqlite_exec(mut conn, if nested { "SAVEPOINT borm_apply" } else { "BEGIN IMMEDIATE" })?
     errdefer rollback_apply(mut conn, nested)
     let carried: Vec<Carry> = []
-    if rebuild { carried = guard_rebuild(mut conn, steps)? }
+    let checks: Vec<CarryCheck> = []
+    let views: Vec<CarryView> = []
+    let targets: Vec<str> = []
+    if rebuild {
+        carried = guard_rebuild(mut conn, steps.view_of())?
+        checks = carry_checks(mut conn, mut steps)?
+        targets = view_targets(steps.view_of())
+        views = dependent_views(mut conn, targets.view_of())?
+    }
+    let suspended = false
     let checked = false
-    for change in steps {
-        let pragma = pragma_parts(change.sql)
+    for at in 0..steps.len() {
+        let pragma = pragma_parts(steps[at].sql)
         let setting = pragma.get_cloned(0) ?? ""
         checked = setting == "foreign_key_check"
         if checked {
             verify_keys(mut conn)?
         } else if !setting.is_empty() {
-            sqlite_query(mut conn, change.sql)?
-        } else if rebuild && !renamed_into(words_of(change.sql)).is_empty() {
-            rename_staging(mut conn, change.sql)?
+            sqlite_query(mut conn, steps[at].sql)?
         } else {
-            exec_step(mut conn, change.sql)?
+            if rebuild && !suspended && destroys_target(steps[at].sql, targets.view_of()) {
+                suspend_views(mut conn, views.view_of())?
+                suspended = true
+            }
+            if suspended {
+                let dropped = object_after(words_of(steps[at].sql), "drop", "view")
+                if !dropped.is_empty() && holds_view(views, dropped) && !holds_view(live_views(mut conn)?, dropped) {
+                    // The swap has already removed this view. restore_views honors the explicit drop.
+                    continue
+                }
+            }
+            if rebuild && !renamed_into(words_of(steps[at].sql)).is_empty() {
+                rename_staging(mut conn, steps[at].sql)?
+            } else {
+                match try exec_step(mut conn, steps[at].sql) {
+                    .Ok(_) => {},
+                    .Err(err) => fail carried_check(err, checks, at),
+                }
+            }
         }
     }
     if !checked {
         verify_keys(mut conn)?
     }
+    if suspended {
+        restore_views(mut conn, views.view_of(), steps.view_of())?
+    }
+    verify_checks(mut conn, checks.view_of())?
     verify_carried(mut conn, carried)?
     sqlite_exec(mut conn, if nested { "RELEASE borm_apply" } else { "COMMIT" })?
 }
@@ -414,6 +999,14 @@ priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool, reb
 /// A rebuild requires every live trigger to be recreated on the
 /// rebuilt table after the swap, and re-reads the catalog before committing to confirm
 /// each one came back on that table.
+///
+/// A rebuild also keeps schema the plan cannot speak of. Views reading a destroyed table go with
+/// it, so they are dropped inside the swap transaction, recreated once the rebuilt table is
+/// published, and read back before the commit; a view the new schema cannot satisfy refuses the
+/// swap. CHECK constraints the rebuild statement leaves out are copied into it before it runs, and
+/// the published table is checked for them too. Anything that cannot be handed back rolls the
+/// transaction back and restores the caller's PRAGMAs. The statements the applier adds are not part
+/// of the returned plan text.
 pub fn apply_plan(mut conn: bf_sqlite.Conn, changes: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     let steps = decode_steps(changes)?
     let executed: Vec<str> = []
@@ -451,10 +1044,10 @@ pub fn apply_plan(mut conn: bf_sqlite.Conn, changes: str) -> Vec<str> needs { st
         if legacy >= 0 {
             sqlite_exec(mut conn, "PRAGMA legacy_alter_table = OFF")?
         }
-        run_work(mut conn, work, nested, rebuild)?
+        run_work(mut conn, mut work, nested, rebuild)?
         pragma_restore(mut conn, foreign, legacy)?
     } else {
-        run_work(mut conn, work, nested, rebuild)?
+        run_work(mut conn, mut work, nested, rebuild)?
     }
     executed
 }

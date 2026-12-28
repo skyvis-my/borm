@@ -27,7 +27,8 @@ pub enum ListOp {
 pub enum Predicate {
     /// `"col" = $n` and friends. A `.Null` operand is refused at build, since it matches no row.
     Cmp(Op, str, Value)
-    /// `"col" IN ($1, $2)`.
+    /// `"col" IN ($1, $2)`. A `.Null` member is refused at build with `BuildError.NullListMember`, since
+    /// it matches no row and, under `NOT IN`, none of the others either.
     List(ListOp, str, Vec<Value>)
     /// `"col" IS NULL`, or `IS NOT NULL` when `negated`.
     Null { column: str, negated: bool = false }
@@ -45,6 +46,9 @@ pub fn Predicate.cmp(op: Op, column: str, move v: Value) -> Predicate {
     .Cmp(op, column.clone(), v)
 }
 
+/// `"col" IN (..)` or `"col" NOT IN (..)` over `vs`. A null in `vs` never matches a row, and under
+/// `NOT IN` it makes the whole list match nothing, so it is refused at build with
+/// `BuildError.NullListMember`; the null rows are tested with `is_null` or `is_not_null`.
 pub fn Predicate.list(op: ListOp, column: str, move vs: Vec<Value>) -> Predicate {
     .List(op, column.clone(), vs)
 }
@@ -108,6 +112,16 @@ priv fn Op.null_test(o: Op) -> str {
     }
 }
 
+/// What to write instead of listing NULL. Under `IN` a null member is only dead weight, so the fix is to
+/// drop it and reach the null rows with their own test; under `NOT IN` a single null swallows the whole
+/// list, so the null rows have to be excluded by name.
+priv fn ListOp.null_member(o: ListOp) -> str {
+    match o {
+        .In => "a list of non-null values, or is_null for the null rows",
+        .NotIn => "is_not_null, with a list of non-null values",
+    }
+}
+
 /// How many binds this predicate contributes, before it is rendered.
 pub fn Predicate.bind_count(p: Predicate) -> u64 {
     match p {
@@ -145,6 +159,14 @@ priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Pre
         }
         .List(op, column, vs) => {
             if vs.len() == 0 { fail .EmptyList { column: column.clone() } }
+            // Refused before the column is resolved, exactly as a null comparison is, so a list carrying a
+            // null reads as the defect it is on a table that declares no columns to check against, and
+            // before any member's kind is looked at, so the report names the null rather than whatever
+            // happened to sit earlier in the list.
+            match (vs.find_index { v => v is .Null }) {
+                .Some(index) => fail .NullListMember { column: column.clone(), op, index, instead: op.null_member() },
+                .None => {}
+            }
             check_column(t, column)?
             sql.push(d.quote(column)?)
             sql.push(" ")

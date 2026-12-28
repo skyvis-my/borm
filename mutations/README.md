@@ -61,7 +61,8 @@ pub struct Query {
 | `strict.blood` | `Update.build_strict`/`build_strict_upto`/`confirm_all_rows`, same on `Delete` |
 | `concurrency.blood` | `Versioned`, `ApplyError`, `Update.bump_version`/`bump_version_upto`, `Versioned.verify` |
 | `query.blood` | `Query`, `Prepared`, `Returning` |
-| `error.blood` | `BuildError` (27 variants) |
+| `bulk_plan.blood` | `Backend`, `BulkLimits`, `BulkMethod`, `Decline`, `CopySpec`, `LoopSpec`, `BulkPlan`, `Insert.plan`/`plan_upto`/`split_plan`/`split_plan_upto`, `round_trips`/`statements`/`queries`/`needs_transaction` |
+| `error.blood` | `BuildError` (30 variants) |
 
 ## Feature matrix
 
@@ -93,6 +94,7 @@ with no declared columns, which exercises the unchecked path.
 | Version guard matches, increments in SQL, and verifies the row count | yes | yes | `concurrency_tests.blood` |
 | `= <> < <= > >=`, `IN`/`NOT IN`, `IS [NOT] NULL` | yes | yes | `predicate_tests.blood` |
 | A comparison against `NULL`, refused with an operator-specific suggestion | refused (`NullCompare`) | refused | `predicate_tests.blood` |
+| A membership list holding `NULL`, refused with the member's index and a per-operator suggestion | refused (`NullListMember`) | refused | `predicate_tests.blood`, `mysql_tests.blood` |
 | `AND`/`OR`/`NOT` groups, parenthesised | yes | yes | `predicate_tests.blood` |
 | Raw SQL fragment | yes, no placeholders | yes, no placeholders | `predicate_tests.blood`, `insert_tests.blood` |
 
@@ -109,7 +111,10 @@ the name to the server, so counting marks over finished text is not a bind check
 Negative fixtures cover, per file: unknown column, empty column name, duplicate column, column list
 vs row shape, two rows naming the same key tuple (`DuplicateKeys`, across a chunk boundary too), wrong value kind (both kinds named in the error), null into a required column, a
 required column left uncovered, empty membership list, empty group, a comparison against null
-(`NullCompare` suggests `is_null`, `is_not_null` or a non-null bound, while an assignment may still bind null), bind
+(`NullCompare` suggests `is_null`, `is_not_null` or a non-null bound, while an assignment may still bind null), a
+null member in an `IN`/`NOT IN` list (`NullListMember` names the operator and the member's index, and suggests a
+non-null list because a null member matches no row on its own and, under `NOT IN`, takes the rest of the list with
+it), bind
 ceiling, a row that cannot fit any chunk, and a placeholder smuggled into raw SQL.
 
 Type checking is *not* the compiler's here: `Value` is a closed sum, so the shape of a bind is known
@@ -144,6 +149,37 @@ scoped to the whole table by opt-in may land any positive count, which `verify` 
 does not run statements, so the count comes from the caller's driver: `pg` reports `rows_affected`,
 MySQL reports `changes`. Versions are `i64` only, and a guarded write expects one statement — a retry
 loop re-reads and rebuilds.
+
+## Bulk insert plans
+
+`Insert.plan` decides *how* a bulk insert is sent and hands back statements `Insert.chunks_upto`
+rendered, so a plan is executable rather than advisory. Each backend has one preferred method, and it is
+declined only for a capability that method cannot carry — never silently:
+
+| Backend | Preferred | Declined for | Fallback |
+|---|---|---|---|
+| PostgreSQL | `COPY ... FROM STDIN` | `RETURNING`, `ON CONFLICT`, an all-defaults row | `MultiValue` chunks |
+| MySQL 8 | `INSERT` multi-values | — | — |
+| SQLite | prepared loop: one prepare, one bind per row | no row to bind | one `INSERT ... DEFAULT VALUES` |
+| D1 | one atomic `batch()` | — | — |
+
+- `COPY` carries no placeholders, so it is the one bulk path not capped by the parameter count: a load
+  wider than 65,535 binds stays one statement where the `INSERT` fallback splits.
+- A loop's `LoopSpec.rows[r]` is the whole bind list for one execution — the row's cells, then the
+  conflict clause's binds repeated, because that clause binds by position. `statement` is the single-row
+  shape, so a driver prepares once.
+- A D1 batch is the only all-or-nothing multi-statement call it has, so `plan` refuses with
+  `BatchTooLarge` when the chunks exceed `limits.statements`; `split_plan` takes the split and
+  `needs_transaction` reports it. Chunks stay legal against D1 preflight: numbered `?1..?N`, dense in
+  bind order.
+- D1 has no reliable `RETURNING`, so a plan for it refuses one as `BackendRefused`. The same insert plans
+  through `.Sqlite`, where the text is legal, for a build that answers with rows.
+- Chunking an upsert does not move the answer on SQLite or D1 — a later row wins in statement order
+  either way — while PostgreSQL's refusal of one command touching a row twice is checked across the whole
+  batch. `plan` runs that check before cutting, so it fails on the same rows at any ceiling.
+- `BulkLimits` defaults to 65,535 binds on PostgreSQL and MySQL, 32,766 on SQLite, and 99 binds across 100
+  statements on D1 — the published hosted bind count, one below what the local workerd build answers for.
+  Text-size ceilings (`max_allowed_packet`, D1's per-statement bytes) stay the driver's.
 
 ## Execution and limits
 

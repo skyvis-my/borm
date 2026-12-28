@@ -34,17 +34,22 @@ pub fn preflight(b: Batch) -> Plan fails { D1Error } {
         wire_bytes: 0,
         reading: 0
     }
-    for st in b.stmts {
-        if bf_d1.sql.statement_count(st.sql) != 1 {
-            fail D1Error.with_detail(.PreflightSql, "one statement per prepare")
+    // Only SQL shape can be shared. Validate every bind set independently.
+    let arity: u32 = 0
+    for i in 0..b.stmts.len() {
+        let st = b.stmts.get_view(i) ?? fail D1Error.new(.EnvelopeBad)
+        if i == 0 || st.sql != b.stmts[i - 1].sql {
+            if bf_d1.sql.statement_count(st.sql) != 1 {
+                fail D1Error.with_detail(.PreflightSql, "one statement per prepare")
+            }
+            arity = bf_d1.sql.check(st.sql)?.max_index
         }
-        let params = bf_d1.sql.check(st.sql)?
-        if params.max_index > b.limits.max_binds {
+        if arity > b.limits.max_binds {
             fail D1Error.with_detail(.PreflightBindCount, "too many bind indexes")
         }
         // A numbered placeholder binds by index, so the list must cover 1..=max_index
         // even when some indexes appear only once or not at all in source order.
-        if st.binds.len() != params.max_index.to_u64() {
+        if st.binds.len() != arity.to_u64() {
             fail D1Error.with_detail(.PreflightBindCount, "binds do not match ?NNN indexes")
         }
         if st.sql.len() > b.limits.max_statement_bytes.to_u64() {
@@ -52,8 +57,8 @@ pub fn preflight(b: Batch) -> Plan fails { D1Error } {
         }
         plan.sql_bytes += st.sql.len().to_u32()
         plan.binds += st.binds.len().to_u32()
-        if params.max_index > plan.max_index {
-            plan.max_index = params.max_index
+        if arity > plan.max_index {
+            plan.max_index = arity
         }
         if st.wants_rows() {
             plan.reading += 1

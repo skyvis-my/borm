@@ -15,16 +15,48 @@ pub fn copy_out(mut conn: pg.Conn, sql: str) -> Vec<Vec<u8>> needs { std.sys.Net
     pg.Conn.copy_out_chunks(mut conn, sql)?
 }
 
+/// Deliver borrowed COPY payloads one at a time. Copy a chunk to retain it.
+/// On consumer failure the driver drains to ReadyForQuery or closes the
+/// connection if draining fails, then propagates the original error.
+pub fn copy_out_stream(mut conn: pg.Conn, sql: str, callback: |[u8]| -> () from { callback } fails E) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    pg.Conn.copy_out(mut conn, sql) { chunk => callback(chunk)? }?
+}
+
 /// Loads `rows` into `table(columns)` in one `COPY`, with each row's cells bound in column order.
 ///
 /// A cell is the same native bind as `$n` in `query`: `.None` becomes `NULL` (`\N`), text-format
 /// payloads are escaped, and a binary payload fails rather than being mangled. Returns rows loaded.
 pub fn copy_rows(mut conn: pg.Conn, table: str, columns: [str], move rows: Vec<Vec<pg.Param>>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     let sql: str = copy_stmt(table, columns, false)?
-    let payload: Vec<u8> = copy_payload(rows)?
-    let chunks: Vec<Vec<u8>> = []
-    chunks.push(move payload)
-    pg.Conn.copy_in_chunks(mut conn, sql, chunks)?
+    // Reject malformed input before starting COPY, including in a caller's
+    // transaction. The encoded working set is one chunk plus one wide row.
+    for row in rows {
+        if row.len() != columns.len() { fail pg.Error.Protocol("bf_postgres: COPY row width mismatch") }
+        for cell in row {
+            if cell.bytes is .Some(data) {
+                if cell.binary { fail pg.Error.Unsupported("bf_postgres: COPY text cannot carry a binary bind") }
+                if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() {
+                    fail pg.Error.Unsupported("bf_postgres: COPY text cannot carry NUL")
+                }
+            }
+        }
+    }
+    let at: u64 = 0
+    pg.Conn.copy_in(mut conn, sql, |mut out: Vec<u8>| -> bool {
+        while at < rows.len() && out.len() < 65536 {
+            let row: [pg.Param] = rows[at]
+            for c in 0..row.len() {
+                if c > 0 { out.push('\t') }
+                match row[c].bytes {
+                    .None => out.push_str("\\N")
+                    .Some(bytes) => copy_text(bytes, mut out)
+                }
+            }
+            out.push('\n')
+            at += 1
+        }
+        out.len() > 0
+    })?
 }
 
 /// Reads `table(columns)` out through `COPY ... TO STDOUT`.
@@ -51,39 +83,11 @@ priv fn copy_stmt(table: str, columns: [str], to_stdout: bool) -> str fails { pg
     out.to_str() catch { err => fail pg.Error.Codec("bf_postgres: copy header is not utf8") }
 }
 
-/// Renders rows in COPY text format: tab-separated fields, one newline per row.
-priv fn copy_payload(rows: [Vec<pg.Param>]) -> Vec<u8> fails { pg.Error } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    for r in 0..rows.len() {
-        let row: [pg.Param] = rows[r]
-        for c in 0..row.len() {
-            if c > 0 { out.push_byte('\t') }
-            copy_cell(row[c], mut out)?
-        }
-        out.push_byte('\n')
-    }
-    out.into_vec()
-}
-
-/// Appends one cell, or `\N` for `NULL`.
-priv fn copy_cell(p: pg.Param, mut out: std.bytes.Bytes) fails { pg.Error } {
-    match p.bytes {
-        .None => out.push_str("\\N"),
-        .Some(bytes) => {
-            if p.binary {
-                fail pg.Error.Unsupported("bf_postgres: COPY text cannot carry a binary bind")
-            }
-            copy_text(bytes, mut out)?
-        }
-    }
-}
-
 /// Escapes a field for COPY text format, where a backslash already introduces an escape.
-priv fn copy_text(data: [u8], mut out: std.bytes.Bytes) fails { pg.Error } {
+priv fn copy_text(data: [u8], mut out: Vec<u8>) {
     for i in 0..data.len() {
         let c: u8 = data[i]
         match c {
-            0 => fail pg.Error.Unsupported("bf_postgres: COPY text cannot carry NUL"),
             '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
@@ -91,7 +95,7 @@ priv fn copy_text(data: [u8], mut out: std.bytes.Bytes) fails { pg.Error } {
             8 => out.push_str("\\b"),
             11 => out.push_str("\\v"),
             12 => out.push_str("\\f"),
-            _ => out.push_byte(c)
+            _ => out.push(c)
         }
     }
 }

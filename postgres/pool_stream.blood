@@ -1,0 +1,109 @@
+/// Pooled streaming: a cursor fold that leases its connection and hands it back checked.
+///
+/// `stream.blood` folds on a connection the caller owns outright, which is the right shape for a long
+/// read on a dedicated session and the wrong one for a service that keeps its connections in a `Pool`:
+/// `Cursor.open` takes the connection by move, so a call site would have to dismantle a `Lease` to feed
+/// one and could strand the pool slot on the way out. This layer owns that hand-off. `Pool.fold` leases,
+/// declares, folds and returns the lease, so no way a read ends — drained, stopped early, capped, a
+/// refused declaration, a failed fetch — leaves a slot checked out, a cursor open or a transaction
+/// unfinished.
+///
+/// The hand-back is checked rather than assumed. A fold that ended without a fault is classified from the
+/// state the driver already holds, so it is released like any other pooled operation. A fold that ended
+/// in a fault pays one probe round trip first: a `FETCH` that died mid-read can leave the socket
+/// half-consumed while the session still looks idle, and the next borrower must not inherit that. Either
+/// way the outcome carries the verdict the pool reached, so a caller that treats a retired connection as
+/// an incident can see it without reading `Pool` counters.
+namespace bf_postgres
+
+/// What the pool did with the connection a pooled fold was running on.
+@derive(Copy, Eq, Show)
+pub enum HandBack {
+    /// Reset under the pool's policy and idle in the pool, so the next acquire takes this same session
+    /// and pays no handshake.
+    Pooled,
+    /// Closed rather than pooled: the connection was dead, half-read or still holding a transaction, the
+    /// session reset failed, or the pool had no room left for it. The next acquire opens a replacement,
+    /// which is visible as `Pool.created`.
+    Retired
+}
+
+/// A pooled fold's outcome, with its lease already handed back.
+///
+/// The counts mean what they mean in `Fold`: `rows` is the rows `step` saw, `batches` the fetches that
+/// returned them. Unlike an unpooled fold, no connection travels out with the result — `Pool.fold` put it
+/// back, and `handed` reports where it went.
+pub enum Folded<A: Discard> {
+    /// Ended cleanly, for the reason `end` gives. The cursor block was rolled back before the lease went
+    /// back, so a `Pooled` verdict means the next borrower finds a session with nothing pending.
+    Done { acc: A, rows: u64, batches: u64, end: FoldEnd, handed: HandBack },
+    /// The declaration was refused or a `fetch` failed. `acc` and the counts stand as of the last row
+    /// taken, and are `init` and zero when the cursor never opened.
+    Failed { acc: A, rows: u64, batches: u64, error: pg.Error, handed: HandBack }
+}
+
+/// Streams `stmt` on a leased connection, folding `batch` rows per `FETCH` into the accumulator.
+///
+/// The pooled counterpart of `Cursor.fold`: same `step` callback, same `max_rows` cap (`0` for no cap),
+/// same bounded memory and one round trip per batch, and the same rollback rather than a commit — this is
+/// a read, and a connection that goes back to a shared pool must not publish what it streamed. A caller
+/// that needs `finish`'s commit path opens the cursor on a connection it owns.
+///
+/// Fails only before the lease exists: `pool.Error.Full` at capacity, `pool.Error.Closed` once the pool is
+/// closed, or the `pg.Error` of the connection this acquire had to open. Every failure from the read
+/// itself arrives inside `Folded`, lease handed back, because the lease cannot be returned through a `?`.
+pub fn Pool.fold<A>(
+    mut p: Pool,
+    stmt: Stmt,
+    params: [pg.Param],
+    batch: u64,
+    move init: A,
+    max_rows: u64,
+    step: |mut A, move Vec<Option<Vec<u8>>>| -> Step from { step }
+) -> Folded<A> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+    // Nothing may fail between the acquire and the hand-back, or the pool slot leaves with the error.
+    let lease: Lease = p.acquire()?
+    let Lease { conn, ticket } = move lease
+    let opened: CursorOpen = Cursor.open(move conn, stmt, params, batch)
+    match move opened {
+        .Failed{ conn: back, error } => {
+            let handed: HandBack = p.give_back(move ticket, move back, false)
+            .Failed { acc: init, rows: 0, batches: 0, error, handed }
+        },
+        .Opened(cur) => {
+            let made: Fold<A> = cur.fold(move init, max_rows, step)
+            match move made {
+                .Done{ acc, rows, batches, end, conn: back } => {
+                    let handed: HandBack = p.give_back(move ticket, move back, true)
+                    .Done { acc, rows, batches, end, handed }
+                },
+                .Failed{ acc, rows, batches, conn: back, error } => {
+                    let handed: HandBack = p.give_back(move ticket, move back, false)
+                    .Failed { acc, rows, batches, error, handed }
+                }
+            }
+        }
+    }
+}
+
+/// Returns the ticket with its connection, releasing what is fit to hand on and retiring the rest, and
+/// reports which happened. `clean` says the fold ended without a fault. See `Pool.fold`.
+///
+/// The two branches cost different things, and the difference is the point. A clean fold's connection has
+/// just taken a `ROLLBACK` round trip, so its idle, unclosed state is already confirmed and
+/// `Pool.release` can decide from the driver's own state. A faulted one has not: `Cursor.abort` ignores
+/// whether its `ROLLBACK` landed, so `Pool.settle` asks the server before the connection joins the idle
+/// set, and its verdict is the one the pool acted on rather than one read off a counter.
+priv fn Pool.give_back(mut p: Pool, move ticket: pool.LeaseTicket, move conn: pg.Conn, clean: bool) -> HandBack needs { std.sys.Net, std.sys.Poll } {
+    let lease: Lease = Lease { conn: move conn, ticket: move ticket }
+    if !clean {
+        let verdict: Health = p.settle(move lease)
+        return if verdict is .Reusable { .Pooled } else { .Retired }
+    }
+    let sane: bool = lease.health().is_reusable()
+    let idle: u64 = p.stats().idle
+    if sane { p.release(move lease) } else { p.discard(move lease) }
+    // `release` keeps its own counsel about the reset and about a pool that turned the connection away,
+    // so the verdict comes from whether an idle connection actually appeared.
+    if sane && p.stats().idle > idle { .Pooled } else { .Retired }
+}

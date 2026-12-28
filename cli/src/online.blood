@@ -165,6 +165,9 @@ pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
         live_schema(p, url, false)?
     }
     let declared = renames(p, args)?
+    if p.dialect == "sqlite" || p.dialect == "d1" {
+        target.model = preserve_live_checks(actual, target.model)
+    }
     let steps = plan_steps(actual, target.model, declared)?
     if mysql {
         for step in steps {
@@ -207,6 +210,9 @@ pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
     if mysql && !steps.is_empty() {
         human.push("  MySQL commits each DDL statement separately. Earlier changes remain if a later step fails.\n")
     }
+    let script = if p.dialect == "sqlite" || p.dialect == "d1" {
+        view_safe_sql(p, url, steps, dry)?
+    } else { render_sql(steps, false, []) }
     if dry || steps.is_empty() { return report(data, human) }
     let started = std.sys.Clock.now()
     if mysql {
@@ -226,7 +232,7 @@ pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
             } }
         }
     } else {
-        push_sql(p, url, render_sql(steps, false, []))?
+        push_sql(p, url, script)?
     }
     let out = with_fields(data, [("executed", object([
         ("statements", unsigned(if mysql { steps.len() } else { statements(steps).len() })), ("elapsedMs", unsigned((std.sys.Clock.now() - started) / 1_000_000)),

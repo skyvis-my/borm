@@ -1,0 +1,277 @@
+namespace bf_d1.tests.encoding
+
+// The request encoder has two destinations: an appending `std.bytes.Bytes`, which is what
+// `bf_d1.run` hands to the exchange, and a caller-sized span, which is what the Worker writes
+// straight into linear memory. They are two writers over one layout, so the property worth
+// testing is not whether each looks right on its own but whether they agree exactly, on every
+// shape a caller can build. A byte of disagreement is a frame D1 misparses, or host memory
+// written past the region the host allocated for it.
+//
+// Every fixture below avoids the byte 0xA5 so the sentinel test can tell an unwritten hole from
+// payload content.
+
+priv fn values() -> Vec<bf_d1.Value> {
+    [
+        bf_d1.Value.Null,
+        bf_d1.Value.Int(0),
+        bf_d1.Value.Int(-4_294_967_297),
+        bf_d1.Value.Int(bf_d1.SAFE_INT),
+        bf_d1.Value.Real(0.0),
+        bf_d1.Value.Real(-1.25),
+        bf_d1.Value.Text(""),
+        bf_d1.Value.Text("plain"),
+        bf_d1.Value.Text("twó — 漢字"),
+        bf_d1.Value.Blob(Vec.new<u8>()),
+        bf_d1.Value.Blob([1u8, 2, 3, 4].to_vec())
+    ]
+}
+
+/// A statement that binds `n` values needs `n` placeholders: preflight refuses a bind list that
+/// does not cover 1..=max_index, so the fixture has to be a batch that can actually be sent.
+priv fn binding(n: u32, head: str) -> bf_d1.Statement {
+    let st = bf_d1.Statement.new(head.clone())
+    st.placeholders(n)
+    st
+}
+
+priv fn shapes() -> Vec<bf_d1.Batch> {
+    let out: Vec<bf_d1.Batch> = []
+
+    let bare = bf_d1.Batch.new()
+    bare.add(bf_d1.Statement.new("SELECT 1"))
+    out.push(move bare)
+
+    let every = bf_d1.Batch.new()
+    let wide = binding(values().len().to_u32(), "SELECT ")
+    for v in values() {
+        wide.bind(v.clone())
+    }
+    every.add(wide)
+    out.push(move every)
+
+    let many = bf_d1.Batch.new()
+    for i in 0..40 {
+        let st = bf_d1.Statement.meta("INSERT INTO t (a, b) VALUES (?1, ?2)")
+        st.bind_i64(i.to_i64())
+        st.bind_text("row-$i")
+        many.add(st)
+    }
+    out.push(move many)
+
+    let named = bf_d1.Batch.new()
+    let sel = bf_d1.Statement.new("SELECT a FROM t WHERE b = ?1")
+    sel.asking_rows_named()
+    sel.bind_text("x")
+    named.add(sel)
+    named.independent()
+    named.scan_limit(4096)
+    named.continue_from("pos-9")
+    out.push(move named)
+
+    let big = bf_d1.Batch.new()
+    let blob = bf_d1.Statement.new("UPDATE t SET v = ?1 WHERE k = ?2")
+    blob.bind_blob(Vec.filled(9000, 27u8))
+    blob.bind_i64(7)
+    big.add(blob)
+    out.push(move big)
+    out
+}
+
+priv fn text(buf: [u8], at: u64, len: u64) -> str {
+    std.text.from_utf8_slice(buf[at..at + len]) ?? ""
+}
+
+/// Offset just past the cell whose tag byte is at `at`. Text and blob are read by their own
+/// prefix, so this cannot be a fixed stride.
+priv fn skip_cell(buf: [u8], at: u64) -> u64 {
+    let tag = bf_d1.codec.u8_at(buf, at).unwrap_or(0)
+    if tag == bf_d1.TAG_NULL {
+        return at + 1
+    }
+    if tag == bf_d1.TAG_INT || tag == bf_d1.TAG_REAL {
+        return at + 9
+    }
+    let (o, l) = bf_d1.codec.span_at(buf, at + 1).unwrap_or((0, 0))
+    o + l
+}
+
+/// Offset just past the bookmark, which is a flag byte and, only when one is present, the
+/// length-prefixed string after it. An absent bookmark costs one byte and no prefix.
+priv fn past_bookmark(buf: [u8], b: bf_d1.Batch) -> Option<u64> {
+    let flag = bf_d1.codec.u8_at(buf, 14).unwrap_or(9)
+    if flag != (if b.bookmark.is_some() { 1 } else { 0 }) {
+        return .None
+    }
+    if !b.bookmark.is_some() {
+        return .Some(15)
+    }
+    let (o, l) = bf_d1.codec.span_at(buf, 15).unwrap_or((0, 0))
+    if text(buf, o, l) != (b.bookmark ?? "") {
+        return .None
+    }
+    .Some(o + l)
+}
+
+/// Walks a finished frame using only the readers, so an encoder and a size function that are
+/// wrong in the same way twice still fail here. The walk has to land on the end of the buffer:
+/// the envelope describes all of itself and nothing more.
+priv fn reads_back(buf: [u8], b: bf_d1.Batch) -> bool {
+    if bf_d1.codec.u32_at(buf, 0) != .Some(bf_d1.REQ_MAGIC) {
+        return false
+    }
+    // The version and the mode are the two halves of one u16 store; read them back apart.
+    if bf_d1.codec.u8_at(buf, 4) != .Some(bf_d1.WIRE_VERSION) {
+        return false
+    }
+    if bf_d1.codec.u8_at(buf, 5) != .Some(bf_d1.BatchMode.tag(b.mode)) {
+        return false
+    }
+    if bf_d1.codec.u32_at(buf, 6) != .Some(b.stmt_count()) {
+        return false
+    }
+    if bf_d1.codec.u32_at(buf, 10) != .Some(b.rows_read_limit) {
+        return false
+    }
+    let at: u64 = past_bookmark(buf, b).unwrap_or(0)
+    for st in b.stmts {
+        let (so, sl) = bf_d1.codec.span_at(buf, at).unwrap_or((0, 0))
+        if text(buf, so, sl) != st.sql {
+            return false
+        }
+        at = so + sl
+        if bf_d1.codec.u8_at(buf, at) != .Some(st.returns.tag()) {
+            return false
+        }
+        at += 1
+        if bf_d1.codec.u32_at(buf, at) != .Some(st.binds.len().to_u32()) {
+            return false
+        }
+        at += 4
+        for v in st.binds {
+            if bf_d1.codec.u8_at(buf, at).unwrap_or(0xff) != v.tag() {
+                return false
+            }
+            at = skip_cell(buf, at)
+        }
+    }
+    at == buf.len()
+}
+
+test "every encoder writes the same bytes for the same batch" {
+    for b in shapes() {
+        let want = bf_d1.encode_request_vec(b)?
+        let appended = std.bytes.Bytes.new()
+        bf_d1.encode_request(b, mut appended)?
+        // Equal lengths first: a comparison that passes on a truncated prefix is the bug.
+        assert appended.len() == want.len()
+        assert appended.view_of() == want.view_of()
+        let span: Vec<u8> = Vec.filled(bf_d1.request_size(b), 0u8)
+        let written = bf_d1.encode_request_span(b, mut span.view_of_mut())?
+        assert written == want.len()
+        assert span.view_of() == want.view_of()
+        assert reads_back(span.view_of(), b)
+        assert reads_back(want.view_of(), b)
+    }
+}
+
+test "the span encoder fills every byte it claims to write" {
+    // A hole here means `request_size` counted a width the layout never wrote, and the host would
+    // send whatever was already sitting in that part of linear memory as if it were ours.
+    for b in shapes() {
+        let plan = bf_d1.preflight(b)?
+        let buf: Vec<u8> = Vec.filled(plan.wire_bytes.to_u64(), 0xA5)
+        let written = bf_d1.encode_request_span(b, mut buf.view_of_mut())?
+        assert written == plan.wire_bytes.to_u64()
+        assert written == bf_d1.request_size(b)
+        for k in 0..written {
+            assert buf[k] != 0xA5
+        }
+    }
+}
+
+test "a destination shorter than the request is refused, not overrun" {
+    let b = shapes()[0]
+    let need = bf_d1.request_size(b)
+    let short: Vec<u8> = Vec.filled(need - 1, 0u8)
+    let outcome: Result<u64, bf_d1.D1Error> = try bf_d1.encode_request_span(b, mut short.view_of_mut())
+    let code = match outcome {
+        .Err(e) => e.code
+        .Ok(_) => bf_d1.Code.Ok
+    }
+    assert code == bf_d1.Code.EnvelopeBad
+    // Refused means untouched: the host reads the buffer back on any non-negative return, so a
+    // half-written frame is worse than no frame at all.
+    assert short.view_of() == Vec.filled(need - 1, 0u8).view_of()
+    let exact: Vec<u8> = Vec.filled(need, 0u8)
+    assert bf_d1.encode_request_span(b, mut exact.view_of_mut())? == need
+}
+
+test "repeated encodes into one buffer never reallocate it" {
+    // The reason the appending path takes a caller's buffer at all: a sender that keeps its
+    // scratch pays for the payload and nothing else. A capacity that moves between rounds means
+    // the encoder grew, which is the allocation this path exists to avoid.
+    let out = std.bytes.Bytes.new()
+    for b in shapes() {
+        bf_d1.encode_request(b, mut out)?
+    }
+    let high = out.cap()
+    for round in 0..3 {
+        for b in shapes() {
+            out.clear()
+            bf_d1.encode_request(b, mut out)?
+            assert out.cap() == high
+            assert out.len() == bf_d1.request_size(b)
+            round.black_box()
+        }
+    }
+}
+
+test "the worker export and the span encoder agree on every case" {
+    // Pins the JS ABI. `bf_d1_case_request` is what the Worker actually calls, so asserting it
+    // yields the identical frame for the identical batch is what stands between a change to the
+    // encoder and a host still parsing the old offsets.
+    let probe: Vec<u8> = []
+    let seen: u32 = 0
+    for case in 0..bf_d1.harness.CASE_COUNT {
+        if bf_d1.harness.expects_preflight(case) {
+            continue
+        }
+        let size = bf_d1.wasm.case_request(case, 4242, [], mut probe.view_of_mut())
+        if size < 0 {
+            continue
+        }
+        let via_export: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+        assert bf_d1.wasm.case_request(case, 4242, [], mut via_export.view_of_mut()) == size
+        let b = bf_d1.harness.build(case, 4242, [])?
+        let via_span: Vec<u8> = Vec.filled(bf_d1.request_size(b), 0u8)
+        assert bf_d1.encode_request_span(b, mut via_span.view_of_mut())? == via_export.len()
+        assert via_span.view_of() == via_export.view_of()
+        seen += 1
+    }
+    // A loop that matched nothing would satisfy every assertion above forever.
+    assert seen > 0
+}
+
+test "a bind of every kind survives the span encoder intact" {
+    let b = bf_d1.Batch.new()
+    let st = binding(values().len().to_u32(), "SELECT ")
+    for v in values() {
+        st.bind(v.clone())
+    }
+    b.add(st)
+    let buf: Vec<u8> = Vec.filled(bf_d1.request_size(b), 0u8)
+    let written = bf_d1.encode_request_span(b, mut buf.view_of_mut())?
+    assert written == buf.len()
+    let (so, sl) = bf_d1.codec.span_at(buf.view_of(), 15).unwrap_or((0, 0))
+    assert sl == b.stmts[0].sql.len()
+    // Past the sql, its returns tag and the bind count.
+    let at: u64 = so + sl + 1 + 4
+    let walked: u64 = 0
+    for v in values() {
+        assert bf_d1.codec.u8_at(buf.view_of(), at).unwrap_or(0xff) == v.tag()
+        at = skip_cell(buf.view_of(), at)
+        walked += 1
+    }
+    assert walked == values().len()
+    assert at == written
+}

@@ -1,0 +1,39 @@
+namespace bf_cli
+
+/// SQLite reparses views between DROP and RENAME, while their table is
+/// temporarily absent. Suppress rewriting only for that pair, then prepare
+/// every view against the final schema before the transaction can commit.
+priv fn view_safe_sql(p: Project, url: str, steps: [std.json.Value], dry: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    let rebuild = false
+    for step in steps {
+        if txt(step, "operation") == "rebuild_swap" { rebuild = true }
+    }
+    if !rebuild { return render_sql(steps, false, []) }
+    let raw = run("sqlite3", ["-batch", "-readonly", "-json", "-init", "/dev/null", "--", url.clone(),
+        "SELECT name FROM sqlite_master WHERE type='view' ORDER BY name"])?
+    if raw.trim().is_empty() { return render_sql(steps, false, []) }
+    let sql = ""
+    for step in steps {
+        let op = txt(step, "operation")
+        if op == "rebuild_swap" { sql.push("PRAGMA legacy_alter_table=ON;\n") }
+        sql.push(render_sql([step.clone()], false, []))
+        sql.push("\n")
+        if op == "rebuild_rename" { sql.push("PRAGMA legacy_alter_table=OFF;\n") }
+    }
+    let views: Vec<str> = []
+    for row in items(parse(raw, "SQLite views")?) {
+        let name = txt(row, "name")
+        views.push(name.clone())
+        let quoted = name.replace("\"", "\"\"")
+        sql.push("SELECT * FROM main.\"$quoted\" LIMIT 0;\n")
+    }
+    if dry {
+        let tmp = std.r#test.TempDir.with_prefix("borm-views") catch { _ => fail failure("cannot create scratch directory") }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "preview.db")
+        let dest = path.replace("'", "''")
+        let _ = run("sqlite3", ["-batch", "-readonly", "-init", "/dev/null", "--", url.clone(), "VACUUM INTO '$dest'"])?
+        push_sql(p, path, sql) catch { e => fail failure("SQLite rebuild with views ${std.text.join(views, ", ")} failed: ${e.message}") }
+    }
+    sql
+}

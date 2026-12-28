@@ -1,0 +1,23 @@
+namespace bf_postgres
+
+test "NDJSON sink failure closes the cursor without ending the tenant transaction" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        let stmt = Stmt.of("SELECT n FROM generate_series(1, $1::int) n")?
+        let _ = raw(mut conn, "BEGIN; SET LOCAL bf.tenant = 'fixture'")?
+        let seen: u64 = 0
+        let result: u64 = stream_ndjson(mut conn, stmt, [bind.i64(10)], 2) { line =>
+            assert line.len > 0
+            seen += 1
+            if seen == 3 { fail ConsumerError.Stop }
+        } catch { ConsumerError.Stop => 0, _ => ? }
+        assert result == 0 && seen == 3
+        assert pg.Conn.tx_status(conn) is .InTx
+        let check = query_sql(mut conn, "SELECT current_setting('bf.tenant'), count(*) FROM pg_cursors WHERE name LIKE 'bf_json_%'", [])?
+        assert cell(check, 0, 0)? == "fixture"
+        assert i64_cell(check, 0, 1)? == 0
+        let _ = raw(mut conn, "ROLLBACK")?
+    }
+}

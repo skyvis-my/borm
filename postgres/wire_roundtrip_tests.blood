@@ -1,0 +1,28 @@
+namespace bf_postgres
+
+test "binary COPY decodes server int8 boundaries and nulls with the projected schema" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        let columns: Vec<bf_codecs.Column> = [
+            bf_codecs.Column { label: "id", oid: 20, format_code: 1 },
+            bf_codecs.Column { label: "active", oid: 16, format_code: 1 }
+        ]
+        let sql = "COPY (SELECT '-9223372036854775808'::bigint, true UNION ALL SELECT 9223372036854775807::bigint, NULL::boolean) TO STDOUT WITH (FORMAT binary)"
+        let seen: u64 = 0
+        let count = copy_out_binary_stream<pg.Error>(mut conn, sql) { move row =>
+            let id = bf_postgres.binary.i64_at(row, columns.view_of(), 0)?
+            if seen == 0 {
+                assert id == -9223372036854775807i64 - 1
+                assert bf_postgres.binary.flag_at(row, columns.view_of(), 1)?
+            } else {
+                assert id == 9223372036854775807i64
+                assert row[1].is_none()
+            }
+            seen += 1
+        }?
+        assert seen == 2 && count == 2
+        assert is_usable(conn)
+    }
+}

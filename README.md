@@ -1,6 +1,6 @@
 # Borm
 
-[Documentation](https://skyvis-my.github.io/borm/guides.html) · [Run Blood in your browser](https://skyvis-my.github.io/borm/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/borm/overview.html#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md) · [Typed SQL workflows](docs/typed-workflows.md)
+[Documentation](https://skyvis-my.github.io/borm/guides.html) · [Run Blood in your browser](https://skyvis-my.github.io/borm/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/borm/overview.html#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md) · [Typed SQL workflows](docs/typed-workflows.md) · [Adapter performance](docs/adapter-performance.md)
 
 Borm is an experimental database toolkit for **Blood 0.0.25**. Build
 typed queries for PostgreSQL, [MySQL 8](mysql/README.md), SQLite and Cloudflare D1, generate binders

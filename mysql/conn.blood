@@ -7,6 +7,8 @@ pub struct Handle { priv raw: u64 }
 pub extern service Client {
     priv fn connect(host: std.ffi.CStr, port: u32, socket: std.ffi.CStr, user: std.ffi.CStr, password: std.ffi.CStr, database: std.ffi.CStr, mut code: [u32]) -> Option<Handle> = "bf_mysql_open"
     priv fn prepare(h: Handle, statement: [u8], count: u64) -> i32 = "bf_mysql_prepare"
+    priv fn field_count(h: Handle) -> u64 = "bf_mysql_field_count"
+    priv fn cursor(h: Handle, prefetch: u64) -> i32 = "bf_mysql_cursor"
     priv fn reset(h: Handle) = "bf_mysql_reset"
     priv fn bind(h: Handle, index: u64, kind: u8, integer: i64, real: f64, data: [u8]) -> i32 = "bf_mysql_bind"
     priv fn execute(h: Handle) -> i32 = "bf_mysql_execute"
@@ -19,6 +21,7 @@ pub extern service Client {
     priv fn column_label_size(h: Handle, index: u64) -> i64 = "bf_mysql_column_name_size"
     priv fn column_label(h: Handle, index: u64, mut data: [u8]) -> i32 = "bf_mysql_column_name"
     priv fn next(h: Handle) -> i32 = "bf_mysql_next"
+    priv fn cancel(h: Handle) -> i32 = "bf_mysql_cancel"
     priv fn size(h: Handle, index: u64) -> i64 = "bf_mysql_size"
     priv fn read(h: Handle, index: u64, mut data: [u8]) -> i32 = "bf_mysql_read"
     priv fn transaction(h: Handle, operation: u8) -> i32 = "bf_mysql_transaction"
@@ -41,6 +44,9 @@ pub enum Error {
     ClientFailure
     InvalidConfig
     UnsupportedValue
+    /// The statement was asked to stream rows but reports none, so it writes. Reported before the
+    /// statement runs, so the write never happens. See [`Conn.stream`].
+    NoResultSet
 }
 
 pub struct Config {
@@ -110,10 +116,9 @@ priv fn read_columns(h: Handle) -> Vec<Column> needs { Client } fails { Error } 
     columns
 }
 
-pub fn Conn.run(mut c: Conn, statement: str, params: [sql.Val]) -> ResultSet needs { Client } fails { Error } {
-    let h = c.handle
-    defer Client.reset(h)
-    check_status(Client.prepare(h, statement, params.len()))?
+/// Bind every parameter, in emission order. One kind byte per `sql.Val` this driver carries; anything
+/// else is refused rather than guessed at.
+priv fn bind_all(h: Handle, params: [sql.Val]) needs { Client } fails { Error } {
     for i in 0..params.len() {
         let code = match params[i] {
             .Null => Client.bind(h, i, 0, 0, 0.0, ""),
@@ -126,6 +131,28 @@ pub fn Conn.run(mut c: Conn, statement: str, params: [sql.Val]) -> ResultSet nee
         }
         check_status(code)?
     }
+}
+
+/// Read the cells of the row the statement is sitting on, in projection order. `.None` is SQL NULL,
+/// which is not the same as an empty payload.
+priv fn read_cells(h: Handle, width: u64) -> Vec<Option<Vec<u8>>> needs { Client } fails { Error } {
+    let cells: Vec<Option<Vec<u8>>> = []
+    for i in 0..width {
+        let size = Client.size(h, i)
+        if size < 0 { cells.push(.None) } else {
+            let bytes = std.bytes.Bytes.zeroed(size.to_u64())
+            if size > 0 { check_status(Client.read(h, i, mut bytes.slice_mut(0, size.to_u64())))? }
+            cells.push(.Some(bytes.into_vec()))
+        }
+    }
+    cells
+}
+
+pub fn Conn.run(mut c: Conn, statement: str, params: [sql.Val]) -> ResultSet needs { Client } fails { Error } {
+    let h = c.handle
+    defer Client.reset(h)
+    check_status(Client.prepare(h, statement, params.len()))?
+    bind_all(h, params)?
     check_status(Client.execute(h))?
     let width = Client.width(h)
     if width == 0 {
@@ -136,16 +163,7 @@ pub fn Conn.run(mut c: Conn, statement: str, params: [sql.Val]) -> ResultSet nee
         let status = Client.next(h)
         if status == -3 { break }
         check_status(status)?
-        let row: Vec<Option<Vec<u8>>> = []
-        for i in 0..width {
-            let size = Client.size(h, i)
-            if size < 0 { row.push(.None) } else {
-                let bytes = std.bytes.Bytes.zeroed(size.to_u64())
-                if size > 0 { check_status(Client.read(h, i, mut bytes.slice_mut(0, size.to_u64())))? }
-                row.push(.Some(bytes.into_vec()))
-            }
-        }
-        result.rows.push(row)
+        result.rows.push(read_cells(h, width)?)
     }
     result
 }

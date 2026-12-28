@@ -1,0 +1,93 @@
+/// Automated pipelining: run one planned `Stmt` once per independent bind set, over bounded windows.
+///
+/// `Batch` pipelines a queue the caller builds by hand; this drives the same machinery for the bulk
+/// shape that recurs everywhere — the same statement, many bind sets — so a caller hands over a list
+/// of `[bind...]` groups and gets one `pg.PipelineResult` back per group, in submission order. The
+/// list is split into windows of at most `clamp(window)` operations, so a large list never queues one
+/// unbounded `Sync` batch: each window is its own `Batch.run`, results concatenate in order, and once
+/// a window reports a failure no further window is sent. The bind sets are independent, so nothing
+/// ties their per-set arity to the wire order beyond the `$n` layout the `Stmt` already fixes.
+namespace bf_postgres
+
+/// Window a caller gets when they pass `0` — the "let the library choose" default.
+pub const AUTO_WINDOW_DEFAULT: u64 = 64u64
+
+/// Largest window honoured; a bigger request is clamped so one `Sync` batch stays bounded.
+pub const AUTO_WINDOW_MAX: u64 = 1024u64
+
+/// Whether the pipeline reads rows back for each queued statement.
+@derive(Copy, Eq, Show)
+priv enum AutoMode { Exec, Query }
+
+/// Normalises a requested window: `0` selects `AUTO_WINDOW_DEFAULT`, anything larger than
+/// `AUTO_WINDOW_MAX` is clamped to it. The result is always in `1..=AUTO_WINDOW_MAX`.
+priv fn clamp_window(window: u64) -> u64 {
+    if window == 0 { return AUTO_WINDOW_DEFAULT }
+    std.num.min(window, AUTO_WINDOW_MAX)
+}
+
+/// Rejects the list as soon as one set does not match `stmt.arity`, before any operation reaches the
+/// wire. Every set must have moved in already, so this reads only lengths and allocates nothing.
+priv fn check_arities(stmt: Stmt, sets: [Vec<pg.Param>]) fails { PlanError } {
+    for i in 0..sets.len() {
+        let given = sets[i].len()
+        if given != stmt.arity {
+            fail PlanError.Arity { placeholders: stmt.arity, binds: given }
+        }
+    }
+}
+
+/// Queues each set through `Batch` in windows of `clamp_window(window)`, running one `Batch` per
+/// window on `conn`. `mode` picks `Batch.add_exec` or `Batch.add_query`; `checked` picks
+/// `Batch.run_checked` (propagates the first failed slot as `pg.Error`) over `Batch.run` (keeps every
+/// slot so a caller can read the per-set outcome). On the unchecked path, a window that reports any
+/// failure ends the run, so `results.len()` stops at that window and the sets after it never ship.
+priv fn auto_run(mut conn: pg.Conn, stmt: Stmt, move sets: Vec<Vec<pg.Param>>, window: u64, mode: AutoMode, checked: bool) -> Vec<pg.PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { PlanError, pg.Error } {
+    let total = sets.len()
+    check_arities(stmt, sets.view_of())?
+    let win = clamp_window(window)
+    let out: Vec<pg.PipelineResult> = Vec.with_capacity<pg.PipelineResult>(total)
+    let start: u64 = 0u64
+    while start < total {
+        let end = std.num.min(start + win, total)
+        let b: Batch = Batch.new()
+        let i: u64 = start
+        while i < end {
+            let params: Vec<pg.Param> = std.mem.take(mut sets[i])
+            match mode {
+                .Exec => b.add_exec(stmt, move params),
+                .Query => b.add_query(stmt, move params),
+            }
+            i += 1
+        }
+        let results: Vec<pg.PipelineResult> = if checked { b.run_checked(mut conn)? } else { b.run(mut conn)? }
+        let broke = if checked { false } else { failed(results) }
+        out.append_move(move results)
+        start = end
+        if broke { break }
+    }
+    out
+}
+
+/// Runs `stmt` as a no-row statement once per bind set. Returns one `Exec` slot per set in submission
+/// order, or stops after the first window that reports an error; `window` is clamped, `0` picks the
+/// default. A set whose arity differs from `stmt.arity` fails `PlanError` before anything ships.
+pub fn auto_exec(mut conn: pg.Conn, stmt: Stmt, move sets: Vec<Vec<pg.Param>>, window: u64) -> Vec<pg.PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { PlanError, pg.Error } {
+    auto_run(mut conn, stmt, move sets, window, .Exec, false)?
+}
+
+/// Runs `stmt` as a query once per bind set. See `auto_exec`; each slot is a `Query` result set.
+pub fn auto_query(mut conn: pg.Conn, stmt: Stmt, move sets: Vec<Vec<pg.Param>>, window: u64) -> Vec<pg.PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { PlanError, pg.Error } {
+    auto_run(mut conn, stmt, move sets, window, .Query, false)?
+}
+
+/// `auto_exec` that propagates the first failed slot as `pg.Error`, discarding slots gathered before
+/// it. Use when any per-set failure should abort the whole bulk run rather than be read back as data.
+pub fn auto_exec_checked(mut conn: pg.Conn, stmt: Stmt, move sets: Vec<Vec<pg.Param>>, window: u64) -> Vec<pg.PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { PlanError, pg.Error } {
+    auto_run(mut conn, stmt, move sets, window, .Exec, true)?
+}
+
+/// `auto_query` with the `auto_exec_checked` failure contract.
+pub fn auto_query_checked(mut conn: pg.Conn, stmt: Stmt, move sets: Vec<Vec<pg.Param>>, window: u64) -> Vec<pg.PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { PlanError, pg.Error } {
+    auto_run(mut conn, stmt, move sets, window, .Query, true)?
+}

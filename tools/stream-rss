@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Run each streaming strategy in a fresh client process under tools/with-postgres."""
+import json
+import os
+import platform
+import subprocess
+import sys
+
+if not (os.environ.get("BORM_TEST_URL","").endswith("/postgres?sslmode=disable")
+        and os.environ.get("PGHOST","").startswith("/tmp/borm-pg.")
+        and os.environ.get("PGDATA") == os.environ.get("PGHOST","") + "/data"):
+    sys.exit("Use make bench-stream-rss for a disposable PostgreSQL database")
+
+subprocess.run(["createdb", "bf_stream"], check=True)
+os.environ["BF_PG_URL"] = os.environ["BORM_TEST_URL"].replace("/postgres?", "/bf_stream?")
+os.environ.update(BF_STREAM_ROUNDS="1", BF_STREAM_ITERATIONS="1", BF_STREAM_WARMUP="0")
+
+os.environ.update(
+    BF_PG_VERSION=subprocess.check_output(["psql", "-XAtc", "show server_version"], text=True).strip(),
+    BF_BLOOD_VERSION=subprocess.check_output(["blood", "--version"], text=True).strip(),
+    BF_STREAM_HOST=platform.platform(),
+)
+binary = "./build/bf-stream"
+subprocess.run([binary, "verify"], check=True, env=dict(os.environ, BF_STREAM_MODE="all"))
+for count in os.environ.get("STREAM_SIZES", "1000 100000 1000000").split():
+    if not count.isdecimal() or int(count) < 1:
+        sys.exit("STREAM_SIZES must contain positive row counts")
+    expected = None
+    for mode in ("buffered", "cursor", "copy"):
+        directory = f"build/stream/{mode}-{count}"
+        os.makedirs(directory, exist_ok=True)
+        env = dict(os.environ, BF_STREAM_MODE=mode, BF_STREAM_ROWS=count, BF_STREAM_OUT=directory)
+        pid = os.posix_spawn(binary, [binary, "bench"], env)
+        _, status, usage = os.wait4(pid, 0)
+        if status:
+            sys.exit(f"{mode} failed at {count} rows")
+        with open(f"{directory}/samples.jsonl", encoding="utf-8") as samples:
+            sample = json.load(samples)
+        work = tuple(sample[key] for key in ("rows", "bytes", "hash", "sum"))
+        if not sample["ok"] or work[0] != int(count) or expected not in (None, work):
+            sys.exit(f"Unequal work for {mode} at {count} rows")
+        expected = work
+        peak = usage.ru_maxrss
+        if sys.platform == "darwin":
+            peak //= 1024
+        print(f"mode={mode} rows={count} peak_client_kib={peak}", flush=True)

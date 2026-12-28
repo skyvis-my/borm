@@ -5,8 +5,8 @@
   "gated": ["bf_postgres"],
   "context": ["pg_raw", "sql_pg_text", "sql_pg_prepared"],
   "metrics": {
-    "primary": "total_ns",
-    "secondary": ["exec_ns"]
+    "primary": "exec_ns",
+    "secondary": ["total_ns"]
   },
   "limits": {
     "p50_overhead_pct_max": 0.5,
@@ -15,12 +15,6 @@
     "throughput_ratio_min": 0.99
   },
   "budgets": { "default": {} },
-  "secondary_limits": {
-    "p50_overhead_pct_max": null,
-    "p95_overhead_pct_max": null,
-    "p99_overhead_pct_max": null,
-    "throughput_ratio_min": null
-  },
   "memory_limits": {
     "allocs_ratio_p50_max": null,
     "copies_ratio_p50_max": null,
@@ -60,10 +54,11 @@
     "d1_batch"
   ],
   "notes": [
-    "p50/p95/p99 are the percentiles of the per-cell paired ratio (arm / pg_raw_typed), expressed as overhead percent; the ratio unit is one (round, iteration) hit by every arm.",
-    "throughput_ratio_min is arm rps over baseline rps computed from the same used cells, so a slower tail that does not change total time cannot hide a throughput loss.",
+    "p50/p95/p99 are the percentiles of the per-cell paired ratio (arm / pg_raw_typed) on exec_ns, the timer around the arm call itself, expressed as overhead percent; the ratio unit is one (round, iteration) hit by every arm.",
+    "throughput_ratio_min is arm rps over baseline rps from the same used cells' exec_ns, so a slower tail that does not change the median cannot hide a throughput loss. It is the rate of the measured call, not a service rate: plan build sits outside it on every arm.",
+    "metrics.primary and metrics.secondary default to these same values when a gates file omits them, so the file's statement of the contract and the analyzer's fallback cannot drift apart.",
+    "total_ns is reported per block, never gated, because every arm in a cell is handed the identical build_ns and total_ns = build_ns + exec_ns. Dividing an arm's excess by a cost no arm caused shrinks it: at the 8.5% build share the archived insert_bulk cells measured, +0.75% of execution time reports as +0.69%, and past a 50% build share, which the recorded plan-build tail reaches, the same regression reports under half its size.",
     "memory_limits are tracked, not gated: PLAN.md's allocation clause ('no runtime schema reflection, no static builder allocations') constrains the generated path, which is not the arm measured here.",
-    "secondary_limits null means exec_ns is reported for attribution only; the contract is written against the end-to-end cost of a call.",
     "Per-cell ratio diagnostics are distinct from the paired trial percentile budget in make parity-pg.",
     "budgets.<workload> overrides limits, inconclusive and regression for that workload only; a key present with null disables that limit, a key left out keeps the global contract above. default applies to every workload without its own entry, including the pooled aggregate block.",
     "min_rounds counts the distinct rounds contributing usable pairs, so a run that lost whole rounds to failures or instability is inconclusive instead of a narrow pass on the surviving rounds."

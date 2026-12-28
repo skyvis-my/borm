@@ -33,6 +33,7 @@ blood run bf_gen.main -- generate --group blog \
 | `--print NAME` | render one file (`models`, `metadata`, or a query name) to stdout and stop |
 | `--no-prune` | keep outputs this generator no longer produces |
 | `--mysql` | also generate `mysql.blood` with anonymous markers, binders and typed row decoders |
+| `--pg-wire` | also generate `pg_wire.blood` with direct positional PostgreSQL row decoders (implies `pg_codecs.blood`) |
 | `--on-unknown text` | map an unmappable SQL type to `str` instead of refusing (warns per column) |
 | `--json` | diagnostics and the per-group summary as one JSON object on stdout |
 | `--quiet` | no summary when there is nothing to report; errors are still printed |
@@ -82,6 +83,8 @@ One directory per group, one namespace per directory (`borm_codegen.gen.<group>`
 | `models.blood` | one struct per table, plus `table_meta()` for each |
 | `q_<query>.blood` | row struct, both baked `StaticQuery` constants, `bind_<query>()`, `decode_<query>()`, `<query>_meta()` |
 | `mysql.blood` | optional MySQL SQL text, binders, column checks and row decoders |
+| `pg_codecs.blood` | optional native `Pg<Row>` structs and the cell-based `decode_pg_<query>` readers |
+| `pg_wire.blood` | optional `decode_pg_wire_<query>` readers that fill those rows straight from a `DataRow` |
 | `metadata.blood` | `schema_meta()` — the whole group, self-describing |
 | `manifest.json` | digests of the above, and of the inputs that produced them |
 
@@ -105,6 +108,17 @@ Convert each result column to `MysqlField.of(column.label, column.code, column.f
 Use `check_mysql_<query>` once per result set, even when empty, then
 `decode_mysql_<query>` for each row. For one row, `read_mysql_<query>` combines
 both steps. Decoding consumes the supplied cells.
+
+`--pg-wire` builds on the rows in `pg_codecs.blood`, which the flag turns on for the group, and writes one
+`decode_pg_wire_<query>(columns, values)` per query: the payloads a PostgreSQL `DataRow` carried, read by
+position into the native row, with no cell built in between. Pass `bf_postgres.codec_columns(result)` for
+the descriptor and the result's `Vec<Option<Vec<u8>>>` for one row; each payload is moved out, so the
+vector is spent by the call. Every position is checked against the reported OID, format code and
+nullability before a byte is read, and a `json` projection is split between the `json` and `jsonb` readers
+by the OID the server reported. Set `"pg_wire": true` on a configuration group to enable it per group.
+A query is skipped whole — with a `pg_wire_unsupported` warning — when one of its projections has no
+pinned wire type, such as a column `--on-unknown text` mapped to `str`; `decode_pg_<query>` still reads
+that row through cells, and a group with nothing to read writes no file.
 
 ## Incremental generation
 

@@ -1,0 +1,327 @@
+namespace bf_mutations
+
+/// Where a bulk write runs, which is the dialect plus the execution model in front of it.
+///
+/// `.D1` renders `.Sqlite` text but delivers it differently: there is no interactive transaction, only
+/// `batch()`, which is one call carrying every statement already rendered. That is why the backend, not
+/// the dialect, decides the plan.
+@derive(Copy, Eq, Ord, Show)
+pub enum Backend {
+    Postgres
+    Mysql
+    Sqlite
+    D1
+}
+
+/// The SQL these statements are written for.
+pub fn Backend.dialect(b: Backend) -> Dialect {
+    match b {
+        .Postgres => .Postgres
+        .Mysql => .Mysql
+        .Sqlite => .Sqlite
+        .D1 => .Sqlite
+    }
+}
+
+/// The ceilings a plan has to respect on this backend.
+@derive(Copy, Eq, Show)
+pub struct BulkLimits {
+    /// Placeholders one statement may carry.
+    pub binds: u64
+    /// Statements one round trip may carry. `0` means one statement per round trip, so the plan never
+    /// packs statements; a driver still free to send a multi-statement script may raise it.
+    pub statements: u64
+}
+
+/// The ceilings this backend is known for, narrowed to the ones a builder can decide on.
+///
+/// PostgreSQL's 65,535 is the int16 parameter count of the extended protocol, SQLite's 32,766 the
+/// default `SQLITE_MAX_VARIABLE_NUMBER`, MySQL's 65,535 the prepared-statement marker count. D1's 99
+/// binds is the published hosted figure, which is one below what the local workerd build answers for,
+/// and its 100 statements is the batch size. A caller on a known build passes its own ceiling to
+/// `*_upto` rather than planning on the looser number.
+///
+/// Text-size ceilings (`max_allowed_packet`, D1's per-statement byte limit) are the driver's: a plan
+/// sized by binds reaches them only through identifier names, and D1 rejects an oversized statement
+/// before a round trip is paid.
+pub fn Backend.limits(b: Backend) -> BulkLimits {
+    match b {
+        .Postgres => BulkLimits { binds: Dialect.Postgres.params_limit(), statements: 0 }
+        .Mysql => BulkLimits { binds: Dialect.Mysql.params_limit(), statements: 0 }
+        .Sqlite => BulkLimits { binds: Dialect.Sqlite.params_limit(), statements: 0 }
+        .D1 => BulkLimits { binds: 99, statements: 100 }
+    }
+}
+
+/// The backend's preferred way in, before anything about the statement is known.
+///
+/// `.Copy` is PostgreSQL's bulk load path, `.MultiValue` MySQL's, `.PreparedLoop` SQLite's (in-process,
+/// so a loop costs no boundary and one plan is cached), `.AtomicBatch` D1's (the only all-or-nothing
+/// call it has). `plan` moves off it when the statement asks for something the preferred way cannot
+/// carry, and never silently.
+pub fn Backend.method(b: Backend) -> BulkMethod {
+    match b {
+        .Postgres => .Copy
+        .Mysql => .MultiValue
+        .Sqlite => .PreparedLoop
+        .D1 => .AtomicBatch
+    }
+}
+
+/// How the rows reach the server.
+@derive(Copy, Eq, Ord, Show)
+pub enum BulkMethod {
+    /// `COPY ... FROM STDIN`: one statement, no placeholders, one payload row per inserted row.
+    Copy
+    /// `INSERT ... VALUES (...), (...)`, one statement per bind-fitting chunk.
+    MultiValue
+    /// One prepared single-row `INSERT`, bound and executed once per row.
+    PreparedLoop
+    /// Several statements in one round trip, which D1 runs as one implicit transaction.
+    AtomicBatch
+}
+
+/// Why the backend's preferred method was declined for this statement.
+@derive(Copy, Eq, Show)
+pub enum Decline {
+    /// `RETURNING`: `COPY` answers with a row count, never with rows.
+    Returning
+    /// An `ON CONFLICT` clause: `COPY` has no conflict handling, so an upsert has to be an `INSERT`.
+    Conflict
+    /// No column list, which `COPY` always names. The row is all defaults, so it goes as
+    /// `INSERT ... DEFAULT VALUES`.
+    DefaultValues
+    /// No rows to loop over. The statement writes the row itself, so a zero-iteration loop would lose
+    /// it; the single `INSERT` is sent instead.
+    NoRows
+}
+
+/// One `COPY ... FROM STDIN` load.
+///
+/// Encode `rows` in `columns` order with the driver's COPY text encoder: `bf_postgres.copy_rows` builds
+/// the statement itself for an unqualified table, and `bf_postgres.copy_in` sends `statement.sql` with a
+/// payload for a schema-qualified one, which `copy_rows` would quote as a single name.
+@derive(Eq, Show)
+pub struct CopySpec {
+    /// The statement to send. It carries no placeholders, so `binds` is empty and the values travel in
+    /// the payload.
+    pub statement: Query
+    /// Payload field order: the insert's own column list, so a column left out of it is not written.
+    pub columns: Vec<str>
+    /// One cell list per row, in statement order, aligned to `columns`. A `.Null` is `\N`.
+    pub rows: Vec<Vec<Value>>
+}
+
+/// One prepared statement, executed once per bind list.
+@derive(Eq, Show)
+pub struct LoopSpec {
+    /// The single-row statement's reusable shape.
+    pub statement: Prepared
+    /// The complete bind list for one execution, in placeholder order: the row's cells, then any binds
+    /// the conflict clause contributes, repeated per row because SQLite binds by position.
+    pub rows: Vec<Vec<Value>>
+}
+
+/// What to send, and how much it costs.
+@derive(Eq, Show)
+pub enum BulkPlan {
+    /// PostgreSQL bulk load. Declined for a `RETURNING`, an `ON CONFLICT` or an all-defaults row.
+    Copy(CopySpec)
+    /// Chunked `INSERT`s, each within `limits.binds`. MySQL's preferred path; PostgreSQL's fallback.
+    MultiValue { declined: Option<Decline>, chunks: Vec<Query> }
+    /// SQLite's preferred path: one prepare, one execution per row.
+    PreparedLoop { declined: Option<Decline>, spec: LoopSpec }
+    /// D1's preferred path: one `batch()` call per inner list, each call all-or-nothing on its own.
+    AtomicBatch { batches: Vec<Vec<Query>> }
+}
+
+/// Statements the plan sends. A prepared loop counts one per row, since that is how often its single
+/// statement runs.
+pub fn BulkPlan.statements(p: BulkPlan) -> u64 {
+    match p {
+        .Copy(_) => 1
+        .MultiValue { chunks, .. } => chunks.len()
+        .PreparedLoop { spec, .. } => spec.rows.len()
+        .AtomicBatch { batches } => {
+            let n: u64 = 0
+            for b in batches { n += b.len() }
+            n
+        }
+    }
+}
+
+/// Calls the plan costs a driver: one per round trip, and per row for a loop, which on SQLite is
+/// in-process but still one execution each.
+pub fn BulkPlan.round_trips(p: BulkPlan) -> u64 {
+    match p {
+        .Copy(_) => 1
+        .MultiValue { chunks, .. } => chunks.len()
+        .PreparedLoop { spec, .. } => spec.rows.len()
+        .AtomicBatch { batches } => batches.len()
+    }
+}
+
+/// Whether the caller has to hold a transaction for the write to be all-or-nothing.
+///
+/// One statement — a `COPY`, one `INSERT`, a single D1 batch — is atomic on its own. Past one, each
+/// commits by itself unless the caller opens a transaction, which on SQLite is also what keeps a loop off
+/// a journal sync per row.
+pub fn BulkPlan.needs_transaction(p: BulkPlan) -> bool {
+    match p {
+        .Copy(_) => false
+        .MultiValue { chunks, .. } => chunks.len() > 1
+        .PreparedLoop { spec, .. } => spec.rows.len() > 1
+        .AtomicBatch { batches } => batches.len() > 1
+    }
+}
+
+/// Every statement of the plan, in row order, each with its own binds.
+///
+/// For `.PreparedLoop` this repeats the shared text once per row, which is what a driver without a
+/// statement cache needs; a driver that caches takes the `LoopSpec` and prepares once. A `.Copy` entry
+/// carries no binds — its values are the payload, in `CopySpec` order.
+pub fn BulkPlan.queries(p: BulkPlan) -> Vec<Query> {
+    match p {
+        .Copy(c) => [c.statement.clone()]
+        .MultiValue { chunks, .. } => chunks.clone()
+        .PreparedLoop { spec, .. } => {
+            let out = Vec.with_capacity<Query>(spec.rows.len())
+            for row in spec.rows {
+                out.push(Query { sql: spec.statement.sql.clone(), binds: row.clone() })
+            }
+            out
+        }
+        .AtomicBatch { batches } => {
+            let out = Vec.new<Query>()
+            for b in batches {
+                for q in b { out.push(q.clone()) }
+            }
+            out
+        }
+    }
+}
+
+/// Plan this insert for one backend, at that backend's own ceilings.
+pub fn Insert.plan(i: Insert, b: Backend) -> BulkPlan fails { BuildError } {
+    Insert.plan_upto(i, b, b.limits())?
+}
+
+/// Plan it against a caller's ceilings, such as a rebuilt SQLite with a lower
+/// `SQLITE_MAX_VARIABLE_NUMBER` or a D1 database whose binds are pinned to 99.
+///
+/// The statement is validated whole before any split is cut, so a plan is refused for a row that would
+/// collide with another row's `DO UPDATE` arbiter rather than delivered in pieces that quietly let the
+/// later row win.
+pub fn Insert.plan_upto(i: Insert, b: Backend, l: BulkLimits) -> BulkPlan fails { BuildError } {
+    check_backend(i, b)?
+    check_insert(i, b.dialect())?
+    match b.method() {
+        .Copy => plan_copy(i, b, l)?
+        .MultiValue => .MultiValue { declined: .None, chunks: Insert.chunks_upto(i, b.dialect(), l.binds)? }
+        .PreparedLoop => plan_loop(i, b, l)?
+        .AtomicBatch => batch_of(b, Insert.chunks_upto(i, b.dialect(), l.binds)?, l.statements, true)?
+    }
+}
+
+/// Plan it allowing more than one round trip, which is the only way a D1 write larger than one batch can
+/// be delivered at all: the batches then commit independently, so a failure mid-way leaves the earlier
+/// ones applied.
+pub fn Insert.split_plan(i: Insert, b: Backend) -> BulkPlan fails { BuildError } {
+    Insert.split_plan_upto(i, b, b.limits())?
+}
+
+pub fn Insert.split_plan_upto(i: Insert, b: Backend, l: BulkLimits) -> BulkPlan fails { BuildError } {
+    match b.method() {
+        .AtomicBatch => {
+            check_backend(i, b)?
+            check_insert(i, b.dialect())?
+            batch_of(b, Insert.chunks_upto(i, b.dialect(), l.binds)?, l.statements, false)?
+        }
+        _ => Insert.plan_upto(i, b, l)?
+    }
+}
+
+/// Pack chunks into round trips of at most `width` statements, `0` putting them all in one. `strict` is
+/// what refuses a write that needs more than one instead of handing it back split.
+priv fn batch_of(b: Backend, chunks: Vec<Query>, width: u64, strict: bool) -> BulkPlan fails { BuildError } {
+    let span = if width == 0 { chunks.len() } else { width }
+    if strict && chunks.len() > span {
+        fail .BatchTooLarge { backend: b, statements: chunks.len(), per_round_trip: span }
+    }
+    let out = Vec.with_capacity<Vec<Query>>(1 + (chunks.len() - 1) / span)
+    let at: u64 = 0
+    while at < chunks.len() {
+        let end = std.num.min(at + span, chunks.len())
+        out.push(chunks.slice(at, end))
+        at = end
+    }
+    .AtomicBatch { batches: out }
+}
+
+/// What a backend refuses outright, ahead of any delivery choice.
+///
+/// D1 writes SQLite text, where this builder accepts `RETURNING`, but not every D1 release line supports
+/// it, so a portable write cannot rely on a call that answers with a count instead of rows. A caller on a
+/// build that does have it plans for `.Sqlite` and sends the same text.
+priv fn check_backend(i: Insert, b: Backend) fails { BuildError } {
+    if b is .D1 && i.returning is .Omit == false {
+        fail .BackendRefused { backend: b, feature: .Returning }
+    }
+}
+
+/// `COPY` when the statement is a plain load of named columns, and the chunked `INSERT` otherwise.
+///
+/// The two differ only in what `COPY` cannot say: rows back, conflict handling, and an all-defaults row
+/// with no column list. Bind counts are not among them — a `COPY` payload carries no placeholders, so it
+/// is the one bulk path here that is not capped by the parameter count, and a load wider than
+/// `limits.binds` still goes in one statement.
+priv fn plan_copy(i: Insert, b: Backend, l: BulkLimits) -> BulkPlan fails { BuildError } {
+    let d = b.dialect()
+    if i.cols.len() == 0 {
+        return .MultiValue { declined: .Some(.DefaultValues), chunks: Insert.chunks_upto(i, d, l.binds)? }
+    }
+    if i.returning is .Omit == false {
+        return .MultiValue { declined: .Some(.Returning), chunks: Insert.chunks_upto(i, d, l.binds)? }
+    }
+    if i.conflict.is_some() {
+        return .MultiValue { declined: .Some(.Conflict), chunks: Insert.chunks_upto(i, d, l.binds)? }
+    }
+    let sql: str = "COPY "
+    sql.push(i.table.qualified(d)?)
+    sql.push(" (")
+    push_idents(mut sql, d, i.cols.view_of())?
+    sql.push(") FROM STDIN WITH (FORMAT text)")
+    .Copy(CopySpec {
+        statement: Query { sql, binds: [] },
+        columns: i.cols.clone(),
+        rows: i.rows.clone(),
+    })
+}
+
+/// One prepare, one execution per row, sized so the single-row statement always fits the ceiling.
+///
+/// A loop needs only one row's worth of placeholders, so it never splits a statement list and never
+/// depends on chunk boundaries — but it writes no row without a row to bind, so an all-defaults insert
+/// (no columns, no rows) is handed back as the one `INSERT ... DEFAULT VALUES` that does write it.
+priv fn plan_loop(i: Insert, b: Backend, l: BulkLimits) -> BulkPlan fails { BuildError } {
+    let d = b.dialect()
+    if i.rows.len() == 0 {
+        return .MultiValue { declined: .Some(.NoRows), chunks: Insert.chunks_upto(i, d, l.binds)? }
+    }
+    let per_row = i.cols.len()
+    let overhead = conflict_binds(i.conflict)
+    if per_row + overhead > l.binds { fail .ChunkTooSmall { row_binds: per_row + overhead, limit: l.binds } }
+    let one = insert_statement(i, d, i.rows[0..1], per_row + overhead)?
+    let tail = one.binds.len() - per_row
+    let rows = Vec.with_capacity<Vec<Value>>(i.rows.len())
+    for r in i.rows {
+        let bind = Vec.with_capacity<Value>(per_row + tail)
+        for v in r { bind.push(v.clone()) }
+        for k in 0..tail { bind.push(one.binds[per_row + k].clone()) }
+        rows.push(move bind)
+    }
+    .PreparedLoop {
+        declined: .None,
+        spec: LoopSpec { statement: Prepared { sql: one.sql.clone(), params: one.binds.len() }, rows },
+    }
+}

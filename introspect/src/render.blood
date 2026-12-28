@@ -77,6 +77,15 @@ priv fn render_sqlite(tables: Vec<std.json.Value>) -> Vec<str> fails { Error } {
     statements
 }
 
+/// Native snapshots use value, while database catalogs supply definition.
+priv fn check_clause(check: std.json.Value) -> str fails { Error } {
+    let raw = text(check, "definition")
+    let body = if raw.trim().is_empty() { text(check, "value").trim() } else { raw.trim() }
+    if body.is_empty() { fail .Render { detail: "missing CHECK expression" } }
+    if std.text.upper(body).starts_with("CHECK") && body[5..body.len()].trim().starts_with("(") { return body }
+    "CHECK ($body)"
+}
+
 priv fn sqlite_create_table(table: std.json.Value) -> str fails { Error } {
     let clauses: Vec<str> = []
     for column in items(table, "columns") {
@@ -90,6 +99,11 @@ priv fn sqlite_create_table(table: std.json.Value) -> str fails { Error } {
         if text(index, "origin") == "unique" && !flag(index, "partial") {
             clauses.push("UNIQUE (${names(items(index, "columns"))?})")
         }
+    }
+    for check in items(table, "checkConstraints") {
+        let name = text(check, "name")
+        let prefix = if name.is_empty() { "" } else { "CONSTRAINT ${quote(name)} " }
+        clauses.push("$prefix${check_clause(check)?}")
     }
     for key in items(table, "foreignKeys") {
         clauses.push(sqlite_foreign_key(key)?)
@@ -219,7 +233,7 @@ priv fn render_postgres(tables: Vec<std.json.Value>) -> Vec<str> fails { Error }
         for check in items(table, "checkConstraints") {
             if field(check, "validated").as_bool() == .Some(false) {
                 let name = quote(required_name(check, "name")?)
-                let definition = text(check, "definition")
+                let definition = check_clause(check)?
                 let suffix = if definition.ends_with(" NOT VALID") { "" } else { " NOT VALID" }
                 statements.push("ALTER TABLE $target ADD CONSTRAINT $name $definition$suffix")
             }
@@ -272,7 +286,7 @@ priv fn pg_create_table(table: std.json.Value) -> str fails { Error } {
     for check in items(table, "checkConstraints") {
         if field(check, "validated").as_bool() == .Some(false) { continue }
         let name = quote(required_name(check, "name")?)
-        clauses.push("CONSTRAINT $name ${text(check, "definition")}")
+        clauses.push("CONSTRAINT $name ${check_clause(check)?}")
     }
     "CREATE TABLE $target (\n  ${std.text.join(clauses, ",\n  ")}\n)"
 }

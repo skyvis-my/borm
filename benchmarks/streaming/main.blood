@@ -1,0 +1,51 @@
+/// Entry point. Thin dispatcher: the schedule lives in `runner.blood`, the paths in `arms.blood`, and
+/// the row sink they share in `feed.blood`.
+namespace bf_stream
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let argv = std.os.args()
+    let cmd: str = if argv.len() > 0u64 { argv[0] } else { "help" }
+    provide { bf_stream.Host } {
+        try {
+            match cmd {
+                "bench" => {
+                    let s = run(Config.from_env()?, true)?
+                    if s.failures + s.mismatches == 0u64 { 0u8 } else { 1u8 }
+                },
+                "verify" => {
+                    let s = run(verify_config(Config.from_env()?), false)?
+                    out("verify: ${s.checks} equal-work check(s), ${s.mismatches} mismatch(es), ${s.failures} failed cell(s)\n")?
+                    if s.failures == 0u64 && s.mismatches == 0u64 && s.checks > 0u64 { 0u8 } else { 1u8 }
+                },
+                _ => {
+                    out(usage())?
+                    0u8
+                }
+            }
+        } catch { e => {
+            std.sys.Stdio.eprintln("bf_stream $cmd: ${StreamError.kind(e)} ${StreamError.detail(e)}")
+            1u8
+        } }
+    }
+}
+
+/// One iteration per arm, no records: the correctness gate every number in the report depends on.
+priv fn verify_config(move cfg: Config) -> Config {
+    let Config { url, out_dir, rounds: _, iterations: _, warmup: _, rows, batch, seed, mode, pg, blood, host, git_sha } = move cfg
+    let small: u64 = if rows < 2000u64 { rows } else { 2000u64 }
+    Config {
+        url: url, out_dir: out_dir, rounds: 1u64, iterations: 1u64, warmup: 0u64,
+        rows: small, batch: batch, seed: seed, mode: mode, pg: pg, blood: blood, host: host, git_sha: git_sha,
+    }
+}
+
+pub fn usage() -> str {
+    """
+usage: bf_stream <bench|verify>
+
+  bench    run the interleaved schedule, check equal work and write raw result files
+  verify   seed, run one iteration per arm and check equal work only, recording no timings
+
+Configuration comes from BF_PG_URL and the BF_STREAM_* variables documented in README.md.
+"""
+}

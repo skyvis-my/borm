@@ -43,7 +43,10 @@ blood run bf_reports.main -- summary "$recorded"
 Five arms use a shared single-connection pool. The manifest records
 `balanced-five-v1`. In every 20 timed iterations each arm occupies each
 position four times and follows each other arm four times within a cell.
-The seed and round determine the order. Warmup runs separately. Earlier
+The seed and round determine the order. Warmup runs separately.
+The runner buffers the five timed records for one cell, then writes them
+in execution order. This keeps JSON encoding and output buffer growth
+between cells. Live heap readings include any pending records. Earlier
 runs rotated a fixed sequence, which kept most neighbors together.
 The optional dynamic filter now alternates between NULL and a bound score
 on successive appearances. Older samples always bound the score. These
@@ -57,16 +60,24 @@ cycle has four SQL forms and five bind layouts. The optional score uses
 Positions are one-based. Fixed workloads have empty variant lists.
 Archived manifests without these fields only provide an example.
 
-Each cell shares one rendered plan and its measured planning cost. Render validation is
+Each cell shares one rendered plan and its measured planning cost.
+`Stmt.ordered` takes ownership of the SQL and checks placeholder order
+and arity in one scan. All arms read the same statement text. Independent
+render validation through the SQL builder is
 outside the timer. The raw and Borm paths both use automatic prepare,
 the same statement hash, ordered wire values and typed row shapes.
 The raw baseline converts each row into a vector of optional strings.
-Borm uses its integer binder and reads required fields directly with
-`bf_postgres.text_i64`, `text_bool` and `text_str`. Both arms materialize
-the full typed result before checksumming it. Borm stores a single count
-or user record inline and allocates a vector for multiple rows. The Borm arm executes
-bf_postgres.query, exec and Batch.run. Short calls use inline parameter
-arrays for one to four binds and six-field inserts. The transaction case uses driver BEGIN and COMMIT on both sides. The SQL
+Borm reads the driver's text fields directly and updates the checksum
+and payload size as it decodes each typed row. It consumes a single row
+directly. For multiple rows it stores the entire typed result in a reusable
+vector per projection, then clears the vector and retains its capacity.
+The two raw paths and Borm reuse the worker's empty statement-results
+vector after each successful measurement. Each arm still produces and
+checks every statement outcome. Borm uses `bf_postgres.query`, `exec` and
+`Batch.run_checked`. Each sequential worker reuses a
+`bf_postgres.TextParams` buffer for non-pipelined statements. Reset and
+encoding of every value run inside the timer. Storage retained from warmup
+does not count as a fresh allocation. Pipelines own their parameters. The transaction case uses driver BEGIN and COMMIT on both sides. The SQL
 builder paths use sql.pg with preparation forced off or on. The fifth
 arm omits typed decoding to help assess noise. Nested results use the
 benchmark SQL shape. This does not time generated models or the full
@@ -178,3 +189,47 @@ use sql.pg underneath, including the bf_postgres query path. Measurements
 do not include the full reset cost of a shared native pool. These local
 starting points assume independent inserts, without hot-row updates,
 long transactions, remote network latency or production durability settings.
+
+## Paired pipeline experiment
+
+Run `BF_BENCH_ITERATIONS=300 make bench-pipeline` for eight rounds on
+disposable PostgreSQL 17–19 clusters. Keep BF_BENCH_ROUNDS even to balance
+which mode goes first for every input. See `build/pipeline/summary.md` and
+the three adjacent CSV files. Every pair uses the same prebuilt plan and
+checks each statement's rows, changes, byte count and checksum.
+
+Nested reads and JSONB updates take one trip instead of two. Their batched
+statements share an implicit transaction, which changes failure semantics.
+The five-statement transaction keeps BEGIN and COMMIT separate and takes
+three trips instead of seven. Use these paths only when every bind is
+available before execution. The equal-trip matrix remains separate.
+
+## Check for execution order effects
+
+When a slow call recurs in the same round, iteration and position, use
+`BF_BENCH_ARM_SHIFT` to move the adapters through that position. Values
+0 through 4 preserve workload order, inputs and the within-run balancing
+rules. The default is 0. Each manifest records `arm_shift`.
+
+Run this from the workspace root with the desired PostgreSQL binaries on
+`PATH`. Each invocation uses a fresh disposable cluster. The benchmark
+writes to the usual per-version output directory, so archive any previous
+results there first.
+
+```sh
+set -e
+make bench-build
+major=$(postgres --version | awk '{print int($3)}')
+out=$(mktemp -d build/rotation.XXXXXX)
+for shift in 0 1 2 3 4; do
+  BF_BENCH_ARM_SHIFT=$shift BF_BENCH_ITERATIONS=300 tools/with-postgres --tcp tools/benchmark
+  mkdir "$out/$shift"
+  cp "build/bench-$major/manifest.json" "build/bench-$major/samples.jsonl" "$out/$shift/"
+done
+python3 tools/rotation-report "$out"
+```
+
+The report checks that each adapter occupied each execution slot once
+across runs, then shows the slowest call in each run and the combined
+throughput per workload. Keep each individual gate verdict. This diagnostic
+cannot establish the cause of a stall or replace the performance contract.

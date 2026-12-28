@@ -1,0 +1,294 @@
+namespace bf_postgres
+
+/// A typed row: two integers read from a fixed two-column projection.
+@derive(Copy, Eq, Show)
+priv struct Rec {
+    n: i64,
+    doubled: i64,
+}
+
+/// Decoder for `Rec`, returning its outcome as a value so `Cursor.read` can fold or abort without leaving
+/// the read early. A bad cell becomes `pg.Error.Codec`, never a swallowed zero.
+priv fn decode_rec(move row: Vec<Option<Vec<u8>>>) -> Result<Rec, pg.Error> {
+    let made_n: Result<i64, pg.Error> = try text_i64(row, 0)
+    let made_d: Result<i64, pg.Error> = try text_i64(row, 1)
+    let n: i64 = match move made_n {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let doubled: i64 = match move made_d {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    .Ok(Rec { n, doubled })
+}
+
+/// Decoder for a single integer column.
+priv fn decode_int(move row: Vec<Option<Vec<u8>>>) -> Result<i64, pg.Error> {
+    let made: Result<i64, pg.Error> = try text_i64(row, 0)
+    made
+}
+
+priv fn push_all<A>(mut acc: Vec<A>, move r: A) -> Step {
+    acc.push(move r)
+    .Next
+}
+
+test "a typed read decodes every row and hands back a live connection" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "typed1")?
+        let seq: Stmt = Stmt.of("SELECT n, n * 2 AS doubled FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(50)], 8)
+        let made: Read<Vec<Rec>, pg.Error> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.read<Rec, Vec<Rec>, pg.Error>(Vec<Rec>.new(), 0, decode_rec, push_all)
+        }
+        let (recs, rows, batches, held) = done<Vec<Rec>>(move made, .Exhausted)?
+        defer pg.Conn.close(move held)
+        assert rows == 50
+        assert recs.len() == 50
+        assert recs[0] == Rec { n: 1, doubled: 2 }
+        assert recs[49] == Rec { n: 50, doubled: 100 }
+        // 50 rows at 8 a fetch is seven round trips: 8,8,8,8,8,8,2, not one blob and not fifty reads.
+        assert batches == 7
+        assert pg.Conn.tx_status(held) is .Idle
+        assert is_usable(held)
+        assert i64_cell(query_sql(mut held, "SELECT count(*) FROM bf_kv_typed1", [])?, 0, 0)? == 3
+    }
+}
+
+test "a typed read that stops early leaves the connection idle and reusable" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "typed2")?
+        let seq: Stmt = Stmt.of("SELECT n, n * 2 FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(400)], 5)
+        let first: Read<Vec<Rec>, pg.Error> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.read<Rec, Vec<Rec>, pg.Error>(Vec<Rec>.new(), 0, decode_rec, |mut acc: Vec<Rec>, move r: Rec| -> Step {
+                acc.push(r)
+                if acc.len() >= 3 { .Stop } else { .Next }
+            })
+        }
+        let (seen, rows, batches, held) = done<Vec<Rec>>(move first, .Early)?
+        assert seen.len() == 3
+        assert seen[2] == Rec { n: 3, doubled: 6 }
+        // Stopping at row three of a five-row batch ends the whole read, not just the batch, and the
+        // rows past the stop were never decoded.
+        assert rows == 3
+        assert batches == 1
+        assert pg.Conn.tx_status(held) is .Idle
+        // The same connection streams again: the abandoned cursor left nothing behind.
+        let again: CursorOpen = Cursor.open(move held, seq, [bind.i64(7)], 4)
+        let second: Read<u64, pg.Error> = match move again {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.read<Rec, u64, pg.Error>(0, 0, decode_rec, |mut acc: u64, move r: Rec| -> Step {
+                acc += r.n.to_u64()
+                .Next
+            })
+        }
+        let (total, count, trips, reuse) = done<u64>(move second, .Exhausted)?
+        defer pg.Conn.close(move reuse)
+        assert total == 28
+        assert count == 7
+        assert trips == 2
+        assert is_usable(reuse)
+    }
+}
+
+test "a typed read bounded by a row cap stops at the cap" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "typed3")?
+        let seq: Stmt = Stmt.of("SELECT n, n * 2 FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(50)], 8)
+        let made: Read<u64, pg.Error> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.read<Rec, u64, pg.Error>(0, 5, decode_rec, |mut acc: u64, move r: Rec| -> Step {
+                acc += r.n.to_u64()
+                .Next
+            })
+        }
+        let (sum, rows, batches, held) = done<u64>(move made, .Capped)?
+        defer pg.Conn.close(move held)
+        assert sum == 15
+        assert rows == 5
+        assert batches == 1
+        assert pg.Conn.tx_status(held) is .Idle
+        assert is_usable(held)
+    }
+}
+
+test "a row the decoder rejects ends the read as a Decode fault with the connection rolled back" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "typed4")?
+        // Rows 1..4 read as integers; row five is the text 'oops', so the fault lands on a value the
+        // transport delivered happily — a Decode fault, not a Fetch one.
+        let seq: Stmt = Stmt.of("SELECT CASE WHEN n = 5 THEN 'oops' ELSE n::text END AS decoded FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(12)], 2)
+        let made: Read<Vec<i64>, pg.Error> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.read<i64, Vec<i64>, pg.Error>(Vec<i64>.new(), 0, decode_int, push_all)
+        }
+        let (seen, rows, batches, err, held) = decode_failed(move made)?
+        defer pg.Conn.close(move held)
+        // The good prefix is kept; the rejected row is not folded in and is reported at index four.
+        assert seen == [1, 2, 3, 4]
+        assert rows == 4
+        assert batches == 3
+        assert err is .Codec(_)
+        // The aborted transaction is gone, not merely reported: the connection takes new work again.
+        assert pg.Conn.tx_status(held) is .Idle
+        assert is_usable(held)
+        assert i64_cell(query_sql(mut held, "SELECT 7::bigint", [])?, 0, 0)? == 7
+    }
+}
+
+test "a failed fetch ends the read as a Fetch fault with the connection rolled back" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "typed5")?
+        // Rows 1..4 read cleanly; row 5 divides by zero inside the cursor's transaction, so the fault
+        // surfaces on a fetch, before any row of that batch reaches the decoder.
+        let seq: Stmt = Stmt.of("SELECT CASE WHEN n = 5 THEN 1 / (n - 5) ELSE n END FROM generate_series(1, $1) AS n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(12)], 2)
+        let made: Read<Vec<i64>, pg.Error> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.read<i64, Vec<i64>, pg.Error>(Vec<i64>.new(), 0, decode_int, push_all)
+        }
+        let (seen, rows, batches, err, held) = fetch_failed(move made)
+        defer pg.Conn.close(move held)
+        assert seen == [1, 2, 3, 4]
+        assert rows == 4
+        assert batches == 2
+        assert is_sqlstate(err, "22012")
+        assert pg.Conn.tx_status(held) is .Idle
+        assert is_usable(held)
+        assert i64_cell(query_sql(mut held, "SELECT 7::bigint", [])?, 0, 0)? == 7
+    }
+}
+
+test "a typed read over an empty result set ends exhausted with the connection idle" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "typed6")?
+        let seq: Stmt = Stmt.of("SELECT n, n * 2 FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(0)], 8)
+        let made: Read<Vec<Rec>, pg.Error> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.read<Rec, Vec<Rec>, pg.Error>(Vec<Rec>.new(), 0, decode_rec, push_all)
+        }
+        let (recs, rows, batches, held) = done<Vec<Rec>>(move made, .Exhausted)?
+        defer pg.Conn.close(move held)
+        assert recs.len() == 0
+        assert rows == 0
+        assert batches == 0
+        assert pg.Conn.tx_status(held) is .Idle
+        assert is_usable(held)
+    }
+}
+
+/// A read that ended on `end`: accumulator, row count, batch count and the connection back. Fails the test
+/// on a fault, closing the connection it came with.
+priv fn done<A>(move made: Read<A, pg.Error>, end: FoldEnd) -> (A, u64, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    match move made {
+        .Done{ acc, rows, batches, end: why, conn } => {
+            assert why == end
+            (acc, rows, batches, conn)
+        },
+        .Failed{ acc, rows, batches, conn, fault } => {
+            pg.Conn.close(move conn)
+            let _ = (acc, rows, batches)
+            match move fault {
+                .Fetch{ error } => fail error,
+                .Decode{ row, error } => {
+                    let _ = row
+                    fail error
+                }
+            }
+        }
+    }
+}
+
+/// A read that ended on a Decode fault: the partial accumulator, counts, the decode error and the connection.
+priv fn decode_failed(move made: Read<Vec<i64>, pg.Error>) -> (Vec<i64>, u64, u64, pg.Error, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    match move made {
+        .Done{ acc, rows, batches, end, conn } => {
+            pg.Conn.close(move conn)
+            let _ = (acc, rows, batches, end)
+            fail pg.Error.Protocol("bf_postgres: a bad row ended the read cleanly")
+        },
+        .Failed{ acc, rows, batches, conn, fault } => match move fault {
+            .Fetch{ error } => {
+                pg.Conn.close(move conn)
+                let _ = (acc, rows, batches)
+                fail error
+            },
+            .Decode{ row, error } => {
+                assert row == 4
+                (acc, rows, batches, error, conn)
+            }
+        }
+    }
+}
+
+/// A read that ended on a Fetch fault: the partial accumulator, counts, the transport error and the connection.
+priv fn fetch_failed(move made: Read<Vec<i64>, pg.Error>) -> (Vec<i64>, u64, u64, pg.Error, pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    match move made {
+        .Done{ acc, rows, batches, end, conn } => {
+            pg.Conn.close(move conn)
+            let _ = (acc, rows, batches, end)
+            assert false
+        },
+        .Failed{ acc, rows, batches, conn, fault } => match move fault {
+            .Decode{ row, error } => {
+                pg.Conn.close(move conn)
+                let _ = (acc, rows, batches, row)
+                assert error is .Codec(_)
+                assert false
+            },
+            .Fetch{ error } => (acc, rows, batches, error, conn)
+        }
+    }
+}

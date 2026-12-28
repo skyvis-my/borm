@@ -1,0 +1,211 @@
+namespace bf_diff
+
+/// A CHECK constraint carried by a SQLite table. SQLite stores the rule inside the table definition
+/// and has no ALTER TABLE for it, so a rebuild has to restate every rule the new table keeps.
+/// `body` is the whole clause as it appears in CREATE TABLE: `age > 18`, `CHECK (age > 18)` and
+/// `CHECK((age > 18))` all arrive as `CHECK (age > 18)`.
+priv struct SqliteCheck {
+    name: str,
+    body: str,
+}
+
+/// Only normalize whitespace and case outside quoted SQL. Changing a literal
+/// (including its internal spaces) can change which rows pass a CHECK.
+priv fn check_form(clause: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < clause.len() {
+        let ch = clause.byte(i)
+        if ch != 39 && ch != 34 && ch != 96 && ch != 91 { i += 1; continue }
+        out.push(std.text.lower(squash(clause[start..i])))
+        let close = if ch == 91 { 93u8 } else { ch }
+        start = i
+        i += 1
+        while i < clause.len() {
+            i += 1
+            if clause.byte(i - 1) == close {
+                if close != 93 && i < clause.len() && clause.byte(i) == close { i += 1 } else { break }
+            }
+        }
+        out.push(clause[start..i])
+        start = i
+    }
+    out.push(std.text.lower(squash(clause[start..clause.len()])))
+    out
+}
+
+priv fn check_forms(checks: [SqliteCheck]) -> Vec<str> {
+    let out: Vec<str> = []
+    for check in checks {
+        out.push(check_form(check.body))
+    }
+    out.sort()
+    out
+}
+
+/// Whether two documents describe the same CHECK rules. A name is decoration in SQLite, which can
+/// neither drop nor rename a check constraint, so a rule carried under a new name is still the same rule.
+priv fn same_checks(source: [SqliteCheck], target: [SqliteCheck]) -> bool {
+    check_forms(source) == check_forms(target)
+}
+
+priv fn check_label(check: SqliteCheck) -> str {
+    if check.name.is_empty() { check.body.clone() } else { check.name.clone() }
+}
+
+priv fn check_labels(checks: [SqliteCheck]) -> Vec<str> {
+    let out: Vec<str> = []
+    for check in checks {
+        out.push(check_label(check))
+    }
+    out
+}
+
+/// The names a document gives its rules, lowercased, so a rewritten expression under a name the old
+/// table already used plans as a change to that rule instead of the loss of one.
+priv fn check_names(checks: [SqliteCheck]) -> Vec<str> {
+    let out: Vec<str> = []
+    for check in checks {
+        if !check.name.is_empty() {
+            out.push(std.text.lower(check.name))
+        }
+    }
+    out
+}
+
+/// The rules a rebuild carries away with the old table: every source expression the rebuilt definition
+/// neither restates nor replaces under the same name. Only the expression is the rule, so a rule carried
+/// under a new name survives, and an unnamed rule whose text changed cannot be told from one removed.
+priv fn dropped_checks(source: [SqliteCheck], target: [SqliteCheck]) -> Vec<str> {
+    let kept = check_forms(target)
+    let names = check_names(target)
+    let out: Vec<str> = []
+    for check in source {
+        if kept.contains(check_form(check.body)) {
+            continue
+        }
+        if !check.name.is_empty() && names.contains(std.text.lower(check.name)) {
+            continue
+        }
+        out.push(check_label(check))
+    }
+    out
+}
+
+priv fn is_name_byte(ch: u8) -> bool {
+    (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+priv fn starts_with_check(text: str) -> bool {
+    if !std.text.lower(text).starts_with("check") {
+        return false
+    }
+    text.len() == 5 || !is_name_byte(text.byte(5))
+}
+
+/// The byte just past the parenthesis that closes a leading `(`, when the expression is wrapped in that
+/// one pair, or 0 when it is not. Quoted spans are skipped, so a literal can neither hide nor fake a
+/// parenthesis, and an expression whose parentheses do not balance is refused rather than embedded,
+/// because it would close the clause the plan is about to write and add table DDL of its own.
+priv fn check_span(expression: str, where: str) -> u64 fails { Error } {
+    let wrapped = expression.starts_with("(")
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let skip: u64 = 0
+    let closed: u64 = 0
+    let end = expression.len()
+    for i in 0..end {
+        if i < skip {
+            continue
+        }
+        let ch = expression.byte(i)
+        if quote != 0 {
+            if ch == quote {
+                if i + 1 < end && expression.byte(i + 1) == quote {
+                    skip = i + 2
+                } else {
+                    quote = 0
+                }
+            }
+            continue
+        }
+        if ch == 59 || (i + 1 < end && ((ch == 45 && expression.byte(i + 1) == 45) || (ch == 47 && expression.byte(i + 1) == 42))) {
+            fail invalid("$where must be a single CHECK expression")
+        } else if ch == 91 {
+            quote = 93
+        } else if ch == 39 || ch == 34 || ch == 96 {
+            quote = ch
+        } else if ch == 40 {
+            depth += 1
+        } else if ch == 41 {
+            depth -= 1
+            if depth < 0 {
+                fail invalid("$where '$expression' closes more parentheses than it opens")
+            }
+            if closed == 0 && wrapped && depth == 0 {
+                closed = i + 1
+            }
+        }
+    }
+    if quote != 0 { fail invalid("$where has an unclosed quote") }
+    if depth != 0 {
+        fail invalid("$where '$expression' has unbalanced parentheses")
+    }
+    if wrapped && closed == end { end } else { 0 }
+}
+
+/// The CREATE TABLE clause for one declared check, so that a rule written in any of the shapes a schema
+/// document carries reaches the rebuilt table in the one form the plan compares.
+priv fn check_clause(expression: str, where: str) -> str fails { Error } {
+    let text = expression.trim()
+    let bare = if starts_with_check(text) && text[5..text.len()].trim().starts_with("(") { text[5..text.len()].trim() } else { text.clone() }
+    let body = bare.clone()
+    while !body.is_empty() && check_span(body, where)? == body.len() {
+        body = body[1..body.len() - 1].trim().clone()
+    }
+    if body.is_empty() {
+        fail invalid("$where '$expression' must state an expression to enforce")
+    }
+    "CHECK ($body)"
+}
+
+/// Read the `checkConstraints` a SQLite table declares, either as a list or as an object keyed by
+/// constraint name. An entry carries its clause under `definition`, `value`, `expression` or `expr`,
+/// or is that text on its own.
+priv fn read_sqlite_checks(raw: std.json.Value, table: str, where: str) -> Vec<SqliteCheck> fails { Error } {
+    let out: Vec<SqliteCheck> = []
+    let claimed: Set<str> = Set.new()
+    for item in named(raw, where)? {
+        let value = item.value.clone()
+        let stated = optional_name(first_value(value, ["name"]), "$where.\"name\"")?
+        if !item.key.is_empty() && !stated.is_empty() && !same_name(item.key, stated) {
+            fail invalid("$where key '${item.key}' disagrees with the check name '$stated' its entry declares")
+        }
+        let name = if stated.is_empty() { item.key.clone() } else { stated }
+        let spot = if name.is_empty() { where } else { "$where '$name'" }
+        if !name.is_empty() && !claimed.insert(std.text.lower(name)) {
+            fail invalid("table '$table' declares check constraint '$name' twice")
+        }
+        let expression = if value.is_object() {
+            nullable_string(first_value(value, ["definition", "value", "expression", "expr"]), "$spot.\"definition\"")?
+        } else {
+            nullable_string(value, spot)?
+        }
+        if !read_bool(first_value(value, ["validated"]), "$spot.\"validated\"", true)? {
+            fail invalid("$spot is not validated; SQLite enforces every CHECK on every row, so there is no unenforced rule for a plan to carry")
+        }
+        let rule = if name.is_empty() { "an unnamed check constraint on table '$table'" } else { "check constraint '$name' on table '$table'" }
+        out.push(SqliteCheck { name: name, body: check_clause(expression, rule)? })
+    }
+    out
+}
+
+/// The CHECK clause as CREATE TABLE writes it. SQLite gives a check constraint name nothing to do with
+/// it, so the name is written only where the document supplied one.
+priv fn sqlite_check_sql(check: SqliteCheck) -> str {
+    if check.name.is_empty() {
+        return check.body.clone()
+    }
+    "CONSTRAINT ${quote(.SQLite, check.name)} ${check.body}"
+}

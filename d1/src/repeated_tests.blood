@@ -1,0 +1,562 @@
+namespace bf_d1.tests.repeated
+
+// The equivalence these tests keep is one-directional on purpose: `bf_d1.preflight` is the rule,
+// and the repeated builder is a cheaper way to reach the same verdict. So every case below builds
+// the same work twice, once by hand through `Statement`/`Batch` and once through `Rows`, and asks
+// both. A builder that merely agrees with itself would prove nothing.
+
+priv const INSERT_SQL: str = "INSERT INTO users (id, name, score, tags, payload) VALUES (?1, ?2, ?3, ?4, ?5)"
+
+priv const READ_SQL: str = "SELECT id, name FROM users WHERE id = ?1"
+
+priv const REPEAT_SQL: str = "UPDATE users SET name = ?1 WHERE id = ?1 OR name = ?1"
+
+priv const BLOB_SQL: str = "INSERT INTO blobs (at, body) VALUES (?1, ?2)"
+
+priv fn blob_text(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        b.push_byte(120)
+    }
+    b.into_vec().to_str() ?? ""
+}
+
+priv fn padded(at: u64, n: u64) -> str {
+    "${blob_text(n)}-${at}"
+}
+
+/// One bind set for `INSERT_SQL`: five values, one per numbered placeholder.
+priv fn row(id: i64) -> Vec<bf_d1.Value> {
+    let vs: [bf_d1.Value] = [
+        bf_d1.Value.Int(id),
+        bf_d1.Value.Text("user-$id".clone()),
+        bf_d1.Value.Real(id.to_f64() / 4.0),
+        bf_d1.Value.Text("a,b"),
+        bf_d1.Value.Blob([1u8, 2, 3].to_vec())
+    ]
+    vs.to_vec()
+}
+
+/// One bind set for `BLOB_SQL`, with a body of `n` bytes.
+priv fn body(at: u64, n: u64) -> Vec<bf_d1.Value> {
+    let vs: [bf_d1.Value] = [bf_d1.Value.Int(at.to_i64()), bf_d1.Value.Text(padded(at, n))]
+    vs.to_vec()
+}
+
+priv fn bodies(count: u32, n: u64) -> Vec<Vec<bf_d1.Value>> {
+    let out: Vec<Vec<bf_d1.Value>> = []
+    for k in 0..count.to_u64() {
+        out.push(body(k, n))
+    }
+    out
+}
+
+priv fn text_is(v: bf_d1.Value, want: str) -> bool {
+    match v {
+        .Text(s) => s == want
+        _ => false
+    }
+}
+
+/// A statement assembled the long way, so the batch it lands in shares nothing with `Rows`.
+priv fn stmt(move sql: str, returns: bf_d1.Returns, move binds: Vec<bf_d1.Value>) -> bf_d1.Statement {
+    let st = bf_d1.Statement.new(move sql)
+    st.returns = returns
+    st.binds = move binds
+    st
+}
+
+/// The same bind sets, added by hand.
+priv fn hand(move sql: str, returns: bf_d1.Returns, sets: [Vec<bf_d1.Value>]) -> bf_d1.Batch {
+    let b = bf_d1.Batch.new()
+    for set in sets {
+        b.add(stmt(sql.clone(), returns, set.clone()))
+    }
+    b
+}
+
+priv fn preflight_code(b: bf_d1.Batch) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.Plan, bf_d1.D1Error> = try bf_d1.preflight(b)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn plan_code(r: bf_d1.repeated.Rows) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.Plan, bf_d1.D1Error> = try r.plan()
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn one_code(mut r: bf_d1.repeated.Rows) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.Batch, bf_d1.D1Error> = try r.batch()
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn next_code(mut r: bf_d1.repeated.Rows) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.Batch, bf_d1.D1Error> = try r.next_batch()
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn add_code(mut r: bf_d1.repeated.Rows, move set: Vec<bf_d1.Value>) -> Option<bf_d1.Code> {
+    let outcome: Result<(), bf_d1.D1Error> = try r.add(move set)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn prepare_code(move sql: str) -> Option<bf_d1.Code> {
+    let outcome: Result<bf_d1.repeated.Rows, bf_d1.D1Error> = try bf_d1.repeated.Rows.prepare(move sql)
+    match outcome {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.code)
+    }
+}
+
+priv fn same_plan(a: bf_d1.Plan, b: bf_d1.Plan) -> bool {
+    a.statements == b.statements && a.binds == b.binds && a.max_index == b.max_index
+        && a.sql_bytes == b.sql_bytes && a.wire_bytes == b.wire_bytes && a.reading == b.reading
+}
+
+priv fn filled(count: u32) -> bf_d1.repeated.Rows fails { bf_d1.D1Error } {
+    let r = bf_d1.repeated.Rows.meta(INSERT_SQL.clone())?
+    for k in 1..=count.to_u64() {
+        r.add(row(k.to_i64()))?
+    }
+    r
+}
+
+test "one prepared text answers every bind set without a second scan" {
+    let r = bf_d1.repeated.Rows.meta(INSERT_SQL.clone())?
+    assert r.scans == 1
+    assert r.arity() == 5
+    assert r.text() == INSERT_SQL
+    assert r.remaining() == 0
+    for k in 1..=500 {
+        r.add(row(k.to_i64()))?
+    }
+    // 500 bind sets, and the SQL text was still read exactly once, at prepare.
+    assert r.scans == 1
+    assert r.set_count() == 500
+    assert r.remaining() == 500
+    // The cached number is the one a fresh scan reports, so `arity` is not a guess that drifted.
+    assert r.arity() == bf_d1.sql.check(INSERT_SQL)?.max_index
+    assert r.chunk()? == 100
+    assert r.round_trips()? == 5
+    let p = r.plan()?
+    assert p.statements == 100
+    assert r.scans == 1
+    let b = r.next_batch()?
+    assert r.scans == 1
+    assert b.stmt_count() == 100
+    assert b.stmts[0].sql == INSERT_SQL
+    assert b.stmts[99].binds.len() == 5
+    assert b.stmts[99].binds[0].as_i64().unwrap_or(0) == 100
+    assert text_is(b.stmts[99].binds[1], "user-100")
+    assert b.stmts[1].binds[0].as_i64().unwrap_or(0) == 2
+    assert r.sent == 100
+    assert r.remaining() == 400
+    assert r.set_count() == 500
+    assert !r.drained()
+    // Taking a chunk moved the values out of the builder, and the plan it was cut from agrees
+    // with the preflight run on the batch that was actually built.
+    assert same_plan(p, bf_d1.preflight(b)?)
+    assert r.scans == 1
+}
+
+test "the builder's plan is the plan the shared preflight reports" {
+    // Sized before anything is materialized, then checked against the real preflight and against
+    // the bytes the encoder writes. An under-count is a host-side memory bug, and this is the only
+    // place the builder's own arithmetic is measurable.
+    let r = filled(60)?
+    let plan = r.plan()?
+    let b = r.batch()?
+    let real = bf_d1.preflight(b)?
+    assert same_plan(plan, real)
+    assert plan.statements == 60
+    assert plan.binds == 300
+    assert plan.max_index == 5
+    assert plan.reading == 0
+    assert plan.sql_bytes == (60 * INSERT_SQL.len()).to_u32()
+    let bytes = bf_d1.encode_request_vec(b)?
+    assert plan.wire_bytes.to_u64() == bytes.len()
+    assert bf_d1.request_size(b) == bytes.len()
+    // A read-shaped builder reports every statement as reading, which is what preflight counts.
+    let reads = bf_d1.repeated.Rows.prepare(READ_SQL.clone())?
+    for k in 1..=7 {
+        let set: Vec<bf_d1.Value> = [bf_d1.Value.Int(k.to_i64())].to_vec()
+        reads.add(set)?
+    }
+    let rp = reads.plan()?
+    assert rp.reading == 7
+    assert rp.binds == 7
+    assert same_plan(rp, bf_d1.preflight(reads.batch())?)
+    // Asking for names changes which statements are reading, not how many bytes they carry.
+    let named = filled(9)?
+    named.asking_rows_named()
+    assert named.plan()?.reading == 9
+    assert same_plan(named.plan()?, bf_d1.preflight(named.batch())?)
+    assert reads.scans == 1
+    assert named.scans == 1
+}
+
+test "a chunk is cut by the request budget as well as by the statement ceiling" {
+    let r = bf_d1.repeated.Rows.meta(BLOB_SQL.clone())?
+    for k in 0..30 {
+        r.add(body(k, 40_000))?
+    }
+    // 40,068 bytes per statement against a 1,000,000-byte envelope: 24 fit, 25 do not, and the
+    // ceiling of 100 statements is nowhere near the reason the chunk stopped.
+    assert r.chunk()? == 24
+    assert r.remaining() == 30
+    assert r.round_trips()? == 2
+    let plan = r.plan()?
+    // Asking for all 30 in one round trip is refused with the code preflight uses for that batch,
+    // rather than quietly truncating to the prefix that would have fitted.
+    assert one_code(mut r) == .Some(bf_d1.Code.PreflightRequestSize)
+    assert preflight_code(hand(BLOB_SQL.clone(), bf_d1.Returns.Meta, bodies(30, 40_000))) == .Some(bf_d1.Code.PreflightRequestSize)
+    // The refusal took nothing: the same 30 sets still drain in two chunks.
+    assert r.remaining() == 30
+    assert r.chunk()? == 24
+    let b = r.next_batch()?
+    assert b.stmt_count() == 24
+    assert plan.statements == 24
+    assert plan.binds == 48
+    assert plan.wire_bytes.to_u64() == bf_d1.encode_request_vec(b)?.len()
+    assert same_plan(plan, bf_d1.preflight(b)?)
+    assert r.remaining() == 6
+    assert r.round_trips()? == 1
+    let rest = r.next_batch()?
+    assert rest.stmt_count() == 6
+    assert r.drained()
+    // A builder with no sets is empty, which is what the drain loop needs to be able to ask.
+    let none = filled(0)?
+    assert none.drained()
+    assert none.remaining() == 0
+}
+
+test "text that preflight would refuse is refused, with the same code" {
+    // Rejections decided by the prepared text alone: the builder makes them once, at prepare, and
+    // the hand-built batch makes them at its first statement. Same input, same code, no matter how
+    // many bind sets would have followed.
+    for sql in [
+        "INSERT INTO t VALUES (1); SELECT 2",
+        "SELECT ? AS v",
+        "SELECT :x AS v",
+        "SELECT @x AS v",
+        "SELECT $$x AS v",
+        "SELECT ?1 AS a, ?3 AS b",
+        ""
+    ] {
+        let probe = bf_d1.Batch.new()
+        probe.add(stmt(sql.clone(), bf_d1.Returns.Rows, []))
+        assert prepare_code(sql.clone()) == .Some(bf_d1.Code.PreflightSql)
+        assert prepare_code(sql.clone()) == preflight_code(probe)
+    }
+    // A statement wider than the bind ceiling: legal text, unsendable batch, and the builder says
+    // so when the chunk is cut, from the cached index count rather than a re-read.
+    let wide_sql = std.bytes.Bytes.new()
+    wide_sql.push_str("SELECT ")
+    for k in 1..=101 {
+        if k > 1 {
+            wide_sql.push_str(", ")
+        }
+        wide_sql.push_str("?")
+        wide_sql.push_str(std.text.show(k))
+    }
+    let text = wide_sql.to_str()?
+    let binds: Vec<bf_d1.Value> = Vec.filled(101, bf_d1.Value.Null)
+    let probe = bf_d1.Batch.new()
+    probe.add(stmt(text.clone(), bf_d1.Returns.Rows, binds.clone()))
+    let r = bf_d1.repeated.Rows.prepare(text.clone())?
+    assert r.arity() == 101
+    assert r.scans == 1
+    r.add(binds)?
+    assert plan_code(r) == .Some(bf_d1.Code.PreflightBindCount)
+    assert plan_code(r) == preflight_code(probe)
+    // SQL past the per-statement byte bound: prepare cannot know `limits`, so the breach surfaces
+    // where the batch is cut, with the code preflight reports for it.
+    let long = "SELECT 1 ${blob_text(99_999)}"
+    let long_probe = bf_d1.Batch.new()
+    long_probe.add(stmt(long.clone(), bf_d1.Returns.Rows, []))
+    let lr = bf_d1.repeated.Rows.prepare(long.clone())?
+    let none: Vec<bf_d1.Value> = []
+    lr.add(none)?
+    assert lr.arity() == 0
+    assert plan_code(lr) == .Some(bf_d1.Code.PreflightStatementCount)
+    assert plan_code(lr) == preflight_code(long_probe)
+    assert one_code(mut lr) == .Some(bf_d1.Code.PreflightStatementCount)
+}
+
+test "bind-set breaches are caught at add and match preflight" {
+    // Wrong arity in both directions: a missing index leaves `?N` unbound, and D1 answers that
+    // with NULL rather than an error, so it must not leave here.
+    let r = bf_d1.repeated.Rows.meta(INSERT_SQL.clone())?
+    let short: Vec<bf_d1.Value> = [bf_d1.Value.Int(1)].to_vec()
+    let long: Vec<bf_d1.Value> = [bf_d1.Value.Int(1), bf_d1.Value.Text("a"), bf_d1.Value.Real(1.0),
+        bf_d1.Value.Text("b"), bf_d1.Value.Null, bf_d1.Value.Int(9)].to_vec()
+    assert add_code(mut r, short.clone()) == .Some(bf_d1.Code.PreflightBindCount)
+    assert add_code(mut r, long.clone()) == .Some(bf_d1.Code.PreflightBindCount)
+    assert preflight_code(hand(INSERT_SQL.clone(), bf_d1.Returns.Meta, [short.clone()])) == .Some(bf_d1.Code.PreflightBindCount)
+    assert preflight_code(hand(INSERT_SQL.clone(), bf_d1.Returns.Meta, [long.clone()])) == .Some(bf_d1.Code.PreflightBindCount)
+    // Nothing was stored by a rejected set, so the builder is still a valid empty one.
+    assert r.set_count() == 0
+    assert plan_code(r) == .Some(bf_d1.Code.PreflightSql)
+
+    let fat: Vec<bf_d1.Value> = [bf_d1.Value.Int(1), bf_d1.Value.Text(blob_text(1_000_001)),
+        bf_d1.Value.Real(1.0), bf_d1.Value.Text("b"), bf_d1.Value.Null].to_vec()
+    assert add_code(mut r, fat.clone()) == .Some(bf_d1.Code.PreflightBindSize)
+    assert preflight_code(hand(INSERT_SQL.clone(), bf_d1.Returns.Meta, [fat.clone()])) == .Some(bf_d1.Code.PreflightBindSize)
+
+    // Both of these the engine silently rewrites, so preflight is the last place that can say no,
+    // and `Rows` has to say it with the same code.
+    let nan: Vec<bf_d1.Value> = [bf_d1.Value.Int(1), bf_d1.Value.Text("a"), bf_d1.Value.Real(std.f64.NAN),
+        bf_d1.Value.Text("b"), bf_d1.Value.Null].to_vec()
+    assert add_code(mut r, nan.clone()) == .Some(bf_d1.Code.PreflightBindValue)
+    assert preflight_code(hand(INSERT_SQL.clone(), bf_d1.Returns.Meta, [nan.clone()])) == .Some(bf_d1.Code.PreflightBindValue)
+    let huge: Vec<bf_d1.Value> = [bf_d1.Value.Int(std.i64.MAX), bf_d1.Value.Text("a"), bf_d1.Value.Real(1.0),
+        bf_d1.Value.Text("b"), bf_d1.Value.Null].to_vec()
+    assert add_code(mut r, huge.clone()) == .Some(bf_d1.Code.PreflightBindValue)
+    assert preflight_code(hand(INSERT_SQL.clone(), bf_d1.Returns.Meta, [huge.clone()])) == .Some(bf_d1.Code.PreflightBindValue)
+    assert r.set_count() == 0
+    r.add(row(1))?
+    assert r.set_count() == 1
+}
+
+test "tightening the limits after the sets are in place still bites" {
+    // `add` checked each value against the limits it saw at the time. If the caller narrows them
+    // afterwards, cutting a chunk has to re-check rather than trust its own earlier answer, or the
+    // builder becomes the one place an oversized bind can slip through.
+    let r = bf_d1.repeated.Rows.prepare(READ_SQL.clone())?
+    for k in 1..=8 {
+        let set: Vec<bf_d1.Value> = [bf_d1.Value.Text(blob_text(4_000))].to_vec()
+        r.add(set)?
+    }
+    assert r.chunk()? == 8
+    let b = bf_d1.Batch.new()
+    for k in 1..=8 {
+        let set: Vec<bf_d1.Value> = [bf_d1.Value.Text(blob_text(4_000))].to_vec()
+        b.add(stmt(READ_SQL.clone(), bf_d1.Returns.Rows, set))
+    }
+    let tight = bf_d1.Limits.default()
+    tight.max_bind_bytes = 1_000
+    r.with_limits(tight)
+    b.with_limits(tight)
+    assert plan_code(r) == .Some(bf_d1.Code.PreflightBindSize)
+    assert plan_code(r) == preflight_code(b)
+    assert one_code(mut r) == .Some(bf_d1.Code.PreflightBindSize)
+    assert r.remaining() == 8
+    // A ceiling of zero statements is the caller's own setting, so it is reported as a statement
+    // count problem, the way preflight reports it, and not as a size that was never measured.
+    let clean = bf_d1.Limits.default()
+    r.with_limits(clean)
+    let zero = bf_d1.Limits.default()
+    zero.max_statements = 0
+    let off = filled(3)?
+    off.with_limits(zero)
+    assert off.chunk()? == 0
+    assert plan_code(off) == .Some(bf_d1.Code.PreflightStatementCount)
+    assert next_code(mut off) == .Some(bf_d1.Code.PreflightStatementCount)
+    let probe = bf_d1.Batch.new()
+    probe.with_limits(zero)
+    for k in 1..=3 {
+        probe.add(stmt(INSERT_SQL.clone(), bf_d1.Returns.Meta, row(k.to_i64())))
+    }
+    assert preflight_code(probe) == .Some(bf_d1.Code.PreflightStatementCount)
+}
+
+test "a repeated placeholder costs one bind per set" {
+    // `?1` appears three times; SQLite addresses by index, so one value serves all three and the
+    // builder's arity is the highest index, not the occurrence count.
+    let a = bf_d1.sql.analyse(REPEAT_SQL)
+    assert a.max_index == 1
+    assert a.distinct == 1
+    assert bf_d1.sql.walk(REPEAT_SQL).len() == 3
+    let r = bf_d1.repeated.Rows.meta(REPEAT_SQL.clone())?
+    assert r.arity() == 1
+    for k in 1..=5 {
+        let set: Vec<bf_d1.Value> = [bf_d1.Value.Text("user-$k".clone())].to_vec()
+        r.add(set)?
+    }
+    assert r.scans == 1
+    let p = r.plan()?
+    assert p.binds == 5
+    assert p.max_index == 1
+    assert p.statements == 5
+    let b = r.batch()?
+    assert bf_d1.sql.walk(b.stmts[0].sql).len() == 3
+    assert b.stmts[0].binds.len() == 1
+    assert same_plan(p, bf_d1.preflight(b)?)
+    let two: Vec<bf_d1.Value> = [bf_d1.Value.Text("a"), bf_d1.Value.Text("b")].to_vec()
+    assert add_code(mut r, two.clone()) == .Some(bf_d1.Code.PreflightBindCount)
+    assert preflight_code(hand(REPEAT_SQL.clone(), bf_d1.Returns.Meta, [two.clone()])) == .Some(bf_d1.Code.PreflightBindCount)
+}
+
+test "a chunk is the same bytes the hand-built batch sends" {
+    // The strongest form of "this changes nothing about the request": the envelopes are equal byte
+    // for byte, so the host, D1 and the decoder cannot tell the two paths apart.
+    for n in [1u64, 3, 100] {
+        let mine = filled(n.to_u32())?
+        let sets: Vec<Vec<bf_d1.Value>> = []
+        for k in 1..=n {
+            sets.push(row(k.to_i64()))
+        }
+        let theirs = hand(INSERT_SQL.clone(), bf_d1.Returns.Meta, sets.view_of())
+        let a = bf_d1.encode_request_vec(mine.batch())?
+        let bb = bf_d1.encode_request_vec(theirs)?
+        assert a.len() == bb.len()
+        assert a.view_of()[0..a.len()] == bb.view_of()[0..bb.len()]
+    }
+}
+
+test "mode, bookmark, scan limit and guardrails ride along on every chunk" {
+    // Chunking is where a builder could quietly drop the session settings: the third batch is
+    // still independent, still continues from the same bookmark, still carries the same limits.
+    let r = filled(250)?
+    r.independent()
+    r.continue_from("pos-1")
+    r.scan_limit(1000)
+    assert r.round_trips()? == 250
+    let want: [u32] = [100, 100, 50]
+    let seen: u32 = 0
+    let i: u32 = 0
+    while !r.drained() {
+        assert r.chunk()? == want[i.to_u64()]
+        let b = r.next_batch()?
+        let req = bf_d1.encode_request_vec(b)?
+        let buf = req.view_of()
+        assert b.stmt_count() == want[i.to_u64()]
+        assert bf_d1.codec.u32_at(buf, 6) == .Some(want[i.to_u64()])
+        assert bf_d1.codec.u8_at(buf, 5) == .Some(bf_d1.BatchMode.tag(bf_d1.BatchMode.Independent))
+        assert bf_d1.codec.u32_at(buf, 10) == .Some(1000)
+        assert bf_d1.codec.u8_at(buf, 14) == .Some(1)
+        let (o, l) = bf_d1.codec.span_at(buf, 15).unwrap_or((0, 0))
+        assert l == 5
+        assert std.text.from_utf8_slice(buf[o..o + l])? == "pos-1"
+        assert b.mode == bf_d1.BatchMode.Independent
+        assert b.rows_read_limit == 1000
+        assert b.bookmark == .Some("pos-1")
+        assert b.limits.max_statements == 100
+        assert b.limits.max_bind_bytes == bf_d1.Limits.default().max_bind_bytes
+        assert b.limits.max_request_bytes == bf_d1.Limits.default().max_request_bytes
+        seen += b.stmt_count()
+        i += 1
+    }
+    assert seen == 250
+    assert i == 3
+    assert plan_code(r) == .Some(bf_d1.Code.PreflightSql)
+    assert one_code(mut r) == .Some(bf_d1.Code.PreflightSql)
+    assert r.round_trips()? == 0
+    // Atomic unless the caller says otherwise, in the builder and in every batch it produces.
+    let plain = filled(4)?
+    assert plain.mode == bf_d1.BatchMode.Atomic
+    let pb = plain.batch()?
+    assert pb.mode == bf_d1.BatchMode.Atomic
+    assert bf_d1.codec.u8_at(bf_d1.encode_request_vec(pb)?.view_of(), 5) == .Some(0)
+}
+
+/// A canned host: answers with one write result and echoes the bookmark it was given, which is
+/// what `Session.apply` insists on before it will advance.
+priv fn txt(mut b: std.bytes.Bytes, t: str) {
+    bf_d1.codec.put_len(mut b, t.len())
+    b.push_str(t)
+}
+
+priv fn asked(req: [u8]) -> Option<str> {
+    if bf_d1.codec.u8_at(req, 14).unwrap_or(0) != 1 {
+        return .None
+    }
+    let (o, l) = bf_d1.codec.span_at(req, 15).unwrap_or((0, 0))
+    let outcome: Result<str, std.Malformed> = try std.text.from_utf8_slice(req[o..o + l])
+    match outcome {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+priv fn booked(prior: Option<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    bf_d1.codec.put_u32(mut b, bf_d1.RESP_MAGIC)
+    bf_d1.codec.put_u8(mut b, bf_d1.WIRE_VERSION)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 0)
+    bf_d1.codec.put_len(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 1)
+    txt(mut b, "pos-2")
+    let flag = if prior.is_some() { 1u8 } else { 0u8 }
+    bf_d1.codec.put_u8(mut b, flag)
+    match prior {
+        .Some(t) => txt(mut b, t)
+        .None => ()
+    }
+    bf_d1.codec.put_u32(mut b, 1)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_u8(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 1)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 0)
+    bf_d1.codec.put_i64(mut b, 1)
+    bf_d1.codec.put_u32(mut b, 0)
+    bf_d1.codec.put_u32(mut b, 0)
+    b.into_vec()
+}
+
+priv layer Bulk: bf_d1.Exchange {
+    /// A host that refuses a batch over its statement ceiling, so the chunking is checked from the
+    /// far side of the boundary and not only by the builder's own arithmetic.
+    fn send(move req: Vec<u8>) -> Vec<u8> fails { bf_d1.D1Error } {
+        let n = bf_d1.codec.u32_at(req.view_of(), 6).unwrap_or(0)
+        if n == 0 || n > 100 {
+            fail bf_d1.D1Error.with_detail(.HostRejected, "host refused the batch size")
+        }
+        booked(asked(req.view_of()))
+    }
+
+    fn round_trips() -> u32 {
+        1
+    }
+}
+
+test "draining 250 bind sets costs three round trips and no more" {
+    provide { bf_d1.tests.repeated.Bulk } {
+        let r = filled(250)?
+        assert r.round_trips()? == 3
+        let s = bf_d1.Session.new(1)
+        let (s1, a) = r.send_next(s)?
+        assert a.ok
+        assert s1.round_trips == 1
+        let (s2, _) = r.send_next(s1)?
+        assert s2.round_trips == 2
+        let (s3, _) = r.send_next(s2)?
+        assert s3.round_trips == 3
+        assert s3.statements == 3
+        assert r.drained()
+        // One round trip per chunk, which is the entire host-call budget for 250 statements, and a
+        // fourth send is an empty batch refused before the boundary.
+        assert next_code(mut r) == .Some(bf_d1.Code.PreflightSql)
+        assert bf_d1.Exchange.round_trips() == 1
+    }
+}
+
+test "a fresh builder holds nothing and refuses to send nothing" {
+    let r = bf_d1.repeated.Rows.prepare(READ_SQL.clone())?
+    assert r.set_count() == 0
+    assert r.remaining() == 0
+    assert r.drained()
+    assert r.scans == 1
+    assert plan_code(r) == .Some(bf_d1.Code.PreflightSql)
+    assert one_code(mut r) == .Some(bf_d1.Code.PreflightSql)
+    assert next_code(mut r) == .Some(bf_d1.Code.PreflightSql)
+    assert r.round_trips()? == 0
+    assert preflight_code(bf_d1.Batch.new()) == .Some(bf_d1.Code.PreflightSql)
+}

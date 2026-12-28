@@ -231,3 +231,16 @@ test "dollar signs in bare column names leave the real parameter dense" {
     let plan = Plan.of(r"SELECT col$9, 名$7, col$$4, $1::int FROM t")?
     assert plan.params == 1 && plan.dense
 }
+
+test "owned ordered plans reject duplicates and permutations without restricting ordinary SQL" {
+    let text = r"SELECT '$4', $1, /* $8 */ $2, foo$9"
+    let planned = Stmt.ordered(text.clone(), 2)?
+    assert planned.sql == text && planned.id == StmtId.of(text) && planned.arity == 2
+    let duplicate = try Stmt.ordered(r"SELECT $1,$1", 2)
+    assert duplicate.err() == .Some(PlanError.OutOfOrder { at: 10, expected: 2, found: 1 })
+    let permuted = try Stmt.ordered(r"SELECT $2,$1", 2)
+    assert permuted.err() == .Some(PlanError.OutOfOrder { at: 7, expected: 1, found: 2 })
+    let missing = try Stmt.ordered(r"SELECT $1", 2)
+    assert missing.err() == .Some(PlanError.Arity { placeholders: 1, binds: 2 })
+    assert Stmt.of(r"SELECT $2,$1,$1")?.arity == 2
+}

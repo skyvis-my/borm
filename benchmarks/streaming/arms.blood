@@ -1,0 +1,126 @@
+/// The three read paths, each on a connection the harness owns, each handing back the connection and
+/// what the read actually did. Nothing here invents a number: a path that cannot run is a record with
+/// `ok=false` and the stage that stopped it.
+namespace bf_stream
+
+/// One read attempt. `rows`, `hash`, `sum` and `bytes` are the equal-work fields; the rest describe how
+/// the rows arrived.
+pub struct Read {
+    pub ok: bool,
+    /// Stage that stopped the read: `open`, `fetch`, `query`, `copy` or `decode`. Empty when it completed.
+    pub kind: str,
+    pub why: str,
+    pub rows: u64,
+    pub bytes: u64,
+    /// Deliveries that returned rows: `FETCH`es, results, or `CopyData` payloads.
+    pub units: u64,
+    pub hash: u64,
+    pub sum: i64,
+    pub bad: u64,
+    /// Time from the start of the read to the first row folded.
+    pub first_ns: u64,
+    /// Time from the start of the read to the last byte handed over.
+    pub total_ns: u64,
+    /// Rows the `COPY` command tag reported, for the `COPY` path only. 0 elsewhere.
+    pub tag: u64,
+}
+
+/// A read that stopped early. The counts stand as of the last row folded.
+priv fn fault(move f: Feed, kind: str, why: str) -> Read {
+    Read {
+        ok: false, kind: kind.clone(), why: why.clone(),
+        rows: f.rows, bytes: f.bytes, units: f.units, hash: f.hash, sum: f.sum, bad: f.bad,
+        first_ns: f.first_ns, total_ns: f.elapsed(), tag: 0u64,
+    }
+}
+
+/// A read that ran to the end. Undecoded rows void it rather than shortening it.
+priv fn taken(move f: Feed, units: u64, tag: u64) -> Read {
+    let bad: u64 = f.bad
+    let total: u64 = f.elapsed()
+    Read {
+        ok: bad == 0u64,
+        kind: if bad == 0u64 { "" } else { "decode" },
+        why: if bad == 0u64 { "" } else { "$bad row(s) did not decode as the seeded projection" },
+        rows: f.rows, bytes: f.bytes, units: units, hash: f.hash, sum: f.sum, bad: bad,
+        first_ns: f.first_ns, total_ns: total, tag: tag,
+    }
+}
+
+/// Run one read with this path on the caller's connection. `stmt` was planned once, outside every
+/// timer, so no path pays a scan or a hash per cell.
+pub fn Arm.run(a: Arm, move conn: pg.Conn, stmt: bf_postgres.Stmt, copy_text: str, batch: u64) -> (pg.Conn, Read) needs {
+    std.sys.Net, std.sys.Poll
+} {
+    match a {
+        .Cursor => cursor_read(move conn, stmt, batch),
+        .Buffered => buffered_read(move conn, stmt),
+        .Copy => copy_read(move conn, copy_text),
+    }
+}
+
+/// `DECLARE` once, then one `FETCH` per `batch` rows, folded through `Cursor.fold`. The fold rolls its
+/// block back, so the connection comes ready for the next cell.
+priv fn cursor_read(move conn: pg.Conn, stmt: bf_postgres.Stmt, batch: u64) -> (pg.Conn, Read) needs {
+    std.sys.Net, std.sys.Poll
+} {
+    let f: Feed = Feed.start()
+    let opened: bf_postgres.CursorOpen = bf_postgres.Cursor.open(move conn, stmt, [], batch)
+    match move opened {
+        .Failed { conn: back, error } => (move back, fault(move f, "open", "$error")),
+        .Opened(cur) => {
+            let made: bf_postgres.Fold<Feed> = cur.fold(move f, 0u64, |mut acc: Feed, move row: Vec<Option<Vec<u8>>>| -> bf_postgres.Step {
+                acc.cells(move row)
+                .Next
+            })
+            match move made {
+                .Done { acc, rows, batches, end, conn: back } => {
+                    let _ = (rows, end)
+                    (move back, taken(move acc, batches, 0u64))
+                },
+                .Failed { acc, rows, batches, conn: back, error } => {
+                    let _ = (rows, batches)
+                    (move back, fault(move acc, "fetch", "$error"))
+                }
+            }
+        }
+    }
+}
+
+/// One extended-protocol query: the whole result set is in hand before the first row is folded.
+priv fn buffered_read(move conn: pg.Conn, stmt: bf_postgres.Stmt) -> (pg.Conn, Read) needs {
+    std.sys.Net, std.sys.Poll
+} {
+    let f: Feed = Feed.start()
+    let held: pg.Conn = move conn
+    let made: Result<pg.QueryResult, pg.Error> = try bf_postgres.query(mut held, stmt, [])
+    match move made {
+        .Err(err) => (move held, fault(move f, "query", "$err")),
+        .Ok(res) => {
+            let pg.QueryResult { fields, rows, rows_affected, command_tag } = move res
+            let _ = (fields, rows_affected, command_tag)
+            let units: u64 = if rows.len() > 0u64 { 1u64 } else { 0u64 }
+            for row in move rows { f.cells(move row) }
+            (move held, taken(move f, units, 0u64))
+        }
+    }
+}
+
+/// `COPY ... TO STDOUT` payloads folded as they arrive, with no whole-result buffer.
+priv fn copy_read(move conn: pg.Conn, sql: str) -> (pg.Conn, Read) needs {
+    std.sys.Net, std.sys.Poll
+} {
+    let f: Feed = Feed.start()
+    let held: pg.Conn = move conn
+    let made: Result<u64, pg.Error> = try bf_postgres.copy_out_stream(mut held, sql) { chunk =>
+        f.copy_chunk(chunk)
+    }
+    f.copy_end()
+    match move made {
+        .Err(err) => (move held, fault(move f, "copy", "$err")),
+        .Ok(tag) => {
+            let units: u64 = f.units
+            (move held, taken(move f, units, tag))
+        }
+    }
+}

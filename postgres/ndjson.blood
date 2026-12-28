@@ -1,0 +1,31 @@
+namespace bf_postgres
+
+/// Stream a trusted SELECT fragment (no trailing semicolon) inside the caller's
+/// transaction. Install tenant settings and role first. Bind all input as params.
+/// The caller still owns rollback on failure. A sink receives one JSON line per
+/// call and can fail to stop before any subsequent fetch. Use unique field names.
+pub fn stream_ndjson(mut conn: pg.Conn, stmt: Stmt, params: [pg.Param], batch: u64,
+    sink: |[u8]| -> () from { sink } fails E) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+    if !(pg.Conn.tx_status(conn) is .InTx) || batch == 0 {
+        fail pg.Error.Protocol("stream_ndjson requires an open transaction and a positive batch")
+    }
+    let name = "bf_json_${std.perf.now_ns()}"
+    let sql = "DECLARE $name NO SCROLL CURSOR FOR SELECT to_jsonb(bf_row)::text FROM (\n${stmt.sql}\n) AS bf_row"
+    let _ = pg.Conn.exec(mut conn, sql, params, 0, .None)?
+    defer quiet(mut conn, "CLOSE $name")
+    let line = std.bytes.Bytes.new()
+    let count: u64 = 0
+    loop {
+        let page = pg.Conn.query(mut conn, "FETCH FORWARD $batch FROM $name", [], 0, .None)?
+        for row in page.rows {
+            let .Some(.Some(data)) = row.get_view(0) else { fail pg.Error.Codec("missing JSON row") }
+            line.clear()
+            line.push_bytes(data)
+            line.push_str("\n")
+            sink(line.view_of())?
+            count += 1
+        }
+        if page.rows.len() < batch { break }
+    }
+    count
+}

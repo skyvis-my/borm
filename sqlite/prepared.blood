@@ -1,0 +1,281 @@
+namespace bf_sqlite
+
+/// One statement, compiled a single time and re-executed by reset and rebind.
+///
+/// `Conn.run_sql` and `Conn.all_sql` cache the placeholder *scan*; the engine still plans the
+/// statement on every call, because `exec_params` and `query_params` prepare their own handle
+/// each time. A `Prepared` keeps that handle instead: the SQL is compiled once and each
+/// execution resets it, binds a fresh ordered list and steps it again. No scan, no re-plan, and
+/// no second bind list built per run.
+///
+/// The handle only exists inside its `Conn.prepared` scope, which finishes it on every exit,
+/// including one where the body failed. A statement therefore cannot outlive its connection,
+/// and a connection cannot be handed to a caller while a statement still holds its cursor.
+///
+/// This is the real `bsqlite` reuse path, not a stand-in: `Statement.reset` returns a statement
+/// to idle and `Statement.bind` rebinds it. Three of the engine's rules shape the code below.
+/// Bindings survive a reset until they are cleared, so they are cleared before rebinding. A
+/// reset of a statement that failed mid-step re-reports that same error, so an unwind resets
+/// without surfacing it twice. And a failure that poisons the pager leaves the statement spent,
+/// so later executions on that handle fail rather than silently re-running a dead plan.
+pub linear struct Prepared {
+    priv st: bsqlite.Statement,
+    priv dialect: Dialect,
+    /// Binds the statement requires, as the engine counted them when it compiled the text.
+    priv arity: u64,
+    /// Columns one row carries; zero for a write with no `RETURNING`.
+    priv width: u64,
+    priv columns: Vec<Column>,
+    /// Executions that reached the engine and returned the handle to idle. A run that failed,
+    /// and a refusal raised before the engine was touched, are not counted.
+    pub runs: u64,
+}
+
+/// Compile `s` once, hand the handle to `body`, then finish it.
+///
+/// The body gets the reusable handle and the same connection the caller holds, so one compile
+/// can serve any mix of shapes and any number of bind lists, and can carry on after a run that
+/// failed. It returns its result as a value rather than failing, which is what lets this scope
+/// finish the statement on the error path too:
+///
+/// ```blood
+/// let made = Conn.prepared(mut c, Sql.of("INSERT INTO t VALUES (?1, ?2)", [Value.text("a"), Value.int(1)])?, |mut p: Prepared, mut db: bsqlite.Database| -> Result<u64, Error> {
+///     let first = try p.run(mut db, [Value.text("a"), Value.int(1)])
+///     if first is .Err(e) { return .Err(e) }
+///     let second = try p.run(mut db, [Value.text("b"), Value.int(2)])
+///     match second { .Ok(_) => .Ok(p.runs), .Err(e) => .Err(e) }
+/// })?
+/// ```
+pub fn Conn.prepared<T>(mut c: Conn, s: Sql, body: |mut Prepared, mut bsqlite.Database| -> Result<T, Error> from { body }) -> T needs { std.sys.Fs } fails { Error } {
+    let st = match try c.db.prepare(s.text) {
+        .Ok(st) => st,
+        .Err(e) => fail Error.from_engine(e),
+    }
+    let arity = st.parameter_count().to_u64()
+    let width = st.column_count().to_u64()
+    let cols = match try columns_of(mut st, width) {
+        .Ok(cols) => cols,
+        .Err(e) => {
+            let ended = finish(move st, mut c.db)
+            let _ = ended
+            fail e
+        },
+    }
+    let p = Prepared {
+        st: st,
+        dialect: Conn.dialect(c),
+        arity: arity,
+        width: width,
+        columns: cols,
+        runs: 0,
+    }
+    let ran = body(mut p, mut c.db)
+    let closed = dispose(move p, mut c.db)
+    match move ran {
+        .Ok(v) => match move closed {
+            .None => v,
+            .Some(e) => fail e,
+        },
+        .Err(e) => {
+            match move closed {
+                .Some(undo) => { let _ = undo },
+                .None => (),
+            }
+            fail e
+        },
+    }
+}
+
+pub fn Prepared.arity(p: Prepared) -> u64 { p.arity }
+
+pub fn Prepared.width(p: Prepared) -> u64 { p.width }
+
+/// The column metadata read off the compiled statement, unchanged by later executions.
+pub fn Prepared.columns(p: Prepared) -> Vec<Column> { p.columns.clone() }
+
+/// Which SQLite the statement was compiled against.
+pub fn Prepared.dialect(p: Prepared) -> Dialect { p.dialect }
+
+// ---------------------------------------------------------------- execution
+
+/// Re-execute a write and report the counters it moved. `rows` is zero, as on `Conn.run_sql`:
+/// the bound path returns a change count, not a row count.
+pub fn Prepared.run(mut p: Prepared, mut db: bsqlite.Database, binds: Vec<Value>) -> Exec needs { std.sys.Fs } fails { Error } {
+    let params = bind_list(binds, p.arity)?
+    rebind(mut p.st, params)?
+    errdefer heal(mut p.st, mut db)
+    drain(mut p.st, mut db)?
+    release(mut p.st, mut db)?
+    p.runs += 1
+    Exec {
+        changes: db.changes(),
+        total_changes: db.total_changes(),
+        last_insert_rowid: db.last_insert_rowid(),
+        rows: 0,
+    }
+}
+
+/// Re-execute a read and return every row, positionally.
+pub fn Prepared.all(mut p: Prepared, mut db: bsqlite.Database, binds: Vec<Value>) -> ResultSet needs { std.sys.Fs } fails { Error } {
+    let params = bind_list(binds, p.arity)?
+    rebind(mut p.st, params)?
+    errdefer heal(mut p.st, mut db)
+    let rows = collect(mut p.st, mut db, p.width)?
+    release(mut p.st, mut db)?
+    p.runs += 1
+    ResultSet {
+        columns: p.columns.clone(),
+        rows: rows,
+        changes: db.changes(),
+        total_changes: db.total_changes(),
+        last_insert_rowid: db.last_insert_rowid(),
+    }
+}
+
+/// Re-execute a read and return the first row, or `.None` when the result is empty. The rest is
+/// never scanned, and the reset before returning releases the read cursor, which is what keeps
+/// the next execution from colliding with this one.
+pub fn Prepared.first(mut p: Prepared, mut db: bsqlite.Database, binds: Vec<Value>) -> Option<Row> needs { std.sys.Fs } fails { Error } {
+    let params = bind_list(binds, p.arity)?
+    rebind(mut p.st, params)?
+    errdefer heal(mut p.st, mut db)
+    let head = step_row(mut p.st, mut db, p.width)?
+    release(mut p.st, mut db)?
+    p.runs += 1
+    head
+}
+
+/// Cell (0, 0) of a re-executed read, or `.None` for an empty result.
+pub fn Prepared.scalar(mut p: Prepared, mut db: bsqlite.Database, binds: Vec<Value>) -> Option<Value> needs { std.sys.Fs } fails { Error } {
+    match Prepared.first(mut p, mut db, binds)? {
+        .Some(row) => .Some(Row.value(row, 0)?),
+        .None => .None,
+    }
+}
+
+/// Re-execute an insert and return its rowid.
+pub fn Prepared.insert(mut p: Prepared, mut db: bsqlite.Database, binds: Vec<Value>) -> i64 needs { std.sys.Fs } fails { Error } {
+    let _ = Prepared.run(mut p, mut db, binds)?
+    db.last_insert_rowid()
+}
+
+/// Re-execute a write that produces rows, on a connection whose dialect offers `RETURNING`.
+pub fn Prepared.returning(mut p: Prepared, mut db: bsqlite.Database, binds: Vec<Value>) -> ResultSet needs { std.sys.Fs } fails { Error } {
+    if !p.dialect.caps.has_returning { fail Error.Unsupported }
+    Prepared.all(mut p, mut db, binds)?
+}
+
+// ------------------------------------------------------------ statement moves
+
+/// Reset, then bind a fresh list. The reset is what turns one compile into many runs: idle
+/// takes it as a no-op, and a handle left done, partially read or failed comes back through it.
+///
+/// Bindings survive a reset until cleared, so they are cleared first. Every slot is then bound,
+/// so no execution can inherit a value from the one before it, and the text and blob bytes an
+/// execution retained are released instead of held against the next one.
+priv fn rebind(mut st: bsqlite.Statement, params: [bsqlite.OwnedVal]) fails { Error } {
+    st.clear_bindings() catch { e => fail Error.from_engine(e) }
+    for i in 0..params.len {
+        st.bind((i + 1).to_u32(), params[i]) catch { e => fail Error.from_engine(e) }
+    }
+}
+
+/// Return the handle to idle so the next execution can bind it: releasing a read cursor, or
+/// completing a write that was stopped early. The reset error belongs to the caller, because for
+/// a `RETURNING` write this boundary is the commit acknowledgment.
+priv fn release(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    st.reset(mut db) catch { e => fail Error.from_engine(e) }
+    st.clear_bindings() catch { e => fail Error.from_engine(e) }
+}
+
+/// Return the handle to idle on an unwind, keeping only that fact.
+///
+/// A statement that failed mid-step reports that same error from `reset` until it is cleared,
+/// and a second error here would hide the one already leaving the caller's scope — the same
+/// reason `Conn.undo` ignores its own failure. If the failure poisoned the pager, the reset
+/// leaves the statement spent, and later executions fail instead of reusing a dead plan.
+priv fn heal(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    st.reset(mut db) catch { e => { let _ = e } }
+    st.clear_bindings() catch { e => { let _ = e } }
+}
+
+/// Finish the handle and consume it.
+priv fn dispose(move p: Prepared, mut db: bsqlite.Database) -> Option<Error> needs { std.sys.Fs } {
+    let Prepared { st: st, columns: cols, .. } = move p
+    let _ = cols
+    finish(move st, mut db)
+}
+
+/// Map all three engine outcomes of a finish onto something the caller cannot leak: a
+/// `.WrongOwner` handle is released explicitly, so a statement orphaned against another
+/// database is neither stepped nor dropped uncounted.
+priv fn finish(move st: bsqlite.Statement, mut db: bsqlite.Database) -> Option<Error> needs { std.sys.Fs } {
+    match st.finish(mut db) {
+        .Closed => .None,
+        .Failed(e) => .Some(Error.from_engine(e)),
+        .WrongOwner(other) => {
+            bsqlite.internal.release_statement(move other)
+            .Some(Error.from_engine(bsqlite.Error.Usage))
+        },
+    }
+}
+
+/// Step to the end, keeping every row.
+priv fn collect(mut st: bsqlite.Statement, mut db: bsqlite.Database, width: u64) -> Vec<Row> needs { std.sys.Fs } fails { Error } {
+    let rows: Vec<Row> = []
+    let more: bsqlite.StepResult = .Row
+    while more is .Row {
+        more = st.step(mut db) catch { e => fail Error.from_engine(e) }
+        if more is .Row { rows.push(one_row(mut st, width)?) }
+    }
+    rows
+}
+
+/// Step once. `.Some` for a row, `.None` at the end of the result, leaving the rest unread.
+priv fn step_row(mut st: bsqlite.Statement, mut db: bsqlite.Database, width: u64) -> Option<Row> needs { std.sys.Fs } fails { Error } {
+    let more = st.step(mut db) catch { e => fail Error.from_engine(e) }
+    if more is .Done { return .None }
+    .Some(one_row(mut st, width)?)
+}
+
+/// Step a statement whose rows nobody asked for.
+priv fn drain(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let more: bsqlite.StepResult = .Row
+    while more is .Row {
+        more = st.step(mut db) catch { e => fail Error.from_engine(e) }
+    }
+}
+
+/// One row, read positionally out of the engine's own cells.
+priv fn one_row(mut st: bsqlite.Statement, width: u64) -> Row fails { Error } {
+    let cells: Vec<Value> = Vec.with_capacity<Value>(width)
+    for j in 0..width {
+        let cell = st.column(j.to_u32()) catch { e => fail Error.from_engine(e) }
+        cells.push(Value.from_owned(cell.to_owned()))
+    }
+    Row.of(move cells)
+}
+
+/// The ordered binds as the engine's owned values, checked against what the statement needs.
+priv fn bind_list(binds: Vec<Value>, arity: u64) -> Vec<bsqlite.OwnedVal> fails { Error } {
+    if binds.len() != arity { fail Error.Arity { expected: arity, given: binds.len() } }
+    let out: Vec<bsqlite.OwnedVal> = Vec.with_capacity<bsqlite.OwnedVal>(arity)
+    for i in 0..binds.len() { out.push(Value.to_owned(binds[i].clone())) }
+    out
+}
+
+/// Column names and declared types, read off the compiled statement once, so a re-execution
+/// reports the same `ResultSet` shape as `Conn.all_sql` would without asking the engine again.
+priv fn columns_of(mut st: bsqlite.Statement, width: u64) -> Vec<Column> fails { Error } {
+    let out: Vec<Column> = Vec.with_capacity<Column>(width)
+    for j in 0..width {
+        let name = copy_text(j, st.column_name(j.to_u32()) catch { e => fail Error.from_engine(e) })?
+        let decl = copy_text(j, st.column_decltype(j.to_u32()) catch { e => fail Error.from_engine(e) })?
+        out.push(Column { name: name, decl: decl })
+    }
+    out
+}
+
+priv fn copy_text(index: u64, src: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(src) catch { _ => fail Error.Column { at: index, why: ColumnWhy.NotUtf8 } }
+}

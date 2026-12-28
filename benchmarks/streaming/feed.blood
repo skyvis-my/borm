@@ -1,0 +1,193 @@
+/// The one row sink every arm folds into, and the `COPY` line reader that feeds it.
+///
+/// Equal work is what makes a ratio between paths mean something: all three hand `Feed.row` the same
+/// three decoded values per row, so `rows`, `hash`, `sum` and `bytes` must match cell for cell. The
+/// `COPY` arm additionally carries a line that straddles two payloads, which is the shape the driver
+/// hands it rather than extra work the other paths avoid.
+namespace bf_stream
+
+pub struct Feed {
+    /// Rows folded.
+    pub rows: u64,
+    /// Bytes of folded payload, counted as 16 bytes of fixed columns plus the label.
+    pub bytes: u64,
+    /// Deliveries that carried rows: `FETCH`es, results, or `CopyData` payloads.
+    pub units: u64,
+    /// Order-sensitive checksum over every decoded value.
+    pub hash: u64,
+    /// Order-insensitive sum of the integer columns.
+    pub sum: i64,
+    /// Rows that did not decode as the seeded projection. Any count above zero voids the read.
+    pub bad: u64,
+    /// Time from `Feed.start` to the first row handed over.
+    pub first_ns: u64,
+    priv t0: u64,
+    /// Bytes of a `COPY` line whose terminator arrived in a later payload.
+    priv carry: std.bytes.Bytes,
+}
+
+/// Starts the clock. Call before the read begins, so time to first row includes statement setup.
+pub fn Feed.start() -> Feed {
+    Feed {
+        rows: 0u64, bytes: 0u64, units: 0u64, hash: 0u64, sum: 0i64, bad: 0u64, first_ns: 0u64,
+        t0: std.perf.now_ns(), carry: std.bytes.Bytes.new(),
+    }
+}
+
+/// Nanoseconds since `Feed.start`.
+pub fn Feed.elapsed(f: Feed) -> u64 { std.perf.now_ns() - f.t0 }
+
+/// Fold one decoded row. Identical arithmetic on every path.
+pub fn Feed.row(mut f: Feed, id: i64, amount: Option<i64>, label: [u8]) {
+    if f.rows == 0u64 { f.first_ns = std.perf.now_ns() - f.t0 }
+    f.rows += 1u64
+    f.bytes += 16u64 + label.len
+    f.sum += id
+    f.hash = mix(f.hash, id.to_u64())
+    match amount {
+        .Some(v) => {
+            f.sum += v
+            f.hash = mix(f.hash, v.to_u64())
+        },
+        .None => f.hash = mix(f.hash, 0x4D3C2B1A0F9E8D7Cu64)
+    }
+    for i in 0..label.len { f.hash = mix(f.hash, label[i].to_u64()) }
+}
+
+/// Fold one raw cell row from the extended protocol. Cursor batches and the buffered result share the
+/// shape, so both paths end here.
+pub fn Feed.cells(mut f: Feed, move row: Vec<Option<Vec<u8>>>) {
+    match decode_cells(row) {
+        .Some((id, amount, label)) => f.row(id, amount, label),
+        .None => f.bad += 1u64
+    }
+}
+
+/// Take one `COPY ... TO STDOUT` payload. A line may end in the next one, so the tail of a chunk with
+/// no newline is carried over, and a chunk that completes a carried line is joined before parsing.
+pub fn Feed.copy_chunk(mut f: Feed, chunk: [u8]) {
+    if chunk.len > 0u64 { f.units += 1u64 }
+    let at: u64 = 0u64
+    while at < chunk.len {
+        let nl: u64 = scan(chunk, at, chunk.len, '\n')
+        if nl >= chunk.len {
+            f.carry.push_bytes(chunk[at..chunk.len])
+            return
+        }
+        if f.carry.len() == 0u64 {
+            f.line(chunk, at, nl)
+        } else {
+            let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+            joined.push_bytes(f.carry.view_of())
+            joined.push_bytes(chunk[at..nl])
+            f.carry.clear()
+            let span: [u8] = joined.view_of()
+            f.line(span, 0u64, span.len)
+        }
+        at = nl + 1u64
+    }
+}
+
+/// Any bytes left after the stream ended mean a truncated line, so the read is void rather than short.
+pub fn Feed.copy_end(mut f: Feed) {
+    if f.carry.len() > 0u64 {
+        f.bad += 1u64
+        f.carry.clear()
+    }
+}
+
+/// One complete line, by span, so the straddled and contiguous paths parse identically.
+priv fn Feed.line(mut f: Feed, data: [u8], at: u64, end: u64) {
+    let t1: u64 = scan(data, at, end, '\t')
+    let t2: u64 = scan(data, t1 + 1u64, end, '\t')
+    if t1 >= end || t2 >= end || scan(data, t2 + 1u64, end, '\t') < end {
+        f.bad += 1u64
+        return
+    }
+    let id_src: [u8] = data[at..t1]
+    let amount_src: [u8] = data[(t1 + 1u64)..t2]
+    let label: [u8] = data[(t2 + 1u64)..end]
+    let id: Option<i64> = parse_span(id_src, 0u64, id_src.len)
+    let amount_null: bool = is_null(amount_src)
+    let amount: Option<i64> = if amount_null { .None } else { parse_span(amount_src, 0u64, amount_src.len) }
+    let amount_bad: bool = if amount_null { amount.is_some() } else { amount.is_none() }
+    if is_null(label) || amount_bad {
+        f.bad += 1u64
+        return
+    }
+    match id {
+        .Some(v) => f.row(v, amount, label),
+        .None => f.bad += 1u64
+    }
+}
+
+/// `(id, amount, label)`, or `.None` when the row is not the projection this harness seeds: three
+/// columns, `id` and `label` present, both integers decimal. A present but undecodable `amount` is a
+/// fault rather than a `NULL`, so it cannot be silently folded as one.
+priv fn decode_cells(row: Vec<Option<Vec<u8>>>) -> Option<(i64, Option<i64>, [u8])> {
+    if row.len() != 3u64 { return .None }
+    let .Some(id_src) = cell_of(row, 0u64) else { return .None }
+    let .Some(label) = cell_of(row, 2u64) else { return .None }
+    let .Some(id) = parse_span(id_src, 0u64, id_src.len) else { return .None }
+    let amount_present: bool = cell_of(row, 1u64).is_some()
+    let amount: Option<i64> = match cell_of(row, 1u64) {
+        .None => .None,
+        .Some(src) => parse_span(src, 0u64, src.len)
+    }
+    if amount_present != amount.is_some() { return .None }
+    .Some((id, amount, label))
+}
+
+/// Borrow one text cell: `.None` covers both a missing column and SQL `NULL`, which the callers below
+/// only treat as a fault where the schema says the column is `NOT NULL`.
+priv fn cell_of(row: Vec<Option<Vec<u8>>>, at: u64) -> Option<[u8]> {
+    match row.get_view(at) {
+        .Some(cell) => match cell {
+            .Some(data) => .Some(data.view_of()),
+            .None => .None
+        },
+        .None => .None
+    }
+}
+
+/// `NULL` as `COPY` text writes it. The seed guard proves no label can collide with it.
+priv fn is_null(data: [u8]) -> bool {
+    data.len == 2u64 && data[0] == '\\' && data[1] == 'N'
+}
+
+/// Index of `needle` at or after `at`, or `end` when the rest of the span has none.
+priv fn scan(data: [u8], at: u64, end: u64, needle: u8) -> u64 {
+    let i: u64 = at
+    while i < end {
+        if data[i] == needle { return i }
+        i += 1u64
+    }
+    end
+}
+
+/// Decimal integer over a span, with no intermediate string. Overflow wraps: the value only feeds a
+/// checksum and a sum, and every path parses the same bytes the same way.
+@overflow(wrap)
+priv fn parse_span(data: [u8], at: u64, end: u64) -> Option<i64> {
+    if at >= end { return .None }
+    let negative: bool = data[at] == '-'
+    let i: u64 = if negative { at + 1u64 } else { at }
+    if i >= end { return .None }
+    let acc: u64 = 0u64
+    while i < end {
+        let d: u8 = data[i]
+        if d < '0' || d > '9' { return .None }
+        acc = acc * 10u64 + (d - '0').to_u64()
+        i += 1u64
+    }
+    let v: i64 = acc.to_i64()
+    if negative { return .Some(0i64 - v) }
+    .Some(v)
+}
+
+/// FNV-style mixing. Wrapping is the intent, never an error to be caught.
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    let x: u64 = (h ^ v) * 0x100000001B3u64
+    x ^ (x >> 29u64)
+}

@@ -1,0 +1,307 @@
+namespace bf_gen
+
+// The direct wire path reads a `DataRow`'s payloads by position: no [`bf_codecs.Cell`] is built and no
+// cell vector is walked between the socket and the field. That is only sound where the plan already
+// knows the type a column carries, so each shape gets the one `bf_codecs.Kind` naming the OIDs that
+// hold it, and a shape with no pinned kind — a type mapped to text because the tool has no
+// representation for it — gets no direct decoder. Those queries keep the cell-based `decode_pg_*`.
+
+/// One reader the direct path emits, and how it turns moved bytes into a field.
+priv struct WireReader {
+    /// Reader suffix, the method name the compiled shape carries.
+    method: str
+    /// `bf_codecs.Kind` variant the column must report.
+    kind: str
+    /// Blood type the reader hands back.
+    blood: str
+    /// Expression over the moved payload `raw` and the reported `format`.
+    call: str
+    /// What the reader says it reads.
+    doc: str
+    /// Helpers the reader needs beyond the required and optional pair.
+    extra: str
+}
+
+/// The text column has one helper beyond the pair: the transfer that turns a moved payload into a
+/// `str` without copying it first.
+priv const text_extra: str = "/// A text payload, transferred rather than copied: the buffer the driver allocated for the\n/// column becomes the string, and only its UTF-8 is checked. `text` and `varchar` arrive in either\n/// format, so no layout is taken apart here.\npriv fn pg_wire_text_of(move raw: Vec<u8>, format: bf_codecs.Format, at: u64) -> str fails { bf_codecs.Bad } {\n    std.Vec.into_str(move raw) catch { _ => fail bf_codecs.Bad { why: .Utf8, site: .Column, at: at, kind: bf_codecs.Kind.Text, format: format } }\n}\n\n"
+
+/// The readers this mode can emit, and the only ones whose names are stable enough to build against.
+priv fn wire_readers() -> Vec<WireReader> {
+    let out: Vec<WireReader> = []
+    for name in [
+        "i16", "i32", "i64", "f32", "f64", "bool", "text", "decimal_text", "blob", "uuid", "date",
+        "naive", "instant", "json", "jsonb", "i32s", "texts"
+    ] {
+        out.push(wire_reader(name))
+    }
+    out
+}
+
+/// The reader one method name names, or one with an empty `method` for a name this mode does not read.
+priv fn wire_reader(method: str) -> WireReader {
+    match method {
+        "i16" => WireReader { method: "i16", kind: "Int16", blood: "i16", call: "bf_codecs.read_i16(raw, format)?", doc: "a `smallint`", extra: "" }
+        "i32" => WireReader { method: "i32", kind: "Int32", blood: "i32", call: "bf_codecs.read_i32(raw, format)?", doc: "an `integer`", extra: "" }
+        "i64" => WireReader { method: "i64", kind: "Int64", blood: "i64", call: "bf_codecs.read_i64(raw, format)?", doc: "a `bigint`", extra: "" }
+        "f32" => WireReader { method: "f32", kind: "Float32", blood: "f32", call: "bf_codecs.read_f32(raw, format)?", doc: "a `real`", extra: "" }
+        "f64" => WireReader { method: "f64", kind: "Float64", blood: "f64", call: "bf_codecs.read_f64(raw, format)?", doc: "a `double precision`", extra: "" }
+        "bool" => WireReader { method: "bool", kind: "Bool", blood: "bool", call: "bf_codecs.read_bool(raw, format)?", doc: "a `boolean`", extra: "" }
+        "text" => WireReader { method: "text", kind: "Text", blood: "str", call: "pg_wire_text_of(move raw, format, at)?", doc: "text", extra: text_extra }
+        "decimal_text" => WireReader { method: "decimal_text", kind: "Numeric", blood: "str", call: "bf_codecs.numeric_text(raw, format)?", doc: "a `numeric`, kept as text so no digit is rounded away", extra: "" }
+        "blob" => WireReader { method: "blob", kind: "Blob", blood: "Vec<u8>", call: "bf_codecs.read_blob(raw, format)?", doc: "a `bytea`", extra: "" }
+        "uuid" => WireReader { method: "uuid", kind: "Uuid", blood: "bf_codecs.Uuid", call: "bf_codecs.read_uuid(raw, format)?", doc: "a `uuid`", extra: "" }
+        "date" => WireReader { method: "date", kind: "Date", blood: "std.time.Date", call: "bf_codecs.read_date(raw, format)?", doc: "a `date`", extra: "" }
+        "naive" => WireReader { method: "naive", kind: "Timestamp", blood: "bf_codecs.Naive", call: "bf_codecs.read_naive(raw, format)?", doc: "a `timestamp`", extra: "" }
+        "instant" => WireReader { method: "instant", kind: "Timestamptz", blood: "bf_codecs.Instant", call: "bf_codecs.read_instant(raw, format)?", doc: "a `timestamptz`", extra: "" }
+        "json" => WireReader { method: "json", kind: "Json", blood: "bf_codecs.Json", call: "bf_codecs.read_json(raw, format)?", doc: "a `json` value", extra: "" }
+        "jsonb" => WireReader { method: "jsonb", kind: "Jsonb", blood: "bf_codecs.Json", call: "bf_codecs.read_jsonb(raw, format)?", doc: "a `jsonb` value", extra: "" }
+        "i32s" => WireReader {
+            method: "i32s",
+            kind: "Array",
+            blood: "bf_codecs.Array<i32>",
+            call: "bf_codecs.read_array(raw, format, bf_codecs.Kind.Int32, pg_wire_each_i32)?",
+            doc: "an `integer[]`",
+            extra: "/// Each element, read as the element type the plan compiled for the array.\npriv fn pg_wire_each_i32(src: [u8], format: bf_codecs.Format) -> Result<i32, bf_codecs.Bad> {\n    try { .Ok(bf_codecs.read_i32(src, format)?) } catch { e => .Err(e) }\n}\n\n"
+        }
+        "texts" => WireReader {
+            method: "texts",
+            kind: "Array",
+            blood: "bf_codecs.Array<str>",
+            call: "bf_codecs.read_array(raw, format, bf_codecs.Kind.Text, pg_wire_each_text)?",
+            doc: "a `text[]`",
+            extra: "/// Each element, read as the element type the plan compiled for the array. An element string\n/// is copied: the array buffer outlives it, so it cannot be transferred the way a column can.\npriv fn pg_wire_each_text(src: [u8], format: bf_codecs.Format) -> Result<str, bf_codecs.Bad> {\n    try { .Ok(bf_codecs.read_text(src, format)?) } catch { e => .Err(e) }\n}\n\n"
+        }
+        _ => WireReader { method: "", kind: "", blood: "", call: "", doc: "", extra: "" }
+    }
+}
+
+/// The reader a compiled shape reads with, or one with an empty `method` when no wire layout is pinned
+/// for it. `json` covers `json`, `jsonb` and `jsonpath`; the emitted row splits the first two by the
+/// reported OID, the way `pg_codecs` does.
+priv fn wire_reader_for(logical: Logical) -> WireReader {
+    if logical.variant == "Other" { return wire_reader("") }
+    let (_, method) = native_field(logical)
+    wire_reader(method)
+}
+
+/// One projected column, as the direct path reads it.
+priv struct WireSlot {
+    /// Field name in the row, from the same pass that names the cells.
+    field: str
+    /// Reader suffix, `opt_` prefixed for a column the plan allows to be null.
+    call: str
+    /// For `json`: the position is read by OID, so both readers are named.
+    by_oid: bool
+}
+
+/// One query the direct path can read, and the block written for it.
+priv struct WireEntry {
+    name: str
+    row: str
+    slots: Vec<WireSlot> = []
+    text: str = ""
+}
+
+/// A query left out because a column of it has no pinned wire type.
+priv struct WireSkip {
+    title: str
+    label: str
+    variant: str
+}
+
+/// What the direct path emits for a group: one entry per readable query, the readers those entries
+/// need, and the queries that were skipped.
+priv struct WirePlan {
+    entries: Vec<WireEntry> = []
+    methods: Vec<str> = []
+    skipped: Vec<WireSkip> = []
+}
+
+/// The plan behind `--pg-wire`. A query is skipped whole when one column has no pinned kind: half a row
+/// is not worth a decoder. Duplicate projection labels belong to the pass that emits the row, so this
+/// one builds against a throwaway sink.
+priv fn pg_wire_plan(queries: [CompiledQuery]) -> WirePlan {
+    let throwaway = Diagnostics {}
+    let plan = WirePlan {}
+    for compiled in queries {
+        if compiled.projections.is_empty() { continue }
+        let fields = row_fields(compiled, compiled.source, mut throwaway)
+        let slots: Vec<WireSlot> = []
+        let blocked: Option<WireSkip> = .None
+        for p in compiled.projections {
+            let reader = wire_reader_for(p.logical)
+            if reader.method.is_empty() {
+                if blocked.is_none() {
+                    blocked = .Some(WireSkip { title: compiled.query.name.clone(), label: p.label.clone(), variant: p.logical.variant.clone() })
+                }
+                continue
+            }
+            let method = reader.method.clone()
+            slots.push(WireSlot {
+                field: fields[slots.len()].clone(),
+                call: if p.nullable { "opt_$method" } else { move method },
+                by_oid: reader.method == "json"
+            })
+        }
+        match blocked {
+            .Some(skip) => { plan.skipped.push(skip) }
+            .None => plan.entries.push(WireEntry {
+                name: blood_ident(compiled.query.name),
+                row: "Pg${row_type(compiled.query.name)}",
+                slots: move slots
+            })
+        }
+    }
+    let used: Vec<str> = []
+    for entry in plan.entries {
+        for slot in entry.slots {
+            let method = strip_opt(slot.call)
+            if !used.contains(method) { used.push(move method) }
+            if slot.by_oid && !used.contains("jsonb") { used.push("jsonb") }
+        }
+    }
+    for reader in wire_readers() {
+        if used.contains(reader.method.clone()) { plan.methods.push(reader.method.clone()) }
+    }
+    for entry in mut plan.entries { entry.text = pg_wire_entry_text(entry) }
+    plan
+}
+
+/// A reader name without the nullability prefix the emitted call carries.
+priv fn strip_opt(call: str) -> str {
+    if call.starts_with("opt_") { call[4..call.len()].clone() } else { call }
+}
+
+/// Whether the plan writes a decoder for this query.
+priv fn pg_wire_declares(plan: WirePlan, name: str) -> bool {
+    for entry in plan.entries {
+        if entry.name == name { return true }
+    }
+    false
+}
+
+/// The names one query's decoder declares.
+priv fn pg_wire_query_symbols(name: str) -> Vec<str> {
+    ["decode_pg_wire_$name"]
+}
+
+/// Every name the vocabulary declares, so the collision check sees the set the emitter does.
+priv fn pg_wire_symbols(plan: WirePlan) -> Vec<str> {
+    if plan.entries.is_empty() { return [] }
+    let out: Vec<str> = ["pg_wire_slot", "pg_wire_present"]
+    for method in plan.methods {
+        out.push("pg_wire_$method")
+        out.push("pg_wire_opt_$method")
+        match method {
+            "text" => { out.push("pg_wire_text_of") },
+            "i32s" => { out.push("pg_wire_each_i32") },
+            "texts" => { out.push("pg_wire_each_text") },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One field of the row: the reader its compiled type pinned, applied to that position.
+priv fn pg_wire_slot_text(slot: WireSlot, at: u64) -> str {
+    let read = "pg_wire_${slot.call}(columns, mut values, $at)?"
+    if !slot.by_oid { return "${slot.field}: $read,\n" }
+    "${slot.field}: if columns[$at].oid == 3802 { pg_wire_${slot.call}b(columns, mut values, $at)? } else { $read },\n"
+}
+
+/// The decoder for one query: the native row from `pg_codecs.blood`, filled position by position.
+priv fn pg_wire_entry_text(entry: WireEntry) -> str {
+    let width = entry.slots.len()
+    let out = "/// Reads one `${entry.row}` straight from the payloads a PostgreSQL `DataRow` carried, by\n"
+    out.push("/// position: no cell stands between the wire and the field. Each payload is moved out of\n")
+    out.push("/// `values`, which the call spends, and read as the type this plan compiled for that\n")
+    out.push("/// position, against the descriptor the server reported in `columns`.\n")
+    out.push("///\n")
+    out.push("/// A row taken from `bf_postgres` arrives as `Vec<Option<Vec<u8>>>` per result, with\n")
+    out.push("/// [`bf_codecs.Column`]s from `bf_postgres.codec_columns`. Both are one row wide.\n")
+    out.push("pub fn decode_pg_wire_${entry.name}(columns: [bf_codecs.Column], mut values: Vec<Option<Vec<u8>>>) -> ${entry.row} fails { bf_codecs.Bad } {\n")
+    out.push("    if columns.len() != $width { fail bf_codecs.Bad { why: .Arity, site: .Column, at: columns.len(), want: $width, got: columns.len() } }\n")
+    out.push("    if values.len() != $width { fail bf_codecs.Bad { why: .Arity, site: .Column, at: values.len(), want: $width, got: values.len() } }\n")
+    out.push("    ${entry.row} {\n")
+    for i in 0..width {
+        out.push("        ${pg_wire_slot_text(entry.slots[i], i)}")
+    }
+    out.push("    }\n}\n\n")
+    out
+}
+
+/// The readers a plan needs, and the two steps every one of them takes. Empty for a plan that reads
+/// nothing, so a skipped group writes no file rather than dead helpers.
+priv fn pg_wire_vocabulary(plan: WirePlan) -> str {
+    if plan.entries.is_empty() { return "" }
+    let out = pg_wire_part_slot()
+    for method in plan.methods {
+        let reader = wire_reader(method)
+        out.push("/// Reads ${reader.doc} at position `at`, in whichever format the server sent it.\n")
+        out.push("priv fn pg_wire_${reader.method}(columns: [bf_codecs.Column], mut values: Vec<Option<Vec<u8>>>, at: u64) -> ${reader.blood} fails { bf_codecs.Bad } {\n")
+        out.push("    let (raw, format) = pg_wire_present(columns, mut values, at, bf_codecs.Kind.${reader.kind})?\n")
+        out.push("    ${reader.call}\n}\n\n")
+        out.push("/// As [`pg_wire_${reader.method}`], for a column the plan allows to be null.\n")
+        out.push("priv fn pg_wire_opt_${reader.method}(columns: [bf_codecs.Column], mut values: Vec<Option<Vec<u8>>>, at: u64) -> Option<${reader.blood}> fails { bf_codecs.Bad } {\n")
+        out.push("    let .Some((raw, format)) = pg_wire_slot(columns, mut values, at, bf_codecs.Kind.${reader.kind})? else { return .None }\n")
+        out.push("    .Some(${reader.call})\n}\n\n")
+        out.push(reader.extra.clone())
+    }
+    out
+}
+
+/// The two steps each reader is built from: take the payload with its reported format, then insist on
+/// a value where the plan says not null.
+priv fn pg_wire_part_slot() -> str {
+    let out = "/// One payload of a `DataRow`, moved out of the row and paired with the format the server\n"
+    out.push("/// reported for its column. `.None` is SQL NULL. A format code outside text and binary, and a\n")
+    out.push("/// type this plan did not compile, both fail before a byte of the payload is read.\n")
+    out.push("priv fn pg_wire_slot(columns: [bf_codecs.Column], mut values: Vec<Option<Vec<u8>>>, at: u64, want: bf_codecs.Kind) -> Option<(Vec<u8>, bf_codecs.Format)> fails { bf_codecs.Bad } {\n")
+    out.push("    let format = match columns[at].format() {\n")
+    out.push("        .Some(f) => f\n")
+    out.push("        .None => fail bf_codecs.Bad { why: .Format, site: .Column, at: at, col: columns[at].label.clone(), oid: columns[at].oid, want: 1, got: columns[at].format_code.to_u64(), note: \"format code is neither text nor binary\" }\n")
+    out.push("    }\n")
+    out.push("    if !want.accepts(columns[at].oid) {\n")
+    out.push("        fail bf_codecs.Bad { why: .Kind, site: .Column, at: at, col: columns[at].label.clone(), kind: want, oid: columns[at].oid, format: format }\n")
+    out.push("    }\n")
+    out.push("    if format == bf_codecs.Format.Binary && !bf_codecs.Kind.reads_binary(want) {\n")
+    out.push("        fail bf_codecs.Bad { why: .Format, site: .Column, at: at, col: columns[at].label.clone(), kind: want, oid: columns[at].oid, format: format }\n")
+    out.push("    }\n")
+    out.push("    match std.mem.take(mut values[at]) {\n")
+    out.push("        .None => .None\n")
+    out.push("        .Some(raw) => .Some((move raw, format))\n")
+    out.push("    }\n}\n\n")
+    out.push("/// As [`pg_wire_slot`], for a column the plan reads as never null. A NULL here is the promise the\n")
+    out.push("/// query was compiled against breaking, so it names the column it came from.\n")
+    out.push("priv fn pg_wire_present(columns: [bf_codecs.Column], mut values: Vec<Option<Vec<u8>>>, at: u64, want: bf_codecs.Kind) -> (Vec<u8>, bf_codecs.Format) fails { bf_codecs.Bad } {\n")
+    out.push("    let .Some(cell) = pg_wire_slot(columns, mut values, at, want)? else {\n")
+    out.push("        fail bf_codecs.Bad { why: .Null, site: .Column, at: at, col: columns[at].label.clone(), kind: want, oid: columns[at].oid }\n")
+    out.push("    }\n    move cell\n}\n\n")
+    out
+}
+
+/// What `--pg-wire` writes for a group: the readers its projections pin and one decoder per query whose
+/// whole projection is pinned. The empty string, for a group with nothing to read, keeps the file out of
+/// the output tree.
+pub fn emit_pg_wire(group: str, queries: [CompiledQuery], inputs: str, mut diags: Diagnostics) -> str {
+    let plan = pg_wire_plan(queries)
+    let empty = Source { path: "" }
+    for skip in plan.skipped {
+        diags.add("warning", "pg_wire_unsupported", "'${skip.title}' projects '${skip.label}' as ${skip.variant}, which has no pinned wire type, so no direct decoder is emitted for it", empty, .None, "decode_pg_${snake(skip.title)} still reads that row through cells")
+    }
+    if plan.entries.is_empty() { return "" }
+    let out = header(group, Header {
+        title: "PostgreSQL direct wire row decoders.",
+        inputs: inputs.clone(),
+        notes: [
+            "Each decode_pg_wire_* reads one DataRow's payloads by position, with no cell in between.",
+            "The row shapes are the native ones in pg_codecs.blood, which this output builds on."
+        ]
+    })
+    out.push(pg_wire_vocabulary(plan))
+    for entry in plan.entries {
+        out.push(entry.text.clone())
+    }
+    "${out.trim()}\n"
+}

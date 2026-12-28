@@ -1,0 +1,233 @@
+/// Bulk loads into one simple table: multi-row `VALUES` binds, or `COPY` when the cells allow it.
+///
+/// `copy_rows` names the columns once and ships every row as text, with no placeholders to parse and
+/// one statement for the whole load, so it is the cheaper path past a handful of rows. It cannot carry a
+/// binary payload, and the extended protocol cannot carry an embedded NUL in a text bind, so
+/// `bulk_insert` classifies the cells before it decides: `COPY` only for text, `VALUES` for anything
+/// binary, and a client-side failure for a cell neither path can send. Chunking is bounded by the bind
+/// ceiling `MAX_BINDS`, and every identifier is quoted rather than trusted.
+namespace bf_postgres
+
+/// Placeholders one statement can carry. The `Bind` message counts parameters in an `Int16`, so the
+/// driver refuses more than this and a larger load has to be split.
+pub const MAX_BINDS: u64 = 32_767u64
+
+/// How a bulk load reaches the server.
+@derive(Copy, Eq, Show)
+pub enum BulkVia {
+    /// One `COPY ... FROM STDIN`: no placeholders, text format only, atomic.
+    Copy,
+    /// Multi-row `INSERT ... VALUES` over the extended protocol.
+    Values,
+}
+
+/// Selector knobs.
+@derive(Copy, Eq, Show)
+pub struct Bulk {
+    /// Row count at or above which an eligible load ships as `COPY`. `0` copies every non-empty load,
+    /// `std.u64.MAX` never does.
+    pub copy_at: u64,
+    /// Rows packed into one `INSERT`. `0` fills the bind budget, which is what a binary-payload load
+    /// wants; set it to hold a statement to a known row count.
+    pub rows_per_stmt: u64,
+    /// Bind ceiling per statement. `0` means `MAX_BINDS`; a larger value is clamped to it.
+    pub max_binds: u64,
+}
+
+/// The cell shapes a load carries, which is what makes `COPY` available or not.
+@derive(Copy, Eq, Show)
+pub enum BulkCells {
+    /// Every cell is `NULL` or a text payload: both paths can ship the load.
+    Text,
+    /// A cell carries a binary payload: only the extended protocol can send it.
+    Binary,
+    /// A text cell holds NUL: the server reads a text bind as a C string, so neither path can carry it.
+    Nul,
+}
+
+/// What the selector decided, before any connection is touched.
+@derive(Copy, Eq, Show)
+pub struct BulkPlan {
+    pub via: BulkVia,
+    /// Columns the statement names.
+    pub columns: u64,
+    /// Rows in the load.
+    pub rows: u64,
+    /// Rows shipped per statement, never more than the load has, so the widest statement planned up
+    /// front is one the load actually emits.
+    pub chunk: u64,
+    /// Statements the load emits.
+    pub statements: u64,
+    /// Placeholders in the widest statement, `0` for `COPY`.
+    pub binds: u64,
+}
+
+/// What one load did.
+@derive(Copy, Eq, Show)
+pub struct BulkLoad {
+    pub plan: BulkPlan,
+    /// Rows the server reported.
+    pub inserted: u64,
+}
+
+/// Defaults: `COPY` from eight rows up, one statement per load, the protocol's bind ceiling. The
+/// threshold is a starting point and not a measurement — below it the bind path costs no extra
+/// statement of its own, and above it `COPY`'s lack of parsing and placeholders wins.
+pub fn Bulk.new() -> Bulk {
+    Bulk { copy_at: 8u64, rows_per_stmt: 0u64, max_binds: MAX_BINDS }
+}
+
+/// Loads `rows` into `table(columns)` with the default configuration. See `Bulk.insert`.
+pub fn bulk_insert(mut conn: pg.Conn, table: str, columns: [str], move rows: Vec<Vec<pg.Param>>) -> BulkLoad needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    Bulk.new().insert(mut conn, table, columns, move rows)?
+}
+
+/// Chooses a strategy and ships `rows` into `table(columns)`, returning rows the server reported.
+///
+/// The caller owns the transaction: one `COPY` is a single statement and so lands whole, but a load
+/// that needs several `VALUES` statements commits each chunk as it goes unless the caller opened a
+/// block. A rejected load fails before anything reaches the wire.
+pub fn Bulk.insert(opts: Bulk, mut conn: pg.Conn, table: str, columns: [str], move rows: Vec<Vec<pg.Param>>) -> BulkLoad needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let ncols: u64 = columns.len()
+    check_shape(rows.view_of(), ncols)?
+    let plan: BulkPlan = opts.select(ncols, rows.len(), BulkCells.of(rows.view_of()))?
+    if plan.statements == 0 { return BulkLoad { plan, inserted: 0 } }
+    let inserted: u64 = match plan.via {
+        .Copy => copy_rows(mut conn, table, columns, move rows)?,
+        .Values => values_load(mut conn, table, columns, move rows, plan)?,
+    }
+    BulkLoad { plan, inserted }
+}
+
+/// Decides how a load of `rows` over `columns` ships, given the shapes `BulkCells.of` reported.
+pub fn Bulk.select(opts: Bulk, columns: u64, rows: u64, cells: BulkCells) -> BulkPlan fails { pg.Error } {
+    if columns == 0 {
+        fail pg.Error.Protocol("bf_postgres: bulk insert names no columns")
+    }
+    if cells is .Nul {
+        fail pg.Error.Unsupported("bf_postgres: bulk insert cannot carry NUL in a text bind")
+    }
+    let ceiling: u64 = allowed_binds(opts.max_binds, columns)?
+    let fill: u64 = ceiling / columns
+    let chunk: u64 = if opts.rows_per_stmt == 0 {
+        fill
+    } else {
+        if opts.rows_per_stmt > fill {
+            fail pg.Error.Protocol("bf_postgres: ${opts.rows_per_stmt} rows per statement exceeds the ${fill} rows ${columns} columns can bind")
+        }
+        opts.rows_per_stmt
+    }
+    if rows == 0 { return BulkPlan { via: .Values, columns, rows, chunk: 0, statements: 0, binds: 0 } }
+    let via: BulkVia = if cells is .Text && rows >= opts.copy_at { .Copy } else { .Values }
+    if via is .Copy {
+        BulkPlan { via, columns, rows, chunk: rows, statements: 1, binds: 0 }
+    } else {
+        let wide: u64 = std.num.min<u64>(chunk, rows)
+        BulkPlan { via, columns, rows, chunk: wide, statements: 1 + (rows - 1) / chunk, binds: wide * columns }
+    }
+}
+
+/// Reports the shape that rules the most out. A binary payload rules `COPY` out but is still shippable,
+/// so the scan keeps going: a NUL in a later text cell rules the whole load out, and that has to win.
+pub fn BulkCells.of(rows: [Vec<pg.Param>]) -> BulkCells {
+    let binary: bool = false
+    for r in 0..rows.len() {
+        let row: [pg.Param] = rows[r]
+        for c in 0..row.len() {
+            let p: pg.Param = row[c]
+            if p.binary {
+                binary = true
+                continue
+            }
+            match p.bytes {
+                .Some(bytes) => {
+                    if std.bytes.find_byte(bytes, 0u64, bytes.len(), 0u8) < bytes.len() {
+                        return .Nul
+                    }
+                },
+                .None => ()
+            }
+        }
+    }
+    if binary { .Binary } else { .Text }
+}
+
+/// The bind ceiling a statement may use: the configured value clamped to the protocol, and never more
+/// than the protocol allows however few columns are named.
+priv fn allowed_binds(want: u64, columns: u64) -> u64 fails { pg.Error } {
+    let top: u64 = if want == 0 || want > MAX_BINDS { MAX_BINDS } else { want }
+    if top < columns {
+        fail pg.Error.Protocol("bf_postgres: ${columns} columns exceed the ${top}-bind ceiling")
+    }
+    top
+}
+
+/// Fails on a load whose rows do not all name `ncols` cells, so a ragged matrix never reaches the wire.
+priv fn check_shape(rows: [Vec<pg.Param>], ncols: u64) fails { pg.Error } {
+    for r in 0..rows.len() {
+        let width: u64 = rows[r].len()
+        if width != ncols {
+            fail pg.Error.Protocol("bf_postgres: bulk row ${r} has ${width} cells, not ${ncols}")
+        }
+    }
+}
+
+/// Runs the load as multi-row `INSERT`s, one statement per chunk of `plan.chunk` rows.
+priv fn values_load(mut conn: pg.Conn, table: str, columns: [str], move rows: Vec<Vec<pg.Param>>, plan: BulkPlan) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let ncols: u64 = columns.len()
+    let full: Stmt = insert_stmt(table, columns, plan.chunk)?
+    let total: u64 = 0
+    let at: u64 = 0
+    while at < plan.rows {
+        let take: u64 = std.num.min<u64>(plan.chunk, plan.rows - at)
+        let stmt: Stmt = if take == plan.chunk { full } else { insert_stmt(table, columns, take)? }
+        let params: Vec<pg.Param> = take_rows(mut rows, at, take, ncols)
+        total += exec(mut conn, stmt, params)?
+        at += take
+    }
+    total
+}
+
+/// Moves `rows * ncols` binds out of `rows`, starting at row `from`, into placeholder order.
+priv fn take_rows(mut rows: Vec<Vec<pg.Param>>, from: u64, count: u64, ncols: u64) -> Vec<pg.Param> {
+    let out: Vec<pg.Param> = Vec.with_capacity<pg.Param>(count * ncols)
+    for r in from..(from + count) {
+        let row: Vec<pg.Param> = std.mem.take(mut rows[r])
+        for p in move row {
+            out.push(move p)
+        }
+    }
+    out
+}
+
+/// Builds `INSERT INTO "t" ("a", "b") VALUES ($1, $2), ($3, $4)`, quoting every identifier.
+///
+/// `Stmt.stamped` rather than `Stmt.of`: a full chunk carries far more placeholders than
+/// `MAX_TRACKED_PARAMS`, and this text is machine-generated with exactly one `$n` per cell in bind
+/// order, which is the trust `stamped` asks for.
+priv fn insert_stmt(table: str, columns: [str], rows: u64) -> Stmt fails { pg.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("INSERT INTO ")
+    out.push_str(pg.quote_ident(table)?)
+    out.push_str(" (")
+    for i in 0..columns.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(pg.quote_ident(columns[i])?)
+    }
+    out.push_str(") VALUES ")
+    let bind: u64 = 1
+    for r in 0..rows {
+        if r > 0 { out.push_str(", ") }
+        out.push_str("($")
+        out.push_u64(bind)
+        bind += 1
+        for c in 1..columns.len() {
+            out.push_str(", $")
+            out.push_u64(bind)
+            bind += 1
+        }
+        out.push_str(")")
+    }
+    let sql: str = out.to_str() catch { err => fail pg.Error.Codec("bf_postgres: insert statement is not utf8") }
+    Stmt.stamped(sql, StmtId.of(sql), rows * columns.len())
+}

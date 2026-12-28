@@ -1,0 +1,117 @@
+/// Typed streaming: bounded batches off a server-side cursor, decoded to a domain row as they arrive.
+///
+/// `stream.blood` hands the caller raw `Vec<Option<Vec<u8>>>` cells per row. Most callers do not want
+/// cells: they want a `T`. This layer puts a generic decoder and a consumer on top of `Cursor`, so a row
+/// is turned into a `T` once, folded into an accumulator, and never materialised past the batch it came
+/// in. It reads like `Cursor.fold` but one level up the type — a decoder that reports its own failure
+/// replaces the caller's "a row it cannot decode is the caller's own business", and every way a read can
+/// end hands the connection back with the cursor's block already closed.
+namespace bf_postgres
+
+/// Why a typed read stopped taking rows without finishing: a transport fault, or a row the decoder
+/// rejected. Cleanup attempts rollback on either path. Check connection health after a wire error.
+pub enum ReadFault<E: Discard> {
+    /// A `Cursor.fetch` round trip failed. The rows still unread are gone with the transaction.
+    Fetch { error: pg.Error },
+    /// The decoder rejected the row at `row` (zero-based across the whole read). The transport is fine;
+    /// only this row and everything after it are abandoned.
+    Decode { row: u64, error: E }
+}
+
+/// A typed read's outcome. As with `Fold`, the connection comes back on every path — drained, stopped,
+/// capped, a failed fetch, a rejected row — after attempting to close the cursor block.
+pub enum Read<A: Discard, E: Discard> {
+    /// Ended without a fault. `rows` counts the decoded rows the consumer saw, `batches` the fetches that
+    /// returned them, and `end` says whether the cursor ran out, the consumer stopped, or `max_rows` hit.
+    Done { acc: A, rows: u64, batches: u64, end: FoldEnd, conn: pg.Conn },
+    /// A fetch failed or the decoder rejected a row. `acc` and the counts stand as of the last row the
+    /// consumer took — the row at fault is never folded in — and the cursor block is already rolled back,
+    /// so the connection is ready for whatever the caller decides next.
+    Failed { acc: A, rows: u64, batches: u64, conn: pg.Conn, fault: ReadFault<E> }
+}
+
+/// Reads `c`, decoding each row to `T` and folding it into `acc`, until the cursor is drained, `max_rows`
+/// rows have been consumed, the consumer returns `Step.Stop`, a `fetch` fails, or `decode` rejects a row.
+///
+/// `decode` turns one owned raw row into a `Result<T, E>`: an `Ok` folds its `T` in, an `Err` ends the read
+/// with a `Decode` fault (an explicit `Result`, not an open `fails` row, so the error can be reported while
+/// the connection is still handed back). `consume` folds each decoded `T` into the accumulator and answers
+/// `Step.Next` or `Step.Stop`. Rows are decoded lazily, one at a time, so stopping early never decodes or
+/// allocates the rest of a batch. One `fetch` round trip per `c.batch` rows keeps memory bounded by the
+/// batch however wide the result set is. `max_rows` caps the rows the consumer sees; `0` means no cap.
+///
+/// The connection comes back on every path, always with the cursor's block rolled back rather than
+/// committed: this is a read, `ROLLBACK` releases the cursor and its locks in one round trip, and a caller
+/// that must commit takes `fetch` and `finish` themselves. A transport fault may leave the socket in a
+/// state worth checking; `Read.Failed` reports the fault, not the health, so check `is_usable` before
+/// reusing the connection after a `Fetch`.
+pub fn Cursor.read<T, A, E>(
+    move c: Cursor,
+    move init: A,
+    max_rows: u64,
+    decode: |move Vec<Option<Vec<u8>>>| -> Result<T, E> from {},
+    consume: |mut A, move T| -> Step from { consume },
+) -> Read<A, E> needs { std.sys.Net, std.sys.Poll } {
+    c.read_rows<T, A, E>(move init, max_rows, false,
+        |_columns, move row| decode(move row), consume)
+}
+
+/// Decode positional payloads with the server's schema, e.g. using a generated
+/// decode_pg_wire_* function. A declared cursor has one fixed projection.
+pub fn Cursor.read_described<T, A, E>(
+    move c: Cursor,
+    move init: A,
+    max_rows: u64,
+    decode: |[bf_codecs.Column], mut Vec<Option<Vec<u8>>>| -> Result<T, E> from {},
+    consume: |mut A, move T| -> Step from { consume },
+) -> Read<A, E> needs { std.sys.Net, std.sys.Poll } {
+    c.read_rows<T, A, E>(move init, max_rows, true,
+        |columns, move row| decode(columns, mut row), consume)
+}
+
+priv fn Cursor.read_rows<T, A, E>(
+    move c: Cursor,
+    move init: A,
+    max_rows: u64,
+    described: bool,
+    decode: |[bf_codecs.Column], move Vec<Option<Vec<u8>>>| -> Result<T, E> from {},
+    consume: |mut A, move T| -> Step from { consume },
+) -> Read<A, E> needs { std.sys.Net, std.sys.Poll } {
+    let columns: Vec<bf_codecs.Column> = []
+    let acc: A = move init
+    let rows: u64 = 0
+    let batches: u64 = 0
+    while !c.is_drained() {
+        // A fetch cannot `?` while the cursor is live, so a failure abandons the cursor before returning.
+        let made: Result<pg.QueryResult, pg.Error> = try c.fetch()
+        match move made {
+            .Err(err) => return .Failed { acc, rows, batches, conn: c.abort(), fault: .Fetch { error: err } },
+            .Ok(batch) => {
+                if described && batches == 0 { columns = codec_columns(batch) }
+                let pg.QueryResult { fields, rows: cells, rows_affected, command_tag } = move batch
+                let _ = (fields, rows_affected, command_tag)
+                if cells.len() > 0 { batches += 1 }
+                for row in move cells {
+                    // A rejected row is folded as a fault, not swallowed: `rows` still counts the rows the
+                    // consumer took, so `row: rows` is this row's zero-based place in the whole read.
+                    let cell: Result<T, E> = decode(columns.view_of(), move row)
+                    let value: T = match move cell {
+                        .Ok(v) => v,
+                        .Err(err) => {
+                            return .Failed { acc, rows, batches, conn: c.abort(), fault: .Decode { row: rows, error: err } }
+                        }
+                    }
+                    rows += 1
+                    match consume(mut acc, move value) {
+                        .Stop => return .Done { acc, rows, batches, end: .Early, conn: c.abort() },
+                        .Next => ()
+                    }
+                    if max_rows > 0 && rows >= max_rows {
+                        return .Done { acc, rows, batches, end: .Capped, conn: c.abort() }
+                    }
+                }
+            }
+        }
+    }
+    .Done { acc, rows, batches, end: .Exhausted, conn: c.abort() }
+}

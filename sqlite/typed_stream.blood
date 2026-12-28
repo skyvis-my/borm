@@ -1,0 +1,131 @@
+/// Typed streaming reads: decode each row into a model value and hand it to a consumer, one row at
+/// a time, on the connection the caller already holds.
+///
+/// `Conn.stream` visits rows with a callback that cannot fail, so a decoder and a consumer here
+/// report failure as a `Result` *value*. The first refusal is parked, the row that carried it ends
+/// the visit so `Conn.stream` cancels the statement, and the parked reason is raised only after the
+/// connection is free again — a caller that recovers from its own decode error can keep querying.
+namespace bf_sqlite
+
+/// Why a typed walk ended without handing back its values.
+pub enum WalkFail<E> {
+    /// The engine refused the scan, a step, or the release.
+    Sql(Error),
+    /// The decoder or the consumer rejected a row, and no later row was fetched. A release failure
+    /// that accompanies a rejected row is not reported here: the caller's own reason is the
+    /// actionable one, and `Conn.is_poisoned` still describes the connection afterwards.
+    Row(E),
+}
+
+/// Decode every row of `sql` into a `Vec<T>`. Only the decoded values are retained, never the raw
+/// rows behind them, so a wide result costs the projection rather than the storage classes.
+pub fn Conn.stream_all<T, E>(mut c: Conn, sql: str, binds: Vec<Value>, dec: |view Row| -> Result<T, E> from {}) -> Result<Vec<T>, WalkFail<E>> needs { std.sys.Fs } {
+    match scan<E>(sql, binds) {
+        .Err(w) => .Err(w),
+        .Ok(s) => Conn.stream_all_sql(mut c, s, dec),
+    }
+}
+
+/// As `Conn.stream_all`, on a statement whose scan is already cached.
+pub fn Conn.stream_all_sql<T, E>(mut c: Conn, s: Sql, dec: |view Row| -> Result<T, E> from {}) -> Result<Vec<T>, WalkFail<E>> needs { std.sys.Fs } {
+    let out: Vec<T> = []
+    let stuck: Option<E> = .None
+    let walked: Result<StreamInfo, Error> = try Conn.stream_sql(mut c, s, |row: view Row| -> Flow {
+        match move dec(row) {
+            .Err(e) => {
+                stuck = .Some(e)
+                .Stop
+            },
+            .Ok(v) => {
+                out.push(v)
+                .Next
+            },
+        }
+    })
+    match raised(move stuck, move walked) {
+        .Err(w) => .Err(w),
+        .Ok(_) => .Ok(out),
+    }
+}
+
+/// Decode the first row of `sql` and release the statement, so the rest is never fetched.
+pub fn Conn.stream_first<T, E>(mut c: Conn, sql: str, binds: Vec<Value>, dec: |view Row| -> Result<T, E> from {}) -> Result<Option<T>, WalkFail<E>> needs { std.sys.Fs } {
+    match scan<E>(sql, binds) {
+        .Err(w) => .Err(w),
+        .Ok(s) => Conn.stream_first_sql(mut c, s, dec),
+    }
+}
+
+/// As `Conn.stream_first`, on a statement whose scan is already cached.
+pub fn Conn.stream_first_sql<T, E>(mut c: Conn, s: Sql, dec: |view Row| -> Result<T, E> from {}) -> Result<Option<T>, WalkFail<E>> needs { std.sys.Fs } {
+    let head: Option<T> = .None
+    let stuck: Option<E> = .None
+    let walked: Result<StreamInfo, Error> = try Conn.stream_sql(mut c, s, |row: view Row| -> Flow {
+        match move dec(row) {
+            .Err(e) => {
+                stuck = .Some(e)
+                .Stop
+            },
+            .Ok(v) => {
+                head = .Some(v)
+                .Stop
+            },
+        }
+    })
+    match raised(move stuck, move walked) {
+        .Err(w) => .Err(w),
+        .Ok(_) => .Ok(head),
+    }
+}
+
+/// Decode each row of `sql` and hand it to `step`, which owns the value for the call and answers
+/// `Flow.Next` for another row or `Flow.Stop` to end the walk. The returned `StreamInfo` counts the
+/// rows the walk reached, so `rows` is the number `step` saw and `stopped` says whether it ended
+/// early.
+pub fn Conn.stream_each<T, E>(mut c: Conn, sql: str, binds: Vec<Value>, dec: |view Row| -> Result<T, E> from {}, step: |move T| -> Result<Flow, E> from {}) -> Result<StreamInfo, WalkFail<E>> needs { std.sys.Fs } {
+    match scan<E>(sql, binds) {
+        .Err(w) => .Err(w),
+        .Ok(s) => Conn.stream_each_sql(mut c, s, dec, step),
+    }
+}
+
+/// As `Conn.stream_each`, on a statement whose scan is already cached.
+pub fn Conn.stream_each_sql<T, E>(mut c: Conn, s: Sql, dec: |view Row| -> Result<T, E> from {}, step: |move T| -> Result<Flow, E> from {}) -> Result<StreamInfo, WalkFail<E>> needs { std.sys.Fs } {
+    let stuck: Option<E> = .None
+    let walked: Result<StreamInfo, Error> = try Conn.stream_sql(mut c, s, |row: view Row| -> Flow {
+        match move dec(row) {
+            .Err(e) => {
+                stuck = .Some(e)
+                .Stop
+            },
+            .Ok(v) => match move step(v) {
+                .Err(e) => {
+                    stuck = .Some(e)
+                    .Stop
+                },
+                .Ok(f) => f,
+            },
+        }
+    })
+    raised(move stuck, move walked)
+}
+
+/// Which failure a finished walk reports: a parked refusal wins over the engine failure that came
+/// with it, and each carrier is consumed on the way out so neither can be reported twice.
+priv fn raised<E>(move stuck: Option<E>, move walked: Result<StreamInfo, Error>) -> Result<StreamInfo, WalkFail<E>> {
+    match move stuck {
+        .Some(e) => .Err(WalkFail.Row(e)),
+        .None => match move walked {
+            .Ok(info) => .Ok(info),
+            .Err(e) => .Err(WalkFail.Sql(e)),
+        },
+    }
+}
+
+/// Scan `sql` for the typed walks, mapping a refusal onto the carrier's engine side.
+priv fn scan<E>(sql: str, binds: Vec<Value>) -> Result<Sql, WalkFail<E>> {
+    match try Sql.of(sql, binds) {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(WalkFail.Sql(e)),
+    }
+}

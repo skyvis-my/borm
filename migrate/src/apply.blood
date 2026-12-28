@@ -86,7 +86,8 @@ priv fn statement_error(e: Error, file: Migration, statement: Statement, index: 
     }
 }
 
-priv fn run_statements(mut conn: Connection, file: Migration, timeout: Option<u64>, backfill: Option<str>) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn run_statements(mut conn: Connection, file: Migration, timeout: Option<u64>, backfill: Option<str>) -> bool needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let wrote = false
     let started = std.sys.Clock.now()
     for i in 0..file.statements.len() {
         let statement = file.statements[i]
@@ -104,6 +105,15 @@ priv fn run_statements(mut conn: Connection, file: Migration, timeout: Option<u6
                 limit = .Some(ms - passed)
             }
         }
+        if backfill.is_some() {
+            let parts = code_tokens(statement.text, code_mask(statement.text, file.id, conn.mysql)?)
+            let at = batch_command(parts)
+            if at < parts.len() && !progress_update(parts, at) {
+                let changed = batch_wrote(mut conn, sql, limit) catch { e => fail statement_error(e, file, statement, i) }
+                if changed { wrote = true }
+                continue
+            }
+        }
         let verify_fk = !conn.postgres && !conn.mysql && pragma_matches(statement_code(statement), "foreign_key_check")
         let output = execute_statement(mut conn, sql, limit, verify_fk) catch { e => fail statement_error(e, file, statement, i) }
         if verify_fk && !output.is_empty() {
@@ -111,6 +121,7 @@ priv fn run_statements(mut conn: Connection, file: Migration, timeout: Option<u6
             fail statement_error(Error.Database("foreign key check failed: $row"), file, statement, i)
         }
     }
+    wrote
 }
 
 priv fn pragma_matches(sql: str, target: str) -> bool {
@@ -295,7 +306,7 @@ priv fn apply_versioned(mut conn: Connection, file: Migration, opts: Options, ba
 priv fn versioned_body(mut conn: Connection, file: Migration, transactional: bool, a: Attempt, started: u64, timeout: Option<u64>, lock: u64) -> u64 needs { std.sys.Process, std.sys.Clock } fails { Error } {
     unit_settings(mut conn, transactional, timeout, lock)?
     if !transactional { drop_invalid_indexes(mut conn, file)? }
-    run_statements(mut conn, file, timeout, .None)?
+    let _ = run_statements(mut conn, file, timeout, .None)?
     let duration = elapsed(started)
     record_applied(mut conn, a, duration)?
     if transactional { exec(mut conn, "COMMIT")? }
@@ -346,10 +357,13 @@ priv fn apply_resumable(mut conn: Connection, file: Migration, opts: Options, ba
 priv fn backfill_batch(mut conn: Connection, file: Migration, a: Attempt, started: u64, timeout: Option<u64>, lock: u64) -> bool needs { std.sys.Process, std.sys.Clock } fails { Error } {
     begin(mut conn)?
     unit_settings(mut conn, true, timeout, lock)?
-    let before = cursor(mut conn, file.id)? ?? file.directives.initial_cursor
-    run_statements(mut conn, file, timeout, .Some(before.clone()))?
-    let after = cursor(mut conn, file.id)? ?? before.clone()
+    let .Some(before) = cursor(mut conn, file.id)? else { fail Error.Database("missing progress for ${file.id}") }
+    let wrote = run_statements(mut conn, file, timeout, .Some(before.clone()))?
+    let .Some(after) = cursor(mut conn, file.id)? else { fail Error.Database("progress disappeared for ${file.id}") }
     let complete = before == after
+    if complete && wrote {
+        fail Error.BackfillNotConverged("resumable migration ${file.id} changed rows without advancing its cursor")
+    }
     if complete {
         record_applied(mut conn, a, elapsed(started))?
         exec(mut conn, "DELETE FROM $PROGRESS_TABLE WHERE migration_id = ${literal(file.id)}")?
@@ -361,6 +375,180 @@ priv fn backfill_batch(mut conn: Connection, file: Migration, a: Attempt, starte
     }
     exec(mut conn, "COMMIT")?
     complete
+}
+
+/// How close one statement comes to moving the backfill cursor on its own.
+@derive(Copy, std.Eq)
+priv enum CursorWrite {
+    Missing,
+    Stalled,
+    Advances,
+}
+
+/// A backtick or double-quoted span names an identifier, so its content is what the reader matches.
+/// Every other quoted span is a value and stays as written, which keeps the word inside it from
+/// reading as SQL.
+priv fn unquote_name(raw: str) -> str {
+    let quote = raw.byte(0)
+    if raw.len() < 2 || quote != raw.byte(raw.len() - 1) || (quote != 34 && quote != 96) {
+        return raw.clone()
+    }
+    let inner = raw[1..raw.len() - 1].clone()
+    let doubled = if quote == 96 { "``" } else { "\"\"" }
+    let single = if quote == 96 { "`" } else { "\"" }
+    std.text.lower(inner.replace(doubled, single))
+}
+
+/// Split a statement into the words the client would run: identifiers lowercased and unquoted, one
+/// token per operator byte, and nothing at all from comments or quoted values. The mask is the same
+/// dialect-aware one the runners bind with, so a cursor written about in a comment or a string stays
+/// data here too.
+priv fn code_tokens(text: str, mask: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if mask[i] == 2 {
+            let end = i + 1
+            while end < text.len() && mask[end] == 2 { end += 1 }
+            out.push(unquote_name(text[i..end].clone()))
+            i = end
+            continue
+        }
+        let ch = text.byte(i)
+        if mask[i] != 1 || whitespace(ch) || ch >= 128 {
+            i += 1
+            continue
+        }
+        if name_start(ch) {
+            let end = i + 1
+            while end < text.len() && mask[end] == 1 && name_continue(text.byte(end)) { end += 1 }
+            out.push(std.text.lower(text[i..end]))
+            i = end
+            continue
+        }
+        out.push(text[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn word_like(part: str) -> bool {
+    if part.is_empty() || digit(part.byte(0)) { return false }
+    for i in 0..part.len() {
+        if !name_continue(part.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn clause_word(part: str) -> bool {
+    part == "where" || part == "order" || part == "limit" || part == "returning"
+}
+
+priv fn word_at(parts: [str], from: u64, want: str) -> u64 {
+    for i in from..parts.len() {
+        if parts[i] == want { return i }
+    }
+    parts.len()
+}
+
+/// Find the outer write even when a batch starts with a WITH clause.
+priv fn batch_command(parts: [str]) -> u64 {
+    let depth: u64 = 0
+    for i in 0..parts.len() {
+        let token = parts[i]
+        if token == "(" { depth += 1; continue }
+        if token == ")" && depth > 0 { depth -= 1; continue }
+        if depth > 0 || token == "with" { continue }
+        if token == "select" { break }
+        if dml_word(token) { return i }
+    }
+    parts.len()
+}
+
+/// Match the actual UPDATE target, never a joined table or alias.
+priv fn progress_update(parts: [str], at: u64) -> bool {
+    if !word(parts, at, "update") { return false }
+    let i = at + 1
+    if word(parts, i, "only") { i += 1 }
+    if word(parts, i + 1, ".") { i += 2 }
+    word(parts, i, PROGRESS_TABLE)
+}
+
+priv fn value_end(parts: [str], start: u64) -> u64 {
+    for i in start..parts.len() {
+        if parts[i] == "," || clause_word(parts[i]) { return i }
+    }
+    parts.len()
+}
+
+/// `SET cursor = cursor`, `SET cursor = p.cursor`, and `SET cursor = :cursor` all write back the value
+/// the pass read, so the cursor they leave is the one the pass started with.
+priv fn reads_cursor_back(parts: [str], start: u64, stop: u64) -> bool {
+    let i = if start < stop && parts[start] == ":" { start + 1 } else { start }
+    while i < stop {
+        if !word_like(parts[i]) { return false }
+        if i + 1 == stop { return parts[i] == "cursor" }
+        if parts[i + 1] != "." || i + 2 >= stop { return false }
+        i += 2
+    }
+    false
+}
+
+/// Read one `SET` list for the assignment that raises the cursor.
+priv fn assign_cursor(parts: [str], from: u64) -> CursorWrite {
+    let out = CursorWrite.Missing
+    let i = from
+    while i + 1 < parts.len() {
+        if clause_word(parts[i]) { break }
+        let starts = i == from || parts[i - 1] == "," || parts[i - 1] == "."
+        if starts && parts[i] == "cursor" && parts[i + 1] == "=" {
+            let stop = value_end(parts, i + 2)
+            if reads_cursor_back(parts, i + 2, stop) {
+                out = CursorWrite.Stalled
+            } else {
+                return CursorWrite.Advances
+            }
+            i = stop
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn cursor_write(text: str, mask: [u8]) -> CursorWrite {
+    let parts = code_tokens(text, mask)
+    let at = batch_command(parts)
+    if !progress_update(parts, at) { return .Missing }
+    let set = word_at(parts, at + 1, "set")
+    if set >= parts.len() { return .Missing }
+    assign_cursor(parts, set + 1)
+}
+
+/// Refuse a resumable file that cannot raise its own cursor, before any of its SQL runs. A pass ends
+/// the backfill when the cursor stops advancing, which is also what a file that never advances it
+/// looks like, so the run would mark the file applied with its rows untouched and never revisit it.
+priv fn require_cursor_progress(files: [Migration], pending: Vec<str>, mysql: bool) fails { Error } {
+    for file in files {
+        if !file.directives.resumable || !pending.contains(file.id) { continue }
+        let write = CursorWrite.Missing
+        for statement in file.statements {
+            let found = cursor_write(statement.text, code_mask(statement.text, file.id, mysql)?)
+            if found == CursorWrite.Advances {
+                write = CursorWrite.Advances
+                break
+            }
+            if found == CursorWrite.Stalled { write = CursorWrite.Stalled }
+        }
+        if write == CursorWrite.Advances { continue }
+        let col = if mysql { "`cursor`" } else { "cursor" }
+        let detail = if write == CursorWrite.Stalled {
+            "it is only ever assigned the cursor it already holds, so the first pass would end the backfill"
+        } else {
+            "nothing in it moves the cursor past where it started"
+        }
+        fail Error.Source("${file.id}: a resumable file has to raise the cursor itself, but $detail. End each batch by writing the next position, e.g. UPDATE $PROGRESS_TABLE SET $col = <next cursor> WHERE migration_id = :migration_id")
+    }
 }
 
 /// Refuse implicit commits before running any part of a resumable migration.
@@ -380,6 +568,7 @@ priv fn apply(mut conn: Connection, url: str, files: [Migration], opts: Options,
     let plan = order(files, rows)
     require_consistent(files, rows, plan, opts, conn.mysql)?
     if !conn.mysql { require_managed_supported(files, plan.pending, opts)? }
+    require_cursor_progress(files, plan.pending, conn.mysql)?
     let batch = next_batch(mut conn)?
     let result = ApplyResult { batch: batch, applied: [], skipped: plan.skipped.clone(), lost: [], elapsed_ms: 0 }
     for file in files {

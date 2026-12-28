@@ -1,0 +1,19 @@
+namespace bf_migrate
+
+/// Count matched business rows before the next request resets ROW_COUNT().
+/// Keep RETURNING output out of the protocol on psql and sqlite3.
+priv fn batch_wrote(mut conn: Connection, sql: str, limit: Option<u64>) -> bool needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let count = if conn.postgres {
+        exchange(mut conn, "\\o /dev/null\n$sql\n;\n\\o\n\\echo :ROW_COUNT", limit)?
+    } else if conn.mysql {
+        exchange(mut conn, "$sql\n;\nSELECT ROW_COUNT();", limit)?
+    } else {
+        let before = query(mut conn, "SELECT total_changes()")?
+        let _ = execute_statement(mut conn, sql, limit, false)?
+        return query(mut conn, "SELECT total_changes()")? != before
+    }
+    let lines = count.lines()
+    if lines.is_empty() { fail Error.Database("missing batch row count") }
+    let n = std.num.parse_u64(lines[lines.len() - 1].trim()) catch { _ => fail Error.Database("invalid batch row count") }
+    n > 0
+}

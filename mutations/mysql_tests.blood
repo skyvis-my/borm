@@ -34,6 +34,30 @@ test "a delete binds only its filters and a bare delete binds nothing" {
     assert all.sql.split("?").len() - 1 == 0
 }
 
+test "mysql refuses a null membership member with the same typed error" {
+    let got = try (Delete { table: users(), filters: [Predicate.list(.In, "id", [Value.Int(1), Value.Null])] }).build(.Mysql)
+    assert got.err() == .Some(BuildError.NullListMember {
+        column: "id"
+        op: .In
+        index: 1
+        instead: "a list of non-null values, or is_null for the null rows"
+    })
+    let away = try Update {
+        table: users()
+        sets: [Assignment.set("nick", Value.Text("n"))]
+        filters: [Predicate.list(.NotIn, "id", [Value.Null])]
+    }.build(.Mysql)
+    assert away.err() == .Some(BuildError.NullListMember {
+        column: "id"
+        op: .NotIn
+        index: 0
+        instead: "is_not_null, with a list of non-null values"
+    })
+    let clean = (Delete { table: users(), filters: [Predicate.list(.NotIn, "id", [Value.Int(1), Value.Int(2)])] }).build(.Mysql)?
+    assert clean.sql == "DELETE FROM `app`.`users` WHERE `id` NOT IN (?, ?)"
+    assert clean.binds == [Value.Int(1), Value.Int(2)]
+}
+
 test "mysql refuses returning rather than dropping the clause" {
     let i = try Insert { returning: .All, ..single() }.build(.Mysql)
     assert i.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })

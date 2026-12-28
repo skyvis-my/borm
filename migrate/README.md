@@ -58,6 +58,15 @@ commit together. The final batch, applied history, and removal of progress commi
 MySQL binds both names into the statement text and quotes the column as `` `cursor` `` because
 the word is reserved there.
 
+Every resumable file must update its cursor in `_bloodflow_backfill_progress`.
+The runner rejects missing updates and straightforward self-assignments before
+running the file. A comment or string containing an update does not count.
+
+The final pass must leave the cursor unchanged **and** affect no business rows.
+If an INSERT, UPDATE, DELETE or REPLACE affects rows without advancing the
+cursor, or the progress row disappears, the runner rolls that pass back.
+Earlier committed batches remain available for recovery.
+
 ## History, locking, and recovery
 
 The existing `_bloodflow_migrations` and `_bloodflow_backfill_progress` tables retain their

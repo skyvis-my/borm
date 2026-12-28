@@ -1,0 +1,235 @@
+namespace bf_stream
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(s)
+    out
+}
+
+/// One payload holding the whole body, then end of stream.
+priv fn copy_all(body: str) -> Feed {
+    let data: std.bytes.Bytes = bytes_of(body)
+    let f: Feed = Feed.start()
+    f.copy_chunk(data.view_of())
+    f.copy_end()
+    f
+}
+
+/// Split a body at `cut` and hand the two halves over as separate payloads.
+priv fn copy_split(body: str, cut: u64) -> Feed {
+    let data: std.bytes.Bytes = bytes_of(body)
+    let span: [u8] = data.view_of()
+    let f: Feed = Feed.start()
+    f.copy_chunk(span[0..cut])
+    f.copy_chunk(span[cut..span.len])
+    f.copy_end()
+    f
+}
+
+/// The seeded shape, widened to negative and multi-width integers: every 7th amount `NULL`.
+priv fn logical(i: u64) -> (i64, Option<i64>, str) {
+    let id: i64 = i.to_i64() - 20i64
+    let amount: Option<i64> = if i % 7u64 == 0u64 { .None } else { .Some(id * 1000i64) }
+    (id, amount, "tag_${id}_abab")
+}
+
+priv fn cells_of(i: u64) -> Vec<Option<Vec<u8>>> {
+    let (id, amount, label) = logical(i)
+    let id_cell: Option<Vec<u8>> = .Some(std.bytes.of_str("${id}"))
+    let amount_cell: Option<Vec<u8>> = match amount {
+        .Some(v) => .Some(std.bytes.of_str("${v}")),
+        .None => .None
+    }
+    let label_cell: Option<Vec<u8>> = .Some(std.bytes.of_str(label))
+    [id_cell, amount_cell, label_cell]
+}
+
+priv fn copy_line(i: u64) -> str {
+    let (id, amount, label) = logical(i)
+    match amount {
+        .Some(v) => "${id}\t${v}\t${label}\n",
+        .None => "${id}\t\\N\t${label}\n"
+    }
+}
+
+/// The invariant the whole comparison rests on: the extended-protocol shape and the `COPY` text
+/// shape fold the same logical rows into identical counts, checksum, sum and payload bytes.
+test "cells and copy fold identical work" {
+    let a: Feed = Feed.start()
+    let b: Feed = Feed.start()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 1u64..=200u64 {
+        a.cells(cells_of(i))
+        body.push_str(copy_line(i))
+    }
+    b.copy_chunk(body.view_of())
+    b.copy_end()
+    assert a.bad == 0u64
+    assert b.bad == 0u64
+    assert a.rows == 200u64
+    assert a.rows == b.rows
+    assert a.bytes == b.bytes
+    assert a.sum == b.sum
+    assert a.hash == b.hash
+    assert a.first_ns > 0u64
+}
+
+test "copy folds whole rows from one payload" {
+    let f: Feed = copy_all("1\t10\ttag_a\n2\t\\N\ttag_bb\n")
+    assert f.rows == 2u64
+    assert f.bad == 0u64
+    assert f.units == 1u64
+    assert f.sum == 13i64
+    assert f.bytes == 43u64
+}
+
+test "a row split across payloads folds once, identically" {
+    let body: str = "7\t8\ttag_seven\n8\t\\N\tlabel_of_eight\n9\t-1\tc\n"
+    let whole: Feed = copy_all(body)
+    let data: std.bytes.Bytes = bytes_of(body)
+    assert whole.rows == 3u64
+    assert whole.bad == 0u64
+    for cut in 1u64..data.len() {
+        let f: Feed = copy_split(body, cut)
+        assert f.rows == whole.rows
+        assert f.bytes == whole.bytes
+        assert f.sum == whole.sum
+        assert f.hash == whole.hash
+        assert f.bad == 0u64
+    }
+}
+
+test "empty payloads carry no units and lose no rows" {
+    let data: std.bytes.Bytes = bytes_of("1\t1\ta\n2\t2\tb\n3\t3\tc\n")
+    let span: [u8] = data.view_of()
+    let f: Feed = Feed.start()
+    f.copy_chunk(span[0..0])
+    f.copy_chunk(span[0..4])
+    f.copy_chunk(span[4..9])
+    f.copy_chunk(span[9..span.len])
+    f.copy_chunk(span[span.len..span.len])
+    f.copy_end()
+    let want: Feed = copy_all("1\t1\ta\n2\t2\tb\n3\t3\tc\n")
+    assert f.rows == 3u64
+    assert f.bad == 0u64
+    assert f.units == 3u64
+    assert f.hash == want.hash
+    assert f.sum == want.sum
+    assert f.bytes == want.bytes
+}
+
+test "malformed lines fault instead of folding" {
+    assert copy_all("1\t2\t3\t4\n").bad == 1u64
+    assert copy_all("1\t2\n").bad == 1u64
+    assert copy_all("x\t2\ttag\n").bad == 1u64
+    assert copy_all("1\tz\ttag\n").bad == 1u64
+    assert copy_all("1\t\ttag\n").bad == 1u64
+    assert copy_all("1\t2\t\\N\n").bad == 1u64
+    assert copy_all("\t2\ttag\n").bad == 1u64
+    assert copy_all("1\t2\ttag\n2\tx\tnext\n").bad == 1u64
+    assert copy_all("1\t2\ttag\n2\t3\tnext\n").bad == 0u64
+}
+
+test "a truncated last line voids the read" {
+    let f: Feed = copy_all("1\t2\ttag\n2\t3\tpartial")
+    assert f.rows == 1u64
+    assert f.bad == 1u64
+    assert f.units == 1u64
+}
+
+test "decimal spans take signs and reject shapes" {
+    assert dec("-4200") == .Some(-4200i64)
+    assert dec("0005") == .Some(5i64)
+    assert dec("0") == .Some(0i64)
+    assert dec("42x") == .None
+    assert dec("+7") == .None
+    assert dec("-") == .None
+    assert dec("") == .None
+    assert dec(" 1") == .None
+}
+
+priv fn dec(s: str) -> Option<i64> {
+    let d: std.bytes.Bytes = bytes_of(s)
+    parse_span(d.view_of(), 0u64, d.len())
+}
+
+test "null sentinel is only backslash capital N" {
+    let a: std.bytes.Bytes = bytes_of("\\N")
+    let b: std.bytes.Bytes = bytes_of("\\n")
+    let c: std.bytes.Bytes = bytes_of("N")
+    let d: std.bytes.Bytes = bytes_of("")
+    assert is_null(a.view_of())
+    assert !is_null(b.view_of())
+    assert !is_null(c.view_of())
+    assert !is_null(d.view_of())
+}
+
+test "time to first row is taken once, at the first row" {
+    let one: std.bytes.Bytes = bytes_of("a")
+    let two: std.bytes.Bytes = bytes_of("bb")
+    let f: Feed = Feed.start()
+    assert f.first_ns == 0u64
+    f.row(1i64, .Some(2i64), one.view_of())
+    let first: u64 = f.first_ns
+    assert first < std.perf.now_ns()
+    f.row(3i64, .None, two.view_of())
+    assert f.first_ns == first
+    assert f.rows == 2u64
+    assert f.elapsed() >= first
+}
+
+/// Column shapes the harness never seeds. `bad` is what voids a read, so each has to be refused.
+priv fn cells3(id: Option<str>, amount: Option<str>, label: Option<str>) -> Vec<Option<Vec<u8>>> {
+    let a: Option<Vec<u8>> = match id { .Some(s) => .Some(std.bytes.of_str(s)), .None => .None }
+    let b: Option<Vec<u8>> = match amount { .Some(s) => .Some(std.bytes.of_str(s)), .None => .None }
+    let c: Option<Vec<u8>> = match label { .Some(s) => .Some(std.bytes.of_str(s)), .None => .None }
+    [a, b, c]
+}
+
+priv fn cells_n(n: u64) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = Vec.new<Option<Vec<u8>>>()
+    for _ in 0u64..n { out.push(.Some(std.bytes.of_str("1"))) }
+    out
+}
+
+test "cell rows outside the seeded projection fault" {
+    let f: Feed = Feed.start()
+    f.cells(cells_n(2u64))
+    f.cells(cells_n(4u64))
+    f.cells(cells3(.None, .None, .Some("tag")))
+    f.cells(cells3(.Some("1"), .None, .None))
+    f.cells(cells3(.Some("x"), .None, .Some("tag")))
+    f.cells(cells3(.Some("1"), .Some("z"), .Some("tag")))
+    assert f.rows == 0u64
+    assert f.bad == 6u64
+    f.cells(cells3(.Some("5"), .None, .Some("tag")))
+    f.cells(cells3(.Some("-6"), .Some("-7"), .Some("t")))
+    assert f.rows == 2u64
+    assert f.bad == 6u64
+    assert f.sum == -8i64
+    assert f.bytes == 36u64
+}
+
+/// Faults must not perturb the checksum, and `NULL` must not fold as a value: both would let two
+/// paths that read different data report equal work.
+test "checksum tracks decoded values, not refusals" {
+    let a: Feed = Feed.start()
+    a.cells(cells3(.Some("5"), .None, .Some("tag")))
+    let b: Feed = Feed.start()
+    b.cells(cells3(.Some("5"), .None, .None))
+    b.cells(cells3(.Some("5"), .Some("x"), .Some("tag")))
+    b.cells(cells3(.Some("5"), .None, .Some("tag")))
+    assert b.bad == 2u64
+    assert b.rows == 1u64
+    assert b.hash == a.hash
+    assert b.sum == a.sum
+    assert b.bytes == a.bytes
+    let c: Feed = Feed.start()
+    c.cells(cells3(.Some("5"), .Some("0"), .Some("tag")))
+    assert c.rows == 1u64
+    assert c.sum == a.sum
+    assert c.hash != a.hash
+    let d: Feed = Feed.start()
+    d.row(5i64, .None, bytes_of("gat").view_of())
+    assert d.hash != a.hash
+}

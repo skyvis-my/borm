@@ -201,6 +201,12 @@ benchmark: bench-build
 	tools/with-postgres --tcp tools/benchmark
 
 .PHONY: bench-matrix bench-d1 bench-resources
+.PHONY: bench-pipeline
+bench-pipeline: bench-build
+	rm -f build/pipeline/summary.md
+	BF_BENCH_ROUNDS=$${BF_BENCH_ROUNDS:-8} benchmarks/matrix --pipeline
+	python3 tools/pipeline-report
+
 bench-matrix: bench-build
 	benchmarks/matrix
 	blood build bf_reports.main -o build/reports
@@ -296,3 +302,9 @@ pool-mixed:
 .PHONY: pool-mixed-verify
 pool-mixed-verify:
 	BF_POOL_PROFILE=adapters/mixed-pools.json $(MAKE) pool-mixed
+
+.PHONY: bench-stream-rss
+bench-stream-rss: toolchain
+	mkdir -p build
+	blood build bf_stream.main --release -o build/bf-stream
+	tools/with-postgres --tcp ./tools/stream-rss

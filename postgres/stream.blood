@@ -29,6 +29,11 @@ pub enum CursorOpen {
 /// statement. Each declaration has a unique name, so bypass the cache. Each `fetch` costs one message.
 pub fn Cursor.open(move conn: pg.Conn, stmt: Stmt, params: [pg.Param], batch: u64) -> CursorOpen needs { std.sys.Net, std.sys.Poll } {
     let held: pg.Conn = move conn
+    // PostgreSQL accepts a nested BEGIN with a warning. A subsequent
+    // finish or abort would then end the caller's outer transaction.
+    if !is_usable(held) {
+        return .Failed { conn: move held, error: pg.Error.Protocol("bf_postgres: cursor requires an idle connection") }
+    }
     let arity: Result<(), PlanError> = try stmt.check(params.len())
     match move arity {
         .Err(err) => return .Failed { conn: move held, error: pg.Error.Protocol("bf_postgres: ${std.text.show(err)}") },

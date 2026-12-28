@@ -1,0 +1,269 @@
+/// Binary result fields, decoded straight out of the bytes the server sent.
+///
+/// `codec.blood` reads text-format projections. This is the same shape for the binary format, which is
+/// what `COPY ... WITH (FORMAT binary)` carries and what a describe message names when a column's
+/// format code is `1`. Every reader borrows the payload it decodes, so reading a scalar costs no copy,
+/// and every reader checks the column before it trusts the bytes: the reported OID must be one the
+/// asked-for kind covers, the format code must say binary, and a fixed-width type must have arrived
+/// with exactly its own byte count. A fault therefore says what the wire claimed, not just that a
+/// parse failed.
+///
+/// Text keeps this package's rule about views: the `str` from `text_at` views the row it came from, so
+/// keep that row alive while the value is used. A `bytea` is copied, because a caller that asks for a
+/// blob normally means to keep it.
+namespace bf_postgres.binary
+
+/// The payload width a binary value of `kind` occupies, or `.None` for the varlena types.
+///
+/// Measured against each type's `*send` function: `bool` is one byte, `int2` two, `int4`/`oid`/`float4`
+/// /`date` four, `int8`/`float8`/`time`/`timestamp`/`timestamptz` eight, `timetz` twelve, `interval`
+/// and `uuid` sixteen. `numeric`, `text`, `bytea`, `json`, `jsonb`, arrays and enums carry their own
+/// length on the wire, so there is nothing to check the payload against here.
+pub fn width(kind: bf_codecs.Kind) -> Option<u64> {
+    match kind {
+        bf_codecs.Kind.Bool => .Some(1)
+        bf_codecs.Kind.Int16 => .Some(2)
+        bf_codecs.Kind.Int32 | bf_codecs.Kind.Oid | bf_codecs.Kind.Float32 | bf_codecs.Kind.Date => .Some(4)
+        bf_codecs.Kind.Int64 | bf_codecs.Kind.Float64 | bf_codecs.Kind.Time => .Some(8)
+        bf_codecs.Kind.Timestamp | bf_codecs.Kind.Timestamptz => .Some(8)
+        bf_codecs.Kind.Timetz => .Some(12)
+        bf_codecs.Kind.Interval | bf_codecs.Kind.Uuid => .Some(16)
+        _ => .None
+    }
+}
+
+/// Borrow column `at`'s binary payload from a `pg` row, checked against the describe message.
+///
+/// `.None` is a SQL `NULL` in that column — an absent value, which is a different answer from the
+/// zero-length payload an empty `text` or `bytea` sends. Four faults are possible before any byte is
+/// decoded, each naming the column: `NoColumn` when `at` is past either end, `Format` when the code is
+/// not binary, `Kind` when the reported OID is not one `kind` covers, and `Short`/`Long` when a
+/// fixed-width value did not arrive at its own width.
+pub fn field(
+    row: Vec<Option<Vec<u8>>>,
+    columns: [bf_codecs.Column],
+    at: u64,
+    kind: bf_codecs.Kind,
+) -> Option<[u8]> fails { pg.Error } {
+    let cols = columns.len()
+    if at >= cols || at >= row.len() {
+        fail at_bad(bf_codecs.Bad {
+            why: .NoColumn, kind: kind, want: cols, got: row.len()
+        }, at, columns)
+    }
+    let column = columns[at]
+    match column.format() {
+        .Some(bf_codecs.Format.Binary) => ()
+        .Some(bf_codecs.Format.Text) => fail at_bad(bf_codecs.Bad {
+            why: .Format, kind: kind, oid: column.oid, note: "column is text format"
+        }, at, columns)
+        .None => fail at_bad(bf_codecs.Bad {
+            why: .Format, kind: kind, oid: column.oid, want: 1, got: column.format_code.to_u64()
+            note: "format code is neither text nor binary"
+        }, at, columns)
+    }
+    if !kind.accepts(column.oid) {
+        fail at_bad(bf_codecs.Bad { why: .Kind, kind: kind, oid: column.oid }, at, columns)
+    }
+    match row.get_view(at) {
+        .Some(cell) => match cell {
+            .None => .None
+            .Some(data) => {
+                let n = data.len()
+                match width(kind) {
+                    .Some(want) => {
+                        if n < want {
+                            fail at_bad(bf_codecs.Bad {
+                                why: .Short, kind: kind, oid: column.oid, want: want, got: n
+                            }, at, columns)
+                        }
+                        if n > want {
+                            fail at_bad(bf_codecs.Bad {
+                                why: .Long, kind: kind, oid: column.oid, want: want, got: n
+                            }, at, columns)
+                        }
+                    }
+                    .None => ()
+                }
+                .Some(data.view_of())
+            }
+        },
+        .None => fail at_bad(bf_codecs.Bad {
+            why: .NoColumn, kind: kind, want: cols, got: row.len()
+        }, at, columns)
+    }
+}
+
+/// A `bool`: one byte, `0` or `1`. Anything else is refused rather than read as true.
+pub fn flag(src: [u8]) -> bool fails { pg.Error } {
+    bf_codecs.read_bool(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// An `int2`: two bytes big-endian, sign included.
+pub fn i16(src: [u8]) -> i16 fails { pg.Error } {
+    bf_codecs.read_i16(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// An `int4`: four bytes big-endian.
+pub fn i32(src: [u8]) -> i32 fails { pg.Error } {
+    bf_codecs.read_i32(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// An `int8`: eight bytes big-endian.
+pub fn i64(src: [u8]) -> i64 fails { pg.Error } {
+    bf_codecs.read_i64(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// An `oid`, `xid` or `cid`: unsigned, so the high bit stays part of the value.
+pub fn ident(src: [u8]) -> u32 fails { pg.Error } {
+    bf_codecs.read_oid(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// A `float4`: four IEEE-754 bytes. Infinities and `NaN` come through as the wire sent them.
+pub fn f32(src: [u8]) -> f32 fails { pg.Error } {
+    bf_codecs.read_f32(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// A `float8`: eight IEEE-754 bytes.
+pub fn f64(src: [u8]) -> f64 fails { pg.Error } {
+    bf_codecs.read_f64(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// A `uuid`: sixteen bytes, read big-endian, so ordering matches `ORDER BY u` on the server.
+pub fn uuid(src: [u8]) -> bf_codecs.Uuid fails { pg.Error } {
+    bf_codecs.read_uuid(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// A `bytea`: the payload, copied so it outlives the row.
+pub fn blob(src: [u8]) -> Vec<u8> fails { pg.Error } {
+    bf_codecs.read_blob(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// A `text`, `varchar`, `name` or `json` payload: the bytes themselves, proven UTF-8, viewing `src`.
+pub fn text(src: [u8]) -> str fails { pg.Error } {
+    bf_codecs.read_text(src, bf_codecs.Format.Binary) catch { b => fail fault(move b) }
+}
+
+/// The `bool` in a described binary column.
+pub fn flag_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> bool fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Bool, { b => try flag(b) })?
+}
+
+/// The `int2` in a described binary column.
+pub fn i16_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> i16 fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Int16, { b => try i16(b) })?
+}
+
+/// The `int4` in a described binary column.
+pub fn i32_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> i32 fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Int32, { b => try i32(b) })?
+}
+
+/// The `int8` in a described binary column.
+pub fn i64_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> i64 fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Int64, { b => try i64(b) })?
+}
+
+/// The `oid` in a described binary column.
+pub fn ident_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> u32 fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Oid, { b => try ident(b) })?
+}
+
+/// The `float4` in a described binary column.
+pub fn f32_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> f32 fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Float32, { b => try f32(b) })?
+}
+
+/// The `float8` in a described binary column.
+pub fn f64_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> f64 fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Float64, { b => try f64(b) })?
+}
+
+/// The `uuid` in a described binary column.
+pub fn uuid_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> bf_codecs.Uuid fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Uuid, { b => try uuid(b) })?
+}
+
+/// The `bytea` in a described binary column, copied out.
+pub fn blob_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Vec<u8> fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Blob, { b => try blob(b) })?
+}
+
+/// The text in a described binary column, viewing the row.
+pub fn text_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> str fails { pg.Error } {
+    read(row, columns, at, bf_codecs.Kind.Text, { b => try text(b) })?
+}
+
+/// The `bool` in a described binary column, or `.None` for `NULL`.
+pub fn opt_flag_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Option<bool> fails { pg.Error } {
+    maybe(row, columns, at, bf_codecs.Kind.Bool, { b => try flag(b) })?
+}
+
+/// The `int2` in a described binary column, or `.None` for `NULL`.
+pub fn opt_i16_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Option<i16> fails { pg.Error } {
+    maybe(row, columns, at, bf_codecs.Kind.Int16, { b => try i16(b) })?
+}
+
+/// The `int4` in a described binary column, or `.None` for `NULL`.
+pub fn opt_i32_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Option<i32> fails { pg.Error } {
+    maybe(row, columns, at, bf_codecs.Kind.Int32, { b => try i32(b) })?
+}
+
+/// The `int8` in a described binary column, or `.None` for `NULL`.
+pub fn opt_i64_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Option<i64> fails { pg.Error } {
+    maybe(row, columns, at, bf_codecs.Kind.Int64, { b => try i64(b) })?
+}
+
+/// The `float8` in a described binary column, or `.None` for `NULL`.
+pub fn opt_f64_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Option<f64> fails { pg.Error } {
+    maybe(row, columns, at, bf_codecs.Kind.Float64, { b => try f64(b) })?
+}
+
+/// The `uuid` in a described binary column, or `.None` for `NULL`.
+pub fn opt_uuid_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Option<bf_codecs.Uuid> fails { pg.Error } {
+    maybe(row, columns, at, bf_codecs.Kind.Uuid, { b => try uuid(b) })?
+}
+
+/// The text in a described binary column, or `.None` for `NULL`.
+pub fn opt_text_at(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64) -> Option<str> fails { pg.Error } {
+    maybe(row, columns, at, bf_codecs.Kind.Text, { b => try text(b) })?
+}
+
+/// One required field, decoded. A `NULL` is a fault here and says so by name.
+priv fn read<T>(
+    row: Vec<Option<Vec<u8>>>,
+    columns: [bf_codecs.Column],
+    at: u64,
+    kind: bf_codecs.Kind,
+    of: ([u8]) -> Result<T, pg.Error>,
+) -> T fails { pg.Error } {
+    let src = field(row, columns, at, kind)? ?? fail at_bad(bf_codecs.Bad {
+        why: .Null, kind: kind, note: "use the opt_ reader, or binary.field"
+    }, at, columns)
+    of(src)?
+}
+
+/// One optional field, decoded, with `NULL` reported as the hole rather than a zero value.
+priv fn maybe<T>(
+    row: Vec<Option<Vec<u8>>>,
+    columns: [bf_codecs.Column],
+    at: u64,
+    kind: bf_codecs.Kind,
+    of: ([u8]) -> Result<T, pg.Error>,
+) -> Option<T> fails { pg.Error } {
+    match field(row, columns, at, kind)? {
+        .Some(src) => .Some(of(src)?)
+        .None => .None
+    }
+}
+
+/// Render a codec fault as the package's row error, keeping the position and the reported OID.
+priv fn fault(move b: bf_codecs.Bad) -> pg.Error {
+    pg.Error.Codec("bf_postgres.binary: ${bf_codecs.Bad.message(b)}")
+}
+
+/// As [`fault`], for a fault raised about one column of a described row.
+priv fn at_bad(move b: bf_codecs.Bad, at: u64, columns: [bf_codecs.Column]) -> pg.Error {
+    let label = if at < columns.len() { columns[at].label.clone() } else { "" }
+    fault(bf_codecs.Bad.attach(move b, .Column, at, move label))
+}

@@ -82,40 +82,122 @@ pub fn put_value(mut out: std.bytes.Bytes, v: Value) {
     }
 }
 
+/// Same tag and same payload as `put_value`, written at an absolute offset instead of appended,
+/// and returning the offset just past the value. Both forms have to agree byte for byte: the
+/// Worker ABI uses this one and `bf_d1.run` uses the appending one.
+pub fn put_value_at(mut dst: [u8], at: u64, v: Value) -> u64 {
+    match v {
+        .Null => {
+            bf_d1.codec.put_u8_at(mut dst, at, TAG_NULL)
+            at + 1
+        }
+        .Int(n) => {
+            bf_d1.codec.put_u8_at(mut dst, at, TAG_INT)
+            bf_d1.codec.put_i64_at(mut dst, at + 1, n)
+            at + 9
+        }
+        .Real(x) => {
+            bf_d1.codec.put_u8_at(mut dst, at, TAG_REAL)
+            bf_d1.codec.put_f64_at(mut dst, at + 1, x)
+            at + 9
+        }
+        .Text(s) => {
+            bf_d1.codec.put_u8_at(mut dst, at, TAG_TEXT)
+            bf_d1.codec.put_len_at(mut dst, at + 1, s.len())
+            bf_d1.codec.put_text_at(mut dst, at + 5, s)
+        }
+        .Blob(bb) => {
+            bf_d1.codec.put_u8_at(mut dst, at, TAG_BLOB)
+            bf_d1.codec.put_len_at(mut dst, at + 1, bb.len())
+            bf_d1.codec.put_raw_at(mut dst, at + 5, bb.view_of())
+        }
+    }
+}
+
+/// The fixed 14 bytes every request opens with. The version and the mode tag are adjacent
+/// single bytes, so they cross as one little-endian `u16` carrying the version first, which is
+/// the order the host reads them in.
+priv fn write_header(b: Batch, mut dst: [u8]) -> u64 {
+    bf_d1.codec.put_u32_at(mut dst, 0, REQ_MAGIC)
+    let head: u16 = WIRE_VERSION.to_u16() | (b.mode.tag().to_u16() << 8)
+    bf_d1.codec.put_u16_at(mut dst, 4, head)
+    bf_d1.codec.put_u32_at(mut dst, 6, b.stmt_count())
+    bf_d1.codec.put_u32_at(mut dst, 10, b.rows_read_limit)
+    14
+}
+
+priv fn write_bookmark(bm: Option<str>, mut dst: [u8], at: u64) -> u64 {
+    match bm {
+        .Some(s) => {
+            bf_d1.codec.put_u8_at(mut dst, at, 1)
+            bf_d1.codec.put_len_at(mut dst, at + 1, s.len())
+            bf_d1.codec.put_text_at(mut dst, at + 5, s)
+        }
+        .None => {
+            bf_d1.codec.put_u8_at(mut dst, at, 0)
+            at + 1
+        }
+    }
+}
+
+/// The whole request layout, written exactly once into a span the caller already sized. Every
+/// width here is a width `bf_d1.request_size` counted, and the offset this returns has to land
+/// on the end of that span.
+priv fn write_request(b: Batch, mut dst: [u8]) -> u64 {
+    let at: u64 = write_header(b, mut dst)
+    at = write_bookmark(b.bookmark, mut dst, at)
+    for st in b.stmts {
+        bf_d1.codec.put_len_at(mut dst, at, st.sql.len())
+        at = bf_d1.codec.put_text_at(mut dst, at + 4, st.sql)
+        bf_d1.codec.put_u8_at(mut dst, at, st.returns.tag())
+        bf_d1.codec.put_u32_at(mut dst, at + 1, st.binds.len().to_u32())
+        at += 5
+        for v in st.binds {
+            at = put_value_at(mut dst, at, v)
+        }
+    }
+    at
+}
+
 /// Encodes a whole batch as one host request. `out` must already hold
 /// `request_size(batch)` bytes of room; the layout is written exactly once.
 pub fn encode_request(b: Batch, mut out: std.bytes.Bytes) fails { D1Error } {
-    let _ = preflight(b)?
-    bf_d1.codec.put_u32(mut out, REQ_MAGIC)
-    bf_d1.codec.put_u8(mut out, WIRE_VERSION)
-    bf_d1.codec.put_u8(mut out, b.mode.tag())
-    bf_d1.codec.put_u32(mut out, b.stmt_count())
-    bf_d1.codec.put_u32(mut out, b.rows_read_limit)
-    match b.bookmark {
-        .Some(s) => {
-            bf_d1.codec.put_u8(mut out, 1)
-            bf_d1.codec.put_len(mut out, s.len())
-            out.push_str(s)
-        }
-        .None => {
-            bf_d1.codec.put_u8(mut out, 0)
-        }
+    encode_request_plan(b, preflight(b)?, mut out)
+}
+
+/// `encode_request` for a caller that already holds this batch's plan. The plan carries the
+/// exact envelope length, so encoding neither re-scans the SQL to validate it a second time nor
+/// walks the statements again to size what it writes; those two walks were most of the cost of a
+/// request. Private on purpose: a plan measured on another batch reports a length that does not
+/// match `b`, and this writer trusts it.
+priv fn encode_request_plan(b: Batch, plan: Plan, mut out: std.bytes.Bytes) {
+    let base = out.len()
+    let need = plan.wire_bytes.to_u64()
+    out.resize(base + need, 0)
+    let _ = write_request(b, mut out.slice_mut(base, base + need))
+}
+
+/// Writes a request straight into a caller-owned span and returns the byte count written. This
+/// is the Worker path: the host probes a length, reserves that much linear memory, and the
+/// envelope is built in place, so the request never owns a staging buffer and is never copied a
+/// second time on the way out.
+///
+/// Validated here rather than handed a plan: this span is host memory, and a length taken from
+/// another batch would either leave a frame D1 cannot parse or run past the region the host
+/// allocated for it. A span shorter than the request is refused, never overrun.
+pub fn encode_request_span(b: Batch, mut dst: [u8]) -> u64 fails { D1Error } {
+    let need = preflight(b)?.wire_bytes.to_u64()
+    if dst.len() < need {
+        fail D1Error.with_detail(.EnvelopeBad, "destination shorter than the planned request")
     }
-    for st in b.stmts {
-        bf_d1.codec.put_len(mut out, st.sql.len())
-        out.push_str(st.sql)
-        bf_d1.codec.put_u8(mut out, st.returns.tag())
-        bf_d1.codec.put_u32(mut out, st.binds.len().to_u32())
-        for v in st.binds {
-            put_value(mut out, v)
-        }
-    }
+    write_request(b, mut dst)
 }
 
 /// Convenience wrapper for callers without a reusable buffer. The hot path encodes
 /// straight into scratch and never allocates.
 pub fn encode_request_vec(b: Batch) -> Vec<u8> fails { D1Error } {
-    let out = std.bytes.Bytes.with_capacity(request_size(b))
-    encode_request(b, mut out)?
+    let plan = preflight(b)?
+    let out = std.bytes.Bytes.with_capacity(plan.wire_bytes.to_u64())
+    encode_request_plan(b, plan, mut out)
     out.into_vec()
 }

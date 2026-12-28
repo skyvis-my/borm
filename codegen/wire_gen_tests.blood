@@ -1,0 +1,211 @@
+namespace borm_codegen.gen.blog
+
+// The direct wire decoders in `gen/blog/pg_wire.blood` fill the same rows as the cell-based
+// `decode_pg_*`, reached without a [`bf_codecs.Cell`] in between, so these tests hold both paths to one
+// answer. Payloads are the forms PostgreSQL sends for those OIDs and the descriptor is the one a driver
+// reports: that is all the direct path reads.
+
+priv fn wire_bytes(move text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+/// A `jsonb` value as the server sends it in binary: a version byte, then the JSON text.
+priv fn wire_jsonb_binary(move text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_str(text)
+    out.into_vec()
+}
+
+/// The JSON a row carries, in the text its codec renders, so one path can be compared against the other
+/// without unwrapping a field the caller may not have asked for.
+priv fn wire_json_text(move at: Option<bf_codecs.Json>) -> str {
+    match at {
+        .None => "<null>"
+        .Some(json) => (try json.text()).ok() ?? "<unreadable>"
+    }
+}
+
+/// The fault a decode reported. A decode that reported none comes back as an empty [`bf_codecs.Bad`],
+/// which no assertion below matches: a row that should have been refused has to say so.
+priv fn wire_fault<T>(move r: Result<T, bf_codecs.Bad>) -> bf_codecs.Bad {
+    match r {
+        .Ok(_) => bf_codecs.Bad { why: .Arity }
+        .Err(bad) => move bad
+    }
+}
+
+/// A text array as plain strings, so a row read directly can be compared with one read through cells.
+priv fn wire_tags(move at: Option<bf_codecs.Array<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    match at {
+        .None => out
+        .Some(list) => {
+            for item in list.items {
+                out.push((item ?? "").clone())
+            }
+            out
+        }
+    }
+}
+
+/// The `events` row: the widest projection in the group — uuid, numeric, both timestamps, json, two
+/// arrays, a bool and three integers.
+priv fn event_columns(move jsonb: bool) -> Vec<bf_codecs.Column> {
+    let payload = if jsonb { 3802u32 } else { 114 }
+    [
+        bf_codecs.Column { label: "id", oid: 2950, format_code: 0 },
+        bf_codecs.Column { label: "total", oid: 1700, format_code: 0 },
+        bf_codecs.Column { label: "created_at", oid: 1184, format_code: 0 },
+        bf_codecs.Column { label: "payload", oid: payload, format_code: 0 },
+        bf_codecs.Column { label: "tags", oid: 1009, format_code: 0 },
+        bf_codecs.Column { label: "scores", oid: 1007, format_code: 0 },
+        bf_codecs.Column { label: "active", oid: 16, format_code: 0 },
+        bf_codecs.Column { label: "title", oid: 25, format_code: 0 },
+        bf_codecs.Column { label: "owner_id", oid: 20, format_code: 0 },
+        bf_codecs.Column { label: "priority", oid: 21, format_code: 0 },
+        bf_codecs.Column { label: "posted", oid: 1082, format_code: 0 },
+        bf_codecs.Column { label: "published_at", oid: 1114, format_code: 0 }
+    ]
+}
+
+priv fn event_payloads() -> Vec<Option<Vec<u8>>> {
+    [
+        .Some(wire_bytes("123e4567-e89b-42d3-a456-426614174000")),
+        .Some(wire_bytes("12345678901234567890.012300")),
+        .Some(wire_bytes("1970-01-01 01:00:00.123456+01")),
+        .Some(wire_bytes("[1,null,true]")),
+        .Some(wire_bytes("{alpha,beta}")),
+        .Some(wire_bytes("{42,NULL,-5}")),
+        .Some(wire_bytes("t")),
+        .Some(wire_bytes("direct")),
+        .Some(wire_bytes("9007199254740993")),
+        .Some(wire_bytes("7")),
+        .Some(wire_bytes("2000-01-01")),
+        .Some(wire_bytes("2024-02-29 12:15:00"))
+    ]
+}
+
+test "the direct wire row agrees with the row read through cells" {
+    let columns = event_columns(true)
+    let direct_row = event_payloads()
+    let direct = decode_pg_wire_event_by_id(columns.view_of(), mut direct_row)?
+    let described = event_payloads()
+    let native = decode_pg_event_by_id(bf_codecs.Row.described(columns.view_of(), mut described)?)?
+    assert direct.id.text() == native.id.text()
+    assert direct.total == native.total
+    assert direct.created_at == native.created_at
+    assert direct.payload == native.payload
+    let direct_tags = wire_tags(direct.tags)
+    assert direct_tags == wire_tags(native.tags)
+    assert direct.scores.items == native.scores.items
+    assert direct.active == native.active
+    assert direct.title == native.title
+    assert direct.owner_id == native.owner_id
+    assert direct.priority == native.priority
+    assert direct.posted == native.posted
+    assert direct.published_at == native.published_at
+    // Values the rows carry on their own, so the agreement above is not two identical mistakes.
+    assert direct.scores.items[1].is_none()
+    assert direct.scores.items[2] == .Some(-5)
+    assert direct.total == "12345678901234567890.012300"
+    assert wire_json_text(direct.payload) == "[1,null,true]"
+    assert direct_tags == ["alpha", "beta"]
+}
+
+// One compiled shape covers `json` and `jsonb`, so the position is read by the OID the server reported,
+// not the column name: text `jsonb` is the JSON itself, binary `jsonb` carries a version byte in front.
+test "json or jsonb comes from the reported oid, not the column name" {
+    let text = event_columns(true)
+    let sent = event_payloads()
+    let direct = decode_pg_wire_event_by_id(text.view_of(), mut sent)?
+    assert wire_json_text(direct.payload) == "[1,null,true]"
+
+    let binary = event_columns(true)
+    binary[3] = bf_codecs.Column { label: "payload", oid: 3802, format_code: 1 }
+    let packed = event_payloads()
+    packed[3] = .Some(wire_jsonb_binary("[1,null,true]"))
+    let row = decode_pg_wire_event_by_id(binary.view_of(), mut packed)?
+    assert wire_json_text(row.payload) == "[1,null,true]"
+
+    let described = event_payloads()
+    described[3] = .Some(wire_jsonb_binary("[1,null,true]"))
+    let native = decode_pg_event_by_id(bf_codecs.Row.described(binary.view_of(), mut described)?)?
+    assert wire_json_text(native.payload) == "[1,null,true]"
+}
+
+// The point of the direct path: a payload is moved into the field it belongs to, so the row it read is
+// spent and no cell vector holds the same bytes a second time.
+test "the direct decoder takes each payload out of the row" {
+    let columns = event_columns(true)
+    let values = event_payloads()
+    let row = decode_pg_wire_event_by_id(columns.view_of(), mut values)?
+    assert row.title == "direct"
+    let left: u64 = 0
+    for cell in values {
+        if cell.is_none() { left += 1 }
+    }
+    assert left == values.len()
+}
+
+// Each column carries its own format code, so a driver that asked for binary integers and text for the
+// rest reads correctly without a second pass over the row — and a NULL stays a NULL either way.
+test "one row mixes the formats its columns report" {
+    let columns: Vec<bf_codecs.Column> = [
+        bf_codecs.Column { label: "id", oid: 20, format_code: 1 },
+        bf_codecs.Column { label: "email", oid: 25, format_code: 0 },
+        bf_codecs.Column { label: "bio", oid: 25, format_code: 0 },
+        bf_codecs.Column { label: "age", oid: 23, format_code: 1 },
+        bf_codecs.Column { label: "type", oid: 1043, format_code: 0 },
+        bf_codecs.Column { label: "joined_at", oid: 1184, format_code: 0 }
+    ]
+    let values: Vec<Option<Vec<u8>>> = [
+        .Some([0, 0, 0, 0, 0, 0, 0, 7]),
+        .Some(wire_bytes("a@b.c")),
+        .None,
+        .Some([0, 0, 0, 42]),
+        .Some(wire_bytes("staff")),
+        .Some(wire_bytes("2024-01-02 03:04:05+00"))
+    ]
+    let row = decode_pg_wire_user_by_id(columns.view_of(), mut values)?
+    assert row.id == 7
+    assert row.age == 42
+    assert row.email == "a@b.c"
+    assert row.type_ == .Some("staff")
+    assert row.bio.is_none()
+}
+
+// Each fault the direct path can raise is reported before a value is decoded, and names the column the
+// descriptor gave it.
+test "a descriptor the plan did not compile is refused by name" {
+    let columns = event_columns(true)
+    let short: Vec<Option<Vec<u8>>> = [
+        .Some(wire_bytes("123e4567-e89b-42d3-a456-426614174000")),
+        .Some(wire_bytes("1"))
+    ]
+    let arity = wire_fault(try decode_pg_wire_event_by_id(columns.view_of(), mut short))
+    assert arity.why == bf_codecs.Why.Arity
+    assert arity.want == 12
+    assert arity.got == 2
+
+    let typed = event_columns(true)
+    typed[0] = bf_codecs.Column { label: "id", oid: 20, format_code: 0 }
+    let wrong = event_payloads()
+    let kind = wire_fault(try decode_pg_wire_event_by_id(typed.view_of(), mut wrong))
+    assert kind.why == bf_codecs.Why.Kind
+    assert kind.col == "id"
+    assert kind.oid == 20
+
+    let missing = event_payloads()
+    missing[7] = .None
+    let null = wire_fault(try decode_pg_wire_event_by_id(columns.view_of(), mut missing))
+    assert null.why == bf_codecs.Why.Null
+    assert null.col == "title"
+
+    let unknown = event_columns(true)
+    unknown[6] = bf_codecs.Column { label: "active", oid: 16, format_code: 2 }
+    let unused = event_payloads()
+    let format = wire_fault(try decode_pg_wire_event_by_id(unknown.view_of(), mut unused))
+    assert format.why == bf_codecs.Why.Format
+    assert format.col == "active"
+}

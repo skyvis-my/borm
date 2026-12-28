@@ -18,6 +18,8 @@ Options:
   --check               report drift without writing
   --no-prune            keep outputs this generator no longer produces
   --mysql               also emit mysql.blood: ? markers, checked row decoders
+  --pg-wire             also emit pg_wire.blood: direct positional wire decoders
+                        (implies the native rows in pg_codecs.blood)
   --print NAME          write one rendered file to stdout
   --json                diagnostic and per-group summary as JSON
   --quiet               suppress summaries and warnings
@@ -42,6 +44,7 @@ priv struct Options {
     check: bool = false
     no_prune: bool = false
     mysql: bool = false
+    pg_wire: bool = false
     help: bool = false
 }
 
@@ -49,6 +52,7 @@ priv struct Group {
     mysql: bool = false
     write_models: bool = false
     pg_codecs: bool = false
+    pg_wire: bool = false
     name: str
     tables: Vec<str>
     queries: Vec<str>
@@ -117,8 +121,8 @@ priv fn parse_options(args: [str]) -> Option<Options> needs { std.sys.Stdio } {
         } else if flag == "--describe" && opts.command == "generate" {
             opts.describe = true
             opts.json = true
-        } else if flag == "--json" || flag == "--quiet" || flag == "--check" || flag == "--no-prune" || flag == "--mysql" {
-            if equals < original.len() || ((flag == "--check" || flag == "--no-prune" || flag == "--mysql") && opts.command != "generate") {
+        } else if flag == "--json" || flag == "--quiet" || flag == "--check" || flag == "--no-prune" || flag == "--mysql" || flag == "--pg-wire" {
+            if equals < original.len() || ((flag == "--check" || flag == "--no-prune" || flag == "--mysql" || flag == "--pg-wire") && opts.command != "generate") {
                 return usage("unexpected argument '$original'")
             }
             match flag {
@@ -126,6 +130,7 @@ priv fn parse_options(args: [str]) -> Option<Options> needs { std.sys.Stdio } {
                 "--quiet" => { opts.quiet = true },
                 "--check" => { opts.check = true },
                 "--mysql" => { opts.mysql = true },
+                "--pg-wire" => { opts.pg_wire = true },
                 _ => { opts.no_prune = true }
             }
         } else if opts.command == "generate" && (flag == "--tables" || flag == "--queries") {
@@ -219,7 +224,7 @@ priv fn groups_for(opts: Options, mut diags: Diagnostics) -> Vec<Group> needs { 
         }
         let dir = string_field(entry, "out")
         if dir.is_empty() { dir = std.path.join("gen", name) }
-        out.push(Group { mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
+        out.push(Group { mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, pg_wire: field(entry, "pg_wire").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
     }
     out
 }
@@ -281,7 +286,8 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
         }
     }
     if diags.errors != errors { return .None }
-    check_collisions(group.name, tables, queries, opts.mysql || group.mysql, mut diags)
+    let wire = opts.pg_wire || group.pg_wire
+    check_collisions(group.name, tables, queries, opts.mysql || group.mysql, wire, mut diags)
     if diags.errors != errors { return .None }
 
     if opts.describe { return .Some(describe_group(group.name, queries)) }
@@ -299,11 +305,15 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
     if group.write_models {
         files.insert("writes.blood", emit_write_models(group.name, tables, listed))
     }
-    if group.pg_codecs && !queries.is_empty() {
+    if (group.pg_codecs || wire) && !queries.is_empty() {
         files.insert("pg_codecs.blood", emit_pg_codecs(group.name, queries, listed, mut diags))
     }
     if (opts.mysql || group.mysql) && !queries.is_empty() {
         files.insert("mysql.blood", emit_mysql(group.name, queries, listed))
+    }
+    if wire && !queries.is_empty() {
+        let direct = emit_pg_wire(group.name, queries, listed, mut diags)
+        if !direct.is_empty() { files.insert("pg_wire.blood", move direct) }
     }
     if !opts.print_file.is_empty() {
         return print_one(opts.print_file, group.name, files, mut diags)
@@ -361,12 +371,16 @@ priv fn print_one(wanted: str, group: str, files: Map<str, str>, mut diags: Diag
     .None
 }
 
-priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], mysql: bool, mut diags: Diagnostics) {
+priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], mysql: bool, wire: bool, mut diags: Diagnostics) {
     let registry: Map<str, str> = Map.new()
     let files: Map<str, str> = Map.new()
     let shape = if mysql { mysql_plan(queries) } else { MysqlPlan {} }
+    let direct = if wire { pg_wire_plan(queries) } else { WirePlan {} }
     for symbol in mysql_symbols(shape) {
         claim(group, symbol, "mysql result checks", mut registry, mut diags)
+    }
+    for symbol in pg_wire_symbols(direct) {
+        claim(group, symbol, "wire row decoders", mut registry, mut diags)
     }
     registry.insert("schema_meta", "group metadata")
     for table in tables {
@@ -393,6 +407,11 @@ priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], 
                 for symbol in mysql_query_symbols(name) {
                     claim(group, symbol, owner, mut registry, mut diags)
                 }
+            }
+        }
+        if wire && pg_wire_declares(direct, name) {
+            for symbol in pg_wire_query_symbols(name) {
+                claim(group, symbol, owner, mut registry, mut diags)
             }
         }
         claim(group, "q_${snake(query.name)}.blood", owner, mut files, mut diags)

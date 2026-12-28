@@ -1,0 +1,56 @@
+namespace bf_bench
+
+/// A separate transport experiment. The gated matrix keeps its equal-trip contract.
+pub fn pipeline_main() needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let cfg = Config.from_env()?
+    let pool = open_pool(cfg)?
+    defer pool.close()
+    let serial = worker_buffers()
+    let batched = worker_buffers()
+    out("workload,round,iteration,pipeline_first,serial_ns,pipeline_ns,serial_trips,pipeline_trips,rows,changes,bytes,checksum\n")?
+    for round in 0..cfg.rounds {
+        for i in 0..(cfg.warmup + cfg.iterations) {
+            for w in [Workload.Nested, Workload.Jsonb, Workload.Tx5] {
+                let p = plan(w, i, cfg)?
+                p.check_renders()?
+                let first = (i + round) % 2 == 0
+                let start = std.perf.now_ns()
+                let a = if first {
+                    run_raw(mut batched, pool, p, true, true, true)?
+                } else {
+                    run_raw(mut serial, pool, p, false, true, true)?
+                }
+                let mid = std.perf.now_ns()
+                let b = if first {
+                    run_raw(mut serial, pool, p, false, true, true)?
+                } else {
+                    run_raw(mut batched, pool, p, true, true, true)?
+                }
+                let end = std.perf.now_ns()
+                if a.stmts.len() != p.statements || b.stmts.len() != p.statements {
+                    fail BenchError.UnequalWork("pipeline statement count")
+                }
+                for j in 0..p.statements {
+                    let x = a.stmts[j]
+                    let y = b.stmts[j]
+                    if !x.decoded || !y.decoded || x.rows != y.rows || x.changes != y.changes ||
+                        x.bytes != y.bytes || x.checksum != y.checksum {
+                        fail BenchError.UnequalWork("${w.name()} statement $j at round $round iteration $i")
+                    }
+                }
+                let serial_trips = if first { b.round_trips } else { a.round_trips }
+                let pipeline_trips = if first { a.round_trips } else { b.round_trips }
+                if serial_trips != p.round_trips(w) || pipeline_trips != (if p.tx { 3u64 } else { 1u64 }) {
+                    fail BenchError.UnequalWork("pipeline trip counts")
+                }
+                if i < cfg.warmup { continue }
+                let ns = if first { end - mid } else { mid - start }
+                let batch_ns = if first { mid - start } else { end - mid }
+                out("${w.name()},$round,$i,$first,$ns,$batch_ns,$serial_trips,$pipeline_trips,${a.rows()},${a.changes()},${a.bytes()},${a.checksum()}\n")?
+            }
+        }
+    }
+}

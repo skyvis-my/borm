@@ -1,0 +1,88 @@
+namespace bf_cli_checks
+
+const NOTES_DRAFT: str = """
+    {"dialect":"sqlite","tables":[
+        {"name":"notes","columns":[
+            {"name":"id","type":"integer","nullable":false},
+            {"name":"status","type":"text","nullable":false,"default":"'draft'"},
+            {"name":"body","type":"text","nullable":true}],
+         "primaryKey":["id"]}]}
+"""
+const NOTES_READY: str = """
+    {"dialect":"sqlite","tables":[
+        {"name":"notes","columns":[
+            {"name":"id","type":"integer","nullable":false},
+            {"name":"status","type":"text","nullable":false,"default":"'ready'"},
+            {"name":"body","type":"text","nullable":true}],
+         "primaryKey":["id"]}]}
+"""
+const ACCTS_FREE: str = """
+    {"dialect":"sqlite","tables":[
+        {"name":"accts","columns":[
+            {"name":"id","type":"integer","nullable":false},
+            {"name":"balance","type":"integer","nullable":false},
+            {"name":"tier","type":"text","nullable":false,"default":"'free'"}],
+         "primaryKey":["id"]}]}
+"""
+const ACCTS_BASIC: str = """
+    {"dialect":"sqlite","tables":[
+        {"name":"accts","columns":[
+            {"name":"id","type":"integer","nullable":false},
+            {"name":"balance","type":"integer","nullable":false},
+            {"name":"tier","type":"text","nullable":false,"default":"'basic'"}],
+         "primaryKey":["id"]}]}
+"""
+/// Runs SQL that must be rejected and returns the database error text.
+priv fn rejected_sql(p: Project, filename: str, sql: str) -> str
+needs { std.sys.Process } fails { std.sys.IoError, Mismatch } {
+    let command = std.sys.command("sqlite3")
+    let env: Vec<str> = ["HOME=${p.root}", "TMPDIR=${p.root}", "LC_ALL=C"]
+    command.env = .Some(move env)
+    std.sys.in_dir(mut command, p.root)
+    std.sys.timeout(mut command, 15000000000)
+    for arg in ["-batch", "-bail", "-init", "/dev/null", filename.clone()] { std.sys.arg(mut command, arg) }
+    let output = with_stdin(command, "$sql;\n")?
+    let allowed: std.sys.Exit = .Code { code: 0 }
+    if output.status == allowed { fail Mismatch { detail: "$sql was expected to be rejected" } }
+    std.text.join([output.stdout, output.stderr], "\n").trim()
+}
+
+
+fn dependent_view_push(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    write(p, "schema/0001_core.json", NOTES_DRAFT)?
+    let _ = json_run(p, 0, ["push"])?
+    let _ = sqlite(p, "dev.db", "CREATE VIEW open_notes AS SELECT id, body FROM notes; CREATE VIEW nested AS SELECT * FROM open_notes; INSERT INTO notes(id, body) VALUES (1, 'kept')")?
+    write(p, "schema/0001_core.json", NOTES_READY)?
+    let _ = json_run(p, 0, ["push", "--dry-run"])?
+    expect(sqlite(p, "dev.db", "SELECT sql FROM sqlite_master WHERE name='notes'")?.contains("DEFAULT 'draft'"), "preview modified notes")?
+    let _ = json_run(p, 0, ["push"])?
+    expect(sqlite(p, "dev.db", "SELECT body FROM nested")? == "kept", "dependent view lost its row")?
+}
+
+fn broken_view_push(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    write(p, "schema/0001_core.json", NOTES_DRAFT)?
+    let _ = json_run(p, 0, ["push"])?
+    let _ = sqlite(p, "dev.db", "CREATE VIEW open_notes AS SELECT body FROM notes")?
+    write(p, "schema/0001_core.json", NOTES_READY.replace("\"body\"", "\"summary\""))?
+    for mode in ["--dry-run", "--allow-destructive"] {
+        let result = if mode == "--dry-run" { child(p, ["push", "--json", "--allow-destructive", mode.clone()])? } else { child(p, ["push", "--json", mode.clone()])? }
+        let ok: std.sys.Exit = .Code { code: 0 }
+        expect(result.status != ok && result.stdout.contains("body"), "broken view was missed: ${result.stdout}")?
+        expect(sqlite(p, "dev.db", "SELECT count(*) FROM open_notes")? == "0", "original view stopped working")?
+    }
+}
+
+fn live_check_push(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    write(p, "schema/0001_core.json", ACCTS_FREE)?
+    let _ = sqlite(p, "dev.db", "CREATE TABLE accts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL CHECK (balance >= 0), tier TEXT NOT NULL DEFAULT 'free'); INSERT INTO accts VALUES(1,5,'free')")?
+    write(p, "schema/0001_core.json", ACCTS_BASIC)?
+    let _ = json_run(p, 0, ["push", "--snapshot-out", "checks.json"])?
+    expect(rejected_sql(p, "dev.db", "INSERT INTO accts(id,balance) VALUES(2,-5)")?.contains("CHECK constraint failed"), "lost balance constraint")?
+    expect(sqlite(p, "dev.db", "SELECT balance FROM accts")? == "5", "existing row lost")?
+}

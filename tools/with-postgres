@@ -22,6 +22,14 @@ cleanup() {
 }
 trap cleanup EXIT
 initdb -D "$PGDATA" -U "$PGUSER" "${auth[@]}" --no-locale -E UTF8 >/dev/null
+export BF_BENCH_WAL_PREPARED=0
+if [[ ${1:-} == tools/benchmark && $# == 1 ]]; then
+  case ${BF_BENCH_WARM_WAL:-0} in
+    0) ;;
+    1) echo "min_wal_size = '512MB'" >>"$PGDATA/postgresql.conf" ;;
+    *) echo "BF_BENCH_WARM_WAL must be 0 or 1" >&2; exit 2 ;;
+  esac
+fi
 for attempt in {1..8}; do
   if [[ -n "$listen" ]]; then PGPORT=$((49152 + RANDOM % 16384)); fi
   if pg_ctl -D "$PGDATA" -l "$root/server.log" -o "-k $root -c listen_addresses='$listen' -p $PGPORT" -w start >/dev/null; then
@@ -37,4 +45,13 @@ if [[ -n "$listen" ]]; then
   export BORM_TEST_URL="postgres://$PGUSER:$password@$listen:$PGPORT/$PGDATABASE?sslmode=disable"
 fi
 export BORM_TEST_DSN="host=$root port=$PGPORT user=$PGUSER dbname=$PGDATABASE"
+if [[ ${1:-} == tools/benchmark && $# == 1 && ${BF_BENCH_WARM_WAL:-0} == 1 ]]; then
+  # Recycle segments before measuring. Keep WAL zeroing and commit durability enabled.
+  psql -XqAt -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+SELECT 'SELECT pg_create_restore_point(''bench''), pg_switch_wal()'
+FROM generate_series(1, 24) \gexec
+CHECKPOINT;
+SQL
+  export BF_BENCH_WAL_PREPARED=24
+fi
 "$@"

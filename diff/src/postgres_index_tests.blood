@@ -1,0 +1,100 @@
+namespace bf_diff
+
+priv fn pg_doc(dialect: str, indexes: str) -> str {
+    let columns = "{\"name\":\"id\",\"type\":\"bigint\",\"nullable\":false},{\"name\":\"mail\",\"type\":\"text\"}"
+    "{\"dialect\":\"$dialect\",\"tables\":[{\"name\":\"t\",\"columns\":[$columns],\"primaryKey\":[\"id\"]$indexes}]}"
+}
+
+/// One unique index on `mail`, carrying the raw validity flags exactly as a pulled PostgreSQL
+/// schema reports them. An empty `state` leaves the index to the default, which is usable.
+priv fn marked(dialect: str, name: str, state: str) -> str {
+    pg_doc(dialect, ",\"indexes\":[{\"name\":\"$name\",\"columns\":[\"mail\"],\"unique\":true$state}]")
+}
+
+test "an invalid PostgreSQL index is dropped and rebuilt instead of kept beside a healthy target" {
+    let steps = decode_steps(plan(marked("postgresql", "mail_mark", ",\"valid\":false"),
+        marked("postgresql", "mail_mark", ",\"valid\":true,\"ready\":true"), "{}")?)?
+    assert steps.len() == 2
+    assert steps[0].kind == "drop_index" && steps[0].phase == "contract"
+    assert steps[0].sql == "DROP INDEX IF EXISTS \"mail_mark\""
+    assert steps[0].destructive
+    assert steps[0].reason.contains("not valid or not ready")
+    assert steps[1].kind == "create_index" && steps[1].phase == "post"
+    assert steps[1].sql == "CREATE UNIQUE INDEX \"mail_mark\" ON \"t\" (\"mail\")"
+    assert steps[1].reason.contains("duplicate values")
+}
+
+test "an index that never finished building is rebuilt on its own when only readiness is false" {
+    let steps = decode_steps(plan(marked("postgresql", "mail_mark", ",\"ready\":false"),
+        marked("postgresql", "mail_mark", ""), "{}")?)?
+    assert steps.len() == 2
+    assert steps[0].sql == "DROP INDEX IF EXISTS \"mail_mark\""
+    assert steps[1].sql == "CREATE UNIQUE INDEX \"mail_mark\" ON \"t\" (\"mail\")"
+    let both = decode_steps(plan(marked("postgresql", "mail_mark", ",\"valid\":false,\"ready\":false"),
+        marked("postgresql", "mail_mark", ""), "{}")?)?
+    assert both.len() == 2 && both[0].sql == "DROP INDEX IF EXISTS \"mail_mark\""
+}
+
+test "a renamed PostgreSQL index that is unusable is rebuilt rather than renamed" {
+    let steps = decode_steps(plan(marked("postgresql", "mail_mark", ",\"valid\":false"),
+        marked("postgresql", "email_mark", ""), "{}")?)?
+    assert steps.len() == 2
+    assert steps[0].kind == "drop_index" && steps[1].kind == "create_index"
+    assert steps[0].sql == "DROP INDEX IF EXISTS \"mail_mark\""
+    assert steps[1].sql == "CREATE UNIQUE INDEX \"email_mark\" ON \"t\" (\"mail\")"
+    let healthy = decode_steps(plan(marked("postgresql", "mail_mark", ""),
+        marked("postgresql", "email_mark", ""), "{}")?)?
+    assert healthy.len() == 1
+    assert healthy[0].kind == "rename_index"
+    assert healthy[0].sql == "ALTER INDEX \"mail_mark\" RENAME TO \"email_mark\""
+}
+
+test "an unusable PostgreSQL index the target dropped away leaves with a guarded drop" {
+    let steps = decode_steps(plan(marked("postgresql", "mail_mark", ",\"ready\":false"),
+        pg_doc("postgresql", ""), "{}")?)?
+    assert steps.len() == 1
+    assert steps[0].kind == "drop_index" && steps[0].destructive
+    assert steps[0].sql == "DROP INDEX IF EXISTS \"mail_mark\""
+    assert steps[0].reason.contains("not valid or not ready")
+    let healthy = decode_steps(plan(marked("postgresql", "mail_mark", ""), pg_doc("postgresql", ""), "{}")?)?
+    assert healthy.len() == 1
+    assert healthy[0].sql == "DROP INDEX \"mail_mark\"" && healthy[0].destructive
+}
+
+test "validity is only compared when the target wants a usable index" {
+    let idle = decode_steps(plan(marked("postgresql", "mail_mark", ",\"valid\":false"),
+        marked("postgresql", "mail_mark", ",\"valid\":false"), "{}")?)?
+    assert idle.is_empty()
+    let matched = decode_steps(plan(marked("postgresql", "mail_mark", ",\"ready\":true"),
+        marked("postgresql", "mail_mark", ",\"ready\":true"), "{}")?)?
+    assert matched.is_empty()
+    let added = decode_steps(plan(pg_doc("postgresql", ""),
+        marked("postgresql", "mail_mark", ",\"valid\":false"), "{}")?)?
+    assert added.len() == 1 && added[0].kind == "create_index"
+}
+
+/// A table in an explicit schema, so the guarded drop cannot fall back to `search_path`.
+priv fn app_marked(state: str) -> str {
+    let columns = "{\"name\":\"id\",\"type\":\"bigint\",\"nullable\":false},{\"name\":\"mail\",\"type\":\"text\"}"
+    "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"schema\":\"app\",\"columns\":[$columns],\"primaryKey\":[\"id\"],\"indexes\":[{\"name\":\"mail_mark\",\"columns\":[\"mail\"],\"unique\":true$state}]}]}"
+}
+
+test "the guarded drop of an unusable index names the schema that holds it" {
+    let steps = decode_steps(plan(app_marked(",\"valid\":false"), app_marked(",\"valid\":true,\"ready\":true"), "{}")?)?
+    assert steps.len() == 2
+    assert steps[0].sql == "DROP INDEX IF EXISTS \"app\".\"mail_mark\""
+    assert steps[1].sql == "CREATE UNIQUE INDEX \"mail_mark\" ON \"app\".\"t\" (\"mail\")"
+}
+
+test "only PostgreSQL reads validity, so MySQL and SQLite plan the same index changes as before" {
+    for dialect in ["mysql", "sqlite"] {
+        let steps = decode_steps(plan(marked(dialect, "mail_mark", ",\"valid\":false"),
+            marked(dialect, "mail_mark", ",\"valid\":true"), "{}")?)?
+        assert steps.is_empty()
+        let dropped = decode_steps(plan(marked(dialect, "mail_mark", ",\"ready\":false"),
+            pg_doc(dialect, ""), "{}")?)?
+        assert dropped.len() == 1
+        assert dropped[0].kind == "drop_index"
+        assert !dropped[0].sql.contains("IF EXISTS")
+    }
+}

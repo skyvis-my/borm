@@ -276,3 +276,25 @@ pub fn live_schema(p: Project, url: str, history: bool) -> (std.json.Value, Vec<
     }
     (with_fields(doc, [("tables", array(kept))]), excluded)
 }
+
+/// A project that omits SQLite checks leaves existing constraints managed by
+/// the database. Carry them through the staging table and saved snapshot.
+/// An explicit list still goes through the planner's removal guard.
+priv fn preserve_live_checks(actual: std.json.Value, desired: std.json.Value) -> std.json.Value {
+    let by_name: Map<str, std.json.Value> = Map.new()
+    for table in items(get(actual, "tables")) {
+        let checks = get(table, "checkConstraints")
+        if !items(checks).is_empty() { by_name.insert(std.text.lower(txt(table, "name")), checks) }
+    }
+    let out: Vec<std.json.Value> = []
+    for table in items(get(desired, "tables")) {
+        if get(table, "checks").is_null() && get(table, "checkConstraints").is_null() {
+            if by_name.lookup(std.text.lower(txt(table, "name"))) is .Some(checks) {
+                out.push(with_fields(table, [("checkConstraints", checks.clone())]))
+                continue
+            }
+        }
+        out.push(table.clone())
+    }
+    with_fields(desired, [("tables", array(out))])
+}

@@ -694,3 +694,227 @@ test "a scope carried out by an error cannot dispatch after rollback" {
         assert sql.RecorderCtrl.call_count() == quiet
     }
 }
+
+/// `Begin` calls the driver saw, so a refusal "before BEGIN" is shown rather than assumed.
+priv fn begins(calls: [sql.RecordedCall]) -> u64 {
+    let out: u64 = 0u64
+    for c in calls {
+        let hit: bool = match c {
+            .Begin { mode: _ } => true,
+            _ => false,
+        }
+        if hit { out += 1u64 }
+    }
+    out
+}
+
+/// A scope carries the transaction it was read from, so `Scope.transaction` inherits it too. Opening a
+/// transaction from it would be a second `BEGIN` inside the first, which SQLite and MySQL refuse outright
+/// and PostgreSQL answers with a warning while keeping the same transaction — either way the nested
+/// `tx_at` would claim the generation token the open transaction runs on. The refusal happens here, so
+/// the driver never sees the `BEGIN` and the open transaction keeps its id, its token and its work.
+test "a scope inside a transaction is refused a second one before BEGIN" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = transaction(|mut t| -> i64 {
+            let s: Scope = t.scope()
+            let quiet: u64 = sql.RecorderCtrl.call_count()
+            let nested: i64 = s.transaction(BeginOptions.plain(), |mut u| -> i64 {
+                Scope.exec(u.scope(), tins(2i64, "bob")?)?
+            }) catch {
+                bf_transactions.Error.AlreadyInTx { tx_id: id } => {
+                    assert id == 1u64
+                    -1i64
+                }
+                e => fail e,
+            }
+            assert nested == -1i64
+            // A savepoint scope names the same transaction, so it is refused the same way. Its body
+            // catches the refusal, so the level still releases and nothing is left dangling.
+            let held: i64 = t.savepoint(|mut sp| -> i64 {
+                let from_sp: i64 = sp.scope().transaction(BeginOptions.plain(), |mut u| -> i64 {
+                    Scope.exec(u.scope(), tins(3i64, "cid")?)?
+                }) catch {
+                    bf_transactions.Error.AlreadyInTx { tx_id: id } => {
+                        assert id == 1u64
+                        -2i64
+                    }
+                    e => fail e,
+                }
+                assert from_sp == -2i64
+                0i64
+            })?
+            assert held == 0i64
+            // Neither attempt cost a round trip, and the transaction they were refused from is
+            // untouched: still open, still its own id, still able to write.
+            assert sql.RecorderCtrl.call_count() == quiet + 2u64
+            assert t.is_open()
+            assert !t.is_aborted()
+            let wrote: i64 = Scope.exec(s, tins(1i64, "ada")?)?
+            assert wrote == 1i64
+            wrote
+        })?
+        assert out == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert begins(calls.view_of()) == 1u64
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        assert routed_into(calls.view_of(), 1u64) == 3u64
+    }
+}
+
+/// `transaction` starts from `Scope.conn()`, which names no transaction, so the only record that one is
+/// already open is the registry `tx_at` keeps. It is consulted before the `BEGIN`, not after the driver
+/// answers: had it not been, the nested transaction would have taken the id, and the outer body's next
+/// statement would have been told its own transaction had ended.
+test "a transaction opened while the connection holds one is refused before BEGIN" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = transaction(|mut t| -> i64 {
+            let held: u64 = begins(sql.RecorderCtrl.calls().view_of())
+            let nested: i64 = transaction(|mut u| -> i64 {
+                Scope.exec(u.scope(), tins(9i64, "nope")?)?
+            }) catch {
+                bf_transactions.Error.AlreadyInTx { tx_id: id } => {
+                    assert id == 1u64
+                    -1i64
+                }
+                e => fail e,
+            }
+            assert nested == -1i64
+            assert begins(sql.RecorderCtrl.calls().view_of()) == held
+            assert t.id() == 1u64
+            Scope.exec(t.scope(), tins(1i64, "ada")?)?
+        })?
+        assert out == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert begins(calls.view_of()) == 1u64
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        // Committing releases the connection: the next transaction opens normally and claims its own id.
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_begin(2u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let after: i64 = transaction(|mut t| -> i64 {
+            assert t.id() == 2u64
+            Scope.exec(t.scope(), tins(2i64, "bob")?)?
+        })?
+        assert after == 1i64
+        assert begins(sql.RecorderCtrl.calls().view_of()) == 1u64
+    }
+}
+
+/// A poisoned transaction is poisoned for the connection, not merely for the copy of the scope that
+/// failed. A copy read before the failure still looks healthy to `Scope.require_direct`, so the registry
+/// has to answer before `tx_at` issues a `BEGIN` — which on PostgreSQL would land inside the aborted
+/// transaction, and whose rollback would then discard work the caller never agreed to discard.
+test "a scope copied before a poison cannot open a transaction" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Transaction)
+        sql.RecorderCtrl.push_rollback_ok()
+        let outcome: i64 = transaction(|mut t| -> i64 {
+            let early: Scope = t.scope()
+            let undone: i64 = t.savepoint(|mut sp| {
+                Scope.run(sp.scope(), tins(1i64, "ada")?)?
+                fail tsentinel()
+            }) catch {
+                bf_transactions.Error.EmptyList => -3i64
+                e => fail e,
+            }
+            assert undone == -3i64
+            let quiet: u64 = sql.RecorderCtrl.call_count()
+            let opened: i64 = Scope.transaction(early, BeginOptions.plain(), |mut u| -> i64 {
+                Scope.exec(u.scope(), tins(2i64, "bob")?)?
+            }) catch {
+                bf_transactions.Error.TxAborted { tx_id: id } => {
+                    assert id == 1u64
+                    -1i64
+                }
+                e => fail e,
+            }
+            assert opened == -1i64
+            // No `BEGIN`, and no rollback of the poisoned transaction from a body that never ran. What
+            // the copy still reports is the abort, so the enclosing transaction rolls back on its own.
+            assert sql.RecorderCtrl.call_count() == quiet
+            assert t.is_aborted()
+            undone
+        }) catch {
+            bf_transactions.Error.TxAborted { tx_id: id } => {
+                assert id == 1u64
+                -1i64
+            }
+            e => fail e,
+        }
+        assert outcome == -1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert begins(calls.view_of()) == 1u64
+        assert calls.len() == 6u64
+        assert calls[5] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+        // The abort ended that transaction and nothing else.
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let after: i64 = transaction(|mut t| -> i64 {
+            Scope.exec(t.scope(), tins(3i64, "cid")?)?
+        })?
+        assert after == 1i64
+        let fresh: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert fresh[fresh.len() - 1u64] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+/// The generation token is what makes a scope that outlived its transaction recognisable, and a
+/// `transaction` opened from one is answered the same way a statement is: `TxEnded` for the transaction
+/// it was copied from, whether or not the driver has since handed that id to another one, and whether or
+/// not anything is open now.
+test "a stale scope cannot open a transaction" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_commit_ok()
+        let stale: Scope = transaction(|mut t| -> Scope { t.scope() })?
+        // A second transaction opened on the very same id, so the id alone says nothing.
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = transaction(|mut t| -> i64 {
+            assert t.id() == 1u64
+            let quiet: u64 = sql.RecorderCtrl.call_count()
+            let opened: i64 = stale.transaction(BeginOptions.plain(), |mut u| -> i64 {
+                Scope.exec(u.scope(), tins(1i64, "ada")?)?
+            }) catch {
+                bf_transactions.Error.TxEnded { tx_id: id } => {
+                    assert id == 1u64
+                    -1i64
+                }
+                e => fail e,
+            }
+            assert opened == -1i64
+            assert sql.RecorderCtrl.call_count() == quiet
+            Scope.exec(t.scope(), tins(2i64, "bob")?)?
+        })?
+        assert out == 1i64
+        assert begins(sql.RecorderCtrl.calls().view_of()) == 2u64
+        // Nothing open on the connection either: the dead scope is still refused rather than opening the
+        // third transaction its caller never had a transaction to join.
+        let alone: i64 = stale.transaction(BeginOptions.plain(), |mut u| -> i64 {
+            Scope.exec(u.scope(), tins(3i64, "cid")?)?
+        }) catch {
+            bf_transactions.Error.TxEnded { tx_id: id } => {
+                assert id == 1u64
+                -2i64
+            }
+            e => fail e,
+        }
+        assert alone == -2i64
+        assert begins(sql.RecorderCtrl.calls().view_of()) == 2u64
+    }
+}

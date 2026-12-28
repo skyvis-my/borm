@@ -1,0 +1,225 @@
+namespace bf_introspect
+
+/// A CHECK constraint read from stored SQLite SQL, where the definition is the only place a
+/// check survives. `name` is absent when the table never named the constraint.
+priv struct SqliteCheck {
+    name: Option<str>,
+    definition: str,
+}
+
+/// Read the checks a table definition declares, in the order the definition writes them. Only a
+/// `CHECK` at the top level of a column definition or a table constraint introduces one, so the
+/// scan keeps its parenthesis depth and treats a quoted span or a comment as a single opaque
+/// token: the keyword inside a string, a delimited identifier or a comment is not a constraint.
+/// A statement that copies a query instead of listing columns, and a definition whose parentheses
+/// never close, report no checks.
+priv fn sqlite_checks(ddl: str) -> Vec<SqliteCheck> {
+    let found: Vec<SqliteCheck> = []
+    let .Some(open) = column_list_start(ddl) else { return found }
+    let i = open + 1
+    let depth: u64 = 0
+    let label: Option<str> = .None
+    let wants_label = false
+    while i < ddl.len() {
+        let c = ddl.byte(i)
+        // Space and comments separate tokens without ending one, so they leave a label pending.
+        if c == '-' && peek(ddl, i + 1) == '-' { i = line_comment_end(ddl, i); continue }
+        if c == '/' && peek(ddl, i + 1) == '*' { i = block_comment_end(ddl, i); continue }
+        if c <= 32 { i += 1; continue }
+        if ddl_quote(c) {
+            let end = quoted_end(ddl, i)
+            if wants_label { label = .Some(unquote(ddl[i..end].clone())) } else { label = .None }
+            wants_label = false
+            i = end
+            continue
+        }
+        if ddl_word(c) {
+            let end = word_end(ddl, i)
+            let word = ddl[i..end]
+            if wants_label {
+                label = .Some(word.clone())
+                wants_label = false
+                i = end
+                continue
+            }
+            if depth > 0 {
+                label = .None
+                i = end
+                continue
+            }
+            if std.text.eq_ignore_ascii_case(word, "constraint") {
+                label = .None
+                wants_label = true
+                i = end
+                continue
+            }
+            if std.text.eq_ignore_ascii_case(word, "check") {
+                let at = end
+                if !starts_group(ddl, mut at) {
+                    label = .None
+                    i = end
+                    continue
+                }
+                let .Some(stop) = group_end(ddl, at) else { break }
+                found.push(SqliteCheck { name: label.clone(), definition: ddl[i..stop].clone() })
+                label = .None
+                i = stop
+                continue
+            }
+            label = .None
+            i = end
+            continue
+        }
+        if c == '(' {
+            depth += 1
+            label = .None
+            i += 1
+            continue
+        }
+        if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+            label = .None
+            i += 1
+            continue
+        }
+        label = .None
+        i += 1
+    }
+    found
+}
+
+/// The parenthesis that opens the column list, or none when the statement declares no columns.
+/// A top-level `AS` is the one keyword that can precede a parenthesis without opening a list, as in
+/// `CREATE TABLE t AS SELECT * FROM u`.
+priv fn column_list_start(ddl: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < ddl.len() {
+        let c = ddl.byte(i)
+        if c == '-' && peek(ddl, i + 1) == '-' { i = line_comment_end(ddl, i); continue }
+        if c == '/' && peek(ddl, i + 1) == '*' { i = block_comment_end(ddl, i); continue }
+        if ddl_quote(c) { i = quoted_end(ddl, i); continue }
+        if c == '(' { return .Some(i) }
+        if ddl_word(c) {
+            let end = word_end(ddl, i)
+            if std.text.eq_ignore_ascii_case(ddl[i..end], "as") { return .None }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The offset just past the parenthesis group that `open` starts, or none when it never closes.
+priv fn group_end(ddl: str, open: u64) -> Option<u64> {
+    let i = open
+    let depth: u64 = 0
+    while i < ddl.len() {
+        let c = ddl.byte(i)
+        if c == '-' && peek(ddl, i + 1) == '-' { i = line_comment_end(ddl, i); continue }
+        if c == '/' && peek(ddl, i + 1) == '*' { i = block_comment_end(ddl, i); continue }
+        if ddl_quote(c) { i = quoted_end(ddl, i); continue }
+        if c == '(' { depth += 1 }
+        else if c == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Skip space and comments, then report whether a parenthesis group starts there.
+priv fn starts_group(ddl: str, mut at: u64) -> bool {
+    while at < ddl.len() {
+        let c = ddl.byte(at)
+        if c == '-' && peek(ddl, at + 1) == '-' { at = line_comment_end(ddl, at); continue }
+        if c == '/' && peek(ddl, at + 1) == '*' { at = block_comment_end(ddl, at); continue }
+        if c <= 32 { at += 1; continue }
+        return c == '('
+    }
+    false
+}
+
+priv fn peek(ddl: str, at: u64) -> u8 { if at < ddl.len() { ddl.byte(at) } else { 0 } }
+
+priv fn ddl_quote(c: u8) -> bool { c == '\'' || c == '"' || c == '`' || c == '[' }
+
+/// The offset just past a delimited name or string. Doubling the quote is the SQL escape, and a
+/// bracketed name has no escape, so its first `]` ends it.
+priv fn quoted_end(ddl: str, open: u64) -> u64 {
+    let lead = ddl.byte(open)
+    let close = if lead == '[' { ']' } else { lead }
+    let i = open + 1
+    while i < ddl.len() {
+        if ddl.byte(i) != close { i += 1; continue }
+        if close == ']' || peek(ddl, i + 1) != close { return i + 1 }
+        i += 2
+    }
+    ddl.len()
+}
+
+priv fn line_comment_end(ddl: str, open: u64) -> u64 { ddl.find_from("\n", open + 2) ?? ddl.len() }
+
+priv fn block_comment_end(ddl: str, open: u64) -> u64 {
+    (ddl.find_from("*/", open + 2) ?? ddl.len()) + 2
+}
+
+priv fn word_end(ddl: str, from: u64) -> u64 {
+    let i = from
+    while i < ddl.len() && ddl_word(ddl.byte(i)) { i += 1 }
+    i
+}
+
+/// The name a delimited identifier denotes: the surrounding quotes go, and a doubled quote is one.
+priv fn unquote(name: str) -> str {
+    if name.len() < 2 { return name.clone() }
+    let lead = name.byte(0)
+    let close = if lead == '[' { ']' } else { lead }
+    let body = if name.byte(name.len() - 1) == close { name[1..name.len() - 1].clone() } else { name[1..name.len()].clone() }
+    if lead == '[' { return body.clone() }
+    if lead == '\'' { return body.replace("''", "'") }
+    if lead == '"' { return body.replace("\"\"", "\"") }
+    body.replace("``", "`")
+}
+
+/// Replace each table's null check list with the checks its stored definition declares, so a table
+/// that declares none reports an empty list the way the other dialects do. A virtual table has no
+/// column definitions and a table without stored SQL has nothing to read, so both keep the null the
+/// catalog reported.
+priv fn sqlite_with_checks(move model: std.json.Value) -> std.json.Value {
+    let tables = items(model, "tables")
+    let changed = false
+    for i in 0..tables.len() {
+        if text(tables[i], "kind") == "virtual" { continue }
+        let ddl = text(tables[i], "definition")
+        if ddl.is_empty() { continue }
+        let entries: Vec<std.json.Value> = []
+        for check in sqlite_checks(ddl) {
+            entries.push(check_entry(check))
+        }
+        let listed: std.json.Value = .List { items: entries.items.clone() }
+        tables[i] = replace_catalog_field(tables[i].clone(), "checkConstraints", move listed)
+        changed = true
+    }
+    if !changed { return move model }
+    let listed: std.json.Value = .List { items: tables.items.clone() }
+    replace_catalog_field(move model, "tables", move listed)
+}
+
+/// Report a check the way the model does for every dialect: the constraint name, its text with the
+/// `CHECK` keyword, and whether the database enforces it. SQLite enforces every check it stores.
+priv fn check_entry(check: SqliteCheck) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    keys.push("name")
+    let named: std.json.Value = .Null
+    if check.name is .Some(name) { named = .Str { value: name.clone() } }
+    values.push(named)
+    keys.push("definition")
+    values.push(.Str { value: check.definition.clone() })
+    keys.push("validated")
+    values.push(.Bool { value: true })
+    .Object { keys: keys.items.clone(), values: values.items.clone() }
+}

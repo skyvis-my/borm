@@ -32,10 +32,13 @@ test "text integers distinguish full width values from overflow and malformed su
         .Some(std.bytes.of_str("9223372036854775807")),
         .Some(std.bytes.of_str("9223372036854775808")),
         .Some(std.bytes.of_str("123x")),
+        .Some(std.bytes.of_str("/12")),
+        .Some(std.bytes.of_str("1/")),
+        .Some(std.bytes.of_str("-/1")),
     ]
     assert text_i64(row, 0)? == std.i64.MIN
     assert text_i64(row, 1)? == std.i64.MAX
-    for at in 2u64..4u64 {
+    for at in 2u64..row.len() {
         let invalid: Result<i64, pg.Error> = try text_i64(row, at)
         assert invalid is .Err(pg.Error.Codec(_))
     }
@@ -51,4 +54,80 @@ test "consuming text validates a nonfinal column and rejects absent payloads" {
     assert invalid is .Err(pg.Error.Codec(_))
     assert missing is .Err(pg.Error.Codec(_))
     assert null_field is .Err(pg.Error.Codec(_))
+}
+
+test "the text boolean reader requires an exact server byte" {
+    let row: Vec<Option<Vec<u8>>> = [
+        .Some(std.bytes.of_str("f")),
+        .Some(std.bytes.of_str("true")),
+        .Some([]),
+        .Some([1]),
+    ]
+    assert text_bool(row, 0)? == false
+    for at in 1u64..4u64 {
+        let invalid: Result<bool, pg.Error> = try text_bool(row, at)
+        assert invalid is .Err(pg.Error.Codec(_))
+    }
+}
+
+priv fn read_number(move row: Vec<Option<Vec<u8>>>) -> i64 fails { pg.Error } {
+    text_i64(row, 0)?
+}
+
+test "decode_into discards stale rows and partial results after an error" {
+    let out: Vec<i64> = [99]
+    let rows: Vec<Vec<Option<Vec<u8>>>> = [[.Some([49])], [.None]]
+    let result: Result<(), pg.Error> = try decode_into<i64, pg.Error>(mut out, move rows, read_number)
+    assert result is .Err(pg.Error.Codec(_))
+    assert out.len() == 0
+    decode_into<i64, pg.Error>(mut out, [[.Some([50])]], read_number)?
+    assert out == [2]
+    decode_into<i64, pg.Error>(mut out, [], read_number)?
+    assert out.len() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn take_long_text(mut row: Vec<Option<Vec<u8>>>) -> str fails { pg.Error } {
+    take_text_str(mut row, 0)?
+}
+
+test "taking text leaves adjacent column offsets stable and consumes invalid bytes" {
+    let value = "Longer than inline storage, with a multibyte character at the end é"
+    let row: Vec<Option<Vec<u8>>> = [.Some(std.bytes.of_str(value)), .Some([255]), .Some([52, 50])]
+    assert take_long_text(mut row)? == value
+    let invalid: Result<str, pg.Error> = try take_text_str(mut row, 1)
+    assert invalid is .Err(pg.Error.Codec(_))
+    assert row.len() == 3 && row[0].is_none() && row[1].is_none()
+    assert text_i64(row, 2)? == 42
+}
+
+priv fn append_digit(mut n: i64, move row: Vec<Option<Vec<u8>>>) -> i64 fails { pg.Error } {
+    let digit = read_number(move row)?
+    n = n * 10 + digit
+    digit
+}
+
+test "folding during decode preserves stored rows and discards a failed prefix" {
+    let out: Vec<i64> = [8]
+    let n = decode_fold_into<i64, i64, pg.Error>(mut out, [[.Some([50])], [.Some([51])]], 1, append_digit)?
+    assert n == 123 && out == [2, 3]
+    let bad: Result<i64, pg.Error> = try decode_fold_into<i64, i64, pg.Error>(mut out, [[.Some([52])], [.None]], 0, append_digit)
+    assert bad is .Err(pg.Error.Codec(_)) && out.len() == 0
+    assert decode_fold_into<i64, i64, pg.Error>(mut out, [], 9, append_digit)? == 9
+}
+
+priv fn accumulate_digit(mut n: i64, move row: Vec<Option<Vec<u8>>>) fails { pg.Error } {
+    let _ = append_digit(mut n, move row)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reduce_digits(move rows: Vec<Vec<Option<Vec<u8>>>>) -> i64 fails { pg.Error } {
+    decode_fold<i64, pg.Error>(move rows, 1, accumulate_digit)?
+}
+
+test "aggregate-only decoding consumes rows in order without a result allocation" {
+    assert reduce_digits([[.Some([50])], [.Some([51])]])? == 123
+    assert reduce_digits([])? == 1
+    let bad: Result<i64, pg.Error> = try decode_fold<i64, pg.Error>([[.Some([50])], [.None]], 1, accumulate_digit)
+    assert bad is .Err(pg.Error.Codec(_))
 }

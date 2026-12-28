@@ -1,0 +1,239 @@
+namespace bf_mutations
+
+priv fn copy_cell_rows() -> Vec<Vec<Value>> {
+    [
+        [Value.Int(1), Value.Text("ann@example.com")],
+        [Value.Int(2), Value.Text("bob@example.com")],
+    ]
+}
+
+priv fn copy_stmt() -> Query {
+    Query {
+        sql: "COPY \"app\".\"users\" (\"id\", \"email\") FROM STDIN WITH (FORMAT text)"
+        binds: []
+    }
+}
+
+test "a plain postgres bulk insert plans one COPY with no placeholders" {
+    let p = bulk().plan(.Postgres)?
+    assert p == .Copy(CopySpec { statement: copy_stmt(), columns: ["id", "email"], rows: copy_cell_rows() })
+    assert p.round_trips() == 1
+    assert p.statements() == 1
+    assert p.needs_transaction() == false
+    assert p.queries() == [copy_stmt()]
+}
+
+test "COPY is declined for returning, for conflict, and for an all-defaults row" {
+    let back = Insert { returning: .All, ..bulk() }
+    match back.plan(.Postgres)? {
+        .MultiValue { declined, chunks } => {
+            assert declined == .Some(.Returning)
+            assert chunks == [back.build(.Postgres)?]
+        }
+        _ => assert false
+    }
+    let upsert = Insert { conflict: .Some(.DoNothing(.Columns(["email"]))), ..bulk() }
+    match upsert.plan(.Postgres)? {
+        .MultiValue { declined, .. } => assert declined == .Some(.Conflict),
+        _ => assert false
+    }
+    let defaulted = Insert { table: anonymous() }
+    match defaulted.plan(.Postgres)? {
+        .MultiValue { declined, chunks } => {
+            assert declined == .Some(.DefaultValues)
+            assert chunks.len() == 1
+            assert chunks[0].sql == "INSERT INTO \"audit\" DEFAULT VALUES"
+        }
+        _ => assert false
+    }
+}
+
+test "COPY holds a load wider than the bind ceiling, which an insert chunk cannot" {
+    let wide = Insert { table: users(), cols: ["id", "email"], rows: [
+        [Value.Int(1), Value.Text("a")], [Value.Int(2), Value.Text("b")], [Value.Int(3), Value.Text("c")]
+    ] }
+    let l = BulkLimits { binds: 4, statements: 0 }
+    assert wide.plan_upto(.Postgres, l)?.round_trips() == 1
+    assert wide.plan_upto(.Mysql, l)?.statements() == 2
+    let got = try wide.build_upto(.Postgres, 4)
+    assert got.err() == .Some(BuildError.BindLimit { binds: 6, limit: 4 })
+}
+
+test "a declined postgres plan reuses the chunk list the builder renders" {
+    let back = Insert { returning: .Only(["id"]), ..bulk() }
+    let p = back.plan(.Postgres)?
+    assert p.queries() == back.chunks(.Postgres)?
+    assert p.needs_transaction() == false
+}
+
+test "mysql plans multi-values with its own quoting" {
+    let p = bulk().plan(.Mysql)?
+    assert p == .MultiValue {
+        declined: .None
+        chunks: [bulk().build(.Mysql)?]
+    }
+    assert (p.queries()[0]).sql == "INSERT INTO `app`.`users` (`id`, `email`) VALUES (?, ?), (?, ?)"
+    assert p.round_trips() == 1
+    assert p.needs_transaction() == false
+}
+
+test "sqlite plans one prepare and a complete bind list per row" {
+    let p = bulk().plan(.Sqlite)?
+    match p {
+        .PreparedLoop { declined, spec } => {
+            assert declined.is_none()
+            assert spec.statement == Prepared {
+                sql: "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES (?1, ?2)"
+                params: 2
+            }
+            assert spec.rows == copy_cell_rows()
+        }
+        _ => assert false
+    }
+    assert p.statements() == 2
+    assert p.queries().len() == 2
+    assert p.queries()[1].binds == [Value.Int(2), Value.Text("bob@example.com")]
+    assert p.needs_transaction()
+}
+
+test "a prepared loop repeats the conflict binds on every row" {
+    let upsert = Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: copy_cell_rows()
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["id"])
+            sets: [Assignment.set("email", Value.Text("merged@x.y"))]
+            check: .None
+        })
+    }
+    let p = upsert.plan(.Sqlite)?
+    match p {
+        .PreparedLoop { spec, .. } => {
+            assert spec.statement.params == 3
+            assert spec.rows[0] == [Value.Int(1), Value.Text("ann@example.com"), Value.Text("merged@x.y")]
+            assert spec.rows[1] == [Value.Int(2), Value.Text("bob@example.com"), Value.Text("merged@x.y")]
+            assert spec.statement.sql.contains("ON CONFLICT (\"id\") DO UPDATE SET \"email\" = ?3")
+        }
+        _ => assert false
+    }
+}
+
+test "sqlite hands back the statement when there is no row to bind" {
+    let p = Insert { table: anonymous() }.plan(.Sqlite)?
+    match p {
+        .MultiValue { declined, chunks } => {
+            assert declined == .Some(.NoRows)
+            assert chunks[0].sql == "INSERT INTO \"audit\" DEFAULT VALUES"
+        }
+        _ => assert false
+    }
+}
+
+priv fn three() -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [
+            [Value.Int(1), Value.Text("a")],
+            [Value.Int(2), Value.Text("b")],
+            [Value.Int(3), Value.Text("c")],
+        ]
+    }
+}
+
+test "d1 packs every chunk into one atomic batch" {
+    let p = three().plan_upto(.D1, BulkLimits { binds: 4, statements: 2 })?
+    match p {
+        .AtomicBatch { batches } => {
+            assert batches.len() == 1
+            assert batches[0].len() == 2
+            assert batches[0][0].binds.len() == 4
+            assert batches[0][1].binds.len() == 2
+        }
+        _ => assert false
+    }
+    assert p.round_trips() == 1
+    assert p.needs_transaction() == false
+    assert p.queries() == three().chunks_upto(.Sqlite, 4)?
+    let open = three().plan_upto(.D1, BulkLimits { binds: 4, statements: 0 })?
+    assert open.round_trips() == 1
+    assert three().split_plan_upto(.D1, BulkLimits { binds: 4, statements: 2 })? == p
+}
+
+test "splitting changes nothing where one round trip already covers the write" {
+    for b in [Backend.Postgres, Backend.Mysql, Backend.Sqlite, Backend.D1] {
+        assert three().split_plan(b)? == three().plan(b)?
+    }
+    let wide = three().split_plan_upto(.Sqlite, BulkLimits { binds: 2, statements: 1 })?
+    assert wide == three().plan_upto(.Sqlite, BulkLimits { binds: 2, statements: 1 })?
+    assert wide.queries() == three().chunks_upto(.Sqlite, 2)?
+}
+
+test "d1 refuses to split a batch until the caller says so" {
+    let l = BulkLimits { binds: 4, statements: 1 }
+    let got = try three().plan_upto(.D1, l)
+    assert got.err() == .Some(BuildError.BatchTooLarge { backend: .D1, statements: 2, per_round_trip: 1 })
+    let p = three().split_plan_upto(.D1, l)?
+    match p {
+        .AtomicBatch { batches } => {
+            assert batches.len() == 2
+            assert batches[0].len() == 1
+        }
+        _ => assert false
+    }
+    assert p.needs_transaction()
+}
+
+test "d1 refuses a write that reads rows back" {
+    let back = Insert { returning: .All, ..bulk() }
+    let got = try back.plan(.D1)
+    assert got.err() == .Some(BuildError.BackendRefused { backend: .D1, feature: .Returning })
+    let split = try back.split_plan(.D1)
+    assert split.err() == .Some(BuildError.BackendRefused { backend: .D1, feature: .Returning })
+    let on_sqlite = try back.plan(.Sqlite)
+    assert on_sqlite.is_ok()
+}
+
+test "d1 default ceilings bound one row's placeholders, not the batch" {
+    let l = Backend.D1.limits()
+    assert l.binds == 99
+    assert l.statements == 100
+    let wide = Insert { table: anonymous(), cols: ["a", "b", "c"], rows: [[Value.Int(1), Value.Int(2), Value.Int(3)]] }
+    assert wide.plan(.D1)?.round_trips() == 1
+    let too = try three().plan_upto(.D1, BulkLimits { binds: 1, statements: 100 })
+    assert too.err() == .Some(BuildError.ChunkTooSmall { row_binds: 2, limit: 1 })
+    let looped = try three().plan_upto(.Sqlite, BulkLimits { binds: 1, statements: 0 })
+    assert looped.err() == .Some(BuildError.ChunkTooSmall { row_binds: 2, limit: 1 })
+}
+
+test "a plan validates the whole batch before cutting the first chunk" {
+    let clash = Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a")], [Value.Int(1), Value.Text("b")]]
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["id"])
+            sets: [Assignment.excluded("email")]
+            check: .None
+        })
+    }
+    let got = try clash.plan(.Postgres)
+    assert got.err() == .Some(BuildError.DuplicateConflictKeys { row: 1, other: 0, keys: [Value.Int(1)] })
+    let bad = Insert { table: users(), cols: ["nope"], rows: [[Value.Int(1)]] }
+    assert (try bad.plan(.Mysql)).err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    assert (try Insert { table: users(), cols: ["id"], rows: [], ..bulk() }.plan(.Sqlite)).is_err()
+}
+
+test "backends map to the dialect their text is written in" {
+    assert Backend.Postgres.dialect() == .Postgres
+    assert Backend.Mysql.dialect() == .Mysql
+    assert Backend.Sqlite.dialect() == .Sqlite
+    assert Backend.D1.dialect() == .Sqlite
+    assert Backend.Postgres.method() == .Copy
+    assert Backend.Mysql.method() == .MultiValue
+    assert Backend.Sqlite.method() == .PreparedLoop
+    assert Backend.D1.method() == .AtomicBatch
+    assert Backend.Postgres.limits().binds == 65_535
+    assert Backend.Sqlite.limits().statements == 0
+}

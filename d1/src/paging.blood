@@ -1,0 +1,47 @@
+namespace bf_d1
+
+/// One outstanding request at a time. Supply a single SELECT with
+/// WHERE id > ?1 ORDER BY id LIMIT ?2, projecting the unique integer id first.
+/// Each page is a separate read. Carry the session bookmark between requests.
+pub struct Keyset {
+    pub after: i64
+    pub limit: u32
+    pub done: bool
+}
+
+pub fn Keyset.request(k: Keyset, move sql: str) -> Statement fails { D1Error } {
+    if k.done || k.limit == 0 { fail D1Error.new(.PreflightRowLimit) }
+    let s = Statement.new(move sql)
+    s.bind_i64(k.after)
+    s.bind_i64(k.limit.to_i64())
+    move s
+}
+
+/// Consume a single bounded response without collecting decoded rows.
+/// Return false from visit to stop after the current row.
+pub fn Keyset.consume<T>(mut k: Keyset, page: Response,
+    decode: |view Response, u64| -> T from { decode } fails E,
+    visit: |move T| -> bool from { visit }) fails { D1Error, E } {
+    if page.error() is .Some(e) { fail move e }
+    if k.done || k.limit == 0 || page.result_count() != 1 || page.row_count(0) > k.limit {
+        fail D1Error.new(.EnvelopeBad)
+    }
+    // A final empty SELECT has no column names on the positional D1 path.
+    let meta = page.result(0) ?? fail D1Error.new(.EnvelopeBad)
+    if meta.meta_only { fail D1Error.new(.EnvelopeBad) }
+    let count = page.row_count(0).to_u64()
+    for i in 0..count {
+        let id = match page.i64(0, i, 0) {
+            .None => fail D1Error.new(.DecodeTypeMismatch)
+            .Some(key) => key
+        }
+        if id <= k.after { fail D1Error.with_detail(.EnvelopeBad, "keyset did not advance") }
+        let next = visit(decode(page, i)?)
+        k.after = id
+        if !next {
+            k.done = true
+            return ()
+        }
+    }
+    k.done = count < k.limit.to_u64()
+}

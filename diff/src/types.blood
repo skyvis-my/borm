@@ -110,8 +110,8 @@ priv fn sqlite_affinity(declared: str) -> str {
 
 priv fn canonical_type(dialect: Dialect, declared: str) -> str {
     if dialect == .MySQL {
+        if !mysql_list_head(declared).is_empty() { return declared.trim().clone() }
         let text = std.text.lower(declared)
-        if text.starts_with("enum(") || text.starts_with("set(") { return declared.clone() }
         if text == "integer" { return "int" }
         if text == "boolean" || text == "bool" { return "tinyint(1)" }
         return text.replace(", ", ",")
@@ -141,6 +141,96 @@ priv fn canonical_type(dialect: Dialect, declared: str) -> str {
         }
     }
     render_type(parsed)
+}
+
+/// The lowercased keyword of a MySQL `enum` or `set`, or an empty string for any other type.
+/// MySQL folds this keyword, and the spacing around it, so they are formatting and not a change.
+priv fn mysql_list_head(declared: str) -> str {
+    let .Some(open) = (try declared.find("(")).ok() else { return "" }
+    let head = std.text.lower(squash(declared[0..open]))
+    if head == "enum" || head == "set" { head } else { "" }
+}
+
+priv fn mysql_space(text: str, at: u64) -> bool {
+    at < text.len() && (text.byte(at) == 32 || (text.byte(at) >= 9 && text.byte(at) <= 13))
+}
+
+priv fn mysql_space_end(text: str, at: u64) -> u64 {
+    let i = at
+    while mysql_space(text, i) { i += 1 }
+    i
+}
+
+/// The index just past the closing quote of the member literal that opens at `open`. A quote that
+/// is doubled stays inside the member and a backslash carries the escape form a definition may
+/// keep, so both take the character after them with them.
+priv fn mysql_literal_end(list: str, open: u64) -> Option<u64> {
+    let quote = list.byte(open)
+    let at = open + 1
+    while at < list.len() {
+        let byte = list.byte(at)
+        if byte == 92 {
+            at += 2
+        } else if byte == quote {
+            if at + 1 < list.len() && list.byte(at + 1) == quote { at += 2 } else { return .Some(at + 1) }
+        } else { at += 1 }
+    }
+    .None
+}
+
+/// The `)` that closes a member list whose `(` sits at `open`, where a parenthesis written inside a
+/// member is part of that member.
+priv fn mysql_list_end(list: str, open: u64) -> Option<u64> {
+    let at = open + 1
+    while at < list.len() {
+        let byte = list.byte(at)
+        if byte == 39 || byte == 34 {
+            let .Some(after) = mysql_literal_end(list, at) else { return .None }
+            at = after
+        } else if byte == 41 {
+            return .Some(at)
+        } else { at += 1 }
+    }
+    .None
+}
+
+/// Compare key for a MySQL `enum` or `set`: the keyword folded and the whitespace that only sets
+/// members apart dropped, while each member keeps its case, order, escapes and inner spacing
+/// exactly as declared, because all four pick out or name a stored value. An empty result means
+/// the spelling is not a member list this diff can read, so the caller compares it as it stands.
+priv fn mysql_member_key(declared: str) -> str {
+    let head = mysql_list_head(declared)
+    if head.is_empty() { return "" }
+    let text = declared.trim()
+    let .Some(open) = (try text.find("(")).ok() else { return "" }
+    let .Some(close) = mysql_list_end(text, open) else { return "" }
+    if close + 1 != text.len() { return "" }
+    let body = text[open + 1..close]
+    let key = head.clone()
+    key.push("(")
+    let at: u64 = 0
+    let count: u64 = 0
+    let pending = false
+    while at < body.len() || pending {
+        let start = mysql_space_end(body, at)
+        if start >= body.len() {
+            if pending { return "" }
+            break
+        }
+        let quote = body.byte(start)
+        if quote != 39 && quote != 34 { return "" }
+        let .Some(end) = mysql_literal_end(body, start) else { return "" }
+        let next = mysql_space_end(body, end)
+        pending = next < body.len()
+        if pending && body.byte(next) != 44 { return "" }
+        if count > 0 { key.push(",") }
+        key.push(body[start..end])
+        count += 1
+        at = next + 1
+    }
+    if count == 0 { return "" }
+    key.push(")")
+    key
 }
 
 priv fn integer_rank(known: str) -> i64 {

@@ -154,6 +154,11 @@ priv fn create_table_sql(dialect: Dialect, table: Table, name: str, keys: [Forei
     if !table.primary.columns.is_empty() && (dialect == .Postgres || table.primary.columns.len() > 1) {
         definitions.push(primary_sql(dialect, table))
     }
+    if dialect == .SQLite {
+        for check in table.sqlite_checks {
+            definitions.push(sqlite_check_sql(check))
+        }
+    }
     for fk in keys {
         definitions.push(foreign_sql(dialect, table, fk))
     }
@@ -265,6 +270,10 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
     }
     if !lost.is_empty() {
         fail invalid("cannot rebuild table '${target.name}': SQLite drops the trigger(s) ${std.text.join(lost, ", ")} with the old table and '${target.name}' does not re-declare them, so the rebuild would silently lose their logic. Re-declare each one under \"triggers\" so the plan can recreate it, or move this change to custom SQL.")
+    }
+    let lost_rules = dropped_checks(source.sqlite_checks, target.sqlite_checks)
+    if !lost_rules.is_empty() {
+        fail invalid("cannot rebuild table '${target.name}': SQLite stores CHECK constraints in the table definition and drops ${std.text.join(lost_rules, ", ")} with the old table, and '${target.name}' does not restate them, so the rebuild would silently stop enforcing rules the current table has. Re-declare each one under \"checkConstraints\" so the plan carries it into the rebuilt table, or move this change to custom SQL. To rewrite a rule rather than lose it, give both tables the same name and the new expression; a rule declared without a name reads as removed the moment its text changes.")
     }
     let staging = "new_${target.name}"
     let loss: Vec<str> = []

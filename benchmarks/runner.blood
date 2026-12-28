@@ -88,6 +88,8 @@ pub struct WorkloadSpec {
 pub struct Manifest {
     pub tool: str,
     pub arm_order: str,
+    pub arm_shift: u64,
+    pub wal_prepared: u64,
     pub git_sha: str,
     pub blood: str,
     pub postgres: str,
@@ -168,13 +170,16 @@ priv fn matrix(pool: sql.pg.Pool, cfg: Config) -> Matrix needs {
     let workloads = Workload.all()
     let arms = Adapter.measured()
     if arms.len() != 5 { fail BenchError.Config("balanced schedule requires five arms") }
+    let scratch = worker_buffers()
+    // Keep JSON encoding and output growth outside each five-arm comparison.
+    let pending = Vec.with_capacity<Sample>(arms.len())
     let total = cfg.warmup + cfg.iterations
     for round in 0u64..cfg.rounds {
         for iter in 0u64..total {
             let timed = iter >= cfg.warmup
             let woff = rotate(workloads.len(), round, iter, cfg.seed)
             let sample = if timed { iter - cfg.warmup } else { iter }
-            let (aoff, stride) = arm_order(round, sample, cfg.seed)
+            let (aoff, stride) = arm_order(round, sample, cfg.seed, cfg.arm_shift)
             for k in 0u64..workloads.len() {
                 let w = workloads[(woff + k) % workloads.len()]
                 let b0 = std.perf.now_ns()
@@ -182,10 +187,13 @@ priv fn matrix(pool: sql.pg.Pool, cfg: Config) -> Matrix needs {
                 let b1 = std.perf.now_ns()
                 p.check_renders()?
                 out.checked += 1u64
+                pending.clear()
                 for j in 0u64..arms.len() {
                     let a = arms[(aoff + j * stride) % arms.len()]
-                    let rec = timed_cell(pool, p, w, a, round, iter, b1 - b0)
-                    if !timed { continue }
+                    let rec = timed_cell(mut scratch, pool, p, w, a, round, iter, b1 - b0)
+                    if timed { pending.push(move rec) }
+                }
+                for rec in pending {
                     out.n += 1u64
                     if !rec.ok { out.failed += 1u64 }
                     out.samples.push_str(encode_sample(rec))
@@ -198,7 +206,7 @@ priv fn matrix(pool: sql.pg.Pool, cfg: Config) -> Matrix needs {
 }
 
 /// One arm on one plan, with the counters that belong to it and nothing else.
-priv fn timed_cell(
+priv fn timed_cell(mut scratch: WorkerBuffers,
     pool: sql.pg.Pool, p: Plan, w: Workload, a: Adapter, round: u64, iter: u64, build_ns: u64,
 ) -> Sample needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
@@ -207,7 +215,7 @@ priv fn timed_cell(
     let bytes0 = std.perf.heap_bytes()
     let copies0 = std.perf.buffer_copies()
     let e0 = std.perf.now_ns()
-    let r = arm_record(a, pool, p, w)
+    let r = arm_record_with(mut scratch, a, pool, p, w)
     let e1 = std.perf.now_ns()
     let bytes1 = std.perf.heap_bytes()
     Sample {
@@ -273,12 +281,12 @@ priv fn filter_layouts(cfg: Config) -> (Vec<StatementVariant>, Vec<u64>) fails {
         }
         let index: u64 = 0
         for v in variants {
-            if v.sql[0] == s.text && v.bind_types == types && v.null_positions == nulls { break }
+            if v.sql[0] == s.stmt.sql && v.bind_types == types && v.null_positions == nulls { break }
             index += 1
         }
         if index == variants.len() {
             variants.push(StatementVariant {
-                sql: [s.text.clone()], binds: s.binds.len(),
+                sql: [s.stmt.sql.clone()], binds: s.binds.len(),
                 bind_types: move types, null_positions: move nulls,
             })
         }
@@ -303,7 +311,7 @@ priv fn manifest(
     for w in Workload.all() {
         let p = plan(w, 0u64, cfg)?
         let sql: Vec<str> = Vec.new<str>()
-        for s in p.specs { sql.push(s.text.clone()) }
+        for s in p.specs { sql.push(s.stmt.sql.clone()) }
         let bt: Vec<str> = Vec.new<str>()
         for s in p.specs {
             let names = s.binds.type_names()
@@ -327,6 +335,8 @@ priv fn manifest(
     Manifest {
         tool: "bf_bench",
         arm_order: "balanced-five-v1",
+        arm_shift: cfg.arm_shift,
+        wal_prepared: cfg.wal_prepared,
         git_sha: cfg.git_sha.clone(),
         blood: cfg.blood.clone(),
         postgres: cfg.pg.clone(),
@@ -439,9 +449,9 @@ priv fn mix64(x: u64) -> u64 {
 /// Five is prime. Each nonzero stride permutes all five arms. Run all
 /// starts for each stride so every ordered neighbor pair occurs four
 /// times in twenty samples, independently of warmup length.
-priv fn arm_order(round: u64, sample: u64, seed: u64) -> (u64, u64) {
+priv fn arm_order(round: u64, sample: u64, seed: u64, shift: u64) -> (u64, u64) {
     let group = sample / 5
-    let start = (rotate(5, round, group, seed) + sample % 5) % 5
+    let start = (rotate(5, round, group, seed) + sample % 5 + shift) % 5
     let stride = 1 + (rotate(4, round, group / 4, seed ^ 0x5bf03635u64) + group % 4) % 4
     (start, stride)
 }

@@ -1,0 +1,262 @@
+/// Tests for `binary.blood`: every payload is written exactly as PostgreSQL's `*send` functions emit
+/// it, so no server is needed, and each row has the shape a binary `COPY` yields — one `Vec<u8>` per
+/// non-null field, in column order.
+namespace bf_postgres
+
+/// A column the describe message reported as binary, which is what every reader here requires.
+priv fn bcol(label: str, oid: u32) -> bf_codecs.Column {
+    bf_codecs.Column { label: label.clone(), oid: oid, format_code: 1 }
+}
+
+/// A column reported as text, which the binary readers must refuse rather than guess at.
+priv fn tcol(label: str, oid: u32) -> bf_codecs.Column {
+    bf_codecs.Column { label: label.clone(), oid: oid, format_code: 0 }
+}
+
+/// The message of a codec fault, so a test can assert it named the column and the reason.
+priv fn fault_of<T>(move got: Result<T, pg.Error>) -> str {
+    match move got {
+        .Err(pg.Error.Codec(m)) => m.clone()
+        .Err(_) => "not a codec fault"
+        .Ok(_) => "decoded when it should have failed"
+    }
+}
+
+/// The payload width [`binary.field`] hands back, with `.None` kept for a null so a test can tell an
+/// absent value from the zero-length payload an empty `text` or `bytea` sends.
+priv fn payload_len(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column], at: u64, kind: bf_codecs.Kind) -> Option<u64> fails { pg.Error } {
+    match binary.field(row, columns, at, kind)? {
+        .Some(src) => .Some(src.len())
+        .None => .None
+    }
+}
+
+/// Frees the first cell of a row, to show a copy outlived it while a view never needed it to.
+priv fn clear_first(mut row: Vec<Option<Vec<u8>>>) {
+    let _ = row[0].take()
+}
+
+test "binary field codecs read the bytes the server sends" {
+    assert binary.flag([1])? == true
+    assert binary.flag([0])? == false
+    assert binary.i16([0xFF, 0xFF])? == -1
+    assert binary.i16([0x7F, 0xFF])? == std.i16.MAX
+    assert binary.i32([0x80, 0, 0, 0])? == std.i32.MIN
+    assert binary.i64([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])? == -1
+    assert binary.i64([0x80, 0, 0, 0, 0, 0, 0, 0])? == std.i64.MIN
+    assert binary.i64([0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])? == std.i64.MAX
+    assert binary.ident([0xFF, 0xFF, 0xFF, 0xFF])? == std.u32.MAX
+    assert binary.f32([0x3F, 0xC0, 0, 0])? == 1.5
+    assert binary.f64([0x3F, 0xF0, 0, 0, 0, 0, 0, 0])? == 1.0
+    assert binary.f64([0xFF, 0xF0, 0, 0, 0, 0, 0, 0])? == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(binary.f64([0x7F, 0xF8, 0, 0, 0, 0, 0, 0])?)
+    assert binary.text(bf_codecs.bytes_of("José"))? == "José"
+    assert binary.text([])? == ""
+    assert binary.blob([0, 1, 255])? == [0, 1, 255]
+}
+
+test "the fixed widths are the ones each type's send function writes" {
+    assert binary.width(bf_codecs.Kind.Bool) == .Some(1u64)
+    assert binary.width(bf_codecs.Kind.Int16) == .Some(2u64)
+    assert binary.width(bf_codecs.Kind.Int32) == .Some(4u64)
+    assert binary.width(bf_codecs.Kind.Oid) == .Some(4u64)
+    assert binary.width(bf_codecs.Kind.Float32) == .Some(4u64)
+    assert binary.width(bf_codecs.Kind.Date) == .Some(4u64)
+    assert binary.width(bf_codecs.Kind.Int64) == .Some(8u64)
+    assert binary.width(bf_codecs.Kind.Float64) == .Some(8u64)
+    assert binary.width(bf_codecs.Kind.Time) == .Some(8u64)
+    assert binary.width(bf_codecs.Kind.Timestamp) == .Some(8u64)
+    assert binary.width(bf_codecs.Kind.Timestamptz) == .Some(8u64)
+    assert binary.width(bf_codecs.Kind.Timetz) == .Some(12u64)
+    assert binary.width(bf_codecs.Kind.Interval) == .Some(16u64)
+    assert binary.width(bf_codecs.Kind.Uuid) == .Some(16u64)
+    let varlena: Vec<bf_codecs.Kind> = [
+        bf_codecs.Kind.Text, bf_codecs.Kind.Blob, bf_codecs.Kind.Numeric, bf_codecs.Kind.Json,
+        bf_codecs.Kind.Jsonb, bf_codecs.Kind.Array, bf_codecs.Kind.Enum, bf_codecs.Kind.Any,
+    ]
+    for kind in varlena {
+        assert binary.width(kind) is .None
+    }
+}
+
+test "a bool is one byte of zero or one and nothing else" {
+    let two: Result<bool, pg.Error> = try binary.flag([2])
+    let empty: Result<bool, pg.Error> = try binary.flag([])
+    let wide: Result<bool, pg.Error> = try binary.flag([0, 1])
+    let ascii: Result<bool, pg.Error> = try binary.flag(bf_codecs.bytes_of("t"))
+    assert two.is_err() && empty.is_err() && wide.is_err() && ascii.is_err()
+    assert fault_of(move wide).contains("value: ")
+}
+
+test "a uuid is sixteen bytes read big-endian, so ordering matches the server" {
+    let u = binary.uuid([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2])?
+    assert u == bf_codecs.Uuid { hi: 1, lo: 2 }
+    assert u > binary.uuid([0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0])?
+    let nil = binary.uuid([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+    assert nil == bf_codecs.Uuid.zero()
+    let short: Result<bf_codecs.Uuid, pg.Error> = try binary.uuid(bf_codecs.bytes_of("0123456789abcde"))
+    let long: Result<bf_codecs.Uuid, pg.Error> = try binary.uuid(bf_codecs.bytes_of("0123456789abcdefg"))
+    assert short.is_err() && long.is_err()
+}
+
+test "text payloads must be UTF-8 and a bytea is copied out" {
+    let bad: Result<str, pg.Error> = try binary.text([0x4A, 255, 111])
+    assert bad.is_err()
+    assert fault_of(move bad).contains("UTF-8")
+    let row: Vec<Option<Vec<u8>>> = [.Some([1, 2, 3]), .Some(bf_codecs.bytes_of("hi"))]
+    let columns: Vec<bf_codecs.Column> = [bcol("raw", bf_codecs.OID_BYTEA), bcol("note", bf_codecs.OID_TEXT)]
+    let keep = binary.blob_at(row, columns, 0)?
+    let view = binary.text_at(row, columns, 1)?
+    clear_first(mut row)
+    assert keep == [1, 2, 3] && view == "hi"
+}
+
+test "a field is borrowed without consuming the row, and null stays distinct from empty" {
+    let row: Vec<Option<Vec<u8>>> = [.None, .Some([]), .Some(bf_codecs.bytes_of("hi"))]
+    let columns: Vec<bf_codecs.Column> = [
+        bcol("a", bf_codecs.OID_TEXT), bcol("b", bf_codecs.OID_TEXT), bcol("c", bf_codecs.OID_TEXT),
+    ]
+    let null_cell = payload_len(row, columns, 0, bf_codecs.Kind.Text)?
+    assert null_cell is .None
+    assert payload_len(row, columns, 1, bf_codecs.Kind.Text)? == .Some(0)
+    assert payload_len(row, columns, 2, bf_codecs.Kind.Text)? == .Some(2)
+    assert binary.text_at(row, columns, 2)? == "hi"
+    assert row.len() == 3 && row[2].is_some()
+}
+
+test "a descriptor mismatch is refused before any byte is decoded" {
+    let row: Vec<Option<Vec<u8>>> = [.Some([0, 0, 0, 1]), .Some([0, 0, 0, 0, 0, 0, 0, 7])]
+    let int4_pair: Vec<bf_codecs.Column> = [bcol("id", bf_codecs.OID_INT4), bcol("n", bf_codecs.OID_INT4)]
+    let text_pair: Vec<bf_codecs.Column> = [tcol("id", bf_codecs.OID_INT8), tcol("n", bf_codecs.OID_INT8)]
+    let odd_pair: Vec<bf_codecs.Column> = [
+        bcol("id", bf_codecs.OID_INT4),
+        bf_codecs.Column { label: "n", oid: bf_codecs.OID_INT8, format_code: 2 },
+    ]
+    let int4_as_int8: Result<i64, pg.Error> = try binary.i64_at(row, int4_pair, 0)
+    let text_as_binary: Result<i64, pg.Error> = try binary.i64_at(row, text_pair, 1)
+    let unknown_code: Result<i64, pg.Error> = try binary.i64_at(row, odd_pair, 1)
+    assert int4_as_int8.is_err() && text_as_binary.is_err() && unknown_code.is_err()
+    assert fault_of(move int4_as_int8).contains("expected int8, got int4")
+    let text_fault = fault_of(try binary.i64_at(row, text_pair, 1))
+    let code_fault = fault_of(try binary.i64_at(row, odd_pair, 1))
+    assert text_fault.contains("column is text format") && text_fault.contains("\"n\"")
+    assert code_fault.contains("neither text nor binary")
+    assert fault_of(try binary.i64_at(row, int4_pair, 5)).contains("out of range")
+}
+
+test "a fixed-width value must arrive at exactly its own width" {
+    let row: Vec<Option<Vec<u8>>> = [
+        .Some([0, 0, 0, 0, 0, 0, 0]),
+        .Some([0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        .Some([0, 0, 0, 0, 0, 0, 0, 7]),
+    ]
+    let columns: Vec<bf_codecs.Column> = [
+        bcol("seven", bf_codecs.OID_INT8), bcol("nine", bf_codecs.OID_INT8), bcol("eight", bf_codecs.OID_INT8),
+    ]
+    let seven: Result<i64, pg.Error> = try binary.i64_at(row, columns, 0)
+    let nine: Result<i64, pg.Error> = try binary.i64_at(row, columns, 1)
+    assert fault_of(move seven).contains("payload is 7 bytes, 8 needed")
+    assert fault_of(move nine).contains("value used 8 of 9 bytes")
+    assert binary.i64_at(row, columns, 2)? == 7
+}
+
+test "a required reader names a null and an optional reader reports the hole" {
+    let row: Vec<Option<Vec<u8>>> = [.None, .None, .None]
+    let columns: Vec<bf_codecs.Column> = [
+        bcol("flag", bf_codecs.OID_BOOL), bcol("n", bf_codecs.OID_INT8), bcol("note", bf_codecs.OID_TEXT),
+    ]
+    let need: Result<i64, pg.Error> = try binary.i64_at(row, columns, 1)
+    let msg = fault_of(move need)
+    assert msg.contains("the value is NULL") && msg.contains("opt_ reader")
+    let need_flag: Result<bool, pg.Error> = try binary.flag_at(row, columns, 0)
+    assert fault_of(move need_flag).contains("\"flag\"")
+    assert binary.opt_i64_at(row, columns, 1)? is .None
+    assert binary.opt_flag_at(row, columns, 0)? is .None
+    assert binary.opt_text_at(row, columns, 2)? is .None
+}
+
+test "an oid column keeps its high bit and a date column is width checked" {
+    let columns: Vec<bf_codecs.Column> = [
+        bcol("o", bf_codecs.OID_OID),
+        bcol("d", bf_codecs.OID_DATE),
+        bcol("x", bf_codecs.OID_XID),
+    ]
+    let row: Vec<Option<Vec<u8>>> = [.Some([0xFF, 0xFF, 0xFF, 0xF0]), .Some([0, 0, 0, 1]), .None]
+    assert binary.ident_at(row, columns, 0)? == 4294967280
+    assert payload_len(row, columns, 1, bf_codecs.Kind.Date)? == .Some(4)
+    let ts_from_date: Result<Option<u64>, pg.Error> = try payload_len(row, columns, 1, bf_codecs.Kind.Timestamp)
+    assert ts_from_date.is_err()
+    let absent_xid: Result<u32, pg.Error> = try binary.ident_at(row, columns, 2)
+    assert absent_xid.is_err()
+}
+
+test "a described binary row reads column by column, as a binary COPY delivers it" {
+    let columns: Vec<bf_codecs.Column> = [
+        bcol("flag", bf_codecs.OID_BOOL),
+        bcol("small", bf_codecs.OID_INT2),
+        bcol("n", bf_codecs.OID_INT4),
+        bcol("big", bf_codecs.OID_INT8),
+        bcol("u", bf_codecs.OID_UUID),
+        bcol("label", bf_codecs.OID_TEXT),
+    ]
+    let first: Vec<Option<Vec<u8>>> = [
+        .Some([1]),
+        .Some([0xFF, 0x9C]),
+        .Some([0, 0, 0, 42]),
+        .Some([0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+        .Some([0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 8]),
+        .Some(bf_codecs.bytes_of("largest")),
+    ]
+    assert binary.flag_at(first, columns, 0)? == true
+    assert binary.i16_at(first, columns, 1)? == -100
+    assert binary.i32_at(first, columns, 2)? == 42
+    assert binary.i64_at(first, columns, 3)? == std.i64.MAX
+    assert binary.uuid_at(first, columns, 4)? == bf_codecs.Uuid { hi: 9, lo: 8 }
+    assert binary.text_at(first, columns, 5)? == "largest"
+    let second: Vec<Option<Vec<u8>>> = [
+        .Some([0]),
+        .Some([0, 1]),
+        .None,
+        .Some([0, 0, 0, 0, 0, 0, 0, 0]),
+        .None,
+        .Some([]),
+    ]
+    assert binary.flag_at(second, columns, 0)? == false
+    assert binary.opt_i32_at(second, columns, 2)? is .None
+    assert binary.opt_uuid_at(second, columns, 4)? is .None
+    assert binary.i64_at(second, columns, 3)? == 0
+    assert binary.text_at(second, columns, 5)? == ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scalars_without_allocating(row: Vec<Option<Vec<u8>>>, columns: [bf_codecs.Column]) -> i64 fails { pg.Error } {
+    let sum: i64 = 0
+    if binary.flag_at(row, columns, 0)? { sum += 1 }
+    sum += binary.i16_at(row, columns, 1)?.to_i64()
+    sum += binary.i32_at(row, columns, 2)?.to_i64()
+    sum += binary.i64_at(row, columns, 3)?
+    let u = binary.uuid_at(row, columns, 4)?
+    if u != bf_codecs.Uuid.zero() { sum += 2 }
+    if binary.text_at(row, columns, 5)? == "ok" { sum += 3 }
+    sum
+}
+
+test "reading the scalars of a described row takes no heap allocation" {
+    let columns: Vec<bf_codecs.Column> = [
+        bcol("flag", bf_codecs.OID_BOOL),
+        bcol("small", bf_codecs.OID_INT2),
+        bcol("n", bf_codecs.OID_INT4),
+        bcol("big", bf_codecs.OID_INT8),
+        bcol("u", bf_codecs.OID_UUID),
+        bcol("label", bf_codecs.OID_TEXT),
+    ]
+    let row: Vec<Option<Vec<u8>>> = [
+        .Some([1]),
+        .Some([0, 3]),
+        .Some([0, 0, 0, 4]),
+        .Some([0, 0, 0, 0, 0, 0, 0, 5]),
+        .Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        .Some(bf_codecs.bytes_of("ok")),
+    ]
+    assert scalars_without_allocating(row, columns)? == 18
+}

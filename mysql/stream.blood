@@ -1,0 +1,260 @@
+/// Streaming: one prepared statement read through a callback, a row at a time.
+///
+/// [`Conn.run`] collects every row before the caller sees the first, so a large read costs memory
+/// proportional to the result set. These calls hand each row over as it arrives and keep nothing after
+/// the callback returns, so peak memory is one row however many the query matches.
+///
+/// A callback can stop part way through. The statement is released on every way out of a call — a stop, a
+/// decoder that rejects a row, a server fault mid-read — so the same [`Conn`] takes another [`Conn.run`] or
+/// [`Conn.stream`] immediately afterwards, with nothing left open on the connection.
+namespace bf_mysql
+
+/// What a stream callback asks for next.
+@derive(Copy, Eq, Show)
+pub enum Flow { Next, Stop }
+
+/// How a read fetches its rows. Pass `StreamConfig { }` for the default.
+@derive(Copy, Eq, Show)
+pub struct StreamConfig {
+    /// Rows per server round trip.
+    ///
+    /// `0`, the default, runs without a cursor: the server answers execution with the whole result in one
+    /// response and the rows are read off it one at a time, so a read that runs to the end pays no round
+    /// trip per row. Stopping early still has to consume the rows the server already sent, because they are
+    /// between the client and the next reply.
+    ///
+    /// `1` or more opens a read-only cursor, which delivers `prefetch` rows per request. That caps the
+    /// unread rows sitting client side at one block and lets an early stop tell the server to drop the rest
+    /// instead of reading them, at the cost of one round trip per block. Choose it for a read likely to stop
+    /// before the end, or a result too large to leave sitting on the wire.
+    pub prefetch: u64 = 0
+}
+
+/// How a stream call ended.
+@derive(Copy, Eq, Show)
+pub struct StreamInfo {
+    /// Rows the callback saw. The row a callback stopped on counts as seen.
+    pub rows: u64
+    /// True when the callback asked for no more while the statement still had rows to give.
+    pub stopped: bool
+}
+
+/// Why one cell could not be read as the type asked for. Every case names the zero-based column, which
+/// [`Row.column`] turns back into the label and field type number MySQL reported for it.
+@derive(Copy, Eq, Show)
+pub enum Bad {
+    /// No column at that index. `got` is the width of the projection.
+    Missing { at: u64, got: u64 }
+    /// The cell is SQL NULL where the reader required a value. Use the `opt_` form, or [`Row.is_null`].
+    Null { at: u64 }
+    /// The payload is not valid UTF-8. [`Row.cell`] reads the bytes without checking them.
+    Utf8 { at: u64 }
+    /// The payload is not a number this type holds. MySQL prints integers, decimals and `BIT` as text, and
+    /// a `BIGINT UNSIGNED` too wide for an `i64` lands here rather than arriving wrapped.
+    Number { at: u64 }
+}
+
+/// One row of a stream, borrowed by the callback for the length of the call.
+///
+/// `cells` is the shape one entry of `ResultSet.rows` already has — values in projection order, MySQL's own
+/// text for scalars, the stored bytes for binary columns, and `.None` for SQL NULL — so a decoder written
+/// against [`Conn.run`] reads a stream unchanged. `columns` is the statement's metadata, read once after
+/// execution and the same for every row.
+///
+/// Nothing here outlives the call: the next row overwrites the cells and the buffer goes with the statement.
+/// Copy a value, or move it out of the row, to keep it.
+pub struct Row {
+    pub cells: Vec<Option<Vec<u8>>> = []
+    pub columns: Vec<Column> = []
+}
+
+pub fn Row.len(r: Row) -> u64 { r.cells.len() }
+pub fn Row.is_empty(r: Row) -> bool { r.cells.is_empty() }
+
+/// The column MySQL reported for position `at`, `.None` past the end.
+pub fn Row.column(r: Row, at: u64) -> Option<view Column> { r.columns.get_view(at) }
+
+/// The payload at `at`, borrowing the row. `.None` for a SQL NULL. An index past the end also reads as
+/// `.None`; [`Row.is_null`] tells the two apart, and the readers below refuse an out-of-range index.
+pub fn Row.cell(r: Row, at: u64) -> Option<[u8]> {
+    let .Some(slot) = r.cells.get_view(at) else { return .None }
+    let .Some(b) = slot else { return .None }
+    .Some(b)
+}
+
+/// True only for a cell that exists and holds SQL NULL, which is not the same as an empty payload.
+pub fn Row.is_null(r: Row, at: u64) -> bool {
+    let .Some(slot) = r.cells.get_view(at) else { return false }
+    slot is .None
+}
+
+priv fn Row.need(r: Row, at: u64) -> view Vec<u8> fails { Bad } {
+    let .Some(slot) = r.cells.get_view(at) else { fail .Missing { at: at, got: r.cells.len() } }
+    let .Some(b) = slot else { fail .Null { at: at } }
+    b
+}
+
+/// `.false` for a SQL NULL cell, after refusing an index past the end. The `opt_` readers use it to
+/// report a hole without losing a bad index.
+priv fn Row.holds(r: Row, at: u64) -> bool fails { Bad } {
+    match r.cells.get_view(at) {
+        .None => fail .Missing { at: at, got: r.cells.len() }
+        .Some(cell) => cell.is_some()
+    }
+}
+
+/// The payload at `at` as the text MySQL printed it, borrowing the row. Refuses bytes that are not
+/// UTF-8: this driver fixes the connection to `utf8mb4`, so a text column arrives as UTF-8 and anything
+/// else is worth naming rather than decoding to replacement characters.
+priv fn Row.utf(r: Row, at: u64) -> str fails { Bad } {
+    let src = Row.need(r, at)?
+    let checked = std.text.from_utf8_slice(src.view_of()) catch { _ => fail .Utf8 { at: at } }
+    checked
+}
+
+/// The payload at `at`, copied. Bytes that are not valid UTF-8 are kept — this is the read for a binary
+/// column. Refuses SQL NULL, which [`Row.opt_bytes`] reports as `.None`.
+pub fn Row.bytes(r: Row, at: u64) -> Vec<u8> fails { Bad } {
+    Row.need(r, at)?.to_owned()
+}
+
+/// As [`Row.bytes`], reporting SQL NULL as `.None`.
+pub fn Row.opt_bytes(r: Row, at: u64) -> Option<Vec<u8>> fails { Bad } {
+    let present = Row.holds(r, at)?
+    if !present { return .None }
+    .Some(Row.bytes(r, at)?)
+}
+
+/// The payload at `at` as text, copied. A `VARCHAR`, `TEXT`, `JSON`, `ENUM` or `SET` arrives as text; a
+/// `BIT` or a binary column usually does not, so read those with [`Row.bytes`].
+pub fn Row.text(r: Row, at: u64) -> str fails { Bad } {
+    Row.utf(r, at)?.clone()
+}
+
+/// As [`Row.text`], reporting SQL NULL as `.None`.
+pub fn Row.opt_text(r: Row, at: u64) -> Option<str> fails { Bad } {
+    let present = Row.holds(r, at)?
+    if !present { return .None }
+    .Some(Row.text(r, at)?)
+}
+
+/// The payload at `at` as a signed integer. MySQL prints an `INT`, `BIGINT` or `COUNT` as decimal text, and
+/// a value too wide for `i64` — a `BIGINT UNSIGNED` above `2^63 - 1` — is refused as [`Bad.Number`] rather
+/// than arriving wrapped. Read such a column with [`Row.u64`] or as text.
+pub fn Row.i64(r: Row, at: u64) -> i64 fails { Bad } {
+    let s = Row.utf(r, at)?
+    std.num.parse_i64(s) catch { _ => fail .Number { at: at } }
+}
+
+/// As [`Row.i64`], reporting SQL NULL as `.None`.
+pub fn Row.opt_i64(r: Row, at: u64) -> Option<i64> fails { Bad } {
+    let present = Row.holds(r, at)?
+    if !present { return .None }
+    .Some(Row.i64(r, at)?)
+}
+
+/// The payload at `at` as an unsigned integer, for a `BIGINT UNSIGNED` or an `INT UNSIGNED`. A negative
+/// payload is refused as [`Bad.Number`] rather than wrapped.
+pub fn Row.u64(r: Row, at: u64) -> u64 fails { Bad } {
+    let s = Row.utf(r, at)?
+    std.num.parse_u64(s) catch { _ => fail .Number { at: at } }
+}
+
+/// As [`Row.u64`], reporting SQL NULL as `.None`.
+pub fn Row.opt_u64(r: Row, at: u64) -> Option<u64> fails { Bad } {
+    let present = Row.holds(r, at)?
+    if !present { return .None }
+    .Some(Row.u64(r, at)?)
+}
+
+/// The payload at `at` as a float. Covers `FLOAT`, `DOUBLE` and the digits of a `DECIMAL`, which MySQL prints
+/// exactly; a `DECIMAL` whose digits an `f64` cannot hold is better read with [`Row.cell`] and a decimal type.
+pub fn Row.f64(r: Row, at: u64) -> f64 fails { Bad } {
+    let s = Row.utf(r, at)?
+    std.num.parse_f64(s) catch { _ => fail .Number { at: at } }
+}
+
+/// As [`Row.f64`], reporting SQL NULL as `.None`.
+pub fn Row.opt_f64(r: Row, at: u64) -> Option<f64> fails { Bad } {
+    let present = Row.holds(r, at)?
+    if !present { return .None }
+    .Some(Row.f64(r, at)?)
+}
+
+/// Prepare, refuse a statement that returns no rows, choose the fetch shape, bind, execute and read the
+/// projection. The caller owns the fetch loop and still has to reset `h` when it is done.
+priv fn open_read(h: Handle, statement: str, params: [sql.Val], config: StreamConfig) -> Row
+    needs { Client } fails { Error } {
+    check_status(Client.prepare(h, statement, params.len()))?
+    // The prepared metadata says whether this statement gives rows at all, so a caller that asked for rows
+    // refuses a write without running it.
+    if Client.field_count(h) == 0 { fail .NoResultSet }
+    check_status(Client.cursor(h, config.prefetch))?
+    bind_all(h, params)?
+    check_status(Client.execute(h))?
+    Row { columns: read_columns(h)? }
+}
+
+/// Fetch the next row's cells, `.None` once the statement has no more to give.
+priv fn next_row(h: Handle, width: u64) -> Option<Vec<Option<Vec<u8>>>> needs { Client } fails { Error } {
+    let status = Client.next(h)
+    if status == -3 { return .None }
+    check_status(status)?
+    .Some(read_cells(h, width)?)
+}
+
+/// Read one statement, handing every row to `on_row` as it arrives.
+///
+/// The callback borrows the row and answers [`Flow.Next`] for another or [`Flow.Stop`] to end the read. It
+/// cannot fail, so a caller that wants to stop on a bad row records the reason in captured state and returns
+/// [`.Stop`]; [`Conn.stream_as`] is the form where a per-row fault propagates out of the call.
+///
+/// A statement that reports no result set fails [`Error.NoResultSet`] *before* it runs, so streaming an
+/// `INSERT` never performs the `INSERT`. Use [`Conn.run`] for a write.
+pub fn Conn.stream(mut c: Conn, statement: str, params: [sql.Val], config: StreamConfig,
+    on_row: |view Row| -> Flow from { on_row }) -> StreamInfo needs { Client } fails { Error } {
+    let h = c.handle
+    defer Client.reset(h)
+    let row = open_read(h, statement, params, config)?
+    let width = row.columns.len()
+    let rows: u64 = 0
+    loop {
+        let .Some(cells) = next_row(h, width)? else { return StreamInfo { rows, stopped: false } }
+        row.cells = cells
+        rows += 1
+        if on_row(row) is .Stop {
+            check_status(Client.cancel(h))?
+            return StreamInfo { rows, stopped: true }
+        }
+    }
+}
+
+/// Read one statement, decoding each row with `decode` before handing the value to `on_row`.
+///
+/// This is [`Conn.stream`] with a typed step in the middle. `decode` borrows the row — its cells and the
+/// projection's column definitions — and answers a `T` or fails with the caller's own `E`; `on_row` takes the
+/// `T` by value and answers [`Flow.Next`] or [`Flow.Stop`]. The row's cells are replaced by the next read once
+/// `on_row` returns, so a row that decodes to a small value keeps the read cheap whatever the result set holds.
+///
+/// A row `decode` rejects ends the read: `E` comes back through the call, `rows` counts the rows that got
+/// through, and the unread remainder is released first, so the connection stays usable. A fault therefore
+/// names a row without leaving the statement open.
+pub fn Conn.stream_as<T, E>(mut c: Conn, statement: str, params: [sql.Val], config: StreamConfig,
+    decode: |view Row| -> T from { decode } fails E,
+    on_row: |move T| -> Flow from { on_row }) -> StreamInfo needs { Client } fails { Error, E } {
+    let h = c.handle
+    defer Client.reset(h)
+    let row = open_read(h, statement, params, config)?
+    let width = row.columns.len()
+    let rows: u64 = 0
+    loop {
+        let .Some(cells) = next_row(h, width)? else { return StreamInfo { rows, stopped: false } }
+        row.cells = cells
+        let value = decode(row)?
+        rows += 1
+        if on_row(move value) is .Stop {
+            check_status(Client.cancel(h))?
+            return StreamInfo { rows, stopped: true }
+        }
+    }
+}

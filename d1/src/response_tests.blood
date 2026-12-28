@@ -296,3 +296,27 @@ test "a session refuses a response from another position" {
     let long = bf_d1.Session.resume(9, "pos-1")
     assert !long.looks_stale(4)
 }
+
+test "keyset stops before decoding the next row and rejects repeated keys" {
+    let page = bf_d1.decode_response(grid())?
+    let k = bf_d1.Keyset { after: 0, limit: 2, done: false }
+    let s = k.request("SELECT id, name, score FROM items WHERE id > ?1 ORDER BY id LIMIT ?2")?
+    assert s.binds.len() == 2
+    k.consume(page, |r, i| r.text(0, i, 1).unwrap_or(""), |move name| name != "seven")?
+    assert k.done && k.after == 7
+    k.done = false
+    let again: Result<(), bf_d1.D1Error> = try k.consume(page, |r, i| r.i64(0, i, 0), |move _ignored| true)
+    assert again is .Err(_)
+    assert k.after == 7
+}
+
+test "keyset finishes on an empty unnamed page after a full page" {
+    let b = std.bytes.Bytes.new()
+    head(mut b, 0, 0)
+    bf_d1.codec.put_u32(mut b, 1)
+    result(mut b, 0, 0, 0, 0)
+    let page = bf_d1.decode_response(b.into_vec())?
+    let k = bf_d1.Keyset { after: 42, limit: 1, done: false }
+    k.consume(page, |r, i| r.i64(0, i, 0), |move _ignored| true)?
+    assert k.done && k.after == 42
+}

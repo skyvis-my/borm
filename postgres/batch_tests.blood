@@ -17,7 +17,7 @@ test "a batch answers every statement in submission order" {
         let b1: Batch = queue(move b, big, [bind.i64(4)])?
         let b2: Batch = queue_raw(move b1, "SELECT 1")?
         let queued: u64 = b2.len()
-        let results: Vec<pg.PipelineResult> = move b2.run(mut conn)?
+        let results: Vec<pg.PipelineResult> = move b2.run_checked(mut conn)?
         let clean: bool = !failed(results)
         let total: u64 = affected(results)
         let report: Scan = scan(move results)?
@@ -207,5 +207,25 @@ priv fn queue_raw(move b: Batch, sql: str) -> Batch fails { PlanError } {
             move b.discard()
             fail err
         }
+    }
+}
+
+test "checked batch propagates the first server error and drains aborted entries" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        setup(mut conn, "checked")?
+        let insert = Stmt.of("INSERT INTO bf_kv_checked (k, v) VALUES ($1, $2)")?
+        let b = Batch.new()
+        b.add_exec(insert, [bind.text("d"), bind.i64(4)])
+        b.add_exec(insert, [bind.text("d"), bind.i64(5)])
+        b.add_exec(insert, [bind.text("e"), bind.i64(6)])
+        let result: Result<Vec<pg.PipelineResult>, pg.Error> = try Batch.run_checked(move b, mut conn)
+        let .Err(.Server(e)) = result else { assert false; return }
+        assert e.code == UNIQUE_VIOLATION
+        assert is_usable(conn)
+        let count = query_sql(mut conn, "SELECT count(*) FROM bf_kv_checked WHERE k IN ('d', 'e')", [])?
+        assert i64_cell(count, 0, 0)? == 0
     }
 }

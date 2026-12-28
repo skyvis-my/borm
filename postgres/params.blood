@@ -1,0 +1,87 @@
+namespace bf_postgres
+
+/// Reusable text parameters for sequential queries on a worker. Reset before
+/// binding the next statement. Only the populated prefix is visible to pg.
+pub struct TextParams {
+    priv slots: Vec<pg.Param>,
+    priv used: u64,
+    // Only slot zero is cached, keeping bulk storage independent of this fast path.
+    priv first_int: Option<i64>,
+    priv spare: Option<Vec<u8>>,
+}
+
+pub fn TextParams.new() -> TextParams {
+    TextParams { slots: [], used: 0, first_int: .None, spare: .None }
+}
+
+/// Reset the active prefix and reserve space for a known statement arity.
+@inline
+pub fn TextParams.reset_for(mut p: TextParams, count: u64) {
+    p.reset()
+    if count > p.slots.len() { p.slots.reserve(count - p.slots.len()) }
+}
+
+/// Retains storage (including old bytes) until overwritten or dropped.
+@inline
+pub fn TextParams.reset(mut p: TextParams) { p.used = 0 }
+
+@inline
+pub fn TextParams.params(p: TextParams) -> [pg.Param] {
+    p.slots[0..p.used]
+}
+
+@inline
+priv fn next_slot(mut p: TextParams) -> u64 {
+    let i = p.used
+    if i == p.slots.len() { p.slots.push(pg.Param.null()) }
+    p.used += 1
+    i
+}
+
+@inline
+priv fn take_buffer(mut p: TextParams, i: u64) -> Vec<u8> {
+    let buf = p.slots[i].bytes.take() ?? (p.spare.take() ?? Vec.new<u8>())
+    buf.clear()
+    buf
+}
+
+@inline
+pub fn TextParams.push_int(mut p: TextParams, value: i64) {
+    let i = next_slot(mut p)
+    if i == 0 {
+        if p.first_int == .Some(value) { return }
+        p.first_int = .Some(value)
+    }
+    let buf = take_buffer(mut p, i)
+    buf.push_i64(value)
+    p.slots[i].bytes = .Some(move buf)
+}
+
+@inline
+pub fn TextParams.push_text(mut p: TextParams, value: str) {
+    let i = next_slot(mut p)
+    if i == 0 { p.first_int = .None }
+    let buf = take_buffer(mut p, i)
+    buf.push_str(value)
+    p.slots[i].bytes = .Some(move buf)
+}
+
+@inline
+pub fn TextParams.push_null(mut p: TextParams) {
+    let i = next_slot(mut p)
+    if i == 0 { p.first_int = .None }
+    // A NULL must have no wire bytes. Keep at most one displaced buffer
+    // for the next parameter that needs storage.
+    if p.slots[i].bytes.is_some() {
+        p.spare = p.slots[i].bytes.take()
+    }
+}
+
+@inline
+pub fn TextParams.push_bool(mut p: TextParams, value: bool) {
+    let i = next_slot(mut p)
+    if i == 0 { p.first_int = .None }
+    let buf = take_buffer(mut p, i)
+    buf.push(if value { 't' } else { 'f' })
+    p.slots[i].bytes = .Some(move buf)
+}

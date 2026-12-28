@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+
 typedef struct {
     MYSQL *db;
     MYSQL_STMT *stmt;
@@ -14,6 +15,7 @@ typedef struct {
     char (*scratch)[64];
     unsigned long count;
     unsigned int width;
+    unsigned char cursor;
 } Connection;
 
 Connection *bf_mysql_open(const char *host, uint32_t port, const char *socket,
@@ -49,6 +51,7 @@ void bf_mysql_reset(Connection *c) {
     c->columns = NULL;
     c->params = c->fields = NULL;
     c->count = c->width = 0;
+    c->cursor = 0;
 }
 
 void bf_mysql_close(Connection *c) {
@@ -69,6 +72,34 @@ int32_t bf_mysql_prepare(Connection *c, const char *sql, size_t len, uint64_t co
     c->count = mysql_stmt_param_count(c->stmt);
     if (c->count != count) return -2;
     if (count && !(c->params = calloc(count, sizeof *c->params))) return -1;
+    return 0;
+}
+
+// Columns the prepared statement reports, before it runs. A statement that writes reports none, so
+// a caller that wants rows can refuse it here instead of executing it and finding out.
+uint64_t bf_mysql_field_count(Connection *c) {
+    return c->stmt ? mysql_stmt_field_count(c->stmt) : 0;
+}
+
+// Choose how one result set reaches the client. Set after prepare, before execute.
+//
+// prefetch 0 keeps the default, no cursor: the server answers COM_STMT_EXECUTE with every row, and
+// they are read a row at a time off that one response. A full read therefore costs no round trip per
+// row, but rows the caller does not want are already on the wire.
+//
+// Any other prefetch opens a read-only cursor. The server then holds the result and sends that many
+// rows per request, which bounds what is unread to one block and lets an abandoned read drop the rest
+// rather than consume it. MySQL refuses cursors for statements that do not return rows, which is why
+// the caller checks bf_mysql_field_count first.
+int32_t bf_mysql_cursor(Connection *c, uint64_t prefetch) {
+    if (!c->stmt) return -1;
+    unsigned long type = prefetch ? CURSOR_TYPE_READ_ONLY : CURSOR_TYPE_NO_CURSOR;
+    if (mysql_stmt_attr_set(c->stmt, STMT_ATTR_CURSOR_TYPE, &type)) return failure(c);
+    if (prefetch) {
+        unsigned long rows = (unsigned long) prefetch;
+        if (mysql_stmt_attr_set(c->stmt, STMT_ATTR_PREFETCH_ROWS, &rows)) return failure(c);
+    }
+    c->cursor = prefetch ? 1 : 0;
     return 0;
 }
 
@@ -167,6 +198,25 @@ int32_t bf_mysql_next(Connection *c) {
     if (rc == MYSQL_NO_DATA) return -3;
     if (rc == MYSQL_DATA_TRUNCATED || rc == 0) return 0;
     return failure(c);
+}
+
+// Finish a read the caller stopped short in, so the connection can run another statement. Only an
+// unfinished result needs this: a read that ran to the end has nothing left to release.
+int32_t bf_mysql_cancel(Connection *c) {
+    if (!c->stmt || !c->width) return 0;
+    if (c->cursor) {
+        // The block in hand is all the client has received, so the server is told to drop the rest.
+        // mysql_stmt_reset frees the buffered rows as it stales the result.
+        c->cursor = 0;
+        return mysql_stmt_reset(c->stmt) ? failure(c) : 0;
+    }
+    // Without a cursor every remaining row came with the answer to execute, and the next command on
+    // the connection would read them as its own reply, so they are consumed and thrown away.
+    for (;;) {
+        int rc = mysql_stmt_fetch(c->stmt);
+        if (rc == MYSQL_NO_DATA) return 0;
+        if (rc != 0 && rc != MYSQL_DATA_TRUNCATED) return failure(c);
+    }
 }
 
 int64_t bf_mysql_size(Connection *c, uint64_t i) {

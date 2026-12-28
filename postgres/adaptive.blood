@@ -1,0 +1,412 @@
+/// Bounded adaptive admission into `pg`'s prepared-statement cache (`namespace bf_postgres`).
+///
+/// `exec` and `query` hand every statement to the driver with its cache key and `.Auto`, so the first
+/// execution of a statement pays for `Parse` immediately and the driver's LRU makes room for it by
+/// evicting whatever was resident. That is the right policy for a fixed query surface and the wrong one
+/// for dynamic SQL: a report that builds a new statement per tenant, or a backfill that inlines
+/// literals, prepares hundreds of statements it runs exactly once, and each one displaces a statement
+/// the hot path was relying on. The cache ends up holding noise and the hot path re-prepares forever.
+///
+/// An `Adaptive` sits in front of that decision. It keeps a fixed-size sketch of how often each
+/// statement has been seen and hands a statement to the driver cache only once the reuse evidence
+/// crosses a threshold; until then the statement runs one-shot (`stmt_id = 0`, `PrepareMode.None`),
+/// which creates nothing named and cannot displace anything. The threshold is not a constant: each
+/// window compares what it spent on admissions against the repeat traffic those admissions earned, so a
+/// workload whose prepared statements get reused drives the threshold down to prepare-on-first-sight and
+/// a workload of single-use statements drives it up until almost everything runs one-shot. A cache the
+/// controller believes is full raises the threshold outright, because an admission there is guaranteed
+/// to cost a resident statement its entry.
+///
+/// Both paths bind identically. The decision never touches `params`, so `$1..$n` stays positional and in
+/// caller order on the one-shot path exactly as on the cached one; only whether the statement is
+/// *named* changes.
+///
+/// The state is bounded by construction: `sets * ADMISSION_WAYS` packed counters, fixed when the
+/// controller is built, plus scalars. Nothing grows with the number of distinct statements run.
+namespace bf_postgres
+
+/// Ways per set. Two ways keeps a hot statement alive through the collision that would otherwise make
+/// two popular statements flush each other on every alternate use.
+pub const ADMISSION_WAYS: u64 = 2
+
+/// Default set count, so 256 tracked statements at 8 bytes each.
+pub const ADMISSION_DEFAULT_SETS: u64 = 128
+
+/// Smallest table `Adaptive.with_sets` accepts.
+pub const ADMISSION_MIN_SETS: u64 = 8
+
+/// Largest table `Adaptive.with_sets` accepts.
+pub const ADMISSION_MAX_SETS: u64 = 8192
+
+/// Threshold `1` admits on first sight: exactly what an unguarded `exec`/`query` does. The controller
+/// never sinks below it, so adaptive admission is never slower to warm the cache than not having it.
+pub const MIN_ADMISSION_THRESHOLD: u64 = 1
+
+/// Sightings a statement must accumulate before its first `Parse`, before the controller has any
+/// evidence. `2` means the first call runs one-shot and the second is cached.
+pub const DEFAULT_ADMISSION_THRESHOLD: u64 = 2
+
+/// Ceiling on the threshold. Without one, a long flood of cold SQL could freeze a genuinely new hot
+/// statement out of the cache permanently.
+pub const MAX_ADMISSION_THRESHOLD: u64 = 16
+
+/// Decisions between aging passes. Aging halves every counter, which is what stops the table filling
+/// with statements that were hot once and bounds how long a demotion can last.
+pub const ADMISSION_AGE_EVERY: u64 = 4096
+
+/// Decisions the controller compares admissions against before it moves the threshold. Short enough to
+/// react to a change in the workload, long enough that a couple of statements do not swing it.
+pub const DEFAULT_ADMISSION_WINDOW: u64 = 64
+
+priv const COUNT_MAX: u64 = 255u64
+priv const COUNT_MASK: u64 = 255u64
+priv const ADMIT_BIT: u64 = 256u64
+priv const TAG_SHIFT: u64 = 9u64
+priv const TAG_MASK: u64 = (1u64 << 25u64) - 1u64
+
+/// The driver arguments one execution should use: a cache key and a prepare mode.
+///
+/// `stmt_id = 0` with `pg.PrepareMode.None` is the one-shot form — the unnamed statement, no cache
+/// entry created and nothing for the driver's LRU to evict. A nonzero `stmt_id` with `.Auto` is the
+/// cached form, which is what `exec` and `query` always use.
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    pub stmt_id: u64,
+    pub prepare: pg.PrepareMode,
+}
+
+/// Per-owner admission controller for one connection's prepared cache.
+///
+/// Keep one per sequential owner of a `pg.Conn`. It is not synchronized, and the evidence it accumulates
+/// only describes the statements it has been shown. An `Adaptive` moved across connections recovers on
+/// its own — a new backend pid or a cache that emptied without an admission resets the sketch — but it
+/// then warms that backend from scratch, so one controller per lease owner is the intended shape.
+pub struct Adaptive {
+    priv slots: Vec<u64>,
+    priv mask: u64,
+    priv last_age: u64,
+    priv pid: u32,
+    priv win_prepared: u64,
+    priv win_hits: u64,
+    /// Sightings a statement must accumulate before it is admitted.
+    pub threshold: u64,
+    /// `Config.max_cached_stmts` of the connections this tracks. The driver keeps its own cap private
+    /// and the whole pressure signal is measured against it, so it has to be stated here. `0` means the
+    /// driver never caches, which makes every decision one-shot.
+    pub cap: u64,
+    /// Resident prepared statements at the last observation.
+    pub live: u64,
+    /// Decisions between threshold adjustments.
+    pub window: u64,
+    /// Decisions taken.
+    pub decisions: u64,
+    /// Times a statement crossed the threshold and was handed to the cache.
+    pub prepared: u64,
+    /// Decisions that ran one-shot instead.
+    pub one_shot: u64,
+    /// Decisions for a statement the sketch already vouched for.
+    pub hits: u64,
+    /// Admissions taken while the cache was full, so each one cost a resident statement its entry.
+    pub displaced: u64,
+    /// Cold statements refused a slot because both ways were protected.
+    pub blocked: u64,
+    /// Session cache clears detected: a new backend, or `live` falling on its own.
+    pub resets: u64,
+}
+
+/// A controller for a connection caching up to the driver's default of 128 statements.
+pub fn Adaptive.new() -> Adaptive {
+    Adaptive.for_cap(128u64)
+}
+
+/// A controller for a connection opened with `Config { max_cached_stmts: cap, .. }`.
+///
+/// Pass the value the connection was actually configured with. Too high a cap delays the pressure
+/// signal and lets the cache thrash before the threshold reacts; too low raises the threshold early and
+/// leaves headroom unused.
+pub fn Adaptive.for_cap(cap: u64) -> Adaptive {
+    with_admission(ADMISSION_DEFAULT_SETS, cap)
+}
+
+/// A controller with an explicit table size, rounded up to a power of two and clamped to
+/// `ADMISSION_MIN_SETS..=ADMISSION_MAX_SETS`.
+///
+/// More sets mean more distinct statements tracked before collisions start protecting the resident hot
+/// set, at 16 bytes per set. Size it to the number of statements one connection plausibly repeats.
+pub fn Adaptive.with_sets(sets: u64, cap: u64) -> Adaptive {
+    with_admission(sets, cap)
+}
+
+priv fn with_admission(sets_wanted: u64, cap: u64) -> Adaptive {
+    let sets: u64 = clamp_sets(sets_wanted)
+    Adaptive {
+        slots: Vec.filled<u64>(sets * ADMISSION_WAYS, 0u64),
+        mask: sets - 1u64,
+        last_age: 0u64,
+        pid: 0u32,
+        win_prepared: 0u64,
+        win_hits: 0u64,
+        threshold: DEFAULT_ADMISSION_THRESHOLD,
+        cap,
+        live: 0u64,
+        window: DEFAULT_ADMISSION_WINDOW,
+        decisions: 0u64,
+        prepared: 0u64,
+        one_shot: 0u64,
+        hits: 0u64,
+        displaced: 0u64,
+        blocked: 0u64,
+        resets: 0u64,
+    }
+}
+
+priv fn clamp_sets(wanted: u64) -> u64 {
+    if wanted <= ADMISSION_MIN_SETS { return ADMISSION_MIN_SETS }
+    if wanted >= ADMISSION_MAX_SETS { return ADMISSION_MAX_SETS }
+    let n: u64 = ADMISSION_MIN_SETS
+    while n < wanted {
+        n = n * 2u64
+    }
+    n
+}
+
+/// Decides how `stmt` should be sent, recording the evidence the decision rests on.
+///
+/// No connection is required and nothing is allocated: the call is a masked index, two counter reads
+/// and one store. `Adaptive.exec` and `Adaptive.query` add the observation of the resulting cache.
+pub fn Adaptive.policy(mut a: Adaptive, stmt: Stmt) -> Policy {
+    a.decisions += 1
+    if a.cap == 0u64 {
+        a.one_shot += 1
+        return oneshot_policy()
+    }
+    let id: u64 = stmt.id.hash
+    let base: u64 = (id & a.mask) * ADMISSION_WAYS
+    let tag: u64 = admit_tag(id)
+    let first: u64 = a.slots[base]
+    let second: u64 = a.slots[base + 1u64]
+    let way: u64 = admit_match(first, second, tag)
+    if way < ADMISSION_WAYS {
+        let slot: u64 = a.slots[base + way]
+        if admit_vouched(slot) {
+            a.hits += 1
+            a.win_hits += 1
+            return adapt_aged(mut a, cached_policy(id))
+        }
+        let next: u64 = admit_bump(admit_count(slot))
+        a.slots[base + way] = admit_pack(tag, next, next >= a.threshold)
+        return adapt_aged(mut a, a.decided(next, id))
+    }
+    let victim: u64 = admit_victim(first, second, a.threshold)
+    if victim == ADMISSION_WAYS {
+        a.blocked += 1
+        a.one_shot += 1
+        return adapt_aged(mut a, oneshot_policy())
+    }
+    a.slots[base + victim] = admit_pack(tag, 1u64, a.threshold <= MIN_ADMISSION_THRESHOLD)
+    return adapt_aged(mut a, a.decided(1u64, id))
+}
+
+/// Turns accumulated evidence into a decision, charging the cache for an admission it cannot fit.
+priv fn Adaptive.decided(mut a: Adaptive, count: u64, id: u64) -> Policy {
+    if count < a.threshold {
+        a.one_shot += 1
+        return oneshot_policy()
+    }
+    a.prepared += 1
+    a.win_prepared += 1
+    if a.live >= a.cap { a.displaced += 1 }
+    cached_policy(id)
+}
+
+/// Applies the payoff rule at the end of a window and the aging rule at the end of a run length, then
+/// returns the decision that triggered the check.
+priv fn adapt_aged(mut a: Adaptive, made: Policy) -> Policy {
+    if a.win_prepared + a.win_hits >= a.window {
+        let spent: u64 = a.win_prepared
+        let reused: u64 = a.win_hits
+        a.win_prepared = 0u64
+        a.win_hits = 0u64
+        if a.live >= a.cap || reused < spent {
+            if a.threshold < MAX_ADMISSION_THRESHOLD { a.threshold += 1u64 }
+        } else if reused >= spent * 2u64 && a.threshold > MIN_ADMISSION_THRESHOLD {
+            a.threshold -= 1u64
+        }
+    }
+    if a.decisions - a.last_age >= ADMISSION_AGE_EVERY {
+        a.age()
+    }
+    made
+}
+
+/// Halves every counter and withdraws the vouch from statements that fall below the threshold.
+///
+/// A statement that is still being used climbs straight back past the threshold on its next visits; one
+/// that stopped is forgotten, which frees its slot for a new candidate and keeps a burst of cold SQL
+/// from occupying the table after the burst is over.
+priv fn Adaptive.age(mut a: Adaptive) {
+    a.last_age = a.decisions
+    for i in 0..a.slots.len() {
+        let slot: u64 = a.slots[i]
+        let count: u64 = admit_count(slot) >> 1u64
+        a.slots[i] = admit_pack(admit_slot_tag(slot), count, count >= a.threshold && admit_vouched(slot))
+    }
+}
+
+/// Forgets every accumulated counter and the adapted threshold, leaving the lifetime statistics.
+///
+/// Call it after clearing a connection's cache yourself, or when reusing an `Adaptive` for a connection
+/// that has nothing prepared. `Adaptive.observe` detects the same situation from the driver's side.
+pub fn Adaptive.forget(mut a: Adaptive) {
+    for i in 0..a.slots.len() {
+        a.slots[i] = 0u64
+    }
+    a.threshold = DEFAULT_ADMISSION_THRESHOLD
+    a.live = 0u64
+    a.last_age = a.decisions
+    a.win_prepared = 0u64
+    a.win_hits = 0u64
+}
+
+/// Folds a connection's own view of its cache into the controller, without a connection.
+///
+/// A different backend pid means this is not the session the evidence was gathered for. A `live` count
+/// below the last one means the server deallocated statements underneath the driver — `DISCARD ALL` on
+/// a pool return, `clear_stmt_cache`, or an aborted transaction the driver invalidated — since
+/// admissions only ever push `live` up to `cap`. Either way the sketch is describing statements that no
+/// longer exist, so it is dropped and the statements that matter warm up again.
+pub fn Adaptive.note(mut a: Adaptive, pid: u32, live: u64) {
+    if a.pid == 0u32 {
+        a.pid = pid
+        a.live = live
+        return
+    }
+    if pid != a.pid || live < a.live {
+        a.resets += 1
+        a.forget()
+        a.pid = pid
+        a.live = live
+        return
+    }
+    a.live = live
+}
+
+/// `note` with the numbers read straight off the connection.
+pub fn Adaptive.observe(mut a: Adaptive, conn: pg.Conn) {
+    a.note(pg.Conn.backend_pid(conn), pg.Conn.cached_stmt_count(conn))
+}
+
+/// Runs a statement through the admission decision and returns rows affected.
+///
+/// The connection is read once before the decision and once after the call. The first observation is
+/// what makes a session reset visible: a cache that was cleared and then repopulated by this very
+/// execution looks unchanged afterwards, so observing only on the way out would keep vouching for
+/// statements the server has already deallocated. Arity stays the server's to report, exactly as in
+/// `exec`; `Stmt.check` remains available when a client-side arity error is preferable to the round
+/// trip. A failed execution is still observed, so a cache the driver emptied on the way out is noticed
+/// rather than believed.
+pub fn Adaptive.exec(mut a: Adaptive, mut conn: pg.Conn, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    a.observe(conn)
+    let policy: Policy = a.policy(stmt)
+    let made: Result<i64, pg.Error> = try pg.Conn.exec(mut conn, stmt.sql, params, policy.stmt_id, policy.prepare)
+    a.observe(conn)
+    match move made {
+        .Ok(rows) => { if rows < 0 { 0 } else { rows.to_u64() } },
+        .Err(err) => { fail err },
+    }
+}
+
+/// Queries through the admission decision. See `Adaptive.exec`.
+pub fn Adaptive.query(mut a: Adaptive, mut conn: pg.Conn, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    a.observe(conn)
+    let policy: Policy = a.policy(stmt)
+    let made: Result<pg.QueryResult, pg.Error> = try pg.Conn.query(mut conn, stmt.sql, params, policy.stmt_id, policy.prepare)
+    a.observe(conn)
+    match move made {
+        .Ok(res) => res,
+        .Err(err) => { fail err },
+    }
+}
+
+/// Plans `sql` and queries it through `a`, for SQL not held as a `Stmt`.
+///
+/// Planning is the part the adaptive path exists to make once-only, so a caller with no `Stmt` pays the
+/// scan and the hash on every call here just as in `query_sql`. `Stmt.ordered` is the cheaper form when
+/// the text is assembled in placeholder order.
+pub fn Adaptive.query_sql(mut a: Adaptive, mut conn: pg.Conn, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { PlanError, pg.Error } {
+    let stmt: Stmt = plan(sql, params.len())?
+    a.query(mut conn, stmt, params)?
+}
+
+/// Runs un-planned SQL through `a`. See `Adaptive.query_sql`.
+pub fn Adaptive.exec_sql(mut a: Adaptive, mut conn: pg.Conn, sql: str, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { PlanError, pg.Error } {
+    let stmt: Stmt = plan(sql, params.len())?
+    a.exec(mut conn, stmt, params)?
+}
+
+/// The cached form: `pg` looks `stmt_id` up and prepares on a miss.
+priv fn cached_policy(id: u64) -> Policy {
+    Policy { stmt_id: id, prepare: pg.PrepareMode.Auto }
+}
+
+/// The one-shot form: nothing is named and the cache is left exactly as it was.
+priv fn oneshot_policy() -> Policy {
+    Policy { stmt_id: 0u64, prepare: pg.PrepareMode.None }
+}
+
+priv fn admit_count(slot: u64) -> u64 {
+    slot & COUNT_MASK
+}
+
+priv fn admit_vouched(slot: u64) -> bool {
+    (slot & ADMIT_BIT) != 0u64
+}
+
+priv fn admit_slot_tag(slot: u64) -> u64 {
+    (slot >> TAG_SHIFT) & TAG_MASK
+}
+
+priv fn admit_bump(count: u64) -> u64 {
+    if count >= COUNT_MAX { COUNT_MAX } else { count + 1u64 }
+}
+
+priv fn admit_pack(tag: u64, count: u64, vouched: bool) -> u64 {
+    let kept: u64 = if count > COUNT_MAX { COUNT_MAX } else { count }
+    (tag << TAG_SHIFT) | (if vouched { ADMIT_BIT } else { 0u64 }) | kept
+}
+
+/// A tag drawn from above the index bits. `pg`'s key and our set index both come out of the same FNV
+/// hash, so keeping the tag out of the range the index consumes stops a set collision from also being a
+/// tag collision, which would let one statement answer for another.
+priv fn admit_tag(hash: u64) -> u64 {
+    ((hash >> 32u64) ^ (hash >> 12u64)) & TAG_MASK
+}
+
+/// The way holding `tag`, or `ADMISSION_WAYS` when neither does.
+///
+/// A zero counter is an empty slot whatever tag it carries, so an unused slot never matches.
+priv fn admit_match(first: u64, second: u64, tag: u64) -> u64 {
+    if admit_slot_tag(first) == tag && admit_count(first) != 0u64 { return 0u64 }
+    if admit_slot_tag(second) == tag && admit_count(second) != 0u64 { return 1u64 }
+    ADMISSION_WAYS
+}
+
+/// The way a new statement may take, or `ADMISSION_WAYS` when neither is free.
+///
+/// A slot is free when it holds no evidence. A slot whose statement reached the threshold is protected,
+/// because dropping it would mean forgetting a statement the cache is paying to keep — the exact churn
+/// this layer exists to remove. That is also the bound on pollution: a single pass of distinct cold SQL
+/// can overwrite cold slots but never the hot set, so a scan cannot flush a working set out of the
+/// sketch.
+priv fn admit_victim(first: u64, second: u64, threshold: u64) -> u64 {
+    let hot_first: bool = admit_protected(first, threshold)
+    let hot_second: bool = admit_protected(second, threshold)
+    if hot_first && hot_second { return ADMISSION_WAYS }
+    if hot_first { return 1u64 }
+    if hot_second { return 0u64 }
+    if admit_count(first) <= admit_count(second) { 0u64 } else { 1u64 }
+}
+
+priv fn admit_protected(slot: u64, threshold: u64) -> bool {
+    admit_vouched(slot) || admit_count(slot) >= threshold
+}

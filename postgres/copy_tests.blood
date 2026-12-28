@@ -123,3 +123,46 @@ priv fn join_chunks(move chunks: Vec<Vec<u8>>) -> str fails { pg.Error } {
     }
     all.to_str() catch { err => fail pg.Error.Codec("bf_postgres: copy output is not utf8") }
 }
+
+priv enum ConsumerError { Stop }
+
+test "streaming COPY drains after a consumer error and leaves the connection reusable" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        let sql = "COPY (SELECT generate_series(1, 4000)) TO STDOUT"
+        let seen: u64 = 0
+        let result: u64 = copy_out_stream(mut conn, sql) { chunk =>
+            assert !chunk.is_empty()
+            seen += 1
+            if seen == 3 { fail ConsumerError.Stop }
+        } catch { ConsumerError.Stop => 0, _ => ? }
+        assert result == 0
+        assert seen == 3
+        assert i64_cell(query_sql(mut conn, "SELECT 42::bigint", [])?, 0, 0)? == 42
+        let count = copy_out_stream(mut conn, sql) { chunk =>
+            assert !chunk.is_empty()
+        }?
+        assert count == 4000
+    }
+}
+
+test "COPY rows crosses chunk boundaries and rejects malformed input before touching a transaction" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let conn = test_conn()?
+        defer pg.Conn.close(move conn)
+        let _ = raw(mut conn, "BEGIN; CREATE TEMP TABLE chunks (id bigint, label text)")?
+        let bad: Result<u64, pg.Error> = try copy_rows(mut conn, "chunks", ["id", "label"], [[bind.i64(1)]])
+        assert bad is .Err(_)
+        let rows: Vec<Vec<pg.Param>> = []
+        for i in 0..5000 {
+            rows.push([bind.i64(i.to_i64()), bind.text("a\tb\nc\\d1234567890")])
+        }
+        assert copy_rows(mut conn, "chunks", ["id", "label"], move rows)? == 5000
+        let result = query_sql(mut conn, "SELECT sum(id) FROM chunks WHERE label = $1", [bind.text("a\tb\nc\\d1234567890")])?
+        assert i64_cell(result, 0, 0)? == 12497500
+        let _ = raw(mut conn, "ROLLBACK")?
+    }
+}

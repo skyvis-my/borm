@@ -1,0 +1,370 @@
+/// Round schedule, raw records, equal-work checks and the printed summary.
+///
+/// Arms are scheduled inner-most, with the start rotated per cell by the seed, round and iteration, so
+/// a path is not always the one that runs last while the server warms its caches and buffers. Every
+/// timed cell is preceded by the same cell untimed, and every record carries what the path actually
+/// did next to its timings, so a sample whose work did not match is visible rather than averaged in.
+namespace bf_stream
+
+/// One timed cell, as a JSON line in `samples.jsonl`.
+@derive(std.Json)
+pub struct Sample {
+    pub round: u64,
+    pub iter: u64,
+    pub arm: str,
+    /// Time from the start of the read to the first row folded.
+    pub first_ns: u64,
+    /// Time from the start of the read to the last byte handed over.
+    pub total_ns: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub units: u64,
+    pub hash: u64,
+    pub sum: i64,
+    pub tag: u64,
+    pub bad: u64,
+    pub ok: bool,
+    pub kind: str,
+    pub why: str,
+}
+
+/// Run provenance and totals, as `manifest.json`.
+@derive(std.Json)
+pub struct Manifest {
+    pub tool: str,
+    pub mode: str,
+    pub git_sha: str,
+    pub blood: str,
+    pub postgres: str,
+    pub host: str,
+    pub rounds: u64,
+    pub iterations: u64,
+    pub warmup: u64,
+    pub rows: u64,
+    pub batch: u64,
+    pub seed: u64,
+    pub arms: Vec<str>,
+    pub samples: u64,
+    pub failures: u64,
+    pub equal_checks: u64,
+    pub equal_mismatches: u64,
+    pub rss_start: u64,
+    pub rss_end: u64,
+    pub peak_rss: u64,
+    pub wall_ns: u64,
+}
+
+/// What a run produced, for the exit status and the last line.
+pub struct Summary {
+    pub samples: u64,
+    pub failures: u64,
+    pub checks: u64,
+    pub mismatches: u64,
+}
+
+/// Accumulated state of one run. The reference fields hold the first arm's counts for the timed
+/// iteration in progress, so a comparison needs no second pass.
+priv struct Run {
+    pub samples: Vec<Sample>,
+    pub failed: u64,
+    pub checks: u64,
+    pub mismatches: u64,
+    pub ref_rows: u64,
+    pub ref_hash: u64,
+    pub ref_sum: i64,
+    pub ref_bytes: u64,
+    pub ref_set: bool,
+}
+
+@derive(Copy)
+priv struct Stat {
+    pub arm: Arm,
+    pub n: u64,
+    pub first_p50: u64,
+    pub first_p95: u64,
+    pub total_p50: u64,
+    pub total_p95: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub units: u64,
+    pub hash: u64,
+}
+
+/// Connect, seed, run every cell, report and optionally write the raw records.
+pub fn run(cfg: Config, record: bool) -> Summary needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { StreamError } {
+    let wall0: u64 = std.perf.now_ns()
+    let rss0: u64 = rss()
+    let planned: Result<bf_postgres.Stmt, bf_postgres.PlanError> = try bf_postgres.Stmt.of(read_sql())
+    let stmt: bf_postgres.Stmt = match move planned {
+        .Ok(s) => s,
+        .Err(err) => fail StreamError.Plan("${std.text.show(err)}")
+    }
+    let opened: Result<pg.Conn, pg.Error> = try bf_postgres.connect(cfg.url)
+    let opened_conn: pg.Conn = match move opened {
+        .Ok(c) => c,
+        .Err(err) => fail StreamError.Driver(err)
+    }
+    let (live, outcome) = seed(move opened_conn, cfg.rows)
+    let ready: pg.Conn = match move outcome {
+        .Err(err) => {
+            pg.Conn.close(move live)
+            fail err
+        },
+        .Ok(_) => move live
+    }
+    let arms: Vec<Arm> = Mode.arms(cfg.mode)
+    let lanes: u64 = arms.len()
+    let copy_text: str = copy_sql()
+    let per_cell: u64 = cfg.warmup + cfg.iterations
+    let cells: u64 = cfg.rounds * per_cell * lanes
+    let made: Run = Run {
+        samples: [], failed: 0u64, checks: 0u64, mismatches: 0u64,
+        ref_rows: 0u64, ref_hash: 0u64, ref_sum: 0i64, ref_bytes: 0u64, ref_set: false,
+    }
+    note("stream: ${cfg.describe()}")
+    let last: pg.Conn = loop_step(move ready, mut made, cfg, arms, stmt, copy_text, lanes, per_cell, cells)
+    pg.Conn.close(move last)
+    let wall: u64 = std.perf.now_ns() - wall0
+    report(mut made, cfg, arms)?
+    let done: Summary = Summary {
+        samples: made.samples.len(),
+        failures: made.failed,
+        checks: made.checks,
+        mismatches: made.mismatches,
+    }
+    if record {
+        let man: Manifest = manifest(cfg, made, rss0, wall)
+        write_records(cfg.out_dir, move made.samples, man)?
+        out("stream: wrote ${cfg.out_dir}/samples.jsonl and ${cfg.out_dir}/manifest.json\n")?
+    }
+    out("stream: ${done.samples} sample(s), ${done.failures} failed cell(s), ${done.checks} equal-work check(s), ${done.mismatches} mismatch(es)\n")?
+    out("stream: rss=${rss()} peak_rss=${peak_rss()} wall_ms=${wall / 1000000u64}\n")?
+    done
+}
+
+/// The flattened cell schedule. A single owned connection threads through every cell, which is what the
+/// cursor path's `open`/`fold` hand-off needs; nothing is rebinding-free by accident.
+/// Seeds the table without leaving the connection stranded on the failure path, which is the one
+/// thing a linear handle cannot forgive.
+priv fn seed(move conn: pg.Conn, rows: u64) -> (pg.Conn, Result<(), StreamError>) needs {
+    std.sys.Net, std.sys.Poll
+} {
+    let held: pg.Conn = move conn
+    let made: Result<(), StreamError> = try {
+        apply(mut held, rows)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    (move held, move made)
+}
+
+priv fn loop_step(move conn: pg.Conn, mut run: Run, cfg: Config, arms: Vec<Arm>, stmt: bf_postgres.Stmt, copy_text: str, lanes: u64, per_cell: u64, cells: u64) -> pg.Conn needs {
+    std.sys.Net, std.sys.Poll, std.sys.Stdio
+} {
+    let held: pg.Conn = move conn
+    let g: u64 = 0u64
+    while g < cells {
+        let round: u64 = g / (per_cell * lanes)
+        let in_round: u64 = g % (per_cell * lanes)
+        let iter: u64 = in_round / lanes
+        let k: u64 = in_round % lanes
+        let idx: u64 = (rotate(lanes, round, iter, cfg.seed) + k) % lanes
+        let (next, read) = arms[idx].run(move held, stmt, copy_text, cfg.batch)
+        if iter >= cfg.warmup { collect(mut run, cfg, arms[idx], round, iter, k, lanes, move read) }
+        held = move next
+        g += 1u64
+    }
+    held
+}
+
+/// Record one timed cell and fold it into the equal-work comparison for its iteration.
+priv fn collect(mut run: Run, cfg: Config, a: Arm, round: u64, iter: u64, k: u64, lanes: u64, move r: Read) -> () needs { std.sys.Stdio } {
+    run.samples.push(Sample {
+        round: round,
+        iter: iter,
+        arm: Arm.name(a).clone(),
+        first_ns: r.first_ns,
+        total_ns: r.total_ns,
+        rows: r.rows,
+        bytes: r.bytes,
+        units: r.units,
+        hash: r.hash,
+        sum: r.sum,
+        tag: r.tag,
+        bad: r.bad,
+        ok: r.ok,
+        kind: r.kind.clone(),
+        why: r.why.clone(),
+    })
+    if !r.ok {
+        run.failed += 1u64
+        run.ref_set = false
+        return
+    }
+    if k == 0u64 {
+        run.ref_rows = r.rows
+        run.ref_hash = r.hash
+        run.ref_sum = r.sum
+        run.ref_bytes = r.bytes
+        run.ref_set = lanes > 1u64
+        if lanes == 1u64 {
+            run.checks += 1u64
+            if r.rows != cfg.rows {
+                run.mismatches += 1u64
+                note("stream: ${Arm.name(a)} read ${r.rows} rows, the table holds ${cfg.rows}")
+            }
+        }
+        return
+    }
+    if !run.ref_set { return }
+    if r.rows != run.ref_rows || r.hash != run.ref_hash || r.sum != run.ref_sum || r.bytes != run.ref_bytes {
+        run.mismatches += 1u64
+        note("stream: equal-work mismatch at round=${round} iter=${iter} arm=${Arm.name(a)}")
+    }
+    if k + 1u64 >= lanes {
+        run.checks += 1u64
+        run.ref_set = false
+    }
+}
+
+priv fn manifest(cfg: Config, run: Run, rss0: u64, wall_ns: u64) -> Manifest {
+    let names: Vec<str> = []
+    for a in Mode.arms(cfg.mode) { names.push(Arm.name(a).clone()) }
+    Manifest {
+        tool: "bf_stream",
+        mode: Mode.label(cfg.mode).clone(),
+        git_sha: cfg.git_sha.clone(),
+        blood: cfg.blood.clone(),
+        postgres: cfg.pg.clone(),
+        host: cfg.host.clone(),
+        rounds: cfg.rounds,
+        iterations: cfg.iterations,
+        warmup: cfg.warmup,
+        rows: cfg.rows,
+        batch: cfg.batch,
+        seed: cfg.seed,
+        arms: move names,
+        samples: run.samples.len(),
+        failures: run.failed,
+        equal_checks: run.checks,
+        equal_mismatches: run.mismatches,
+        rss_start: rss0,
+        rss_end: rss(),
+        peak_rss: peak_rss(),
+        wall_ns: wall_ns,
+    }
+}
+
+/// Nearest-rank p50 and p95 of one arm's values, sorted in place. Empty input answers 0.
+priv fn pair(move values: Vec<u64>) -> (u64, u64) {
+    let n: u64 = values.len()
+    if n == 0u64 { return (0u64, 0u64) }
+    values.sort()
+    let view: [u64] = values.view_of()
+    (rank(view, 50u64, n), rank(view, 95u64, n))
+}
+
+priv fn rank(values: [u64], p: u64, n: u64) -> u64 {
+    let at: u64 = (p * n + 99u64) / 100u64
+    if at == 0u64 { at = 1u64 }
+    values[at - 1u64]
+}
+
+/// Percentiles per arm, then each path against the buffered one, on stdout.
+priv fn report(mut run: Run, cfg: Config, arms: Vec<Arm>) -> () needs { std.sys.Stdio } fails { StreamError } {
+    let made: Vec<Stat> = []
+    for a in arms {
+        let firsts: Vec<u64> = []
+        let totals: Vec<u64> = []
+        let n: u64 = 0u64
+        let rows: u64 = 0u64
+        let bytes: u64 = 0u64
+        let units: u64 = 0u64
+        let hash: u64 = 0u64
+        let name: str = Arm.name(a)
+        for s in run.samples {
+            if s.arm != name { continue }
+            n += 1u64
+            firsts.push(s.first_ns)
+            totals.push(s.total_ns)
+            rows = s.rows
+            bytes = s.bytes
+            units = s.units
+            hash = s.hash
+        }
+        let (f50, f95) = pair(move firsts)
+        let (t50, t95) = pair(move totals)
+        made.push(Stat {
+            arm: a, n: n, first_p50: f50, first_p95: f95, total_p50: t50, total_p95: t95,
+            rows: rows, bytes: bytes, units: units, hash: hash,
+        })
+    }
+    for s in made {
+        out(
+            "stream: arm=${Arm.name(s.arm)} n=${s.n} first p50=${micro(s.first_p50)}us p95=${micro(s.first_p95)}us total p50=${micro(s.total_p50)}us p95=${micro(s.total_p95)}us rows=${s.rows} units=${s.units} bytes=${s.bytes} hash=${s.hash}\n",
+        )?
+    }
+    for b in made {
+        if b.arm != Arm.Buffered { continue }
+        for s in made {
+            if s.arm == Arm.Buffered { continue }
+            out(
+                "stream: ratio ${Arm.name(s.arm)}/buffered first=${ratio(s.first_p50, b.first_p50)} total=${ratio(s.total_p50, b.total_p50)} p95=${ratio(s.total_p95, b.total_p95)}\n",
+            )?
+        }
+    }
+    out("stream: equal-work ${run.checks} check(s), ${run.mismatches} mismatch(es)\n")?
+}
+
+/// Microseconds with one decimal, so a summary line reads without a calculator.
+priv fn micro(ns: u64) -> str { "${ns / 1000u64}.${(ns % 1000u64) / 100u64}" }
+
+/// `a / b` to three decimals, or `n/a` when the baseline never ran.
+priv fn ratio(a: u64, b: u64) -> str {
+    if b == 0u64 { return "n/a" }
+    let scaled: u64 = a * 1000u64 / b
+    let whole: u64 = scaled / 1000u64
+    let frac: u64 = scaled % 1000u64
+    if frac < 10u64 { return "${whole}.00${frac}" }
+    if frac < 100u64 { return "${whole}.0${frac}" }
+    "${whole}.${frac}"
+}
+
+/// Deterministic start rotation for the inner arm order: same seed, same order; different cell,
+/// different order. The multiply and mix are hash mixing, so wrapping is the intent.
+@overflow(wrap)
+priv fn rotate(n: u64, round: u64, iter: u64, seed: u64) -> u64 {
+    if n <= 1u64 { return 0u64 }
+    mix64(seed ^ mix64(round) ^ mix64(iter * 0x100000001B3u64)) % n
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z: u64 = x + 0x165667B19E3779F9u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Raw records: one JSON line per timed cell, plus the manifest that labels them.
+priv fn write_records(dir: str, move samples: Vec<Sample>, man: Manifest) -> () needs { std.sys.Fs } fails { StreamError } {
+    let dir_made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    match move dir_made { .Err(err) => fail StreamError.Io(err), .Ok(_) => () }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for s in samples {
+        body.push_str(std.json.encode(s))
+        body.push_str("\n")
+    }
+    let file_made: Result<(), std.sys.IoError> = try std.sys.Fs.write("${dir}/samples.jsonl", std.bytes.Bytes.into_vec(move body))
+    match move file_made { .Err(err) => fail StreamError.Io(err), .Ok(_) => () }
+    let text: str = std.json.encode(man)
+    let pretty: Result<str, std.json.Bad> = try std.json.format_pretty(text)
+    let head: str = match move pretty { .Ok(p) => p, .Err(_) => text }
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail.push_str(head)
+    tail.push_str("\n")
+    let man_made: Result<(), std.sys.IoError> = try std.sys.Fs.write("${dir}/manifest.json", std.bytes.Bytes.into_vec(move tail))
+    match move man_made { .Err(err) => fail StreamError.Io(err), .Ok(_) => () }
+}

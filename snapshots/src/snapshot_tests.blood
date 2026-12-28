@@ -435,3 +435,20 @@ test "snapshot identity distinguishes collations with the same name in different
     assert canonical != loads(source.replace("tenant_a", "tenant_b"))?
     assert canonical != loads(source.replace("local_order", "other_order"))?
 }
+
+test "failed PostgreSQL index builds survive native snapshot normalization" {
+    let raw = r#"{"name":"by_id","columns":["id"],"valid":false,"ready":false}"#
+    let index = canonical_index(parse(raw)?)?
+    assert get(index, "valid").as_bool() == .Some(false)
+    assert get(index, "ready").as_bool() == .Some(false)
+    assert canonical_index(index)? == index
+    let healthy = canonical_index(parse(r#"{"name":"by_id","columns":["id"],"valid":true,"ready":true}"#)?)?
+    assert !has(healthy, "valid") && !has(healthy, "ready")
+}
+
+test "SQLite native snapshots retain multiple unnamed checks" {
+    let raw = r#"{"format":"borm.snapshot","dialect":"sqlite","tables":[{"name":"t","columns":[{"name":"x","type":"integer"}],"checkConstraints":[{"name":null,"definition":"CHECK (x >= 0)"},{"value":"x < 10"}]}]}"#
+    let saved = loads(raw)?
+    assert saved == loads(saved)?
+    assert saved.contains("CHECK (x >= 0)") && saved.contains("x < 10")
+}

@@ -8,6 +8,20 @@ priv fn statements(changes: str) -> str fails { Error } {
     std.text.join(sql, "\n")
 }
 
+/// A MySQL table whose `state` column is declared exactly as `spelling` is written.
+priv fn state_schema(spelling: str) -> str {
+    "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false},{\"name\":\"state\",\"type\":\"${spelling}\",\"nullable\":false}],\"primaryKey\":[\"id\"]}]}"
+}
+
+priv fn state_plan(source: str, target: str) -> Vec<Change> fails { Error } {
+    decode_steps(plan(state_schema(source), state_schema(target), "{}")?)?
+}
+
+/// A MySQL table keyed on its `state` column, declared exactly as `spelling` is written.
+priv fn key_schema(spelling: str) -> str {
+    "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"state\",\"type\":\"${spelling}\",\"nullable\":false},{\"name\":\"label\",\"type\":\"varchar(32)\",\"nullable\":false}],\"primaryKey\":[\"state\",\"label\"]}]}"
+}
+
 test "MySQL creates a new table with AUTO_INCREMENT carried in the column definition" {
     let bare = "{\"dialect\":\"mysql\",\"tables\":[]}"
     let after = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"user\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false,\"autoIncrement\":true},{\"name\":\"email\",\"type\":\"varchar(255)\",\"nullable\":false}],\"primaryKey\":[\"id\"]}]}"
@@ -93,4 +107,69 @@ test "MySQL quotes reserved identifiers with backticks and never with double quo
     assert gone[0].sql == "DROP TABLE `order`"
     let quoted = statements(plan(bare, reserved, "{}")?)?
     assert !quoted.contains("\"")
+}
+
+test "MySQL reads a reformatted ENUM or SET as the column type it already has" {
+    assert state_plan("enum('active','inactive')", "ENUM('active','inactive')")?.is_empty()
+    assert state_plan("enum('active','inactive')", "enum('active', 'inactive')")?.is_empty()
+    assert state_plan("enum('active','inactive')", "enum ('active','inactive')")?.is_empty()
+    assert state_plan("enum('active','inactive')", "ENUM ( 'active' , 'inactive' )")?.is_empty()
+    assert state_plan("enum('it''s','c')", "ENUM('it''s', 'c')")?.is_empty()
+    assert state_plan("enum('a''','b')", "ENUM ( 'a''', 'b' )")?.is_empty()
+    assert state_plan("set('read','write')", "SET ( 'read' , 'write' )")?.is_empty()
+    assert state_plan("enum('a','b')", "enum('a','b')")?.is_empty()
+    assert state_plan("ENUM ( 'a' , 'b' )", "enum('a','b')")?.is_empty()
+    assert state_plan("set('x','y')", "SET('x','y')")?.is_empty()
+}
+
+test "MySQL keeps a member that only looks reformatted as a real ENUM change" {
+    let switched = state_plan("enum('active','inactive')", "enum('Active','inactive')")?
+    assert switched.len() == 1
+    assert switched[0].kind == "alter_column_type"
+    assert switched[0].destructive
+    let reordered = state_plan("enum('a','b')", "enum('b','a')")?
+    assert reordered.len() == 1 && reordered[0].destructive
+    let respaced = state_plan("enum('a b')", "enum('a  b')")?
+    assert respaced.len() == 1 && respaced[0].destructive
+    let quoted_comma = state_plan("enum('a,b')", "enum('a', 'b')")?
+    assert quoted_comma.len() == 1 && quoted_comma[0].destructive
+    let trailing_quote = state_plan("enum('a''','b')", "enum('a','b')")?
+    assert trailing_quote.len() == 1 && trailing_quote[0].destructive
+    let escaped = state_plan("enum('it''s')", "enum('it\\\\'s')")?
+    assert escaped.len() == 1 && escaped[0].destructive
+    let grown = state_plan("set('x','y')", "set('x','y','z')")?
+    assert grown.len() == 1 && grown[0].destructive
+}
+
+test "MySQL writes an ENUM change back with the declared spelling intact" {
+    let steps = state_plan("enum('draft')", "ENUM ( 'Draft', 'In_Progress', 'it''s here' )")?
+    assert steps.len() == 1
+    assert steps[0].sql == "ALTER TABLE `t` MODIFY COLUMN `state` ENUM ( 'Draft', 'In_Progress', 'it''s here' ) NOT NULL"
+}
+
+test "MySQL reformats an ENUM beside a change that needs the MODIFY COLUMN anyway" {
+    let before = state_schema("enum('a','b')")
+    let after = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false},{\"name\":\"state\",\"type\":\"ENUM ('a', 'b')\",\"nullable\":true}],\"primaryKey\":[\"id\"]}]}"
+    let steps = decode_steps(plan(before, after, "{}")?)?
+    assert steps.len() == 1
+    assert steps[0].kind == "drop_not_null"
+    assert !steps[0].destructive
+    assert steps[0].sql == "ALTER TABLE `t` MODIFY COLUMN `state` ENUM ('a', 'b') NULL"
+}
+
+test "MySQL plans nothing when a keyed ENUM is only spelled differently" {
+    assert decode_steps(plan(key_schema("enum('a','b')"), key_schema("ENUM ( 'a' , 'b' )"), "{}")?)?.is_empty()
+    let added = decode_steps(plan(key_schema("enum('a','b')"), key_schema("ENUM ( 'a' , 'b', 'c' )"), "{}")?)?
+    assert added.len() == 1
+    assert added[0].kind == "alter_column_type"
+    assert added[0].destructive
+}
+
+test "MySQL creates a table with the ENUM members exactly as they are declared" {
+    let bare = "{\"dialect\":\"mysql\",\"tables\":[]}"
+    let after = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false},{\"name\":\"state\",\"type\":\"ENUM ( 'Active', 'it''s' )\",\"nullable\":false}],\"primaryKey\":[\"id\"]}]}"
+    let steps = decode_steps(plan(bare, after, "{}")?)?
+    assert steps.len() == 1
+    assert steps[0].sql.contains("`state` ENUM ( 'Active', 'it''s' ) NOT NULL")
+    assert !steps[0].sql.contains("'active'")
 }

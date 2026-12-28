@@ -1,0 +1,154 @@
+namespace bf_introspect
+
+/// Each check as `name=definition`, with `-` standing for a check the definition never named, so one
+/// assertion covers the count, the order and the text of every constraint a definition declares.
+priv fn check_labels(ddl: str) -> str {
+    let parts: Vec<str> = []
+    for check in sqlite_checks(ddl) {
+        let name = check.name ?? "-"
+        parts.push("$name=${check.definition}")
+    }
+    std.text.join(parts, " | ")
+}
+
+test "SQLite reads inline and table checks with the names their definition gives" {
+    assert check_labels("CREATE TABLE t (a INT CHECK (a > 0), CONSTRAINT nn CHECK (a < 9), b TEXT, CHECK (b <> ''))") ==
+        "-=CHECK (a > 0) | nn=CHECK (a < 9) | -=CHECK (b <> '')"
+    assert check_labels("CREATE TABLE t (x INT CHECK (x > 0) CHECK (x < 9) CONSTRAINT last CHECK (x <> 5))") ==
+        "-=CHECK (x > 0) | -=CHECK (x < 9) | last=CHECK (x <> 5)"
+    assert check_labels("CREATE TABLE t (a INT, b INT, CHECK ((a > 0) AND (b < a OR length('()') = 2)))") ==
+        "-=CHECK ((a > 0) AND (b < a OR length('()') = 2))"
+    // The clause is reported as the definition writes it, keyword and spacing included.
+    assert check_labels("create table t (a int check (a > 0), constraint nn check(a < 9));") ==
+        "-=check (a > 0) | nn=check(a < 9)"
+    // A keyword only counts on its own, and a label keeps its case.
+    assert check_labels("CREATE TABLE t (checked INT CHECK (checked > 0), checker INT, CHECK (checked < checker))") ==
+        "-=CHECK (checked > 0) | -=CHECK (checked < checker)"
+    assert check_labels("CREATE TABLE t (a INT CONSTRAINT Odd_Name CHECK (a > 0))") == "Odd_Name=CHECK (a > 0)"
+}
+
+test "SQLite ignores CHECK spelled inside a value, an identifier or a comment" {
+    let quoted = """
+CREATE TABLE t (
+  "check" TEXT DEFAULT 'CHECK (nope)' CHECK ("check" <> ''),
+  note TEXT CHECK (note NOT IN (')', '--not', '/*')), /* CHECK (hidden) */
+  b BOOLEAN CONSTRAINT is_b CHECK (b IN (0, 1)),
+  -- CHECK (gone)
+  CHECK ("check" IS NOT NULL)
+)
+"""
+    assert check_labels(quoted) == r#"-=CHECK ("check" <> '') | -=CHECK (note NOT IN (')', '--not', '/*')) | is_b=CHECK (b IN (0, 1)) | -=CHECK ("check" IS NOT NULL)"#
+    assert check_labels("CREATE TABLE t (`check` TEXT DEFAULT [a (b] CHECK (`check` <> ''), [x] INT CHECK ([x] > 0), y TEXT DEFAULT ')(' , a INT CHECK (y > 0))") ==
+        "-=CHECK (`check` <> '') | -=CHECK ([x] > 0) | -=CHECK (y > 0)"
+    assert check_labels("CREATE TABLE t (a INT, CHECK (a) > 0), x TEXT") == "-=CHECK (a)"
+}
+
+test "SQLite names a delimited check label by the identifier it denotes" {
+    assert check_labels(r#"CREATE TABLE t (a INT CONSTRAINT "odd""n" CHECK (a > 0))"#) ==
+        "odd\"n=CHECK (a > 0)"
+    assert check_labels("CREATE TABLE t (a INT CONSTRAINT [a,b] CHECK (a > 0))") == "a,b=CHECK (a > 0)"
+    assert check_labels("CREATE TABLE t (a INT CONSTRAINT `bt` CHECK (a > 0))") == "bt=CHECK (a > 0)"
+}
+
+test "SQLite reports no checks for a definition that declares none" {
+    for ddl in [
+        "",
+        "CREATE TABLE t (a)",
+        "CREATE TABLE t AS SELECT * FROM u",
+        "CREATE TABLE t AS (SELECT a FROM u)",
+        "CREATE TEMP TABLE IF NOT EXISTS t (a INT)",
+        "CREATE TABLE t (a INT CHECK a > 0)",
+    ] {
+        assert sqlite_checks(ddl).is_empty()
+    }
+    assert check_labels("CREATE TABLE t (a INT CHECK (a > 0)") == "-=CHECK (a > 0)"
+    // A clause whose group never closes ends the read, leaving the complete ones before it.
+    assert check_labels("CREATE TABLE t (a INT CHECK (a > 0) CONSTRAINT b CHECK (b") == "-=CHECK (a > 0)"
+}
+
+priv fn model_with_ddl(definition: str, kind: str) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    keys.push("name")
+    values.push(.Str { value: "t" })
+    keys.push("schema")
+    values.push(.Str { value: "main" })
+    keys.push("kind")
+    values.push(.Str { value: kind.clone() })
+    keys.push("definition")
+    values.push(.Str { value: definition.clone() })
+    keys.push("checkConstraints")
+    values.push(.Null)
+    let table: std.json.Value = .Object { keys: keys.items.clone(), values: values.items.clone() }
+    let entries: Vec<std.json.Value> = []
+    entries.push(table)
+    let head: Vec<str> = []
+    let body: Vec<std.json.Value> = []
+    head.push("dialect")
+    body.push(.Str { value: "sqlite" })
+    head.push("tables")
+    body.push(.List { items: entries.items.clone() })
+    let model: std.json.Value = .Object { keys: head.items.clone(), values: body.items.clone() }
+    sqlite_with_checks(move model)
+}
+
+test "the model reports checks as named entries and keeps a null it cannot read" {
+    let checked = model_with_ddl("CREATE TABLE t (a INT CHECK (a > 0), CONSTRAINT nn CHECK (a < 9))", "table")
+    let entries = columns_json(items(checked, "tables")[0], "checkConstraints")
+    assert entries == "[{\"name\":null,\"definition\":\"CHECK (a > 0)\",\"validated\":true},{\"name\":\"nn\",\"definition\":\"CHECK (a < 9)\",\"validated\":true}]"
+    let clean = model_with_ddl("CREATE TABLE t (a INT)", "table")
+    assert columns_json(items(clean, "tables")[0], "checkConstraints") == "[]"
+    let virtual = model_with_ddl("CREATE VIRTUAL TABLE t USING fts5(body)", "virtual")
+    assert field(virtual, "tables").encode() == "[{\"name\":\"t\",\"schema\":\"main\",\"kind\":\"virtual\",\"definition\":\"CREATE VIRTUAL TABLE t USING fts5(body)\",\"checkConstraints\":null}]"
+    let unstored = model_with_ddl("", "table")
+    assert field(items(unstored, "tables")[0], "checkConstraints").is_null()
+}
+
+priv const SQLITE_CHECK_DDL: str = """
+CREATE TABLE kept (
+  id INTEGER PRIMARY KEY,
+  "keep" TEXT NOT NULL DEFAULT 'CHECK (x)' CHECK ("keep" <> ''),
+  n INT CONSTRAINT n_low CHECK (n >= 0) CONSTRAINT n_high CHECK (n < 1000),
+  tag TEXT CHECK (tag IS NULL OR tag IN ('(', ')', '--', '/*')),
+  CONSTRAINT pair CHECK (n = 0 OR "keep" <> '-'),
+  CHECK ("keep" IS NOT NULL)
+) STRICT;
+CREATE TABLE copied AS SELECT 1 AS one, 'CHECK (no)' AS note;
+CREATE TABLE bare (a);
+CREATE VIRTUAL TABLE fts USING fts5(body);
+"""
+
+priv fn model_labels(move tables: Vec<std.json.Value>, name: str) -> str fails { Error } {
+    let parts: Vec<str> = []
+    for check in items(named(tables, name)?, "checkConstraints") {
+        let label = if field(check, "name").is_null() { "-" } else { text(check, "name") }
+        assert flag(check, "validated")
+        parts.push("$label=${text(check, "definition")}")
+    }
+    std.text.join(parts, " | ")
+}
+
+test "SQLite pull reports the checks a stored definition declares" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-introspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source = "${tmp.path()}/checks.db"
+        let target = "${tmp.path()}/rebuild.db"
+        sqlite_exec(source, SQLITE_CHECK_DDL)?
+        let model = pull("sqlite", source, "")?
+        assert validate(model)? == "[]"
+        let tables = items(parse(model)?, "tables")
+        assert tables.len() == 4
+        assert model_labels(tables.clone(), "kept")? ==
+            "-=CHECK (\"keep\" <> '') | n_low=CHECK (n >= 0) | n_high=CHECK (n < 1000) | -=CHECK (tag IS NULL OR tag IN ('(', ')', '--', '/*')) | pair=CHECK (n = 0 OR \"keep\" <> '-') | -=CHECK (\"keep\" IS NOT NULL)"
+        assert model_labels(tables.clone(), "copied")? == ""
+        assert model_labels(tables.clone(), "fts")? == ""
+        assert columns_json(named(items(parse(model)?, "tables"), "bare")?, "checkConstraints") == "[]"
+        assert field(named(tables, "fts")?, "checkConstraints").is_null()
+
+        sqlite_exec(target, render(model)?)?
+        assert pull("sqlite", target, "")? == model
+        assert (try sqlite_exec(target, "INSERT INTO kept(id, keep, n) VALUES (1, 'x', -5)")).is_err()
+        assert (try sqlite_exec(target, "INSERT INTO kept(id, keep, n) VALUES (1, 'x', 5)")).is_ok()
+    }
+}

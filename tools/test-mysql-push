@@ -9,6 +9,8 @@ db() { mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -NB bf_push -e "$1
 cols() { db "SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='bf_push' AND table_name='posts'"; }
 width() { db "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema='bf_push' AND table_name='posts' AND column_name='title'"; }
 ledger() { db "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='bf_push' AND table_name LIKE '\\_bloodflow%'"; }
+tables() { db 'SHOW TABLES'; }
+schemas() { mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -NB -e "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY schema_name"; }
 mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -e 'CREATE DATABASE bf_push'
 echo '{"db":"mysql://root@localhost/bf_push","schema":"schema.json"}' >"$root/borm.json"
 cat >"$root/schema.json" <<'JSON'
@@ -46,4 +48,42 @@ cli push --allow-destructive | jq -e '.verification.matches and (.blocked|length
 [[ $(db 'SELECT COUNT(*) FROM posts') == 2 ]]
 cli push | jq -e '.changed==false and .verification==null and (.blocked|length)==0' >/dev/null
 [[ $(ledger) == 0 ]] && [[ ! -e "$root/migrations" ]]
-echo "MySQL push dry-run, create with snapshot, verification, no-op, modify and destructive gate passed"
+# Drift compares the live database read-only against the project schema or the
+# latest snapshot under --directory, so keep the snapshots outside migrations/.
+mkdir -p "$root/snapshots/meta"
+jq '.tables[0].columns += [{"name":"tag","type":"varchar(24)","nullable":true}]' "$root/schema.json" >"$root/next" && mv "$root/next" "$root/schema.json"
+cli push --snapshot-out snapshots/meta/0001_tag_snapshot.json | jq -e '.ok and .changed and .verification.matches and has("snapshotOut")' >/dev/null
+[[ $(cols) == id,title,tag ]]
+cli drift --against schema | jq -e '.ok and .drift==false and .against=="schema" and .expectedOrigin=="project schema" and .connection.driver=="mysql" and .connection.readOnly and .connection.target=="mysql://***@localhost/bf_push" and .databaseTables==1 and .expectedTables==1 and (.repair|length)==0 and (.reverse|length)==0 and (.structural|length)==0 and (.missingInDatabase|length)==0 and (.extraInDatabase|length)==0' >/dev/null
+cli drift --against snapshot --directory snapshots | jq -e '.ok and .drift==false and .against=="snapshot" and (.expectedOrigin|endswith("0001_tag_snapshot.json")) and (.repair|length)==0' >/dev/null
+if cli drift >"$root/nosnapshot"; then exit 1; fi
+jq -e '.ok==false and (.error|contains("no snapshot"))' "$root/nosnapshot" >/dev/null
+db "ALTER TABLE posts MODIFY title VARCHAR(99) NOT NULL, ADD COLUMN stale VARCHAR(32) NOT NULL DEFAULT ''"
+db 'CREATE TABLE orphan (id INT PRIMARY KEY); INSERT INTO orphan VALUES (7)'
+rc=0; cli drift --against schema >"$root/drift" || rc=$?
+[[ $rc == 4 ]] && jq -e '.ok==false and (.error==null) and .drift and .databaseTables==2 and .expectedTables==1 and .extraInDatabase==["orphan"] and (.missingInDatabase|length)==0 and .structural==["- table orphan","- column posts.stale"] and (.repair|length)==3 and (.reverse|length)==3 and ([.repair[].destructive]==[false,true,true]) and .summary.missing.destructive==2 and .summary.extra.destructive==1 and .summary.missing.kinds=={"alter-column":1,"drop-column":1,"drop-table":1} and (([.repair[].sql]|join(" "))|contains("DROP TABLE `orphan`"))' "$root/drift" >/dev/null
+rc=0; cli drift --against snapshot --directory snapshots >"$root/drift-snap" || rc=$?
+[[ $rc == 4 ]] && jq -e '.ok==false and .drift and .extraInDatabase==["orphan"] and (.reverse|length)==3' "$root/drift-snap" >/dev/null
+cli drift --against schema --zero-on-drift | jq -e '.ok and .drift and (.error==null) and .summary.missing.steps==3' >/dev/null
+[[ $(cols) == id,title,tag,stale ]] && [[ $(width) == 99 ]] && [[ $(db 'SELECT COUNT(*) FROM posts') == 2 ]] && [[ $(db 'SELECT COUNT(*) FROM orphan') == 1 ]] && [[ $(ledger) == 0 ]]
+cli pull --snapshot-out snapshots/meta/0002_live_snapshot.json | jq -e '.ok and has("snapshotOut")' >/dev/null
+cli drift --against snapshot --directory snapshots | jq -e '.ok and .drift==false and (.expectedOrigin|endswith("0002_live_snapshot.json"))' >/dev/null
+if cli drift --against schema >"$root/drift-live"; then exit 1; fi
+jq -e '.ok==false and .drift' "$root/drift-live" >/dev/null
+mkdir -p "$root/replay"
+printf '%s\n' 'SELECT 1;' >"$root/replay/0000_seed.sql"
+if cli drift --against replay --directory "$root/replay" >"$root/replay-guard"; then exit 1; fi
+jq -e '.ok==false and .exitCode==3 and (.error|test("replay.*MySQL";"i"))' "$root/replay-guard" >/dev/null
+if cli drift --against replay --db-url 'mysql://root@localhost/bf_missing' >"$root/replay-noc"; then exit 1; fi
+jq -e '.ok==false and (.error|test("replay.*MySQL";"i"))' "$root/replay-noc" >/dev/null
+[[ $(db 'SELECT COUNT(*) FROM posts') == 2 ]] && [[ $(db 'SELECT COUNT(*) FROM orphan') == 1 ]] && [[ $(schemas) == $'borm\nbf_push' ]]
+cli push --allow-destructive | jq -e '.ok and .verification.matches and (.blocked|length)==0' >/dev/null
+[[ $(cols) == id,title,tag ]] && [[ $(width) == 160 ]] && [[ $(tables) == posts ]]
+cli drift --against schema | jq -e '.ok and .drift==false and (.repair|length)==0' >/dev/null
+if cli drift --against snapshot --directory snapshots >"$root/drift-stale"; then exit 1; fi
+jq -e '.ok==false and .drift and .missingInDatabase==["orphan"] and (.extraInDatabase|length)==0 and .structural==["+ table orphan","+ column posts.stale"]' "$root/drift-stale" >/dev/null
+rm "$root/snapshots/meta/0002_live_snapshot.json"
+cli drift --against snapshot --directory snapshots | jq -e '.ok and .drift==false and (.expectedOrigin|endswith("0001_tag_snapshot.json"))' >/dev/null
+[[ $(db 'SELECT COUNT(*) FROM posts') == 2 ]] && [[ $(ledger) == 0 ]] && [[ ! -e "$root/migrations" ]]
+[[ $(schemas) == $'borm\nbf_push' ]]
+echo "MySQL push dry-run, create with snapshot, verification, no-op, modify, destructive gate, drift against schema and snapshot, and replay refusal passed"

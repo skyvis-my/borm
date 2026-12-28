@@ -1,0 +1,57 @@
+"""Validate the paired CSV stream from make bench-pipeline and report elapsed time."""
+import csv
+import os
+from pathlib import Path
+from statistics import median
+
+root = Path("build/pipeline")
+rounds = int(os.getenv("BF_BENCH_ROUNDS") or 8)
+iterations = int(os.getenv("BF_BENCH_ITERATIONS", "60"))
+warmup = int(os.getenv("BF_BENCH_WARMUP", "10"))
+trips = {"nested": (2, 1), "jsonb": (2, 1), "tx5": (7, 3)}
+if rounds < 1 or iterations < 1:
+    raise SystemExit("Expected at least one measured pair per workload")
+
+
+def read_pairs(path):
+    pairs = {name: ([], []) for name in trips}
+    with path.open(newline="") as source:
+        rows = csv.DictReader(source)
+        for r in range(rounds):
+            for i in range(warmup, warmup + iterations):
+                for name, counts in trips.items():
+                    row = next(rows, None)
+                    if (not row or None in row or None in row.values() or
+                            row["workload"] != name or int(row["round"]) != r or
+                            int(row["iteration"]) != i or
+                            row["pipeline_first"] != str((r + i) % 2 == 0).lower() or
+                            (int(row["serial_trips"]), int(row["pipeline_trips"])) != counts):
+                        raise SystemExit(f"{path}: invalid pair at {r}/{i}/{name}")
+                    for arm, key in zip(pairs[name], ("serial_ns", "pipeline_ns")):
+                        ns = int(row[key])
+                        if ns <= 0:
+                            raise SystemExit(f"{path}: invalid duration on line {rows.line_num}")
+                        arm.append(ns)
+        if next(rows, None) is not None:
+            raise SystemExit(f"{path}: extra pairs")
+    return pairs
+
+
+def latency(times):
+    p95 = sorted(times)[(95 * len(times) - 1) // 100]
+    return f"{median(times)/1000:.2f} / {p95/1000:.2f}"
+
+
+lines = ["# Paired PostgreSQL execution", "",
+         f"{rounds} rounds × {iterations} pairs per workload per version. "
+         "Savings use summed elapsed time including pool access and decoding. "
+         "Planning is excluded. These results do not qualify the equal-trip matrix.", "",
+         "| PG | Workload | Trips | Serial p50 / p95 (µs) | Pipeline p50 / p95 (µs) | Time saved |",
+         "|---|---|---|---:|---:|---:|"]
+for major in (17, 18, 19):
+    for name, (serial, pipeline) in read_pairs(root / f"pg-{major}.csv").items():
+        before, after = trips[name]
+        lines.append(f"| {major} | {name} | {before} → {after} | {latency(serial)} | "
+                     f"{latency(pipeline)} | {1 - sum(pipeline)/sum(serial):.1%} |")
+(root / "summary.md").write_text("\n".join(lines) + "\n")
+print("\n".join(lines))
