@@ -210,4 +210,4 @@ evidence:
    there is no test that a *mis-shaped* call fails to compile, which is scope 20's job.
 10. **No benchmarks.** The performance claims above are structural (scan once, positional
     decode, no reflection) and are verified by tests that fail if the work is repeated, not
-    by timings. Scope 19 owns the gates in PLAN.md.
+    by timings. Scope 19 owns the gates in docs/PLAN.md.

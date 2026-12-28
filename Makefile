@@ -198,14 +198,14 @@ bench-build: toolchain
 	blood build bf_bench.main --release -o build/bf-bench
 
 benchmark: bench-build
-	tools/with-postgres --tcp tools/benchmark
+	tools/with-postgres --tcp benchmarks/scripts/benchmark
 
 .PHONY: bench-matrix bench-d1 bench-resources
 .PHONY: bench-pipeline
 bench-pipeline: bench-build
 	rm -f build/pipeline/summary.md
 	BF_BENCH_ROUNDS=$${BF_BENCH_ROUNDS:-8} benchmarks/matrix --pipeline
-	python3 tools/pipeline-report
+	python3 benchmarks/scripts/pipeline-report
 
 bench-matrix: bench-build
 	benchmarks/matrix
@@ -213,7 +213,7 @@ bench-matrix: bench-build
 	./build/reports summary >build/workloads.md
 	blood build bf_analysis.main --release -o build/analysis
 	./build/analysis selftest --dir build/bench-19
-	tools/bench-reports
+	benchmarks/scripts/bench-reports
 
 bench-d1: D1_BUILD_FLAGS = --release
 bench-d1: d1-wasm
@@ -233,13 +233,13 @@ mysql-native: toolchain
 
 .PHONY: mysql-migrations
 mysql-migrations: cli-build
-	tools/with-mysql tools/test-mysql-migrations
-	tools/with-mysql tools/test-mysql-diff
+	tools/with-mysql cli/tests/mysql/migrations
+	tools/with-mysql cli/tests/mysql/diff
 
 .PHONY: mysql-push
 mysql-push: cli-build
-	tools/with-mysql tools/test-mysql-push
-	tools/with-mysql tools/test-mysql-push-recovery
+	tools/with-mysql cli/tests/mysql/push
+	tools/with-mysql cli/tests/mysql/push-recovery
 
 .PHONY: prepare-check dialect-matrix matrix-tests
 prepare-check: toolchain
@@ -290,8 +290,8 @@ pool-sweep: bench-build
 	blood build mysql_example.load.main --release -o build/mysql-load
 	blood build catalog.load.main --release -o build/sqlite-load
 	benchmarks/matrix --load
-	tools/with-mysql tools/load-mysql
-	tools/load-sqlite
+	tools/with-mysql benchmarks/scripts/load-mysql
+	benchmarks/scripts/load-sqlite
 	BF_D1_LOAD=1 $(MAKE) d1-worker
 
 .PHONY: pool-mixed
@@ -307,4 +307,4 @@ pool-mixed-verify:
 bench-stream-rss: toolchain
 	mkdir -p build
 	blood build bf_stream.main --release -o build/bf-stream
-	tools/with-postgres --tcp ./tools/stream-rss
+	tools/with-postgres --tcp ./benchmarks/scripts/stream-rss

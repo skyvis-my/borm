@@ -239,11 +239,11 @@ make bench-build
 major=$(postgres --version | awk '{print int($3)}')
 out=$(mktemp -d build/rotation.XXXXXX)
 for shift in 0 1 2 3 4; do
-  BF_BENCH_ARM_SHIFT=$shift BF_BENCH_ITERATIONS=300 tools/with-postgres --tcp tools/benchmark
+  BF_BENCH_ARM_SHIFT=$shift BF_BENCH_ITERATIONS=300 tools/with-postgres --tcp benchmarks/scripts/benchmark
   mkdir "$out/$shift"
   cp "build/bench-$major/manifest.json" "build/bench-$major/samples.jsonl" "$out/$shift/"
 done
-python3 tools/rotation-report "$out"
+python3 benchmarks/scripts/rotation-report "$out"
 ```
 
 The report checks that each adapter occupied each execution slot once

@@ -1,6 +1,6 @@
 # bf_expressions
 
-Typed SQL expressions for Borm (PLAN.md work area 2): predicates, operators, aliases, named
+Typed SQL expressions for Borm (docs/PLAN.md work area 2): predicates, operators, aliases, named
 parameters, functions, aggregates, casts, `CASE`, ordering, safe raw SQL interpolation, identifier
 quoting, and dialect rendering — with the SQL string and the ordered typed binds kept separate.
 
@@ -32,7 +32,7 @@ Placeholder numbering is emitted by this package, per dialect:
 Numbering follows append order and is assigned at render time, so the same fragment rendered for two
 dialects yields two strings that each line up with the same ordered `binds` vector. `sql`'s own
 `Query.build` writes SQLite parameters positionally (`?`), which is why rendering lives here; see
-[Expr.to_query](#bridging-to-sql-query) for what the bridge does and does not preserve.
+[Expr.to_query](#bridging-to-sqlquery) for what the bridge does and does not preserve.
 
 ```blood
 let e: bf_expressions.Expr = bf_expressions.splice([
@@ -112,7 +112,7 @@ Tag note: Blood names an interpolator after its namespace, so the tag is `bf_exp
 
 ## Performance
 
-Required by PLAN.md's performance contract, and pinned by tests:
+Required by docs/PLAN.md's performance contract, and pinned by tests:
 
 - One buffer per render: `Expr.render` and `SqlBuilder` build the statement text and bind vector in a
   single pass; `SqlBuilder` composes several fragments into one string when a caller wants to avoid

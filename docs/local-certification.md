@@ -69,7 +69,7 @@ successful measurement command means analysis completed, and can coexist
 with a performance FAIL. To enforce a gate, run
 `build/analysis --dir build/bench-19` for the selected major. It exits 1 on
 failure and 2 on an inconclusive result. The same comparisons can be rebuilt
-from saved samples with `tools/bench-reports`.
+from saved samples with `benchmarks/scripts/bench-reports`.
 
 The paired-round table in `build/workloads.md` and individual request
 overheads in the JSON reports use different estimators. Read the

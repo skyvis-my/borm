@@ -14,13 +14,13 @@ same thing.
 
 ```sh
 blood build bf_stream.main --release -o build/bf-stream
-tools/with-postgres --tcp tools/bench-stream            # interleaved matrix
-tools/with-postgres --tcp tools/bench-stream single     # one arm per process, for RSS attribution
-tools/with-postgres --tcp tools/bench-stream copy       # one named arm
-make bench-stream-rss                                   # builds, then ./tools/stream-rss
+tools/with-postgres --tcp benchmarks/scripts/bench-stream            # interleaved matrix
+tools/with-postgres --tcp benchmarks/scripts/bench-stream single     # one arm per process, for RSS attribution
+tools/with-postgres --tcp benchmarks/scripts/bench-stream copy       # one named arm
+make bench-stream-rss                                   # builds, then ./benchmarks/scripts/stream-rss
 ```
 
-`tools/bench-stream` requires the disposable cluster env (`PGDATA`, `BORM_TEST_URL`) that
+`benchmarks/scripts/bench-stream` requires the disposable cluster env (`PGDATA`, `BORM_TEST_URL`) that
 `tools/with-postgres --tcp` sets, creates the `bf_stream` database, and runs
 `BF_STREAM_MODE=all … verify` before any timed pass.
 
@@ -66,8 +66,8 @@ and asserts only the checks.
 - `peak_rss` inside a process is only attributable to one arm when the process ran one arm — hence
   `single`. Externally: `/usr/bin/time -l build/bf-stream bench` with `BF_STREAM_MODE=copy`.
 - Single connection, no pool, no concurrency. This measures read shape, not server throughput; use
-  `tools/benchmark` and `make bench-matrix` for those.
-- No PostgreSQL major is pinned here (unlike `tools/benchmark`); the version actually used is recorded.
+  `benchmarks/scripts/benchmark` and `make bench-matrix` for those.
+- No PostgreSQL major is pinned here (unlike `benchmarks/scripts/benchmark`); the version actually used is recorded.
 
 ## Tests
 

@@ -1,6 +1,8 @@
 // Pass a directory containing <name>@<version>/package extracted from npm pack.
 const path = require('node:path');
 const fs = require('node:fs');
+const output = path.join(__dirname, '..', 'docs', 'inventory');
+fs.mkdirSync(output, { recursive: true });
 const root = path.resolve(process.argv[2]);
 const ts = require(require.resolve('typescript', { paths: [root] }));
 const versions = ['drizzle-orm@0.45.4','drizzle-kit@0.31.11','drizzle-orm@1.0.0-rc.6','drizzle-kit@1.0.0-rc.6'];
@@ -22,5 +24,5 @@ for (const version of versions) {
     inventory[path.relative(dir,file)] = names;
     console.log(version, path.relative(dir,file), names.length);
   }
-  fs.writeFileSync('docs/'+version+'.json',JSON.stringify(inventory,null,2)+'\n');
+  fs.writeFileSync(path.join(output, version + '.json'),JSON.stringify(inventory,null,2)+'\n');
 }

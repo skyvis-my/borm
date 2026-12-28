@@ -3,6 +3,38 @@
 Build the CLI with `make cli-build` and run `./build/borm <command> --help`
 for command options. Run the examples from a configured project.
 
+## Use the checkout CLI
+
+Start in the checkout root with `sqlite3` and `psql` on PATH. This example uses a temporary SQLite project.
+
+```sh
+make cli-build
+export PATH="$PWD/bin:$PATH"
+cd "$(mktemp -d)"
+export BORM_DB_URL=dev.db
+borm init --dialect sqlite
+borm check
+borm generate
+borm migrate
+borm drift
+borm verify
+borm studio --query 'SELECT 1 AS probe'
+```
+
+Use `borm verify --live` to require a comparison with the configured database.
+It exits with code 3 if the connection URL is missing or the comparison fails.
+After an interrupted migration publication, rerun `borm generate` with the
+same project and directory. Keep the SQL, snapshot, checksums and journal
+together when moving or merging generated migrations.
+
+Use `borm studio` to serve the local inspector on loopback. The inspector
+handles one request at a time and defaults to read-only queries.
+For PostgreSQL, use `init --dialect postgresql`, provide a disposable database
+URL through the environment and give `verify --scratch-url` a separate empty
+database. PostgreSQL `drift --against replay` creates and drops its own scratch
+database, so the role needs `CREATEDB`. The default snapshot comparison
+requires no such privilege. Run `make cli-check` in the checkout to test both workflows.
+
 ## SQLite rebuilds
 
 When a project omits both `checkConstraints` and `checks`, `borm push` carries
