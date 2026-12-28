@@ -1,0 +1,255 @@
+# quickstart|Start here|Quickstart
+Run a typed PostgreSQL query in a temporary database, then try the same catalog in SQLite. Bloodflow is an experimental toolkit for Blood 0.0.25.
+## Before you start
+The toolkit is in private development. You need access to the Bloodflow source checkout. The public Pages repository contains the website only.
+Use Blood 0.0.25, Clang 16 or newer, Python 3.13 and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.
+~~~Shell
+blood --version
+clang --version
+command -v initdb pg_ctl psql createdb
+~~~
+## Run the catalog
+From the repository root, fetch the pinned packages and run the catalog example. The runner starts a temporary PostgreSQL cluster, creates the schema, inserts a notice and reads it back. It removes the cluster on exit.
+~~~Shell
+blood pkg fetch
+make catalog
+~~~
+Look for this row in the output. The detail field is nullable and decodes to an absent value.
+~~~JSON
+{"id":42,"title":"Welcome","detail":null}
+~~~
+## Try SQLite
+The in-memory example exercises the same notice schema and binds a title containing an apostrophe. No database server is required for this command.
+~~~Shell
+make sqlite-native
+~~~
+## If setup fails
+If initdb is missing, put the PostgreSQL installation’s bin directory on PATH. If Blood reports a version mismatch, select 0.0.25 before fetching dependencies. Run make commands from the folder containing workspace.blood.
+# cli||CLI and Studio
+Create a disposable SQLite project, apply a migration, and inspect the result from your terminal.
+## Prepare the environment
+Run these commands from the Bloodflow checkout. The Python driver is needed for PostgreSQL. The SQLite workflow uses Python’s built-in database support.
+~~~Shell
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install 'psycopg[binary]==3.3.11'
+export PATH="$PWD/bin:$PATH"
+~~~
+## Create a project
+Use a new temporary folder so the example files and database stay separate from the toolkit. Keep this shell open for the migration guide.
+~~~Shell
+cd "$(mktemp -d)"
+export BLOODFLOW_DB_URL=dev.db
+bloodflow init --dialect sqlite
+bloodflow check
+bloodflow plan
+bloodflow generate
+bloodflow migrate
+bloodflow status
+~~~
+## Inspect your data
+Print the schema or run a single read. The query below should return one row with a value of 1.
+~~~Shell
+bloodflow studio --print
+bloodflow studio --query 'SELECT 1 AS probe'
+~~~
+Run bloodflow studio to open the local inspector on loopback. Follow the address printed by the command. Stop it with Ctrl+C. Use bloodflow --help to list commands.
+# schema|Write queries|Schema and mutations
+Define the catalog once, then render the schema and write statements for the target engine. The following Blood fragments use the catalog example’s notices table.
+## Render DDL
+Add tables in declaration order. Ask the schema for the dialect’s DDL to validate its definitions and generate a creation script.
+~~~Blood
+let schema = bf_schema.Db.new()
+schema.add_table(catalog.ddl.notices())
+let ddl = schema.ddl(.Sqlite)?
+~~~
+Run make ddl to inspect build/notices.pg.sql, build/notices.sqlite.sql and build/notices.json. Use Db.problems to collect validation errors before emitting a script.
+## Insert a notice
+The builder keeps the statement separate from the values. PostgreSQL uses $1 and $2. SQLite uses ?1 and ?2. Let the builder handle placeholders even when the input contains quotes.
+~~~Blood
+let insert = bf_mutations.Insert {
+    table: bloodflow.schema.writable(catalog.ddl.notices())?
+    cols: ["id", "title"]
+    rows: [[.Int(42), .Text("O'Brien")]]
+}
+let write = insert.build(.Sqlite)?
+let binds = bloodflow.sql_driver.params(write)
+~~~
+Add multiple rows with the same column order for a bulk insert. Use a returning projection for callers that need database-generated values. Inspect examples/catalog/main.blood for the PostgreSQL execution path.
+# select||Select and bind
+Keep the predicate value separate from the SQL text and the projected columns in the same order as the row decoder.
+## Define a row
+The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.
+~~~Blood
+@derive(sql.Row, std.Json)
+pub struct Notice {
+    pub id: i64
+    pub title: str
+    pub detail: Option<str>
+}
+~~~
+## Select by key
+Inside a function with sql.Db available, render the typed expression for PostgreSQL. The adapter converts the bind list to driver parameters. The query expects exactly one notice.
+~~~Blood
+let key = bf_select.column<i64>("id")
+let stmt = bf_select.Select.new(bf_select.row3(
+    key.clone(), bf_select.column<str>("title"),
+    bf_select.column<str>("detail").nulled()
+)).from_table("notices")
+    .r#where(bf_select.compare(key, .Eq, .I64(id)))
+    .render(.Postgres)?
+let params = bloodflow.sql_driver.select_params(stmt)?
+let notice = sql.query_one<Notice>(stmt.sql, params.view_of())?
+~~~
+## Check the generated statement
+Run make catalog for this example. Run make compound for expression and compound-query checks. Inspect examples/catalog/expressions.blood for a parameterized range lookup.
+# relations||Eager relations
+Fetch related rows in stages. A page of authors can load the newest posts for each author without running a query for every author.
+## Build a plan
+Register tables and edges with Schema. Map each parent column to its child column with FieldPair. Start with Plan.new and add parent edges before nested paths. Eager.only narrows the selected fields while retaining join keys.
+## Bound the work
+Choose an ordering that ends in a unique tie breaker. Index the foreign key and ordering columns. For several parents, the loader partitions the window by foreign key so a limit applies independently to each parent.
+~~~Blood
+let run = bloodflow.sql_driver.load(plan)?
+let counts = run.stats.by_stage
+~~~
+## Verify query counts
+Run make eager from the checkout. The example retrieves authors, two posts per author and each post’s author in three statements. Stages with no matching keys are skipped. Accessing an unloaded relation returns an error without issuing SQL.
+# codegen||Static query generation
+Generate Blood binders and row decoders from checked-in schema and query definitions. Generation runs offline.
+## Edit the input
+Open codegen/fixtures/codegen.json to find the table and query files for each group. Keep SQL parameters and result columns explicit. The generator rejects ambiguous projections.
+~~~Shell
+python3 codegen/tool/gen.py generate --config codegen/fixtures/codegen.json
+python3 codegen/tool/gen.py generate --config codegen/fixtures/codegen.json --check
+~~~
+## Verify the output
+The check mode writes nothing and exits with code 2 if output is stale. Review the generated files alongside the input change. Use the example suite to execute a generated email lookup on PostgreSQL and SQLite.
+~~~Shell
+make codegen
+python3 codegen/tool/gen.py explain unknown_column
+~~~
+## Type limits
+Generated decimal, UUID, timestamp and JSON fields currently use strings. Use the optional codec package for explicit decoding. The generated lookup and the codec library have distinct row representations.
+# postgres|Database adapters|PostgreSQL
+Use bf_postgres for prepared queries on a native connection. Keep a plan for repeated SQL so placeholder scanning and hashing happen once.
+## Prepare once
+The connection owns the statement cache. Reuse the plan for additional keys, passing one value for each positional placeholder.
+~~~Blood
+let stmt = bf_postgres.plan(
+    "SELECT title FROM notices WHERE id = $1", 1
+)?
+let result = bf_postgres.query(
+    mut conn, stmt, [pg.Param.text("42")]
+)?
+~~~
+## Choose a server profile
+Detect the version once per physical connection. Rebuild the plans after reconnecting. For a proxy that can switch server versions, choose the oldest known profile or .Portable.
+~~~Blood
+let profile = bf_pg_versions.detect(conn)
+let table = bf_mutations.Table {
+    name: "notices", schema: .Some("public")
+}
+let plan = bf_pg_versions.plans(profile, table, "id", "title")?
+~~~
+## PostgreSQL 17, 18 and 19
+Version 17 supports MERGE RETURNING. To read an update’s previous value the adapter locks the prior row in a CTE. Version 18 can return old and new values directly. Version 19 adds DO SELECT RETURNING to the insert-or-read path.
+On 17 and 18 the conflict path may need a second lookup. A concurrent delete can leave that lookup empty. MERGE can still raise a unique violation on a competing insert. Use an ON CONFLICT upsert when that behavior is required.
+# sqlite||SQLite
+Use the in-process bsqlite engine for a local database. Keep the connection alive until all queries finish and close it on every exit.
+## Open a database
+The example runs inside a provided memory filesystem. An in-memory database disappears when its connection closes.
+~~~Blood
+provide { std.sys.MemFs } {
+    let db = bf_sqlite.Conn.open_memory()?
+    defer bf_sqlite.Conn.close(move db)
+    db.script("CREATE TABLE notes (id INTEGER PRIMARY KEY)")?
+    db.run("INSERT INTO notes VALUES (?1)", [bf_sqlite.Value.int(42)])?
+    let result = db.all("SELECT id FROM notes", [])?
+    let row = result.one()?
+    assert row.int(0)? == 42
+}
+~~~
+## Bind by position
+Use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with bloodflow.sqlite.params.
+## Check compatibility
+Run make sqlite-native to execute the in-memory catalog. The native engine and a D1 Worker have different execution models. Use the Worker harness to check D1 behavior.
+# d1||Cloudflare D1
+Compile the Blood adapter to WebAssembly and run it with the local workerd binding. The JavaScript host submits statements to D1 and returns the response to Blood for decoding.
+## Run the Worker
+Install Node.js, wasm-ld and workerd on PATH. The harness creates a disposable data directory and uses a loopback endpoint. Cloudflare credentials are unnecessary.
+~~~Shell
+make d1-worker
+~~~
+## Choose a batch
+Use an atomic batch for statements that must succeed together. The local harness checks rollback against database state. Independent execution uses a separate await for each statement. D1 has no interactive transaction scope.
+## Measure local execution
+Run make bench-d1 to measure three atomic inserts over local HTTP. The runner discards 20 warmups and records 200 batches in build/d1-samples.json. Remote service latency is outside this measurement.
+# codecs||Value codecs
+Use bf_codecs when you need exact decimal text, strongly typed IDs, UUIDs, timestamps, JSON, arrays or byte payloads.
+## Decode by position
+Supply the PostgreSQL type OID and wire format for each column. The example uses numeric OID 1700 and text OID 25. Positions start at zero.
+~~~Blood
+let row = bf_codecs.Row.new()
+row.push("balance", bf_codecs.Cell.of_text(1700, "100.0100"))
+row.push("note", bf_codecs.Cell.nil(25, .Text))
+assert row.decimal_text(0)? == "100.0100"
+assert row.opt_text(1)?.is_none()
+~~~
+## Handle absent values
+An optional reader returns None for SQL NULL. A missing column, unsupported wire format or mismatched OID raises a diagnostic. Keep the source row alive when borrowing array values.
+## Preserve precision
+Use decimal_text when scale matters. Instant.epoch_micros returns microseconds since the Unix epoch. Use ISO calendar dates. Infinite and BC dates are rejected.
+# transactions|Manage data|Transactions
+Use an interactive scope for a sequence of PostgreSQL or SQLite operations that must commit together. Supply sql.Db and the matching InteractiveTx capability.
+## Use the transaction handle
+Run every statement through the handle’s scope. In a function that imports the transaction package, the callback can return the affected row count.
+~~~Blood
+let changed = bf_transactions.transaction(|mut tx| {
+    let q = bf_transactions.Sql.literal(
+        "UPDATE notices SET title = 'Reviewed' WHERE id = 42"
+    )
+    bf_transactions.Scope.exec(tx.scope(), move q)?
+})?
+~~~
+## Recover with a savepoint
+Start a savepoint for optional nested work. Handle a failed inner operation after rolling back to the savepoint. Returning from the outer callback commits. Propagating a failure triggers rollback.
+## Check behavior
+The native suite exercises a unique constraint violation inside a savepoint and confirms the outer transaction can still commit. Use a D1 atomic batch when targeting Workers.
+# migrations||Migrations and drift
+Continue in the disposable project from CLI and Studio. Review schema changes before applying SQL and verify the resulting database against the expected schema.
+## Review changes
+Edit the JSON schema created by init. Check it, inspect the plan and generate the next migration. Read the SQL file before applying it, especially for column drops or renames.
+~~~Shell
+bloodflow check
+bloodflow plan
+bloodflow generate
+bloodflow status
+~~~
+## Apply and verify
+~~~Shell
+bloodflow migrate
+bloodflow drift
+bloodflow verify
+~~~
+On SQLite, verify replays migrations into a temporary database and checks a second run for idempotence. On PostgreSQL supply a separate empty database with --scratch-url. Never point scratch operations at application data.
+## Recover from drift
+Compare the migration history, committed checksums and live schema before retrying. Restore modified historical files and put subsequent changes in a new migration. The schema planner currently covers tables, columns, keys and indexes. Review views, triggers and sequences separately.
+# verification|Reference|Testing and benchmarks
+Use disposable databases and run checks from the checkout root. The expected type mismatch in the negative compiler test proves invalid bind types are rejected.
+## Check the workspace
+Activate the Python environment from the CLI guide. Install the client and server binaries for each major on the matrix path.
+~~~Shell
+make check
+make pg-matrix
+~~~
+Set PG17_BIN, PG18_BIN and PG19_BIN to override automatic discovery. Each variable must point to the bin directory of the matching PostgreSQL installation.
+## Choose a benchmark
+Use compare-pg to compare three client stacks, parity-pg to isolate the prepared query wrapper, and bench-matrix for mixed workloads. The first two also require Bun.
+~~~Shell
+make compare-pg
+make parity-pg
+make bench-matrix
+~~~
+## Read the results
+The paired test alternates which client executes each key first on one connection. The 1% p95 budget applies to the upper confidence bound for each prepared read. The wider workload diagnostic failed on all three majors. The published results separate these experiments.

@@ -155,6 +155,9 @@ site: toolchain
 	blood build flow_site.main -o build/flow-site
 	./build/flow-site >build/site/index.html.tmp
 	mv build/site/index.html.tmp build/site/index.html
+	mkdir -p build/site/docs
+	./build/flow-site docs >build/site/docs/index.html.tmp
+	mv build/site/docs/index.html.tmp build/site/docs/index.html
 
 .PHONY: bench-build benchmark
 bench-build: toolchain

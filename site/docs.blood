@@ -1,0 +1,53 @@
+namespace flow_site
+
+priv fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// Only the curated guide is public. Never walk the private repository for content.
+priv fn documentation(shell: str, guide: str) -> str {
+    let nav = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let code = false
+    let pages: u64 = 0
+    for line in guide.lines() {
+        if line.starts_with("~~~") {
+            if code {
+                body.push_str("</code></pre></div>")
+            } else {
+                let lang = escape_html(line[3..line.len()].clone())
+                body.push_str("<div class='sample'><div class='cap'>${lang}<button class='copy'>Copy</button></div><pre><code>")
+            }
+            code = !code
+        } else if code {
+            body.push_str(escape_html(line))
+            body.push_byte('\n')
+        } else if line.starts_with("# ") {
+            let parts = line[2..line.len()].clone().split("|")
+            assert parts.len() == 3
+            let slug = parts[0]
+            let group = escape_html(parts[1])
+            let title = escape_html(parts[2])
+            if pages > 0 { body.push_str("</article>") }
+            if !group.is_empty() { nav.push_str("<h3>${group}</h3>") }
+            nav.push_str("<a href='#${slug}'>${title}</a>")
+            body.push_str("<article id='${slug}'><h1>${title}</h1>")
+            pages += 1
+        } else if line.starts_with("## ") {
+            let text = escape_html(line[3..line.len()].clone())
+            body.push_str("<h2>${text}</h2>")
+        } else if !line.is_empty() {
+            let text = escape_html(line)
+            body.push_str("<p>${text}</p>")
+        }
+    }
+    assert !code && pages > 0
+    body.push_str("</article>")
+    shell.replace("@NAV@", nav.into_str_lossy()).replace("@GUIDE@", body.into_str_lossy())
+}
+
+test "guide renders code literally and ignores headings in examples" {
+    let html = documentation("@NAV@@GUIDE@", "# intro|Learn|Intro\n~~~Blood\n# x < y && z\n~~~")
+    assert html.contains("# x &lt; y &amp;&amp; z")
+    assert html.contains("href='#intro'")
+}
