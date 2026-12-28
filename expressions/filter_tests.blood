@@ -1,0 +1,201 @@
+namespace bf_expressions
+
+/// Render one condition for all three dialects and pin its SQL text plus the ordered binds each
+/// dialect received. MySQL numbers nothing, so its placeholder count is checked against the bind
+/// count as well: that is the only way its driver can line values up.
+priv fn render_three(p: Pred, pg: str, lite: str, my: str, want: Vec<sql.Val>) fails { Error } {
+    let a: Built = p.render(Dialect.Postgres)?
+    let b: Built = p.render(Dialect.Sqlite)?
+    let c: Built = p.render(Dialect.Mysql)?
+    assert a.sql == pg
+    assert b.sql == lite
+    assert c.sql == my
+    assert a.binds == want
+    assert b.binds == want
+    assert c.binds == want
+    assert a.binds.len() == p.bind_count()
+    assert count_byte(c.sql, '?') == c.binds.len()
+}
+
+priv fn count_byte(s: str, needle: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { n += 1u64 }
+    }
+    n
+}
+
+test "absent and elided filter slots contribute no SQL and no binds" {
+    let p: Pred = and_opt([
+        optional(true, eq(column("name")?, "bo")),
+        Option<Pred>.None,
+        Option.Some(when(false, eq(column("ghost")?, 99i64))),
+        optional(false, eq(column("hidden")?, "x")),
+        optional(true, gt(column("age")?, 18i64)),
+    ])
+    render_three(
+        p,
+        "(\"name\" = $1) AND (\"age\" > $2)",
+        "(\"name\" = ?1) AND (\"age\" > ?2)",
+        "(`name` = ?) AND (`age` > ?)",
+        [sql.text("bo"), sql.int(18i64)],
+    )?
+    assert p.bind_count() == 2u64
+    assert p.is_dynamic()
+}
+
+test "one surviving filter is not parenthesized and none leaves the clause elidable" {
+    let one: Pred = and_opt([Option.Some(gt(column("age")?, 18i64)), Option<Pred>.None])
+    render_three(one, "\"age\" > $1", "\"age\" > ?1", "`age` > ?", [sql.int(18i64)])?
+    assert and_opt([Option<Pred>.None, Option<Pred>.None]).is_empty()
+    assert or_opt([]).is_empty()
+    let two: Pred = or_opt([Option.Some(eq(column("a")?, 1i64)), Option<Pred>.None, Option.Some(eq(column("b")?, 2i64))])
+    render_three(
+        two,
+        "(\"a\" = $1) OR (\"b\" = $2)",
+        "(\"a\" = ?1) OR (\"b\" = ?2)",
+        "(`a` = ?) OR (`b` = ?)",
+        [sql.int(1i64), sql.int(2i64)],
+    )?
+}
+
+test "a variable-length filter keeps every later bind in position across dialects" {
+    let ids: Vec<i64> = [3i64, 4i64, 5i64]
+    let p: Pred = and_opt([
+        Option.Some(in_list(column("id")?, ids)),
+        Option<Pred>.None,
+        Option.Some(between(column("age")?, 18i64, 65i64)),
+        optional(true, like(column("path")?, "/a/%")),
+    ])
+    render_three(
+        p,
+        "(\"id\" IN ($1, $2, $3)) AND (\"age\" BETWEEN $4 AND $5) AND (\"path\" LIKE $6)",
+        "(\"id\" IN (?1, ?2, ?3)) AND (\"age\" BETWEEN ?4 AND ?5) AND (\"path\" LIKE ?6)",
+        "(`id` IN (?, ?, ?)) AND (`age` BETWEEN ? AND ?) AND (`path` LIKE ?)",
+        [sql.int(3i64), sql.int(4i64), sql.int(5i64), sql.int(18i64), sql.int(65i64), sql.text("/a/%")],
+    )?
+    assert p.bind_count() == 6u64
+}
+
+test "an all-absent OR set can be closed with a fallback instead of widening" {
+    let open: Pred = or_opt([Option<Pred>.None, Option.Some(when(false, eq(column("a")?, 1i64)))])
+    assert open.is_empty()
+    render_three(open.fallback(always_false()), "1 = 0", "1 = 0", "1 = 0", [])?
+    let live: Pred = or_opt([Option.Some(eq(column("a")?, 1i64))])
+    render_three(live.fallback(always_false()), "\"a\" = $1", "\"a\" = ?1", "`a` = ?", [sql.int(1i64)])?
+    render_three(and_opt([]).fallback(always_true()), "1 = 1", "1 = 1", "1 = 1", [])?
+}
+
+test "a fallback never hides the failure of a present filter" {
+    let no_ids: Vec<i64> = Vec.new<i64>()
+    let broken: Pred = in_list(raw("a;b"), no_ids)
+    let sep: Error = Error.StatementSeparator { at: 1u64 }
+    let p: Pred = and_opt([Option.Some(broken)]).fallback(always_true())
+    assert !p.is_ok()
+    assert p.error() == Option.Some(sep.clone())
+    assert (try p.render(Dialect.Postgres)).is_err()
+    match (try p.render(Dialect.Mysql)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == sep,
+    }
+}
+
+test "filters collect in insertion order under both join modes" {
+    let f: Filters = Filters.and()
+    f.add(eq(column("a")?, 1i64))
+    f.add_opt(Option<Pred>.None)
+    f.add_opt(optional(true, eq(column("b")?, 2i64)))
+    f.when(false, eq(column("skipped")?, 66i64))
+    f.when(true, eq(column("c")?, 3i64))
+    assert f.count() == 3u64
+    assert !f.is_empty()
+    assert f.is_conjunctive()
+    assert f.bind_count() == 3u64
+    assert f.is_ok()
+    render_three(
+        f.finish(),
+        "(\"a\" = $1) AND (\"b\" = $2) AND (\"c\" = $3)",
+        "(\"a\" = ?1) AND (\"b\" = ?2) AND (\"c\" = ?3)",
+        "(`a` = ?) AND (`b` = ?) AND (`c` = ?)",
+        [sql.int(1i64), sql.int(2i64), sql.int(3i64)],
+    )?
+
+    let g: Filters = Filters.or()
+    g.add_opt(optional(true, eq(column("a")?, 1i64)))
+    g.add_opt(optional(true, eq(column("b")?, 2i64)))
+    assert !g.is_conjunctive()
+    render_three(
+        g.finish(),
+        "(\"a\" = $1) OR (\"b\" = $2)",
+        "(\"a\" = ?1) OR (\"b\" = ?2)",
+        "(`a` = ?) OR (`b` = ?)",
+        [sql.int(1i64), sql.int(2i64)],
+    )?
+
+    let h: Filters = Filters.and()
+    assert h.is_empty()
+    let empty_join: Pred = h.finish()
+    assert empty_join.is_empty()
+    assert empty_join.is_ok()
+}
+
+test "a broken member stays in the set and fails the whole render" {
+    let f: Filters = Filters.and()
+    f.add(always_true())
+    f.add(Pred.of(raw("a;b")))
+    let sep: Error = Error.StatementSeparator { at: 1u64 }
+    assert f.count() == 2u64
+    assert !f.is_ok()
+    assert f.error() == Option.Some(sep.clone())
+    assert f.clone().finish().error() == Option.Some(sep.clone())
+    assert (try f.finish().render(Dialect.Sqlite)).is_err()
+}
+
+test "optional slots compose with the fixed-arity combinators" {
+    let inner: Pred = or_opt([
+        Option.Some(eq(column("a")?, 1i64)),
+        Option<Pred>.None,
+        Option.Some(eq(column("b")?, 2i64)),
+    ])
+    let outer: Pred = and_all([inner, eq(column("c")?, 3i64)])
+    render_three(
+        outer,
+        "((\"a\" = $1) OR (\"b\" = $2)) AND (\"c\" = $3)",
+        "((\"a\" = ?1) OR (\"b\" = ?2)) AND (\"c\" = ?3)",
+        "((`a` = ?) OR (`b` = ?)) AND (`c` = ?)",
+        [sql.int(1i64), sql.int(2i64), sql.int(3i64)],
+    )?
+    assert not(and_opt([Option<Pred>.None])).is_empty()
+    render_three(
+        not(or_opt([Option.Some(eq(column("a")?, 1i64)), Option<Pred>.None])),
+        "NOT (\"a\" = $1)",
+        "NOT (\"a\" = ?1)",
+        "NOT (`a` = ?)",
+        [sql.int(1i64)],
+    )?
+}
+
+test "filter slots round-trip through Pred options" {
+    let p: Pred = eq(column("a")?, 1i64)
+    assert p.clone().into_opt().is_some()
+    assert when(false, eq(column("a")?, 1i64)).into_opt().is_none()
+    assert always_true().into_opt().is_some()
+    assert Pred.of_opt(Option<Pred>.None).is_empty()
+    assert Pred.of_opt(p.clone().into_opt()).error() == Option<Error>.None
+    render_three(Pred.of_opt(optional(true, p.clone())), "\"a\" = $1", "\"a\" = ?1", "`a` = ?", [sql.int(1i64)])?
+    render_three(Pred.of_opt(optional(false, p)), "", "", "", [])?
+}
+
+test "the fixed-arity combinators stay non-dynamic and unchanged" {
+    let p: Pred = and_all([eq(column("a")?, 1i64), or_all([eq(column("b")?, 2i64), eq(column("c")?, 3i64)])])
+    assert !p.is_dynamic()
+    render_three(
+        p,
+        "(\"a\" = $1) AND ((\"b\" = $2) OR (\"c\" = $3))",
+        "(\"a\" = ?1) AND ((\"b\" = ?2) OR (\"c\" = ?3))",
+        "(`a` = ?) AND ((`b` = ?) OR (`c` = ?))",
+        [sql.int(1i64), sql.int(2i64), sql.int(3i64)],
+    )?
+    assert or_opt([Option.Some(eq(column("a")?, 1i64))]).is_dynamic()
+    assert and_opt([]).is_empty()
+}

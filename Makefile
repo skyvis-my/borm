@@ -159,6 +159,7 @@ generated-check: generated-build generator-build
 
 .PHONY: cli-check
 cli-check: cli-build acceptance-build
+	tools/test-impact
 	blood build bf_cli_checks.main -o build/cli-checks
 	./build/cli-checks
 	tools/with-postgres --tcp tools/acceptance cli_flow
@@ -220,3 +221,23 @@ mysql-native: toolchain
 	mkdir -p build
 	blood build mysql_example.main -o build/mysql-example
 	tools/with-mysql ./build/mysql-example
+
+.PHONY: mysql-migrations
+mysql-migrations: cli-build
+	tools/with-mysql tools/test-mysql-migrations
+	tools/with-mysql tools/test-mysql-diff
+
+.PHONY: mysql-push
+mysql-push: cli-build
+	tools/with-mysql tools/test-mysql-push
+	tools/with-mysql tools/test-mysql-push-recovery
+
+.PHONY: prepare-check dialect-matrix matrix-tests
+prepare-check: toolchain
+	tools/test-prepare
+
+matrix-tests:
+	python3 -B -m unittest discover -s testing/scripts
+
+dialect-matrix:
+	python3 -B testing/scripts/dialect_matrix.py $(MATRIX_FLAGS)

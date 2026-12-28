@@ -1,0 +1,123 @@
+namespace bf_mutations
+
+priv fn src_pg() -> Query {
+    Query { sql: "SELECT \"s\".\"id\", \"s\".\"email\" FROM \"s\" WHERE \"s\".\"ok\" = $1", binds: [Value.Bool(true)] }
+}
+
+test "renumbering shifts an embedded statement and keeps its bind order" {
+    let moved = src_pg().renumbered(.Postgres, 3)?
+    assert moved.sql == "SELECT \"s\".\"id\", \"s\".\"email\" FROM \"s\" WHERE \"s\".\"ok\" = $4"
+    assert moved.binds == [Value.Bool(true)]
+    let same = src_pg().renumbered(.Postgres, 0)?
+    assert same.sql == "SELECT \"s\".\"id\", \"s\".\"email\" FROM \"s\" WHERE \"s\".\"ok\" = $1"
+    assert same.binds.len() == 1
+}
+
+test "a placeholder repeated by number is one bind, and renumbering keeps the repeat" {
+    let twice = Query { sql: "SELECT $1, $2, $1", binds: [Value.Int(7), Value.Text("x")] }
+    assert twice.renumbered(.Postgres, 0)?.sql == "SELECT $1, $2, $1"
+    let lite = Query { sql: "SELECT ?1, ?2, ?1", binds: twice.binds.clone() }
+    assert lite.renumbered(.Sqlite, 2)?.sql == "SELECT ?3, ?4, ?3"
+    assert twice.renumbered(.Postgres, 2)?.binds.len() == 2
+}
+
+test "numbering that does not run with the binds is refused rather than rewritten" {
+    let ahead = Query { sql: "SELECT $1, $3", binds: [Value.Int(1), Value.Int(2)] }
+    assert (try ahead.renumbered(.Postgres, 0)).err() == .Some(BuildError.PlaceholderOrder { found: 3, expected: 2 })
+    let zero = Query { sql: "SELECT $0", binds: [Value.Int(1)] }
+    assert (try zero.renumbered(.Postgres, 0)).err() == .Some(BuildError.PlaceholderOrder { found: 0, expected: 1 })
+    let short = Query { sql: "SELECT $1", binds: [Value.Int(1), Value.Int(2)] }
+    assert (try short.renumbered(.Postgres, 0)).err() == .Some(BuildError.PlaceholderGap { bound: 2, referenced: 1 })
+    let bare = Query { sql: "SELECT ? FROM t", binds: [Value.Int(1)] }
+    assert (try bare.renumbered(.Sqlite, 0)).err() == .Some(BuildError.MarkerUnnumbered { dialect: .Sqlite, sql: "SELECT ? FROM t" })
+}
+
+test "an unnumbered marker has nothing to shift" {
+    let q = Query { sql: "SELECT ? FROM `t`", binds: [Value.Int(1)] }
+    assert q.renumbered(.Mysql, 0)?.sql == "SELECT ? FROM `t`"
+    assert (try q.renumbered(.Mysql, 1)).err() == .Some(BuildError.UnnumberedMarkers { dialect: .Mysql })
+}
+
+test "an insert-select embeds the source after the column list" {
+    let q = InsertSelect { table: users(), cols: ["id", "email"], source: src_pg() }.build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") SELECT \"s\".\"id\", \"s\".\"email\" FROM \"s\" WHERE \"s\".\"ok\" = $1"
+    assert q.binds == [Value.Bool(true)]
+    let lite = InsertSelect { table: users(), cols: ["id", "email"], source: Query { sql: "SELECT ?1", binds: [Value.Int(4)] } }.build(.Sqlite)?
+    assert lite.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") SELECT ?1"
+    assert lite.binds == [Value.Int(4)]
+}
+
+test "a source numbered for another dialect is refused instead of silently kept" {
+    let got = try InsertSelect { table: users(), cols: ["id", "email"], source: src_pg() }.build(.Sqlite)
+    assert got.err() == .Some(BuildError.PlaceholderGap { bound: 1, referenced: 0 })
+}
+
+test "an upsert over an insert-select continues the source's numbering" {
+    let q = InsertSelect {
+        table: users()
+        cols: ["id", "email"]
+        source: src_pg()
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["id"])
+            sets: [Assignment.excluded("email"), Assignment.set("score", Value.Float(1.5))]
+            check: .Some(Predicate.cmp(.Gt, "score", Value.Int(0)))
+        })
+    }.build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") SELECT \"s\".\"id\", \"s\".\"email\" FROM \"s\" WHERE \"s\".\"ok\" = $1 ON CONFLICT (\"id\") DO UPDATE SET \"email\" = excluded.\"email\", \"score\" = $2 WHERE \"score\" > $3"
+    assert q.binds == [Value.Bool(true), Value.Float(1.5), Value.Int(0)]
+}
+
+test "an insert-select still checks the columns it names" {
+    let wrong = try InsertSelect { table: users(), cols: ["nope"], source: src_pg() }.build(.Postgres)
+    assert wrong.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    let twice = try InsertSelect { table: users(), cols: ["id", "id"], source: src_pg() }.build(.Postgres)
+    assert twice.err() == .Some(BuildError.DuplicateColumn { column: "id" })
+    let partial = try InsertSelect { table: users(), cols: ["email"], source: src_pg() }.build(.Postgres)
+    assert partial.err() == .Some(BuildError.MissingRequired { column: "id" })
+    let none = try InsertSelect { table: users(), cols: [], source: src_pg() }.build(.Postgres)
+    assert none.err() == .Some(BuildError.NoColumns)
+}
+
+test "a source has to be a statement that produces rows" {
+    let write = Query { sql: "UPDATE \"s\" SET \"ok\" = true", binds: [] }
+    assert (try InsertSelect { table: users(), cols: ["id", "email"], source: write }.build(.Postgres)).err() == .Some(BuildError.SourceNotSelect { sql: "UPDATE \"s\" SET \"ok\" = true" })
+    let near = Query { sql: "SELECTED FROM \"s\"", binds: [] }
+    assert (try InsertSelect { table: users(), cols: ["id", "email"], source: near }.build(.Postgres)).err() == .Some(BuildError.SourceNotSelect { sql: "SELECTED FROM \"s\"" })
+    assert InsertSelect { table: users(), cols: ["id", "email"], source: Query { sql: "WITH d AS (SELECT 1) SELECT * FROM d", binds: [] } }.build(.Postgres)?.sql.ends_with("SELECT * FROM d")
+    assert InsertSelect { table: users(), cols: ["id", "email"], source: Query { sql: "VALUES ($1, $2)", binds: [Value.Int(1), Value.Text("a")] } }.build(.Postgres)?.binds.len() == 2
+}
+
+test "the dialect refusals a plain insert makes, an insert-select makes too" {
+    let mysql = InsertSelect { table: users(), cols: ["id", "email"], source: Query { sql: "SELECT 1, 2", binds: [] } }
+    assert mysql.build(.Mysql)?.sql == "INSERT INTO `app`.`users` (`id`, `email`) SELECT 1, 2"
+    let upsert = InsertSelect { conflict: .Some(.DoNothing(.Any)), table: users(), cols: ["id", "email"], source: Query { sql: "SELECT 1, 2", binds: [] } }
+    assert (try upsert.build(.Mysql)).err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict })
+    let back = InsertSelect { returning: .All, table: users(), cols: ["id", "email"], source: Query { sql: "SELECT 1, 2", binds: [] } }
+    assert (try back.build(.Mysql)).err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })
+    let or = try InsertSelect { table: users(), cols: ["id", "email"], source: src_pg(), mode: .Ignore }.build(.Postgres)
+    assert or.err() == .Some(BuildError.Unsupported { dialect: .Postgres, feature: .InsertOr })
+    assert InsertSelect { table: users(), cols: ["id", "email"], source: Query { sql: "SELECT 1, 2", binds: [] }, mode: .Ignore }.build(.Sqlite)?.sql.starts_with("INSERT OR IGNORE INTO \"app\".\"users\"")
+    let bare = try InsertSelect { table: users(), cols: ["id", "email"], source: src_pg(), conflict: .Some(.DoUpdate { target: .Any, sets: [Assignment.excluded("email")], check: .None }) }.build(.Postgres)
+    assert bare.err() == .Some(BuildError.TargetRequired { dialect: .Postgres })
+}
+
+test "an insert-select is one statement, capped by the caller's bind ceiling" {
+    let q = try InsertSelect { table: users(), cols: ["id", "email"], source: src_pg() }.build_upto(.Postgres, 0)
+    assert q.err() == .Some(BuildError.BindLimit { binds: 1, limit: 0 })
+    assert InsertSelect { table: users(), cols: ["id", "email"], source: src_pg() }.build_upto(.Postgres, 1)?.binds.len() == 1
+    let untyped = InsertSelect { table: anonymous(), cols: ["whatever"], source: Query { sql: "SELECT $1", binds: [Value.Text("v")] } }
+    assert untyped.build(.Postgres)?.sql == "INSERT INTO \"audit\" (\"whatever\") SELECT $1"
+}
+
+test "statement text depends on shape, not on the values it carries" {
+    let a = InsertSelect { table: users(), cols: ["id", "email"], source: Query { sql: "SELECT $1", binds: [Value.Int(1)] } }.build(.Postgres)?
+    let b = InsertSelect { table: users(), cols: ["id", "email"], source: Query { sql: "SELECT $1", binds: [Value.Int(9)] } }.build(.Postgres)?
+    assert a.sql == b.sql
+    assert Query.prepared(a) == Prepared { sql: a.sql.clone(), params: 1 }
+    assert Query.prepared(a) == Query.prepared(b)
+}
+
+test "rebasing skips quoted marker text and doubled delimiters" {
+    let q = Query { sql: r#"SELECT "x""$1", 'it''s $2', $1"#, binds: [Value.Int(4)] }
+    assert q.renumbered(.Postgres, 3)?.sql == r#"SELECT "x""$1", 'it''s $2', $4"#
+}

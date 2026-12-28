@@ -1,0 +1,49 @@
+namespace bf_introspect
+
+priv fn mysql_index_ctes() -> str {
+    """
+mysql_index_parts AS (
+    SELECT s.TABLE_NAME AS tbl, s.INDEX_NAME AS name, s.SEQ_IN_INDEX AS seq,
+           s.NON_UNIQUE AS non_unique, s.INDEX_TYPE AS kind, s.EXPRESSION AS expr,
+           COALESCE(s.COLUMN_NAME, s.EXPRESSION) AS key_name,
+           CASE WHEN s.COLUMN_NAME IS NOT NULL THEN CONCAT(
+                    '`', REPLACE(s.COLUMN_NAME, '`', '``'), '`',
+                    IF(s.SUB_PART IS NULL OR s.INDEX_TYPE IN ('FULLTEXT','SPATIAL','RTREE'), '', CONCAT('(', s.SUB_PART, ')')),
+                    IF(s.COLLATION = 'D', ' DESC', ''))
+                ELSE CONCAT('(', s.EXPRESSION, ')', IF(s.COLLATION = 'D', ' DESC', ''))
+           END AS part_ddl
+    FROM information_schema.STATISTICS s
+    JOIN tables t ON t.sch = s.TABLE_SCHEMA AND t.tbl = s.TABLE_NAME
+    WHERE s.INDEX_NAME <> 'PRIMARY'
+), mysql_index_keys AS (
+    SELECT p.tbl, p.name, MAX(p.non_unique) AS non_unique, MAX(p.kind) AS kind, MAX(p.expr IS NOT NULL) AS has_expr,
+           CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(CAST(p.key_name AS CHAR(4096) CHARACTER SET utf8mb4)) ORDER BY p.seq SEPARATOR ','),
+                ']') AS JSON) AS cols,
+           GROUP_CONCAT(p.part_ddl ORDER BY p.seq SEPARATOR ', ') AS parts
+    FROM mysql_index_parts p
+    GROUP BY p.tbl, p.name
+), mysql_indexes AS (
+    -- GROUP_CONCAT is the only ordered array constructor MySQL 8 has, so entries
+    -- concatenate as JSON text and are parsed back once at the boundary.
+    SELECT k.tbl, CAST(CONCAT('[', GROUP_CONCAT(CAST(JSON_OBJECT(
+        'name', k.name, 'columns', k.cols,
+        'unique', CAST(IF(k.non_unique, 'false', 'true') AS JSON), 'primary', CAST('false' AS JSON),
+        'origin', IF(k.non_unique, 'explicit', 'unique'), 'partial', CAST('false' AS JSON), 'predicate', NULL,
+        'method', CASE LOWER(k.kind) WHEN 'rtree' THEN 'spatial' ELSE LOWER(k.kind) END,
+        'expressions', CAST(CASE WHEN k.has_expr THEN 'true' ELSE 'false' END AS JSON),
+        'constraint', NULL, 'keyParts', k.parts,
+        'definition', CONCAT(
+            'CREATE ', IF(k.non_unique, '', 'UNIQUE '),
+            CASE UPPER(k.kind) WHEN 'FULLTEXT' THEN 'FULLTEXT ' WHEN 'SPATIAL' THEN 'SPATIAL '
+                 WHEN 'RTREE' THEN 'SPATIAL ' ELSE '' END,
+            'INDEX ', '`', REPLACE(k.name, '`', '``'), '`',
+            CASE UPPER(k.kind) WHEN 'BTREE' THEN ' USING BTREE' WHEN 'HASH' THEN ' USING HASH'
+                 ELSE '' END,
+            ' ON ', '`', REPLACE(k.tbl, '`', '``'), '` (', k.parts, ')'
+        )
+    ) AS CHAR CHARACTER SET utf8mb4) ORDER BY k.name SEPARATOR ','), ']') AS JSON) AS items
+    FROM mysql_index_keys k
+    GROUP BY k.tbl
+)
+"""
+}

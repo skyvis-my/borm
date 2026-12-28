@@ -66,6 +66,7 @@ writer against something other than the Drizzle import path.
 | `basic.snapshot.json` | The smallest legal document: one table, `id` equal to the origin id, empty `prevIds`, and columns carrying only the four keys that are always written |
 | `full.snapshot.json` | Every section, including `policies` (which no supported Kit emits), an explicit composite primary key, RLS on a table, an expression index with `opclass`/`nullsFirst`, a sequence, roles, renames, and a view with `columns`, `using`, `tablespace` and `withNoData` |
 | `sqlite.snapshot.json` | `dialect: "sqlite"` with `schema: null` tables, autoincrement columns, and a unique constraint written without `nullsNotDistinct` |
+| `mysql.snapshot.json` | `dialect: "mysql"` with `schema: null` tables, inline `enum` and `decimal` types, a stored generated column, a `PRIMARY` key, unique and descending indexes, and `CHECK` clauses in the shape MySQL reports them |
 
 ## `invalid/`
 

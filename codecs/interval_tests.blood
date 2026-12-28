@@ -1,0 +1,93 @@
+namespace bf_codecs
+
+/// The text spelling this package writes, read back the way a `DataRow` hands it over.
+priv fn interval_via_text(v: Interval) -> Interval fails { Bad } {
+    let text = Interval.text(v)
+    read_interval(bytes_of(text), Format.Text)?
+}
+
+/// The binary three-field form, which carries a sign with no text rules to disagree about.
+priv fn interval_via_binary(v: Interval) -> Interval fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    write_interval(mut out, v, Format.Binary)
+    read_interval(out.view_of(), Format.Binary)?
+}
+
+test "interval text signs the clock part and never caps it at a day" {
+    assert Interval.text(Interval.build(0, 0, 0, 0, 0, 0, 0)) == "00:00:00"
+    assert Interval.text(Interval.build(0, 0, 0, 0, 0, 45, 0)) == "00:00:45"
+    assert Interval.text(Interval.build(0, 0, 0, 0, 0, -45, 0)) == "-00:00:45"
+    assert Interval.text(Interval.build(0, 0, 0, 0, 0, -1, -500000)) == "-00:00:01.5"
+    assert Interval.text(Interval.build(0, 0, 0, 0, -59, -59, -999999)) == "-00:59:59.999999"
+    assert Interval.text(Interval.build(0, 0, 0, 24, 0, 0, 0)) == "24:00:00"
+    assert Interval.text(Interval.build(0, 0, 0, 25, 30, 0, 0)) == "25:30:00"
+    assert Interval.text(Interval.build(0, 0, 0, -25, -30, 0, 0)) == "-25:30:00"
+    assert Interval.text(Interval.build(1, 2, 3, 25, 0, 0, 0)) == "1 year 2 mons 3 days 25:00:00"
+    assert Interval.hours(Interval.build(0, 0, 0, 25, 30, 0, 0)) == 25
+}
+
+test "interval round trips a negative subhour clock" {
+    let subhour = Interval.build(0, 0, 0, 0, 0, 45, 0)
+    assert interval_via_text(subhour)? == subhour
+    let under_hour = Interval.build(0, 0, 0, 0, 0, -45, 0)
+    assert read_interval(bytes_of("-00:00:45"), Format.Text)? == under_hour
+    assert interval_via_text(under_hour)? == under_hour
+    let half = Interval.build(0, 0, 0, 0, 0, -1, -500000)
+    assert interval_via_text(half)? == half
+    let widest = Interval.build(0, 0, 0, 0, -59, -59, -999999)
+    assert interval_via_text(widest)? == widest
+    // Only the clock carries the sign, so a positive day and month count must survive it.
+    let mixed = Interval.build(1, 2, 1, -1, 0, 0, 0)
+    let back = interval_via_text(mixed)?
+    assert back == mixed
+    assert back.days == 1
+    assert back.months == 14
+}
+
+test "interval round trips a clock past 24 hours" {
+    let day_plus_hour = Interval.build(0, 0, 0, 25, 30, 0, 0)
+    assert read_interval(bytes_of("25:30:00"), Format.Text)? == day_plus_hour
+    assert interval_via_text(day_plus_hour)? == day_plus_hour
+    let midnight = Interval.build(0, 0, 0, 24, 0, 0, 0)
+    assert interval_via_text(midnight)? == midnight
+    let kept = Interval.build(1, 2, 3, 25, 0, 0, 0)
+    let back = interval_via_text(kept)?
+    assert back == kept
+    assert back.months == 14
+    assert back.days == 3
+    let long = Interval.build(0, 0, 0, 24000, 0, 0, 0)
+    assert interval_via_text(long)? == long
+    let under_day = Interval.build(0, 0, 0, -25, -30, 0, 0)
+    assert read_interval(bytes_of("-25:30:00"), Format.Text)? == under_day
+    assert interval_via_text(under_day)? == under_day
+}
+
+test "interval binary already carries a signed clock past midnight" {
+    let under_hour = Interval.build(0, 0, 0, 0, 0, -45, 0)
+    assert interval_via_binary(under_hour)? == under_hour
+    let under_day = Interval.build(0, 0, 0, -25, -30, 0, 0)
+    assert interval_via_binary(under_day)? == under_day
+    let mixed = Interval.build(1, 2, 3, 25, 0, 0, 0)
+    assert interval_via_binary(mixed)? == mixed
+}
+
+test "interval ISO text keeps its sign past a day" {
+    assert read_interval(bytes_of("PT25H30M"), Format.Text)? == Interval.build(0, 0, 0, 25, 30, 0, 0)
+    assert read_interval(bytes_of("-PT25H30M"), Format.Text)? == Interval.build(0, 0, 0, -25, -30, 0, 0)
+    assert read_interval(bytes_of("-PT45S"), Format.Text)? == Interval.build(0, 0, 0, 0, 0, -45, 0)
+    assert read_interval(bytes_of("-PT1M30S"), Format.Text)? == Interval.build(0, 0, 0, 0, -1, -30, 0)
+    let whole = read_interval(bytes_of("-P1Y2M3DT4H"), Format.Text)?
+    assert whole == Interval.build(-1, -2, -3, -4, 0, 0, 0)
+    assert whole.months == 0 - 14
+    assert whole.days == 0 - 3
+}
+
+test "interval refuses malformed clock fields and overflow" {
+    for text in ["00:00:1x", "00:00:", "00:00:60", "00:00:-1", "00:00:0.0000001", "2562047789:00:00"] {
+        assert (try read_interval(bytes_of(text), Format.Text)).is_err()
+    }
+    for micros in [std.i64.MIN, std.i64.MAX] {
+        let value = Interval.of(0, 0, micros)
+        assert interval_via_text(value)? == value
+    }
+}

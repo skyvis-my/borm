@@ -1,0 +1,34 @@
+/// Per-connection abort registry shared by every copy of a transaction scope.
+/// Provide TxState.Live alongside the database, including for batch-only connections.
+/// Only failed transactions occupy a slot, until the owner's deferred rollback.
+namespace bf_transactions
+
+pub service TxState {
+    fn aborted(id: u64) -> bool
+    fn poison(id: u64) -> ()
+    fn finish(id: u64) -> ()
+}
+
+priv fn registry() -> std.sync.Mutex<Map<u64, bool>> {
+    std.sync.Mutex.new(Map.new())
+}
+
+pub layer TxState.Live: TxState {
+    let state: std.sync.Mutex<Map<u64, bool>> = registry()
+
+    fn aborted(id: u64) -> bool {
+        state.with(|mut ids: Map<u64, bool>| -> bool { ids.lookup(id) ?? false })
+    }
+
+    fn poison(id: u64) -> () {
+        state.with(|mut ids: Map<u64, bool>| -> () { ids.insert(id, true) })
+    }
+
+    fn finish(id: u64) -> () {
+        state.with(|mut ids: Map<u64, bool>| -> () { let _ = ids.remove(id) })
+    }
+}
+
+priv fn ensure_active(s: Scope) -> () needs { TxState } fails { Error } {
+    if s.tx() is .In(id) && TxState.aborted(id) { fail Error.TxAborted { tx_id: id } }
+}

@@ -254,12 +254,30 @@ priv fn stats_and_regression(mut results: Checks, gates: std.json.Value) fails {
     check(mut results, "regression results render and fail the overall verdict", render(shown).contains("regression check") && worst("PASS", "FAIL") == "FAIL")
 }
 
+priv fn budget_keeps_contract(gates: std.json.Value) -> bool {
+    let contract = number(get(gates, "limits"), "p50_overhead_pct_max")
+    for (_, over) in entries(get(gates, "budgets")) {
+        let relaxed = number(get(over, "limits"), "p50_overhead_pct_max")
+        if relaxed.is_finite() && relaxed > contract { return false }
+    }
+    true
+}
+
 priv fn run_checks(mut results: Checks, gates: std.json.Value) fails { AnalysisError } {
     let limits = get(gates, "limits")
     check(mut results, "the shipped four limits match the performance contract",
           number(limits, "p50_overhead_pct_max") == 0.5 && number(limits, "p95_overhead_pct_max") == 1.0 &&
           number(limits, "p99_overhead_pct_max") == 2.0 && number(limits, "throughput_ratio_min") == 0.99)
     check(mut results, "the shipped gates cover twelve workloads", get(gates, "required_workloads").len() == 12)
+    let workloads = names(get(gates, "required_workloads"))
+    let orphans: Vec<str> = []
+    for name in keys(get(gates, "budgets")) {
+        if name != "default" && !workloads.contains(name) { orphans.push(name.clone()) }
+    }
+    check(mut results, "the shipped gates require repeated rounds and budget known workloads only",
+          count(get(gates, "inconclusive"), "min_rounds") >= 2 &&
+          get(gates, "budgets").get_view("default").is_some() && orphans.is_empty())
+    check(mut results, "no shipped workload budget relaxes the median clause", budget_keeps_contract(gates))
     check(mut results, "verdicts have distinct exit statuses", exit_code("PASS") == 0 && exit_code("FAIL") == 1 && exit_code("INCONCLUSIVE") == 2)
     check(mut results, "integrity failures outrank inconclusive performance", worst("INCONCLUSIVE", "FAIL") == "FAIL" && worst("PASS", "INCONCLUSIVE") == "INCONCLUSIVE")
     let local = fixture_gates(gates)

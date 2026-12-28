@@ -1,0 +1,75 @@
+namespace bf_diff
+
+priv fn stmts_for(steps: [Change], kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for change in steps {
+        if change.kind == kind {
+            out.push(change.sql.clone())
+        }
+    }
+    out
+}
+
+priv fn plan_has_kind(steps: [Change], kind: str) -> bool {
+    for change in steps {
+        if change.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plan_text(steps: [Change]) -> str {
+    let out: Vec<str> = []
+    for change in steps {
+        out.push(change.sql.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+test "an in-place primary key retype never drops the column or replaces the key" {
+    let before = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"account\",\"columns\":[{\"name\":\"id\",\"type\":\"bigint\",\"nullable\":false},{\"name\":\"mail\",\"type\":\"text\"}],\"primaryKey\":[\"id\"]}]}"
+    let after = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"account\",\"columns\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":false},{\"name\":\"mail\",\"type\":\"text\"}],\"primaryKey\":[\"id\"]}]}"
+    let steps = decode_steps(plan_with(before, after, "{}", true, [3, 35])?)?
+    assert steps.len() == 1
+    assert steps[0].kind == "alter_column_type"
+    assert steps[0].destructive
+    assert steps[0].sql == "ALTER TABLE \"account\" ALTER COLUMN \"id\" SET DATA TYPE integer USING \"id\"::integer"
+    assert !plan_has_kind(steps, "add_column") && !plan_has_kind(steps, "backfill")
+    assert !plan_has_kind(steps, "drop_column") && !plan_has_kind(steps, "rename_column")
+    assert !plan_has_kind(steps, "drop_primary_key") && !plan_has_kind(steps, "add_primary_key")
+    assert !plan_text(steps).contains("__expansion_tmp") && !plan_text(steps).contains("DROP COLUMN")
+}
+
+test "expand_contract retypes indexed PostgreSQL columns directly and stages the rest" {
+    let before = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":false},{\"name\":\"email\",\"type\":\"varchar(255)\",\"nullable\":false},{\"name\":\"score\",\"type\":\"integer\",\"nullable\":false},{\"name\":\"note\",\"type\":\"text\"}],\"primaryKey\":[\"id\"],\"indexes\":[{\"name\":\"uq_email\",\"columns\":[\"email\"],\"unique\":true},{\"name\":\"ix_score\",\"columns\":[\"score\",\"id\"]}]}]}"
+    let after = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"integer\",\"nullable\":false},{\"name\":\"email\",\"type\":\"varchar(64)\",\"nullable\":false},{\"name\":\"score\",\"type\":\"bigint\",\"nullable\":false},{\"name\":\"note\",\"type\":\"varchar(64)\"}],\"primaryKey\":[\"id\"],\"indexes\":[{\"name\":\"uq_email\",\"columns\":[\"email\"],\"unique\":true},{\"name\":\"ix_score\",\"columns\":[\"score\",\"id\"]}]}]}"
+    let steps = decode_steps(plan_with(before, after, "{}", true, [3, 35])?)?
+    let alters = stmts_for(steps, "alter_column_type")
+    assert alters.len() == 2
+    assert alters.contains("ALTER TABLE \"t\" ALTER COLUMN \"email\" SET DATA TYPE varchar(64) USING \"email\"::varchar(64)")
+    assert alters.contains("ALTER TABLE \"t\" ALTER COLUMN \"score\" SET DATA TYPE bigint USING \"score\"::bigint")
+    for change in steps {
+        if change.kind == "alter_column_type" {
+            assert change.destructive == change.sql.contains("varchar(64)")
+        }
+    }
+    let text = plan_text(steps)
+    assert !text.contains("DROP COLUMN \"email\"") && !text.contains("DROP COLUMN \"score\"")
+    assert !text.contains("ADD COLUMN \"email__expansion_tmp\"") && !text.contains("ADD COLUMN \"score__expansion_tmp\"")
+    let staged = stmts_for(steps, "add_column")
+    assert staged.len() == 1
+    assert staged[0] == "ALTER TABLE \"t\" ADD COLUMN \"note__expansion_tmp\" varchar(64)"
+    let fills = stmts_for(steps, "backfill")
+    assert fills.len() == 1
+    assert fills[0] == "UPDATE \"t\" SET \"note__expansion_tmp\" = CAST(\"note\" AS varchar(64))"
+    let drops = stmts_for(steps, "drop_column")
+    assert drops.len() == 1
+    assert drops[0] == "ALTER TABLE \"t\" DROP COLUMN \"note\""
+    let moves = stmts_for(steps, "rename_column")
+    assert moves.len() == 1
+    assert moves[0] == "ALTER TABLE \"t\" RENAME COLUMN \"note__expansion_tmp\" TO \"note\""
+    assert steps.len() == 6
+    assert !plan_has_kind(steps, "drop_index") && !plan_has_kind(steps, "create_index")
+    assert !plan_has_kind(steps, "rename_index") && !plan_has_kind(steps, "drop_primary_key")
+}

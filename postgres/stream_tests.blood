@@ -47,8 +47,7 @@ test "aborting a half-read cursor leaves no transaction open" {
             .Failed{ conn: back, error } => {
                 let _ = error
                 pg.Conn.close(move back)
-                assert false
-            },
+                assert false            },
             .Opened(cur) => {
                 let (count, seen, spent, back) = peek(move cur)?
                 defer pg.Conn.close(move back)
@@ -153,4 +152,200 @@ priv fn peek(move cur: Cursor) -> (u64, u64, bool, pg.Conn) needs { std.sys.Net,
     let seen: u64 = cur.rows()
     let spent: bool = cur.is_drained()
     (count, seen, spent, cur.abort())
+}
+
+test "a fold drains a cursor in bounded batches and returns a live connection" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "streamd")?
+        let seq: Stmt = Stmt.of("SELECT n, n * 2 AS doubled FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(1000000)], 4096)
+        let made: Fold<u64> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.fold(0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+                acc += row_u64(row, 0)
+                .Next
+            })
+        }
+        let (sum, rows, batches, held) = expect_done(move made, .Exhausted)?
+        defer pg.Conn.close(move held)
+        assert sum == 500000500000
+        assert rows == 1000000
+        // Twenty rows out of a seven-row fetch is three round trips, not twenty, and not one blob.
+        assert batches == 245
+        assert is_usable(held)
+        assert i64_cell(query_sql(mut held, "SELECT count(*) FROM bf_kv_streamd", [])?, 0, 0)? == 3
+    }
+}
+
+test "a fold that stops early hands back a connection with nothing open" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "streame")?
+        let seq: Stmt = Stmt.of("SELECT n FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(400)], 5)
+        let first: Fold<Vec<u64>> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.fold(Vec<u64>.new(), 0, |mut acc: Vec<u64>, move row: Vec<Option<Vec<u8>>>| -> Step {
+                acc.push(row_u64(row, 0))
+                if acc.len() >= 3 { .Stop } else { .Next }
+            })
+        }
+        let (seen, rows, batches, held) = expect_vec(move first)?
+        assert seen.len() == 3
+        assert seen[0] == 1
+        assert seen[2] == 3
+        // Stopping at row three of a five-row batch ends the whole read, not just the batch.
+        assert rows == 3
+        assert batches == 1
+        assert pg.Conn.tx_status(held) is .Idle
+        // The same connection streams again: the abandoned cursor left nothing behind.
+        let again: CursorOpen = Cursor.open(move held, seq, [bind.i64(7)], 4)
+        let second: Fold<u64> = match move again {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.fold(0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+                acc += row_u64(row, 0)
+                .Next
+            })
+        }
+        let (total, count2, trips, reuse) = expect_done(move second, .Exhausted)?
+        defer pg.Conn.close(move reuse)
+        assert total == 28
+        assert count2 == 7
+        assert trips == 2
+        assert is_usable(reuse)
+    }
+}
+
+test "a fold bounded by a row cap stops at the cap" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "streamf")?
+        let seq: Stmt = Stmt.of("SELECT n FROM generate_series(1, $1) AS n ORDER BY n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(50)], 8)
+        let made: Fold<u64> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.fold(0, 5, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+                acc += row_u64(row, 0)
+                .Next
+            })
+        }
+        let (sum, rows, batches, held) = expect_done(move made, .Capped)?
+        defer pg.Conn.close(move held)
+        assert sum == 15
+        assert rows == 5
+        assert batches == 1
+        assert is_usable(held)
+    }
+}
+
+test "a fold whose fetch fails rolls the cursor back and returns the connection" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let seed: pg.Conn = test_conn()?
+        defer pg.Conn.close(move seed)
+        setup(mut seed, "streamg")?
+        // Rows 1..4 read cleanly; row 5 divides by zero, so the failure lands mid-stream, inside the
+        // cursor's transaction block.
+        let seq: Stmt = Stmt.of("SELECT CASE WHEN n = 5 THEN 1 / (n - 5) ELSE n END FROM generate_series(1, $1) AS n")?
+        let conn: pg.Conn = test_conn()?
+        let opened: CursorOpen = Cursor.open(move conn, seq, [bind.i64(12)], 2)
+        let made: Fold<u64> = match move opened {
+            .Failed{ conn: back, error } => {
+                pg.Conn.close(move back)
+                fail error
+            },
+            .Opened(cur) => cur.fold(0, 0, |mut acc: u64, move row: Vec<Option<Vec<u8>>>| -> Step {
+                acc += row_u64(row, 0)
+                .Next
+            })
+        }
+        let (sum, rows, batches, err, held) = expect_failed(move made)
+        defer pg.Conn.close(move held)
+        assert sum == 10
+        assert rows == 4
+        assert batches == 2
+        assert is_sqlstate(err, "22012")
+        // The aborted transaction is gone, not merely reported: the connection takes new work again.
+        assert pg.Conn.tx_status(held) is .Idle
+        assert is_usable(held)
+        assert i64_cell(query_sql(mut held, "SELECT 7::bigint", [])?, 0, 0)? == 7
+    }
+}
+
+/// Column `col` of a streamed row as a `u64`, `0` when the cell is absent, `NULL` or unparseable.
+priv fn row_u64(row: Vec<Option<Vec<u8>>>, col: u64) -> u64 {
+    match row.get_view(col) {
+        .Some(.Some(bytes)) => {
+            let made: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+            match move made {
+                .Ok(text) => (pg.decode_i64(text) ?? 0).to_u64(),
+                .Err(_) => 0
+            }
+        },
+        _ => 0
+    }
+}
+
+/// A fold that ended cleanly: accumulator, row count, batch count and the connection back.
+priv fn expect_done(move made: Fold<u64>, expected: FoldEnd) -> (u64, u64, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    match move made {
+        .Done{ acc, rows, batches, end, conn } => {
+            assert end == expected
+            (acc, rows, batches, conn)
+        },
+        .Failed{ acc, rows, batches, conn, error } => {
+            pg.Conn.close(move conn)
+            let _ = (acc, rows, batches)
+            fail error
+        }
+    }
+}
+
+/// A cleanly ended fold over a `Vec<u64>` accumulator, checking it stopped early.
+priv fn expect_vec(move made: Fold<Vec<u64>>) -> (Vec<u64>, u64, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    match move made {
+        .Done{ acc, rows, batches, end, conn } => {
+            assert end is .Early
+            (acc, rows, batches, conn)
+        },
+        .Failed{ acc, rows, batches, conn, error } => {
+            pg.Conn.close(move conn)
+            let _ = (acc, rows, batches)
+            fail error
+        }
+    }
+}
+
+/// A fold whose stream failed: the partial fold, the error and the connection it rolled back with.
+priv fn expect_failed(move made: Fold<u64>) -> (u64, u64, u64, pg.Error, pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    match move made {
+        .Done{ acc, rows, batches, end, conn } => {
+            pg.Conn.close(move conn)
+            let _ = (acc, rows, batches, end)
+            assert false
+        },
+        .Failed{ acc, rows, batches, conn, error } => (acc, rows, batches, error, conn)
+    }
 }

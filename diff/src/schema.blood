@@ -19,10 +19,11 @@ priv fn invalid(detail: str) -> Error {
 priv enum Dialect {
     SQLite,
     Postgres,
+    MySQL,
 }
 
 priv fn dialect_name(dialect: Dialect) -> str {
-    if dialect == .SQLite { "sqlite" } else { "postgresql" }
+    if dialect == .SQLite { "sqlite" } else if dialect == .MySQL { "mysql" } else { "postgresql" }
 }
 
 priv struct Column {
@@ -31,6 +32,7 @@ priv struct Column {
     nullable: bool,
     default_sql: str,
     auto_increment: bool,
+    generated_sql: str = "",
 }
 
 priv struct Index {
@@ -38,6 +40,7 @@ priv struct Index {
     columns: Vec<str>,
     unique: bool,
     predicate: str,
+    parts: str = "",
 }
 
 priv struct PrimaryKey {
@@ -54,6 +57,11 @@ priv struct ForeignKey {
     on_update: str,
 }
 
+priv struct Trigger {
+    name: str,
+    sql: str,
+}
+
 priv struct Table {
     name: str,
     schema_name: str,
@@ -61,6 +69,8 @@ priv struct Table {
     primary: PrimaryKey,
     indexes: Vec<Index>,
     foreign: Vec<ForeignKey>,
+    checks: Vec<MyCheck> = [],
+    triggers: Vec<Trigger> = [],
 }
 
 priv struct Schema {
@@ -356,7 +366,7 @@ priv fn read_column(raw: std.json.Value, where: str, dialect: Dialect) -> Column
             fail invalid("$where is empty")
         }
         let declared = if parts.len() > 1 { std.text.join(parts.slice(1, parts.len()), " ") } else { "text" }
-        type_parts(declared)?
+        validate_type(dialect, declared)?
         return Column {
             name: identifier(.Str { value: parts[0].clone() }, "$where.\"name\"")?,
             declared: declared,
@@ -369,11 +379,12 @@ priv fn read_column(raw: std.json.Value, where: str, dialect: Dialect) -> Column
         fail invalid("$where must be an object")
     }
     let name = identifier(pick(raw, ["name"]), "$where.\"name\"")?
-    let declared = squash(nullable_string(pick(raw, ["type", "dataType", "data_type"]), "$where.\"type\"")?)
+    let spelling = nullable_string(pick(raw, ["type", "dataType", "data_type"]), "$where.\"type\"")?
+    let declared = if dialect == .MySQL { spelling.trim().clone() } else { squash(spelling) }
     if declared.is_empty() {
         fail invalid("$where.\"type\" is required")
     }
-    type_parts(declared)?
+    validate_type(dialect, declared)?
     let nullable = if raw.get_view("nullable") is .Some(flag) {
         read_bool(flag, "$where.\"nullable\"", true)?
     } else {
@@ -384,7 +395,8 @@ priv fn read_column(raw: std.json.Value, where: str, dialect: Dialect) -> Column
         declared: declared,
         nullable: nullable,
         default_sql: default_value(dialect, pick(raw, ["default", "defaultValue"]), "$where.\"default\"")?,
-        auto_increment: read_bool(pick(raw, ["autoIncrement", "auto_increment", "identity"]), "$where.\"autoIncrement\"", false)?,
+        generated_sql: if dialect == .MySQL { mysql_generated(raw)? } else { "" },
+        auto_increment: read_bool(pick(raw, ["autoIncrement", "autoincrement", "auto_increment", "identity"]), "$where.\"autoIncrement\"", false)?,
     }
 }
 
@@ -407,7 +419,7 @@ priv fn truncate_name(name: str) -> str {
 }
 
 priv fn index_signature(index: Index) -> str {
-    "${std.json.encode(lower_names(index.columns))}|${index.unique}|${std.text.lower(index.predicate.trim())}"
+    "${std.json.encode(lower_names(index.columns))}|${index.unique}|${index.parts}|${std.text.lower(index.predicate.trim())}"
 }
 
 priv fn foreign_signature(key: ForeignKey) -> str {
@@ -432,7 +444,7 @@ priv fn referential_action(value: std.json.Value, where: str) -> str fails { Err
     }
 }
 
-priv fn read_indexes(raw: std.json.Value, table: str, where: str) -> Vec<Index> fails { Error } {
+priv fn read_indexes(raw: std.json.Value, table: str, where: str, dialect: Dialect) -> Vec<Index> fails { Error } {
     let out: Vec<Index> = []
     let signatures: Set<str> = Set.new()
     let names: Set<str> = Set.new()
@@ -457,8 +469,9 @@ priv fn read_indexes(raw: std.json.Value, table: str, where: str) -> Vec<Index> 
         let name = if explicit.is_empty() { truncate_name("${table}_${std.text.join(lower_names(columns), "_")}_$kind") } else { explicit }
         let index = Index {
             name: name.clone(),
-            columns: columns,
+            columns: columns.clone(),
             unique: unique,
+            parts: if dialect == .MySQL { mysql_index_parts(item, columns)? } else { "" },
             predicate: nullable_string(pick(item, ["where", "predicate"]), "$path.\"where\"")?,
         }
         if !signatures.insert(index_signature(index)) {
@@ -517,6 +530,88 @@ priv fn read_foreign(raw: std.json.Value, where: str) -> Vec<ForeignKey> fails {
     out
 }
 
+priv fn unquote_name(token: str) -> str {
+    if token.len() < 2 {
+        return token.clone()
+    }
+    let open = token.byte(0)
+    let close: u8 = if open == 34 { 34 } else if open == 96 { 96 } else if open == 91 { 93 } else { 0 }
+    if close == 0 || token.byte(token.len() - 1) != close {
+        return token.clone()
+    }
+    token[1..token.len() - 1].clone()
+}
+
+priv fn body_offset(words: [str]) -> u64 {
+    for i in 0..words.len() {
+        if std.text.lower(words[i]) == "begin" {
+            return i
+        }
+    }
+    words.len()
+}
+
+priv fn trigger_host(words: [str], until: u64) -> str {
+    for i in 3..until {
+        if std.text.lower(words[i]) == "on" && i + 1 < until {
+            return std.text.lower(unquote_name(words[i + 1]))
+        }
+    }
+    ""
+}
+
+/// Read one declared trigger. Only the header of the statement is interpreted, so a
+/// `BEGIN ... END` body keeps its semicolons while a stacked statement is still refused.
+priv fn read_trigger(sql: str, table: str, where: str) -> Trigger fails { Error } {
+    let text = sql.trim()
+    let words = std.text.split_whitespace(text)
+    let begin = body_offset(words)
+    if begin < 4 || begin + 1 >= words.len() {
+        fail invalid("$where for table '$table' must be a complete CREATE TRIGGER statement with a BEGIN ... END body")
+    }
+    let head = std.text.join(words.slice(0, begin), " ")
+    let lower = std.text.lower(head)
+    if !lower.starts_with("create trigger") || lower.contains(";") || lower.contains("--") ||
+       lower.contains("/*") || lower.contains(" if ") {
+        fail invalid("$where for table '$table' must be one plain CREATE TRIGGER statement; comments, conditional DDL and stacked statements belong in custom SQL")
+    }
+    let name = identifier(std.json.Value.Str { value: unquote_name(words[2]) }, "$where trigger name")?
+    if trigger_host(words, begin) != std.text.lower(table) {
+        fail invalid("$where '$name' must be defined on table '$table'; triggers on other tables or views need custom SQL")
+    }
+    Trigger { name: name, sql: text }
+}
+
+priv fn read_triggers(raw: std.json.Value, table: str, where: str) -> Vec<Trigger> fails { Error } {
+    let out: Vec<Trigger> = []
+    let seen: Set<str> = Set.new()
+    for item in named(raw, where)? {
+        let value = item.value.clone()
+        let path = "$where '${item.key}'"
+        let sql = if value.is_object() {
+            nullable_string(first_value(value, ["sql", "definition", "body"]), path)?
+        } else {
+            nullable_string(value, path)?
+        }
+        if sql.trim().is_empty() {
+            fail invalid("$where trigger for table '$table' needs its CREATE TRIGGER text so a rebuild can restore it")
+        }
+        let trigger = read_trigger(sql, table, "$where")?
+        let claimed = optional_name(first_value(value, ["name"]), path)?
+        if !item.key.is_empty() && !same_name(item.key, trigger.name) {
+            fail invalid("$where key '${item.key}' disagrees with the trigger name '${trigger.name}' in its statement")
+        }
+        if !claimed.is_empty() && !same_name(claimed, trigger.name) {
+            fail invalid("$where name '$claimed' disagrees with the trigger name '${trigger.name}' in its statement")
+        }
+        if !seen.insert(std.text.lower(trigger.name)) {
+            fail invalid("table '$table' declares trigger '${trigger.name}' twice")
+        }
+        out.push(trigger)
+    }
+    out
+}
+
 priv fn add_unique(mut indexes: Vec<Index>, table: str, columns: Vec<str>, explicit: str) {
     let name = if explicit.is_empty() { "${table}_${std.text.join(lower_names(columns), "_")}_unique" } else { explicit.clone() }
     for index in indexes {
@@ -534,6 +629,9 @@ priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_nam
     let actual = if mapped_name.is_empty() { pick(raw, ["name", "tableName"]) } else { std.json.Value.Str { value: mapped_name.clone() } }
     let name = identifier(actual, "$where.\"name\"")?
     let schema_name = optional_name(pick(raw, ["schema", "namespace"]), "$where.\"schema\"")?
+    if dialect == .MySQL && (!schema_name.is_empty() || pick(raw, ["kind"]).as_str() == .Some("view")) {
+        fail invalid("MySQL diff requires unqualified base tables; handle views separately")
+    }
     let columns: Vec<Column> = []
     let flagged: Vec<str> = []
     let unique_columns: Vec<str> = []
@@ -579,7 +677,7 @@ priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_nam
             }
         }
     }
-    let indexes = read_indexes(raw_indexes, name, "$where.\"indexes\"")?
+    let indexes = read_indexes(raw_indexes, name, "$where.\"indexes\"", dialect)?
     for column in unique_columns {
         add_unique(mut indexes, name, [column.clone()], "")
     }
@@ -592,6 +690,7 @@ priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_nam
         }
     }
     for index in indexes {
+        if dialect == .MySQL && !index.predicate.is_empty() { fail invalid("MySQL does not support partial indexes") }
         for column in index.columns {
             if !by_name.contains(std.text.lower(column)) {
                 fail invalid("index '${index.name}' on table '$name' references unknown column '$column'")
@@ -599,6 +698,12 @@ priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_nam
         }
     }
     let foreign = read_foreign(pick(raw, ["foreignKeys", "foreign_key"]), "$where.\"foreignKeys\"")?
+    if dialect == .MySQL {
+        for i in 0..foreign.len() {
+            if foreign[i].on_delete.is_empty() || foreign[i].on_delete == "NO ACTION" { foreign[i].on_delete = "RESTRICT" }
+            if foreign[i].on_update.is_empty() || foreign[i].on_update == "NO ACTION" { foreign[i].on_update = "RESTRICT" }
+        }
+    }
     for fk in foreign {
         for column in fk.columns {
             if !by_name.contains(std.text.lower(column)) {
@@ -622,7 +727,31 @@ priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_nam
             }
         }
     }
+    if dialect == .MySQL {
+        let auto = false
+        for i in 0..columns.len() {
+            if lower_names(primary.columns).contains(std.text.lower(columns[i].name)) { columns[i].nullable = false }
+            if !columns[i].generated_sql.is_empty() && (columns[i].auto_increment || !columns[i].default_sql.is_empty()) {
+                fail invalid("generated columns cannot have a default or AUTO_INCREMENT on $name")
+            }
+            if !columns[i].auto_increment { continue }
+            if auto || !columns[i].default_sql.is_empty() { fail invalid("invalid AUTO_INCREMENT on $name") }
+            auto = true
+            columns[i].nullable = false
+            let keyed = !primary.columns.is_empty() && same_name(primary.columns[0], columns[i].name)
+            for index in indexes {
+                if same_name(index.columns[0], columns[i].name) { keyed = true }
+            }
+            if !keyed { fail invalid("AUTO_INCREMENT must lead a key on $name") }
+        }
+    }
+    let triggers = read_triggers(pick(raw, ["triggers"]), name, "$where.\"triggers\"")?
+    if !triggers.is_empty() && dialect != .SQLite {
+        fail invalid("only SQLite tables may declare triggers in a diff document; keep ${dialect_name(dialect)} triggers in custom SQL")
+    }
     Table {
+        checks: if dialect == .MySQL { mysql_checks(raw)? } else { [] },
+        triggers: triggers,
         name: name,
         schema_name: if dialect == .Postgres { schema_name } else { "" },
         columns: columns,
@@ -643,9 +772,10 @@ priv fn parse_schema(document: str) -> Schema fails { Error } {
     }
     let dialect_text = nullable_string(raw_dialect, "schema \"dialect\"")?
     let dialect: Dialect = match std.text.lower(dialect_text.trim()) {
+        "mysql" => .MySQL,
         "sqlite" | "d1" | "libsql" | "bun-sqlite" | "better-sqlite3" | "turso" => .SQLite,
         "postgres" | "pg" | "postgresql" | "neon" | "supabase" => .Postgres,
-        _ => fail invalid("unsupported dialect '$dialect_text'; expected one of: better-sqlite3, bun-sqlite, d1, libsql, neon, pg, postgres, postgresql, sqlite, supabase, turso"),
+        _ => fail invalid("unsupported dialect '$dialect_text'; expected one of: better-sqlite3, bun-sqlite, d1, libsql, mysql, neon, pg, postgres, postgresql, sqlite, supabase, turso"),
     }
     let schema = Schema { dialect: dialect, tables: [] }
     let table_names: Set<str> = Set.new()

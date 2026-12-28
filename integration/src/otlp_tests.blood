@@ -1,0 +1,160 @@
+namespace bf_integration
+
+priv fn opts() -> OtlpOptions {
+    OtlpOptions { service_name: "borm" }
+}
+
+priv fn hand(name: str, keys: [str], values: [str]) -> Span {
+    let fields: Vec<SpanField> = []
+    loop (i: u64 = 0) {
+        if i >= keys.len() { break }
+        fields.push(SpanField { key: keys[i].clone(), value: values[i].clone() })
+        continue(i + 1)
+    }
+    Span { name: name.clone(), fields }
+}
+
+priv fn ids() -> Span {
+    hand("bf.statement",
+        ["trace.id", "trace.span", "bf.statement", "bf.statement.duration_ns"],
+        ["0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", "notice.pending", "4000"])
+}
+
+priv fn spans(text: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    std.json.Value.parse(text)?.get("resourceSpans")?.at(0)?.get("scopeSpans")?.at(0)?.get("spans")?
+}
+
+priv fn span_at(text: str, index: u64) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    spans(text)?.at(index)?
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str {
+    (value.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn number_of(value: std.json.Value, key: str) -> u64 {
+    (value.get(key) ?? .Null).as_u64() ?? 0
+}
+
+priv fn attr(span: std.json.Value, key: str) -> str {
+    let list = span.get("attributes") ?? .Null
+    for i in 0..list.len() {
+        let pair = list.at(i) ?? .Null
+        if text_of(pair, "key") == key { return text_of(pair.get("value") ?? .Null, "stringValue") }
+    }
+    ""
+}
+
+priv fn refused(move span: OtlpSpan) -> bool {
+    let output: Option<str> = try otlp_export([span], opts())
+    output.is_none()
+}
+
+test "a request span exports as an OTLP resource span" {
+    let scope = RequestScope.checked(RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(2000000000) })?
+    let request = Request.begin(scope, Tenancy.new("harbour-1", "tenant_ro")?,
+        TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?, 4)?
+    let plan = Ordered.parse("select state from guest_notice_outbox where deal_id=$1::uuid")?
+    let statement = request.note(Step { label: "notice.pending", plan, tenant: "harbour-1", at_ns: 1000000000, rows: 2, duration_ns: 4000 })?
+    let carrier = request.carrier()
+    let doc = otlp_export([
+        OtlpSpan.elapsed(statement.as_child("b7ad6b7169203332")?, 1700000000000000000)?,
+        OtlpSpan.closed(carrier, 1700000000000000000, 1700000000000500000)
+    ], opts())?
+    let first = span_at(doc, 0)?
+    assert text_of(first, "traceId") == "0af7651916cd43dd8448eb211c80319c"
+    assert text_of(first, "spanId") == "b7ad6b7169203332"
+    assert text_of(first, "parentSpanId") == "b7ad6b7169203331"
+    assert text_of(first, "name") == "bf.statement"
+    assert text_of(first, "startTimeUnixNano") == "1700000000000000000"
+    assert text_of(first, "endTimeUnixNano") == "1700000000000004000"
+    assert number_of(first, "kind") == 3
+    assert number_of(span_at(doc, 1)?, "kind") == 2
+    assert attr(first, "bf.statement") == "notice.pending"
+    assert attr(first, "bf.statement.binds") == "1"
+    assert attr(span_at(doc, 1)?, "bf.correlation_id") == "6f6f6f6f-0000-4000-8000-000000000001"
+    let group = std.json.Value.parse(doc)?.get("resourceSpans")?.at(0)?
+    assert group.get("resource")?.get("attributes")?.len() == 1
+    assert attr(group.get("resource")?, "service.name") == "borm"
+    assert text_of(group.get("scopeSpans")?.at(0)?.get("scope")?, "name") == "bf_integration"
+    assert text_of(group.get("scopeSpans")?.at(0)?.get("scope")?, "version") == "0.1.0"
+    assert !doc.contains("guest_notice_outbox")
+    assert !doc.contains("seller")
+}
+
+test "structure carries what attributes must not repeat" {
+    let ctx = TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?.child("00f067aa0ba902b7")?
+    let span = hand("bf.statement",
+        ["trace.id", "trace.span", "trace.parent", "trace.sampled", "trace.traceparent", "bf.statement.duration_ns"],
+        [ctx.trace_id, ctx.span_id, ctx.parent_id, "true", ctx.to_traceparent(), "10"])
+    let doc = otlp_export([OtlpSpan.elapsed(span, 1700000000000000000)?], opts())?
+    assert text_of(span_at(doc, 0)?, "parentSpanId") == "b7ad6b7169203331"
+    assert number_of(span_at(doc, 0)?, "flags") == 1
+    for key in ["trace.id", "trace.span", "trace.parent", "trace.sampled", "trace.traceparent"] {
+        assert attr(span_at(doc, 0)?, key) == ""
+    }
+    assert spans(otlp_export([OtlpSpan.elapsed(ids(), 1700000000000000000)?], opts())?)?.len() == 1
+    assert !otlp_export([OtlpSpan.elapsed(ids(), 1700000000000000000)?], opts())?.contains("parentSpanId")
+}
+
+test "invalid IDs and impossible time windows fail before export" {
+    let bad = hand("bf.statement", ["trace.id", "trace.span"], [ZERO_TRACE_ID, "b7ad6b7169203331"])
+    assert refused(OtlpSpan.closed(bad, 1000, 5000))
+    assert refused(OtlpSpan.closed(ids(), 0, 5000))
+    assert refused(OtlpSpan.closed(ids(), 5000, 4000))
+    assert refused(OtlpSpan.closed(ids(), 1000, 4999))
+    assert !refused(OtlpSpan.closed(ids(), 1000, 5000))
+}
+
+test "statement text and actor-shaped keys are redacted" {
+    let risky = hand("bf.statement",
+        ["trace.id", "trace.span", "db.statement", "db.statement.binds", "bf.actor", "app.authorization.token", "bf.tenant", "bf.statement.digest"],
+        ["0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", "select secret from users where email='seller@harbour.example.test'",
+         "hunter2", "seller@harbour.example.test", "Bearer abc.def", "harbour-1", "9a3f0c14d2b71e60"])
+    let doc = otlp_export([OtlpSpan.closed(risky, 1700000000000000000, 1700000000000000010)], opts())?
+    let span = span_at(doc, 0)?
+    for key in ["db.statement", "db.statement.binds", "bf.actor", "app.authorization.token"] {
+        assert attr(span, key) == REDACTED
+    }
+    assert attr(span, "bf.tenant") == "harbour-1"
+    assert attr(span, "bf.statement.digest") == "9a3f0c14d2b71e60"
+    assert !doc.contains("select")
+    assert !doc.contains("seller")
+    assert !doc.contains("hunter2")
+    assert !doc.contains("Bearer")
+}
+
+test "oversized values are redacted and malformed keys are refused" {
+    let long = hand("bf.statement", ["trace.id", "trace.span", "bf.tenant"],
+        ["0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", std.text.repeat("t", 257)])
+    let doc = otlp_export([OtlpSpan.closed(long, 1000, 2000)], opts())?
+    assert attr(span_at(doc, 0)?, "bf.tenant") == REDACTED
+    let raised = otlp_export([OtlpSpan.closed(long, 1000, 2000)], OtlpOptions { service_name: "borm", max_attr_len: 512 })?
+    assert attr(span_at(raised, 0)?, "bf.tenant").len() == 257
+
+    let invalid = hand("bf.statement", ["trace.id", "trace.span", "a\nb"],
+        ["0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", "x"])
+    assert refused(OtlpSpan.closed(invalid, 1000, 2000))
+}
+
+test "status codes follow the recorded outcome only" {
+    let failed = hand("bf.statement", ["trace.id", "trace.span", "bf.statement.status"],
+        ["0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", "failed"])
+    let ok = hand("bf.statement", ["trace.id", "trace.span", "bf.statement.status"],
+        ["0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203332", "ok"])
+    let doc = otlp_export([OtlpSpan.closed(failed, 1000, 2000), OtlpSpan.closed(ok, 1000, 2000)], opts())?
+    assert number_of(span_at(doc, 0)?.get("status")?, "code") == 2
+    assert number_of(span_at(doc, 1)?.get("status")?, "code") == 0
+    assert !doc.contains("\"message\"")
+}
+
+test "an empty batch encodes without a fabricated span" {
+    assert otlp_export([], opts())? == "{\"resourceSpans\":[]}"
+}
+
+test "an export refuses two records with the same trace and span identifiers" {
+    let a = OtlpSpan.elapsed(ids(), 1700000000000000000)?
+    let b = OtlpSpan.elapsed(ids(), 1700000000000000010)?
+    let output: Option<str> = try otlp_export([a, b], opts())
+    assert output.is_none()
+}

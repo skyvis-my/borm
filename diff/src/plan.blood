@@ -23,8 +23,9 @@ priv fn rename_hints(before: Schema, after: Schema, renames: RenameMap) -> Map<s
     hints
 }
 
-priv fn change_table(mut changes: Vec<Change>, dialect: Dialect, source: Table, target: Table, renames: RenameMap,
-                     options: PlanOptions, hints: Map<str, str>, detached: Set<str>) -> bool {
+priv fn change_table(mut changes: Vec<Change>, before: Schema, after: Schema, dialect: Dialect,
+                     source: Table, target: Table, renames: RenameMap,
+                     options: PlanOptions, hints: Map<str, str>, detached: Set<str>) -> bool fails { Error } {
     let columns = match_columns(source, target, renames)
     let primary_changed = lower_names(source.primary.columns) != lower_names(target.primary.columns)
     let keys = match_foreign(source, target, renames)
@@ -42,7 +43,7 @@ priv fn change_table(mut changes: Vec<Change>, dialect: Dialect, source: Table, 
             for fk in removed {
                 lost.push("the foreign key (${std.text.join(fk.columns, ", ")}) to ${fk.ref_table}(${std.text.join(fk.ref_columns, ", ")})")
             }
-            rebuild_sqlite(mut changes, source, target, columns.kept, columns.dropped, lost, reasons)
+            rebuild_sqlite(mut changes, source, target, columns.kept, columns.dropped, lost, reasons)?
             return true
         }
     }
@@ -50,8 +51,13 @@ priv fn change_table(mut changes: Vec<Change>, dialect: Dialect, source: Table, 
     for i in columns.added {
         add_column(mut changes, dialect, target, target.columns[i])
     }
+    let pinned = if dialect == .Postgres && options.expand_contract {
+        pinned_columns(before, after, source, target)
+    } else {
+        Set.new<str>()
+    }
     for pair in columns.kept {
-        alter_columns(mut changes, dialect, target, source.columns[pair.source], target.columns[pair.target], options.expand_contract)
+        alter_columns(mut changes, dialect, target, source.columns[pair.source], target.columns[pair.target], options.expand_contract, pinned)
     }
     for i in columns.dropped {
         let name = std.text.lower(source.columns[i].name)
@@ -66,7 +72,8 @@ priv fn change_table(mut changes: Vec<Change>, dialect: Dialect, source: Table, 
     false
 }
 
-priv fn build_plan(before: Schema, after: Schema, renames: RenameMap, options: PlanOptions) -> Vec<Change> {
+priv fn build_plan(before: Schema, after: Schema, renames: RenameMap, options: PlanOptions) -> Vec<Change> fails { Error } {
+    if after.dialect == .MySQL { return mysql_plan(before, after, renames) }
     let dialect = after.dialect
     let hints = rename_hints(before, after, renames)
     let pairs = match_tables(before, after, renames)
@@ -96,7 +103,8 @@ priv fn build_plan(before: Schema, after: Schema, renames: RenameMap, options: P
     }
     emit_created_tables(mut changes, before, after, added, pairs)
     for pair in pairs {
-        if change_table(mut changes, dialect, before.tables[pair.source], after.tables[pair.target], renames, options, hints, detached) {
+        if change_table(mut changes, before, after, dialect, before.tables[pair.source], after.tables[pair.target], renames, options,
+                        hints, detached)? {
             pragmas = true
         }
     }
@@ -145,7 +153,7 @@ pub fn plan_with(before: str, after: str, renames: str, expand_contract: bool, m
     check_dialects(source, target)?
     let map = read_renames(renames, source, target)?
     let options = PlanOptions { expand_contract: expand_contract, version: min_sqlite_version.clone() }
-    std.json.encode(build_plan(source, target, map, options))
+    std.json.encode(build_plan(source, target, map, options)?)
 }
 
 /// Return ranked rename candidates with confidence, ambiguity and up to three alternatives.

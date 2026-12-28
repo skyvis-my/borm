@@ -1,0 +1,67 @@
+namespace bf_mutations
+
+/// An `INSERT INTO t (cols) <select>`, where the rows come from the server rather than the caller.
+///
+/// `source` is an already-rendered `Query` — the select area's output, or a `VALUES` list built
+/// elsewhere — embedded as written after `renumbered` has confirmed its placeholders number exactly the
+/// binds it carries. The statement therefore owns no values of its own ahead of the source, and a
+/// `Conflict` clause renders after it, so that clause's binds continue the source's numbering instead of
+/// restarting at `$1`. `excluded.` inside such a clause is the row the source produced.
+///
+/// There is no `chunks` here: a source selects rows the caller never holds, so no client-side split
+/// point exists. Raise the ceiling with `build_upto`, or push the limit into the source itself.
+pub struct InsertSelect {
+    pub table: Table
+    pub cols: Vec<str> = []
+    pub source: Query
+    pub mode: InsertMode = .Plain
+    pub conflict: Option<Conflict> = .None
+    pub returning: Returning = .Omit
+}
+
+/// Render one statement. Fails `BindLimit` when the source and its conflict clause together need more
+/// binds than `d` allows in one statement.
+pub fn InsertSelect.build(i: InsertSelect, d: Dialect) -> Query fails { BuildError } {
+    InsertSelect.build_upto(i, d, d.params_limit())?
+}
+
+pub fn InsertSelect.build_upto(i: InsertSelect, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    check_insert_select(i, d)?
+    let src = i.source.renumbered(d, 0)?
+    let binds = src.binds.len() + conflict_binds(i.conflict.clone())
+    if binds > limit { fail .BindLimit { binds, limit } }
+    let sql: str = ""
+    let bound: Vec<Value> = src.binds.clone()
+    write_insert_header(mut sql, i.table, i.cols, i.mode, d)?
+    sql.push(" ")
+    sql.push(src.sql)
+    write_conflict(mut sql, mut bound, i.table, i.conflict.clone(), d)?
+    push_returning(mut sql, d, i.returning, i.table)?
+    Query { sql, binds: bound }
+}
+
+/// What has to hold before anything is rendered. The `RETURNING` list is checked where it is written, as
+/// in a plain insert, so the column errors and the dialect refusal stay in one place.
+priv fn check_insert_select(i: InsertSelect, d: Dialect) fails { BuildError } {
+    if i.mode is .Plain == false && !d.supports(.InsertOr) {
+        fail .Unsupported { dialect: d, feature: .InsertOr }
+    }
+    if i.cols.len() == 0 { fail .NoColumns }
+    check_unique(i.cols)?
+    for c in i.cols {
+        check_column(i.table, c)?
+    }
+    check_required_columns(i.table, i.cols)?
+    if !source_is_select(i.source.sql) { fail .SourceNotSelect { sql: i.source.sql.clone() } }
+    match i.conflict {
+        .None => {},
+        .Some(.DoNothing(t)) => check_target(t, i.table, d)?,
+        .Some(.DoUpdate { target, .. }) => {
+            check_target(target, i.table, d)?
+            if target is .Any && d is .Postgres { fail .TargetRequired { dialect: d } }
+        }
+    }
+    if i.conflict.is_some() && !d.supports(.OnConflict) {
+        fail .Unsupported { dialect: d, feature: .OnConflict }
+    }
+}

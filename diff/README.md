@@ -1,7 +1,7 @@
 # Schema diff and migration planning
 
-`bf_diff` compares JSON schema documents offline and produces ordered SQL for SQLite
-and PostgreSQL. Its planning and rendering functions need no capabilities.
+`bf_diff` compares JSON schema documents offline and produces ordered SQL for SQLite,
+PostgreSQL and MySQL 8. Its planning and rendering functions need no capabilities.
 
 ```blood
 let changes = bf_diff.plan(before, after, "{\"tables\": {\"user\": \"users\"}}")?
@@ -36,7 +36,10 @@ Tables may be a list or an object keyed by table name. Columns may use shorthand
 such as `"id integer"`. A foreign key supplies `columns`, `references.table`,
 `references.columns` and optional `onDelete` or `onUpdate` actions. If a reference
 names a managed table without listing target columns, the planner uses its primary
-key. PostgreSQL tables may also specify a `schema`.
+key. PostgreSQL tables may also specify a `schema`. A MySQL document describes one
+database, so tables stay unqualified and only base tables are accepted. A SQLite table may
+list `triggers`, either as complete `CREATE TRIGGER` statements or as objects carrying `sql`
+keyed by trigger name; the planner reads them to keep a rebuild from losing them.
 
 The parser accepts common aliases including `d1`, `pg`, `notNull`, `dataType`,
 column-level `primaryKey` and `unique`, and `autoIncrement` or `identity`.
@@ -69,16 +72,49 @@ Creation orders parents before children and defers PostgreSQL foreign keys that 
 cycles. Drop ordering runs children before parents. PostgreSQL detaches foreign keys
 that stand on a column rewrite and restores surviving constraints after the change.
 
+A copy-first SQLite rebuild ends with `DROP TABLE`, and SQLite removes a table's triggers
+with it. A table that declares `"triggers"` therefore only rebuilds when the new schema
+re-declares each one under the same name; the plan then recreates them in `post`. A trigger
+the plan does not recreate fails the plan instead of quietly disappearing.
+
 Drops, narrowing conversions, casts, lost keys and sequence removals carry destructive
 flags. Assigning a default or setting `NOT NULL` carries no data-loss flag. A required
 column without a default needs the caller to backfill values before enforcement.
 
 `bf_diff.plan_with(before, after, renames, expand_contract, min_sqlite_version)` offers
 PostgreSQL shadow-column rewrites and lets callers set the lowest SQLite version they
-support. The default uses SQLite 3.35, which supports native column drops.
+support. For columns with modeled key, index or automatic value dependencies,
+PostgreSQL uses an in-place type change so the column retains those dependencies.
+Check the lock impact of that operation before applying it to a busy table.
+The default uses SQLite 3.35, which supports native column drops.
 Native column renames require SQLite 3.25. Older versions use copy-first rebuilds.
 
+## MySQL 8
+
+Set `"dialect": "mysql"`. Types are canonicalized for MySQL, where `integer` becomes `int`
+and `boolean` becomes `tinyint(1)`, while a declared `enum(...)` or `set(...)` is kept as
+written and an index entry may carry a prefix length. A table takes at most one
+`autoIncrement` column: it needs an integer type, is forced `NOT NULL` without a default,
+and has to lead the primary key or an index. Views, qualified names and partial indexes are
+outside a MySQL document. Planned `CHECK` constraints are enforced from MySQL 8.0.16.
+
+`borm plan`, `borm diff` and `borm generate` accept a MySQL project and emit
+MySQL 8 DDL. Review the SQL before running `borm migrate` because MySQL commits
+each DDL statement independently. Use custom SQL for functional indexes and
+index methods other than BTREE.
+`borm push` applies the plan to a live MySQL database with no migration files or history
+table. MySQL commits each DDL statement on its own, so a partial failure leaves earlier
+changes applied; re-run `borm push --dry-run` before retrying. See
+[MySQL](../mysql/README.md#direct-push) for validation, `--allow-destructive`, verification
+and `--snapshot-out`.
+
 ## Apply on SQLite
+
+Before a rebuild starts, `bf_diff_sqlite` also reads `sqlite_master` for triggers the live
+database actually holds, so a trigger that arrived through custom SQL blocks the swap too.
+If the catalog cannot be read, the rebuild stops. CLI pushes and generated
+SQLite migrations refuse to replace a table with live triggers. Use a custom
+migration that explicitly drops and recreates them around the swap.
 
 `bf_diff_sqlite.connect(path)` opens a `bf_sqlite.Conn` in autocommit mode.
 `bf_diff_sqlite.apply_plan(mut conn, changes)` accepts that connection and the
@@ -89,7 +125,8 @@ rename setting unavailable. An ordinary plan joins an existing transaction throu
 rebuild requires an autocommit connection so it can change session settings before
 beginning. Use `bf_diff_sqlite.message(error)` to format adapter failures.
 
-Views, triggers, roles, comments and partitions are outside the diff model. Use the
+Views, roles, comments and partitions are outside the diff model, and trigger bodies are
+only carried across a rebuild, never created, altered or dropped on their own. Use the
 migration runner for lock and migration-history policy.
 
 ## Tests

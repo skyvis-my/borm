@@ -1,0 +1,59 @@
+/// Health verdicts for a connection whose work ended in a cancellation or a deadline cut-off.
+///
+/// A cancelled statement can end three ways: the socket dies with the backend, the statement dies and
+/// leaves an open or aborted transaction behind, or the statement dies and the session is clean again.
+/// Only the last one is worth handing to the next caller, and `pg` reports no per-call error for the
+/// first two, so the verdict is read from the connection rather than from the failure.
+namespace bf_postgres
+
+/// What a leased connection is fit for after its work stopped.
+@derive(Copy, Eq, Show)
+pub enum Health {
+    /// Socket open and no transaction pending: hand it to the next caller.
+    Reusable,
+    /// Socket closed, or the backend was terminated: nothing further can run on it.
+    Dead,
+    /// A transaction the caller never ended: it still holds its locks and its snapshot.
+    OpenTx,
+    /// An aborted transaction: every statement fails with 25P02 until it is rolled back.
+    AbortedTx,
+    /// The connection looked idle but the probe round trip failed: the read half is suspect.
+    Unreachable
+}
+
+/// True when a verdict allows reuse.
+pub fn Health.is_reusable(h: Health) -> bool { h is .Reusable }
+
+/// Classifies `conn` from the state the driver already holds, without a round trip.
+pub fn health_of(conn: pg.Conn) -> Health {
+    if conn.is_closed() { return .Dead }
+    match pg.Conn.tx_status(conn) {
+        .Idle => .Reusable,
+        .InTx => .OpenTx,
+        .Failed => .AbortedTx
+    }
+}
+
+/// Validates `conn` with one cheap round trip, for the case a cancellation leaves the session
+/// apparently idle but the socket half-read.
+pub fn probe(mut conn: pg.Conn) -> Health needs { std.sys.Net, std.sys.Poll } {
+    let verdict: Health = health_of(conn)
+    if !verdict.is_reusable() { return verdict }
+    let made: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut conn, "SELECT 1")
+    match move made {
+        .Ok(_) => .Reusable,
+        .Err(_) => .Unreachable
+    }
+}
+
+/// Ends the transaction a cancelled statement left behind and re-validates the connection.
+///
+/// The recovery is a `ROLLBACK`, never a `COMMIT`, so work done inside the abandoned transaction is
+/// dropped rather than published. A dead or clean connection is classified and returned untouched.
+pub fn recover(mut conn: pg.Conn) -> Health needs { std.sys.Net, std.sys.Poll } {
+    let verdict: Health = health_of(conn)
+    if verdict is .OpenTx || verdict is .AbortedTx {
+        quiet(mut conn, "ROLLBACK")
+    }
+    probe(mut conn)
+}

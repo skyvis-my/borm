@@ -1,0 +1,174 @@
+namespace bf_relations
+
+// Tables reached through a schema qualifier, and the quoting each server sees. A reference keeps the
+// qualifier and the name as separate parts, so every identifier the plan renders is quoted on its own
+// and a separator or a quote byte inside a name never reaches the parser as SQL structure.
+
+priv fn crm_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table_in("crm", "users", ["id", "name"])?
+        .with_table_in("crm", "posts", ["id", "author_id", "title"])?
+        .with_many("posts", "crm.users", "crm.posts", [FieldPair.new("id", "author_id")])?
+        .with_one("author", "crm.posts", "crm.users", [FieldPair.new("author_id", "id")])?
+}
+
+priv fn crm_plan() -> Plan fails { RelationsError } {
+    Plan.new(crm_schema()?, "crm.users")?
+        .eager(["posts"], Eager.all())?
+        .eager(["posts", "author"], Eager.all())?
+}
+
+priv fn twin_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table_in("crm", "users", ["id", "name"])?
+        .with_table_in("archive", "users", ["id", "name"])?
+}
+
+priv fn odd_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table_in("a\"b", "users", ["id"])?
+        .with_table("legacy.name", ["id"])?
+}
+
+priv fn keys_of(move tuples: Vec<Vec<Value>>) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for t in tuples.view_of() { out.push(Key.new(t.clone())) }
+    out
+}
+
+priv fn refused_as<T>(move outcome: std.Result<T, RelationsError>, want: str) -> bool {
+    match outcome {
+        .Ok(_) => false,
+        .Err(e) => e.kind_name() == want,
+    }
+}
+
+test "a plan reads a qualified table by reference" {
+    let schema = crm_schema()?
+    let .Some(users) = schema.table("crm.users") else { fail RelationsError.UnknownTable { name: "crm.users" } }
+    assert users.reference() == "crm.users"
+    assert users.name == "users"
+    assert schema.resolve("users")? == "crm.users"
+    let .Some(posts) = schema.relation("users", "posts") else { fail RelationsError.UnknownRelation { table: "users", name: "posts" } }
+    assert posts.from == "crm.users"
+    assert posts.to == "crm.posts"
+    assert schema.relations_of("crm.posts").len() == 1
+    let p = crm_plan()?
+    assert p.root().table == "crm.users"
+    let .Some(one) = p.stage_at(1) else { fail RelationsError.UnknownStage { index: 1 } }
+    assert one.table == "crm.posts"
+    let .Some(two) = p.stage_at(2) else { fail RelationsError.UnknownStage { index: 2 } }
+    assert two.table == "crm.users"
+}
+
+test "postgres and sqlite qualify and quote every column reference" {
+    let p = crm_plan()?
+    let none: Vec<Key> = []
+    let .Some(root) = p.query_at(0, none.view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 0 }
+    }
+    assert root.sql == "SELECT \"crm\".\"users\".\"id\", \"crm\".\"users\".\"name\" FROM \"crm\".\"users\""
+    let keys = keys_of([[Value.int(1)], [Value.int(2)]])
+    let .Some(posts) = p.query_at(1, keys.view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert posts.sql == "SELECT \"crm\".\"posts\".\"id\", \"crm\".\"posts\".\"author_id\", \"crm\".\"posts\".\"title\" FROM \"crm\".\"posts\" WHERE \"crm\".\"posts\".\"author_id\" IN ($1, $2)"
+    assert posts.table == "crm.posts"
+    assert posts.values() == [Value.int(1), Value.int(2)]
+    let .Some(lite) = p.query_at(1, keys.view_of(), Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert lite.sql == "SELECT \"crm\".\"posts\".\"id\", \"crm\".\"posts\".\"author_id\", \"crm\".\"posts\".\"title\" FROM \"crm\".\"posts\" WHERE \"crm\".\"posts\".\"author_id\" IN (?1, ?2)"
+    assert lite.placeholder_count() == 2
+}
+
+test "mysql joins the qualifier with backticks on every path" {
+    let capped = Eager.all()
+        .with_filters([Filter.IsNotNull { column: "title" }])
+        .with_order([OrderTerm.desc("id")])
+        .per_parent(2)
+    let p = Plan.new(crm_schema()?, "crm.users")?.eager(["posts"], capped)?
+    let q = p.query_for_parent(1, Key.new([Value.int(7)]), Dialect.Mysql)?
+    assert q.sql == "SELECT `crm`.`posts`.`id`, `crm`.`posts`.`author_id`, `crm`.`posts`.`title` FROM `crm`.`posts` WHERE `crm`.`posts`.`author_id` IN (?) AND `crm`.`posts`.`title` IS NOT NULL ORDER BY `crm`.`posts`.`id` DESC LIMIT 2"
+    let two = keys_of([[Value.int(1)], [Value.int(2)]])
+    let .Some(ranked) = p.query_at(1, two.view_of(), Dialect.Mysql)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert ranked.sql.starts_with("SELECT `id`, `author_id`, `title` FROM (SELECT `crm`.`posts`.`id`")
+    assert ranked.sql.contains("PARTITION BY `crm`.`posts`.`author_id` ORDER BY `crm`.`posts`.`id` DESC")
+    assert ranked.binds.len() == two.len()
+    assert ranked.placeholder_count() == ranked.binds.len()
+}
+
+test "a composite key keeps the qualifier in the row-value and the folded form" {
+    let schema = Schema.new()
+        .with_table_in("shop", "orders", ["tenant_id", "region", "id"])?
+        .with_table_in("shop", "lines", ["tenant_id", "region", "order_id", "sku"])?
+        .with_many("lines", "shop.orders", "shop.lines", [
+            FieldPair.new("tenant_id", "tenant_id"),
+            FieldPair.new("region", "region"),
+            FieldPair.new("id", "order_id"),
+        ])?
+    let p = Plan.new(schema, "shop.orders")?.eager(["lines"], Eager.all())?
+    let keys = keys_of([
+        [Value.text("acme"), Value.text("eu"), Value.int(7)],
+        [Value.text("acme"), Value.text("us"), Value.int(8)],
+    ])
+    let .Some(pg) = p.query_at(1, keys.view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert pg.sql == "SELECT \"shop\".\"lines\".\"tenant_id\", \"shop\".\"lines\".\"region\", \"shop\".\"lines\".\"order_id\", \"shop\".\"lines\".\"sku\" FROM \"shop\".\"lines\" WHERE (\"shop\".\"lines\".\"tenant_id\", \"shop\".\"lines\".\"region\", \"shop\".\"lines\".\"order_id\") IN (($1, $2, $3), ($4, $5, $6))"
+    assert pg.values().len() == 6
+    assert pg.placeholder_count() == 6
+    let .Some(lite) = p.query_at(1, keys.view_of(), Dialect.Sqlite)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert lite.sql.contains("WHERE ((\"shop\".\"lines\".\"tenant_id\" = ?1 AND \"shop\".\"lines\".\"region\" = ?2 AND \"shop\".\"lines\".\"order_id\" = ?3) OR (\"shop\".\"lines\".\"tenant_id\" = ?4 AND \"shop\".\"lines\".\"region\" = ?5 AND \"shop\".\"lines\".\"order_id\" = ?6))")
+    assert lite.placeholder_count() == 6
+}
+
+test "a name that carries quote bytes or a dot stays inside its own span" {
+    let pg = Dialect.Postgres
+    assert pg.quote_table(.Some("crm"), "users") == "\"crm\".\"users\""
+    assert pg.quote_table(.None, "users") == "\"users\""
+    assert pg.quote_table(.Some("a\"b"), "c\"d") == "\"a\"\"b\".\"c\"\"d\""
+    assert pg.quote_table(.Some(""), "users") == "\"users\""
+    assert Dialect.Mysql.quote_table(.Some("a`b"), "c`d") == "`a``b`.`c``d`"
+    let none: Vec<Key> = []
+    let .Some(q) = Plan.new(odd_schema()?, "a\"b.users")?.query_at(0, none.view_of(), pg)? else {
+        fail RelationsError.UnknownStage { index: 0 }
+    }
+    assert q.sql == "SELECT \"a\"\"b\".\"users\".\"id\" FROM \"a\"\"b\".\"users\""
+    let .Some(l) = Plan.new(odd_schema()?, "legacy.name")?.query_at(0, none.view_of(), pg)? else {
+        fail RelationsError.UnknownStage { index: 0 }
+    }
+    assert l.sql == "SELECT \"legacy.name\".\"id\" FROM \"legacy.name\""
+    assert l.table == "legacy.name"
+}
+
+test "the same bare name under two schemas must be asked for by reference" {
+    assert twin_schema()?.resolve("crm.users")? == "crm.users"
+    assert refused_as(try twin_schema()?.resolve("users"), "ambiguous_table")
+    assert refused_as(try Plan.new(twin_schema()?, "users"), "ambiguous_table")
+    let archived = Plan.new(twin_schema()?, "archive.users")?
+    assert archived.root().table == "archive.users"
+    assert refused_as(try twin_schema()?.with_table_in("crm", "users", ["id"]), "duplicate_table")
+    assert refused_as(try Schema.new().with_table_in("", "users", ["id"]), "empty_name")
+    assert refused_as(try Schema.new().with_table_in("crm", "", ["id"]), "empty_name")
+    assert refused_as(try twin_schema()?.with_one("owner", "users", "crm.users", [FieldPair.new("id", "id")]), "ambiguous_table")
+    assert RelationsError.AmbiguousTable { name: "users" }.kind_name() == "ambiguous_table"
+}
+
+test "an unqualified schema renders exactly as it did before" {
+    let schema = Schema.new()
+        .with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "author_id"])?
+        .with_many("posts", "users", "posts", [FieldPair.new("id", "author_id")])?
+    assert schema.resolve("users")? == "users"
+    let p = Plan.new(schema, "users")?.eager(["posts"], Eager.all())?
+    assert p.root().table == "users"
+    let .Some(q) = p.query_at(1, keys_of([[Value.int(1)]]).view_of(), Dialect.Postgres)? else {
+        fail RelationsError.UnknownStage { index: 1 }
+    }
+    assert q.sql == "SELECT \"posts\".\"id\", \"posts\".\"author_id\" FROM \"posts\" WHERE \"posts\".\"author_id\" IN ($1)"
+}

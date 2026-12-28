@@ -8,6 +8,7 @@ priv struct Settings {
     secondary: Vec<str>
     limits: std.json.Value
     inconclusive: std.json.Value
+    budgets: std.json.Value
     level: f64
     draws: u64
     seed: u64
@@ -16,6 +17,7 @@ priv struct Settings {
 priv struct Pair {
     arm: Vec<f64>
     baseline: Vec<f64>
+    round: u64
 }
 
 priv struct Ratios {
@@ -23,6 +25,26 @@ priv struct Ratios {
     arm: Vec<f64>
     baseline: Vec<f64>
     dropped: u64
+    rounds: u64
+}
+
+/// Budgets let one workload state its own p95 and throughput allowance and how much
+/// evidence it needs, without editing the global contract. A key present with a null
+/// value disables that limit; an absent key inherits the global section.
+priv fn budget_key(budgets: std.json.Value, workload: str) -> str {
+    if budgets.get_view(workload).is_some() { workload.clone() } else { "default" }
+}
+
+priv fn overlay(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let out = object()
+    for (key, value) in entries(base) { put(mut out, key, value.clone()) }
+    for (key, value) in entries(over) { put(mut out, key, value.clone()) }
+    out
+}
+
+priv fn budget_section(budgets: std.json.Value, base: std.json.Value, section: str, workload: str) -> std.json.Value {
+    let over = get(get(budgets, budget_key(budgets, workload)), section)
+    if over.is_null() { base.clone() } else { overlay(base, over) }
 }
 
 priv fn ratios(pairs: Vec<Pair>, metric: u64) -> Ratios {
@@ -30,6 +52,7 @@ priv fn ratios(pairs: Vec<Pair>, metric: u64) -> Ratios {
     let a: Vec<f64> = []
     let b: Vec<f64> = []
     let dropped: u64 = 0
+    let seen: Map<u64, u64> = Map.new()
     for pair in pairs {
         let x = pair.arm[metric]
         let y = pair.baseline[metric]
@@ -37,12 +60,13 @@ priv fn ratios(pairs: Vec<Pair>, metric: u64) -> Ratios {
             a.push(x)
             b.push(y)
             sorted.push(x / y)
+            seen.insert(pair.round, 1u64)
         } else {
             dropped += 1
         }
     }
     sorted.sort()
-    Ratios { sorted: move sorted, arm: move a, baseline: move b, dropped: dropped }
+    Ratios { sorted: move sorted, arm: move a, baseline: move b, dropped: dropped, rounds: seen.len() }
 }
 
 priv fn percentile_values(xs: Vec<f64>) -> std.json.Value {
@@ -91,19 +115,25 @@ priv fn metric_index(metric: str) -> Option<u64> {
 
 priv fn gate_block(workload: str, arm: str, pairs: Vec<Pair>, setup: Settings,
                    primary: u64) -> std.json.Value {
+    let limits = budget_section(setup.budgets, setup.limits, "limits", workload)
+    let thresholds = budget_section(setup.budgets, setup.inconclusive, "inconclusive", workload)
     let pr = ratios(pairs, primary)
     let n = pr.sorted.len()
     let considered = pairs.len()
     let reasons: Vec<str> = []
     let breaches: Vec<str> = []
     let precision: Vec<str> = []
-    let min_cells = count(setup.inconclusive, "min_cells")
+    let min_cells = count(thresholds, "min_cells")
     if n < min_cells { reasons.push("only $n paired cells (< min_cells $min_cells)") }
-    if pr.dropped.to_f64() / considered.to_f64() > number(setup.inconclusive, "max_dropped_fraction") {
+    let min_rounds = count(thresholds, "min_rounds")
+    if min_rounds > 0 && pr.rounds < min_rounds {
+        reasons.push("only ${pr.rounds} distinct round(s) with usable pairs (< min_rounds $min_rounds)")
+    }
+    if pr.dropped.to_f64() / considered.to_f64() > number(thresholds, "max_dropped_fraction") {
         reasons.push("${pr.dropped}/$considered cells unusable as ratio inputs")
     }
     let outliers = mad_outliers(pr.sorted)
-    let max_outliers = number(setup.inconclusive, "max_outlier_fraction")
+    let max_outliers = number(thresholds, "max_outlier_fraction")
     if outliers > max_outliers {
         reasons.push("${decimal(outliers * 100.0, 1, false)}% of ratios are MAD outliers (> ${decimal(max_outliers * 100.0, 0, false)}%)")
     }
@@ -113,9 +143,9 @@ priv fn gate_block(workload: str, arm: str, pairs: Vec<Pair>, setup: Settings,
     let over = overhead(points)
     for (q, _) in QUANTILES {
         let key = "${q}_overhead_pct_max"
-        let limit = number(setup.limits, key)
+        let limit = number(limits, key)
         if !limit.is_finite() { continue }
-        let label = shown(get(setup.limits, key))
+        let label = shown(get(limits, key))
         let point = number(over, q)
         let ci = (number(get(intervals, "${q}_bootstrap"), "ci_hi") - 1.0) * 100.0
         if !point.is_finite() {
@@ -129,12 +159,12 @@ priv fn gate_block(workload: str, arm: str, pairs: Vec<Pair>, setup: Settings,
     let a_rps = n.to_f64() / (sum(pr.arm) / 1e9)
     let b_rps = n.to_f64() / (sum(pr.baseline) / 1e9)
     let throughput = a_rps / b_rps
-    let tmin = number(setup.limits, "throughput_ratio_min")
+    let tmin = number(limits, "throughput_ratio_min")
     if tmin.is_finite() {
         if throughput.is_nan() {
             reasons.push("throughput ratio undefined")
         } else if throughput < tmin {
-            breaches.push("throughput ratio ${decimal(throughput, 4, false)} < ${shown(get(setup.limits, "throughput_ratio_min"))}")
+            breaches.push("throughput ratio ${decimal(throughput, 4, false)} < ${shown(get(limits, "throughput_ratio_min"))}")
         }
     }
     let verdict = if breaches.len() > 0 { "FAIL" } else if reasons.len() > 0 { "INCONCLUSIVE" } else { "PASS" }
@@ -149,9 +179,11 @@ priv fn gate_block(workload: str, arm: str, pairs: Vec<Pair>, setup: Settings,
     }
     obj([
         ("workload", string(workload)), ("arm", string(arm)), ("baseline", string(setup.baseline)),
+        ("budget", string(budget_key(setup.budgets, workload))), ("limits", move limits),
         ("verdict", string(verdict)), ("primary_metric", string(setup.primary)), ("breaches", strings(breaches)),
         ("reasons", strings(reasons)), ("ci_notes", strings(precision)),
-        ("cells", obj([("paired", uint(n)), ("dropped", uint(pr.dropped)), ("considered", uint(considered))])),
+        ("cells", obj([("paired", uint(n)), ("dropped", uint(pr.dropped)), ("considered", uint(considered)),
+                       ("rounds", uint(pr.rounds)), ("min_rounds", uint(min_rounds))])),
         ("ratios", move points), ("overhead_pct", move over), ("tails", side_tails(pr)), ("intervals", move intervals),
         ("throughput", obj([("arm_rps", real(a_rps, 1e3)), ("base_rps", real(b_rps, 1e3)), ("ratio", real(throughput, 1e6))])),
         ("noise", obj([("mad_outlier_fraction", real(outliers, 1e4))])),
@@ -160,7 +192,7 @@ priv fn gate_block(workload: str, arm: str, pairs: Vec<Pair>, setup: Settings,
 }
 
 priv fn apply_floor(mut block: std.json.Value, floor: std.json.Value, setup: Settings) {
-    let limits = setup.limits
+    let limits = budget_section(setup.budgets, setup.limits, "limits", field(block, "workload"))
     let a_ov = get(block, "overhead_pct")
     let f_ov = get(floor, "overhead_pct")
     let a_iv = get(block, "intervals")
@@ -249,7 +281,8 @@ priv fn collect_pairs(cells: Vec<Cell>, arm: str, baseline: str, workload: str) 
             if row.arm == baseline { b = .Some(i) }
         }
         if a is .Some(i) && b is .Some(j) {
-            pairs.push(Pair { arm: cell.records[i].metrics.clone(), baseline: cell.records[j].metrics.clone() })
+            pairs.push(Pair { arm: cell.records[i].metrics.clone(), baseline: cell.records[j].metrics.clone(),
+                              round: cell.round })
         }
     }
     pairs

@@ -56,21 +56,37 @@ priv fn needs_backfill(column: Column) -> bool {
 priv fn add_column(mut changes: Vec<Change>, dialect: Dialect, table: Table, column: Column) {
     let auto = is_auto(dialect, column)
     let unenforced = needs_backfill(column)
+    let generated = dialect == .MySQL && !column.generated_sql.is_empty()
+    let staged = unenforced && !generated && !(dialect == .MySQL && auto)
     let definition = column.clone()
     if dialect == .Postgres && auto {
         definition.declared = canonical_type(dialect, column.declared)
         definition.auto_increment = false
     }
-    if unenforced {
+    if staged {
         definition.nullable = true
     }
     let label = "${table.name}.${column.name}"
     let reason = "column $label is new, so no existing row is rewritten"
-    if unenforced {
-        reason.push("; it is added as NULL because it has no default, so backfill the existing rows before the NOT NULL statement that follows or that statement fails")
+    if staged {
+        let verb = if dialect == .MySQL { "MODIFY COLUMN" } else { "NOT NULL statement" }
+        reason.push("; it is added as NULL because it has no default, so backfill the existing rows before the $verb that follows or that statement fails")
+    }
+    if dialect == .MySQL && auto {
+        reason.push("; MySQL assigns ids to the existing rows in the same pass, and an AUTO_INCREMENT column has to lead the primary key or an index for the statement to be accepted")
+    }
+    if generated {
+        reason.push("; every row takes the computed value, so nothing needs backfilling")
     }
     step(mut changes, "expand", "add_column", table.name,
         "${alter_table(dialect, table)} ADD COLUMN ${column_sql(dialect, table, definition, false)}", false, reason)
+    if dialect == .MySQL {
+        if staged {
+            step(mut changes, "contract", "set_not_null", table.name, mysql_modify_sql(table, column.name, column), false,
+                "$label must be NOT NULL; MySQL rejects the statement while any row still holds NULL, so backfill first")
+        }
+        return
+    }
     if dialect == .Postgres {
         if unenforced {
             step(mut changes, "contract", "set_not_null", table.name, "${alter_column(dialect, table, column.name)} SET NOT NULL", false,
@@ -90,8 +106,87 @@ priv fn drop_column(mut changes: Vec<Change>, dialect: Dialect, table: Table, co
     if !hint.is_empty() {
         reason.push(" $hint")
     }
+    if dialect == .MySQL {
+        if is_auto(.MySQL, column) {
+            reason.push(" MySQL refuses to drop an AUTO_INCREMENT column while it still leads a key, so drop that key first")
+        } else {
+            reason.push(" MySQL drops every single-column index on it and removes it from the composite ones")
+        }
+    }
     step(mut changes, "contract", "drop_column", table.name,
         "${alter_table(dialect, table)} DROP COLUMN ${quote(dialect, column.name)}", true, reason)
+}
+
+priv fn expression_names(expression: str) -> Vec<str> {
+    let marks = ["\"", "'", "`", "(", ")", "[", "]", "{", "}", ",", ";", ":", ".", "=", "<", ">", "!", "+", "-", "*", "/", "\\", "|", "&", "%", "^", "~", "?", "@", "#"]
+    let text = expression.clone()
+    for mark in marks {
+        text = text.replace(mark, " ")
+    }
+    let names: Vec<str> = []
+    for token in std.text.split_whitespace(text) {
+        names.push(std.text.lower(token))
+    }
+    names
+}
+
+priv fn pin_mentions(mut names: Set<str>, keys: Vec<str>, expression: str) {
+    for token in expression_names(expression) {
+        if keys.contains(token) {
+            names.insert(token.clone())
+        }
+    }
+}
+
+priv fn pin_table(mut names: Set<str>, table: Table, dialect: Dialect) {
+    let keys: Vec<str> = []
+    for column in table.columns {
+        keys.push(std.text.lower(column.name))
+        if is_auto(dialect, column) {
+            names.insert(std.text.lower(column.name))
+        }
+    }
+    for column in table.primary.columns {
+        names.insert(std.text.lower(column))
+    }
+    for fk in table.foreign {
+        for column in fk.columns {
+            names.insert(std.text.lower(column))
+        }
+    }
+    for index in table.indexes {
+        for column in index.columns {
+            names.insert(std.text.lower(column))
+        }
+        pin_mentions(mut names, keys, index.predicate)
+    }
+    for trigger in table.triggers {
+        pin_mentions(mut names, keys, trigger.sql)
+    }
+}
+
+priv fn pin_referenced(mut names: Set<str>, schema: Schema, source: Table, target: Table) {
+    for table in schema.tables {
+        for fk in table.foreign {
+            if !same_name(fk.ref_table, source.name) && !same_name(fk.ref_table, target.name) {
+                continue
+            }
+            for column in fk.ref_columns {
+                names.insert(std.text.lower(column))
+            }
+        }
+    }
+}
+
+/// A staged swap drops the live column, and PostgreSQL drops whatever is stored on it with it,
+/// while change_primary, change_indexes and the identity steps only report what the schemas differ on.
+priv fn pinned_columns(before: Schema, after: Schema, source: Table, target: Table) -> Set<str> {
+    let names: Set<str> = Set.new()
+    pin_table(mut names, source, before.dialect)
+    pin_table(mut names, target, after.dialect)
+    pin_referenced(mut names, before, source, target)
+    pin_referenced(mut names, after, source, target)
+    names
 }
 
 priv fn stage_column(mut changes: Vec<Change>, table: Table, after: Column) {
@@ -127,7 +222,12 @@ priv fn stage_column(mut changes: Vec<Change>, table: Table, after: Column) {
     }
 }
 
-priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, before: Column, after: Column, staged_changes: bool) {
+priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, before: Column, after: Column,
+                      staged_changes: bool, pinned: Set<str>) {
+    if dialect == .MySQL {
+        mysql_alter_columns(mut changes, table, before, after)
+        return
+    }
     let label = "${table.name}.${after.name}"
     if !same_name(before.name, after.name) {
         let reason = if dialect == .SQLite {
@@ -145,7 +245,8 @@ priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, 
     let change = type_change(dialect, before.declared, after.declared)
     let column = alter_column(dialect, table, after.name)
     let shadow = truncate_name("${after.name}__expansion_tmp")
-    let stage = change != "equal" && staged_changes && column_at(table, shadow).is_none() && !same_name(after.name, shadow)
+    let held = pinned.contains(std.text.lower(after.name)) || pinned.contains(std.text.lower(before.name))
+    let stage = change != "equal" && staged_changes && !held && column_at(table, shadow).is_none() && !same_name(after.name, shadow)
     if stage {
         stage_column(mut changes, table, after)
     } else {
@@ -194,6 +295,163 @@ priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, 
             step(mut changes, "contract", kind, table.name, sql, !gaining, "$label $why")
         }
     }
+}
+
+priv fn mysql_int_rank(base: str) -> i64 {
+    match base {
+        "tinyint" => 0,
+        "smallint" => 1,
+        "mediumint" => 2,
+        "int" | "integer" | "middleint" => 3,
+        "bigint" => 4,
+        _ => -1,
+    }
+}
+
+priv fn mysql_text_rank(base: str) -> i64 {
+    match base {
+        "char" => 0,
+        "varchar" => 1,
+        "tinytext" => 2,
+        "text" => 3,
+        "mediumtext" => 4,
+        "longtext" => 5,
+        _ => -1,
+    }
+}
+
+priv fn mysql_shape(declared: str) -> str {
+    let text = canonical_type(.MySQL, declared)
+    if text.starts_with("enum(") || text.starts_with("set(") { return text.clone() }
+    text.replace("( ", "(").replace(" )", ")").replace(", ", ",").replace(" ,", ",")
+}
+
+priv fn mysql_base(declared: str) -> str {
+    let end = declared.find("(") ?? declared.len()
+    let head = declared[0..end].trim().clone()
+    if head.ends_with(" unsigned") || head.ends_with(" zerofill") {
+        return head[0..head.len() - 9].trim().clone()
+    }
+    head
+}
+
+priv fn mysql_type_change(source: str, target: str) -> str {
+    let src = mysql_shape(source)
+    let dst = mysql_shape(target)
+    if src == dst {
+        return "equal"
+    }
+    let sr = mysql_int_rank(mysql_base(src))
+    let dr = mysql_int_rank(mysql_base(dst))
+    if sr >= 0 && dr >= 0 {
+        if src.contains("unsigned") != dst.contains("unsigned") {
+            return "cast"
+        }
+        if sr == dr {
+            return "equal"
+        }
+        return if sr < dr { "widen" } else { "narrow" }
+    }
+    let st = mysql_text_rank(mysql_base(src))
+    let dt = mysql_text_rank(mysql_base(dst))
+    if st >= 0 && dt >= 0 {
+        if st != dt {
+            return if st < dt { "widen" } else { "narrow" }
+        }
+        if dimension(known_type(src), 0, 65535) <= dimension(known_type(dst), 0, 65535) {
+            return "widen"
+        }
+        return "narrow"
+    }
+    let base = mysql_base(src)
+    if base == mysql_base(dst) && has_text(["decimal", "numeric"], base) {
+        let old_scale = dimension(known_type(src), 1, 0)
+        let new_scale = dimension(known_type(dst), 1, 0)
+        if new_scale >= old_scale && dimension(known_type(dst), 0, 10) - new_scale >= dimension(known_type(src), 0, 10) - old_scale {
+            return "widen"
+        }
+        return "narrow"
+    }
+    type_change(.MySQL, source, target)
+}
+
+priv fn mysql_alter_columns(mut changes: Vec<Change>, table: Table, before: Column, after: Column) {
+    let label = "${table.name}.${after.name}"
+    let renamed = !same_name(before.name, after.name)
+    let change = mysql_type_change(before.declared, after.declared)
+    let recalc = before.generated_sql != after.generated_sql
+    let nullability = if before.nullable == after.nullable { "" } else if after.nullable { "relax" } else { "tighten" }
+    let default_change = if mysql_default_key(before) == mysql_default_key(after) { "" } else if after.default_sql.is_empty() { "lose" } else { "gain" }
+    let gained = !is_auto(.MySQL, before) && is_auto(.MySQL, after)
+    let lost = is_auto(.MySQL, before) && !is_auto(.MySQL, after)
+    if change == "equal" && !recalc && nullability.is_empty() && default_change.is_empty() && !gained && !lost {
+        if renamed {
+            step(mut changes, "expand", "rename_column", table.name,
+                "${alter_table(.MySQL, table)} RENAME COLUMN ${quote(.MySQL, before.name)} TO ${quote(.MySQL, after.name)}", false,
+                "$label was renamed from '${before.name}'; a MySQL rename is metadata only and keeps every value that MODIFY COLUMN would have to recast")
+        }
+        return
+    }
+
+    let notes: Vec<str> = []
+    if renamed {
+        notes.push("is renamed from '${before.name}'")
+    }
+    if change != "equal" {
+        let detail = match change {
+            "widen" => "widening keeps every stored value, though MySQL may still rebuild the table and block writes while it does",
+            "narrow" => "narrowing truncates or rejects values that no longer fit",
+            _ => "MySQL converts every stored value, so values that do not fit are truncated, rounded or rejected",
+        }
+        notes.push("changes type '${before.declared}' -> '${after.declared}': $detail")
+    }
+    if recalc {
+        notes.push("replaces its generated expression, so MySQL recomputes the column for every row")
+    }
+    if nullability == "tighten" {
+        notes.push("becomes NOT NULL, which fails while any row still holds NULL, so backfill first")
+    } else if nullability == "relax" {
+        notes.push("becomes nullable, and relaxing a constraint rewrites no rows")
+    }
+    if default_change == "gain" {
+        notes.push("gains or changes a default, which only affects future inserts")
+    } else if default_change == "lose" {
+        notes.push("loses its default; future inserts store NULL unless the column is also NOT NULL")
+    }
+    if gained {
+        notes.push("becomes AUTO_INCREMENT; MySQL assigns ids to the existing rows and needs the column to lead the primary key or an index")
+    } else if lost {
+        notes.push("stops auto incrementing; the ids already stored remain, but every future insert has to supply one")
+    }
+
+    let phase = if change == "narrow" || change == "cast" || recalc || nullability == "tighten" || default_change == "lose" || gained || lost {
+        "contract"
+    } else {
+        "expand"
+    }
+    let kind = if change != "equal" {
+        "alter_column_type"
+    } else if gained {
+        "create_identity"
+    } else if lost {
+        "drop_identity"
+    } else if recalc {
+        "rewrite_generated"
+    } else if nullability == "tighten" {
+        "set_not_null"
+    } else if nullability == "relax" {
+        "drop_not_null"
+    } else if default_change == "lose" {
+        "drop_default"
+    } else {
+        "set_default"
+    }
+    let destructive = change == "narrow" || change == "cast" || lost || recalc
+    let warn = if mysql_base(mysql_shape(after.declared)) == "timestamp" && after.default_sql.is_empty() && !recalc {
+        " A TIMESTAMP declared without a DEFAULT may pick up MySQL's implicit ON UPDATE CURRENT_TIMESTAMP."
+    } else { "" }
+    step(mut changes, phase, kind, table.name, mysql_modify_sql(table, before.name, after), destructive,
+        "$label ${std.text.join(notes, "; it ")}$warn")
 }
 
 priv fn supports(version: Vec<u64>, minor: u64) -> bool {

@@ -100,19 +100,7 @@ pub fn Insert.chunks_upto(i: Insert, d: Dialect, limit: u64) -> Vec<Query> fails
 
 /// Binds the conflict clause contributes to every statement.
 priv fn Insert.conflict_bind_count(i: Insert) -> u64 {
-    match i.conflict {
-        .None => 0,
-        .Some(c) => match c {
-            .DoNothing(_) => 0,
-            .DoUpdate { sets, check, .. } => {
-                let guarded = match check {
-                    .None => 0,
-                    .Some(p) => p.bind_count(),
-                }
-                sets_bind_count(sets) + guarded
-            }
-        },
-    }
+    conflict_binds(i.conflict.clone())
 }
 
 /// What has to hold for the whole statement, independently of how its rows are chunked. The SET list,
@@ -168,11 +156,7 @@ priv fn check_insert(i: Insert, d: Dialect) fails { BuildError } {
 /// Under `DEFAULT VALUES` no column is named, which is exactly why such a column makes that statement
 /// fail here too instead of at the server.
 priv fn check_covered(i: Insert) fails { BuildError } {
-    if i.table.columns.len() == 0 { return }
-    for col in i.table.columns {
-        if col.nullable || col.has_default { continue }
-        if !i.cols.contains(col.name) { fail .MissingRequired { column: col.name.clone() } }
-    }
+    check_required_columns(i.table, i.cols)?
 }
 
 priv fn check_returning(i: Insert) fails { BuildError } {
@@ -208,7 +192,7 @@ priv fn check_target(target: ConflictTarget, t: Table, d: Dialect) fails { Build
 priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>]) -> Query fails { BuildError } {
     let sql: str = ""
     let binds: Vec<Value> = []
-    write_insert_header(mut sql, i, d)?
+    write_insert_header(mut sql, i.table, i.cols, i.mode, d)?
     if i.cols.len() > 0 {
         sql.push(" VALUES ")
         let first_row: bool = true
@@ -228,29 +212,29 @@ priv fn insert_statement(i: Insert, d: Dialect, rows: [Vec<Value>]) -> Query fai
     } else {
         sql.push(d.default_values())
     }
-    write_conflict(mut sql, mut binds, i, d)?
+    write_conflict(mut sql, mut binds, i.table, i.conflict.clone(), d)?
     push_returning(mut sql, d, i.returning, i.table)?
     Query { sql, binds }
 }
 
-priv fn write_insert_header(mut sql: str, i: Insert, d: Dialect) fails { BuildError } {
+priv fn write_insert_header(mut sql: str, table: Table, cols: [str], mode: InsertMode, d: Dialect) fails { BuildError } {
     sql.push("INSERT ")
-    match i.mode {
+    match mode {
         .Plain => {}
         .Replace => sql.push("OR REPLACE ")
         .Ignore => sql.push("OR IGNORE ")
     }
     sql.push("INTO ")
-    sql.push(i.table.qualified(d)?)
-    if i.cols.len() > 0 {
+    sql.push(table.qualified(d)?)
+    if cols.len() > 0 {
         sql.push(" (")
-        push_idents(mut sql, d, i.cols)?
+        push_idents(mut sql, d, cols)?
         sql.push(")")
     }
 }
 
-priv fn write_conflict(mut sql: str, mut binds: Vec<Value>, i: Insert, d: Dialect) fails { BuildError } {
-    match i.conflict {
+priv fn write_conflict(mut sql: str, mut binds: Vec<Value>, table: Table, move conflict: Option<Conflict>, d: Dialect) fails { BuildError } {
+    match conflict {
         .None => {},
         .Some(c) => {
             sql.push(" ON CONFLICT")
@@ -262,10 +246,12 @@ priv fn write_conflict(mut sql: str, mut binds: Vec<Value>, i: Insert, d: Dialec
                 .DoUpdate { target, sets, check } => {
                     write_target(mut sql, d, target)?
                     sql.push(" DO UPDATE SET ")
-                    write_sets(mut sql, mut binds, d, i.table, sets, true)?
+                    write_sets(mut sql, mut binds, d, table, sets, true)?
                     if check is .Some(p) {
                         sql.push(" WHERE ")
-                        render_predicate(mut sql, mut binds, d, p, i.table)?
+                        // The guard is the whole clause, not one member of a conjunction, so a raw
+                        // fragment in it stays verbatim.
+                        render_predicate(mut sql, mut binds, d, p, table, false)?
                     }
                 }
             }

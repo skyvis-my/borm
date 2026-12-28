@@ -5,7 +5,7 @@ pub fn migration_run(action: str, p: Project, url: str, opts: std.json.Value) ->
     let raw = bf_migrate.run(action, dialect, url, p.directory, std.json.encode(opts)) catch {
         error => fail failure(bf_migrate.message(error))
     }
-    document(raw, "migration $action")?
+    parse(raw, "migration $action")?
 }
 
 priv fn absent_db(p: Project, url: str) -> bool needs { std.sys.Fs } {
@@ -23,33 +23,166 @@ priv fn migration_names(status: std.json.Value, key: str) -> Vec<str> {
     out
 }
 
-priv fn risk_scan(files: [Migration], pending: [str], postgres: bool) -> std.json.Value {
+/// Statements MySQL commits the moment it runs. DDL, TRUNCATE and RENAME never roll back.
+priv fn implicit_commits(parts: [str]) -> u64 {
+    let out: u64 = 0
+    for statement in parts {
+        let (_, tokens) = sql_parts_for(statement, false)
+        let head = tokens.get(0) ?? ""
+        if "create alter drop truncate rename".split(" ").contains(head) { out += 1 }
+    }
+    out
+}
+
+/// MySQL spells data loss in forms the shared scanner, which reads Postgres, misses: a bare
+/// `DROP col`, `DROP INDEX ... ON ...`, and `DROP PRIMARY KEY`.
+priv fn statement_risk(statement: str, mysql: bool) -> (str, str) {
+    let (kind, detail) = risk(statement)
+    if !kind.is_empty() || !mysql { return (kind, detail) }
+    let (_, tokens) = sql_parts_for(statement, false)
+    let head = tokens.get(0) ?? ""
+    let second = tokens.get(1) ?? ""
+    if head == "drop" && (second == "index" || second == "key") {
+        return ("drop-index", "removes an enforced uniqueness rule and the plan that relied on it")
+    }
+    if head == "alter" && tokens.contains("drop") {
+        if tokens.contains("primary") { return ("drop-primary-key", "rebuilds the table without its clustered key") }
+        if tokens.contains("foreign") || tokens.contains("key") || tokens.contains("index") || tokens.contains("constraint") {
+            return ("drop-constraint", "removes an enforced invariant")
+        }
+        return ("drop-column", "removes column data permanently")
+    }
+    ("", "")
+}
+
+/// Irreversible on MySQL, but routine enough not to gate a migration on it.
+priv fn statement_warning(statement: str) -> (str, str) {
+    let (_, tokens) = sql_parts_for(statement, false)
+    let head = tokens.get(0) ?? ""
+    if head == "alter" && (tokens.contains("modify") || tokens.contains("change")) {
+        return ("alter-column", "rebuilds the table, and a narrower type silently truncates the rows already stored")
+    }
+    if head == "rename" || (head == "alter" && tokens.contains("rename")) {
+        return ("rename-table", "the new name is durable at once while views and routines keep referring to the old one")
+    }
+    ("", "")
+}
+
+priv fn migration_parts(file: Migration, dialect: str) -> Vec<str> fails { Error } {
+    if dialect == "mysql" {
+        return bf_migrate.mysql_statements(file.sql, file.name) catch { e => fail invalid(bf_migrate.message(e)) }
+    }
+    let (parts, _) = sql_parts_for(file.sql, dialect == "postgresql")
+    parts
+}
+
+priv fn risk_entry(file: Migration, kind: str, detail: str, statement: str) -> std.json.Value {
+    object([
+        ("file", string(file.name)), ("kind", string(kind)), ("detail", string(detail)),
+        ("statement", string(statement)),
+    ])
+}
+
+priv fn risk_scan(files: [Migration], pending: [str], dialect: str) -> std.json.Value fails { Error } {
+    let mysql = dialect == "mysql"
     let wanted = Set.new<str>()
     for name in pending { let _ = wanted.insert(name.clone()) }
     let found: Vec<std.json.Value> = []
+    let warned: Vec<std.json.Value> = []
+    let commits: u64 = 0
     for file in files {
         if !wanted.contains(file.name) { continue }
-        let (parts, _) = sql_parts_for(file.sql, postgres)
+        let parts = migration_parts(file, dialect)?
+        if mysql { commits += implicit_commits(parts) }
         for statement in parts {
-            let (kind, detail) = risk(statement)
-            if kind.is_empty() { continue }
-            found.push(object([
-                ("file", string(file.name)), ("kind", string(kind)), ("detail", string(detail)),
-                ("statement", string(statement)),
-            ]))
+            let (kind, detail) = statement_risk(statement, mysql)
+            if !kind.is_empty() { found.push(risk_entry(file, kind, detail, statement)) }
+            if mysql {
+                let (warn, note) = statement_warning(statement)
+                if !warn.is_empty() { warned.push(risk_entry(file, warn, note, statement)) }
+            }
         }
     }
-    object([("destructive", array(found)), ("count", unsigned(found.len()))])
+    object([
+        ("destructive", array(found)), ("count", unsigned(found.len())),
+        ("warnings", array(warned)), ("warningCount", unsigned(warned.len())),
+        ("transactional", boolean(!mysql)), ("implicitCommits", unsigned(commits)),
+    ])
+}
+
+priv fn execution(p: Project, risks: std.json.Value) -> std.json.Value {
+    let mysql = p.dialect == "mysql"
+    let notes: Vec<str> = []
+    if mysql {
+        notes.push("MySQL commits DDL immediately. Resumable DML commits one pass at a time.")
+        notes.push("Recover a failed file with borm recover --migration-id ID --action retry or mark_applied; neither undoes SQL that committed")
+    }
+    object([
+        ("transactional", boolean(!mysql)), ("implicitCommits", get(risks, "implicitCommits")),
+        ("notes", strings(notes)),
+    ])
+}
+
+priv fn recovery_state(snapshot: std.json.Value) -> std.json.Value {
+    let failed = migration_names(snapshot, "failed")
+    let interrupted = migration_names(snapshot, "interrupted")
+    let resumable: Vec<str> = []
+    for key in ["failed", "interrupted"] {
+        for row in items(get(snapshot, key)) {
+            if txt(row, "kind") == "resumable" { resumable.push(migration_name(row)) }
+        }
+    }
+    object([
+        ("resumable", strings(resumable)),
+        ("needsRecovery", boolean(failed.len() + interrupted.len() > resumable.len())),
+        ("failed", strings(failed)), ("interrupted", strings(interrupted)),
+    ])
+}
+
+/// Where an apply left the database. On MySQL the committed statements stay committed, so this
+/// reads history again rather than assuming the transaction rolled the file back.
+priv fn partial_state(p: Project, url: str, base: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let after = migration_run("status", p, url, object([])) catch { error =>
+        return with_fields(base, [("statusError", string(error.message))])
+    }
+    with_fields(base, [("recovery", recovery_state(after)), ("backfills", get(after, "backfills")), ("partial", object([
+        ("applied", strings(migration_names(after, "applied"))),
+        ("pending", strings(migration_names(after, "pending"))),
+        ("recovery", strings(["retry", "mark_applied"])),
+    ]))])
+}
+
+priv fn risk_lines(risks: std.json.Value) -> str {
+    let out = ""
+    for entry in items(get(risks, "destructive")) {
+        out.push("  destructive: ${txt(entry, "kind")} in ${txt(entry, "file")} - ${txt(entry, "detail")}\n")
+    }
+    for entry in items(get(risks, "warnings")) {
+        out.push("  warning: ${txt(entry, "kind")} in ${txt(entry, "file")} - ${txt(entry, "detail")}\n")
+    }
+    out
+}
+
+priv fn recovery_line(p: Project, recovery: std.json.Value) -> str {
+    let open = texts(get(recovery, "failed")).len() + texts(get(recovery, "interrupted")).len()
+    if open == 0 { return "" }
+    if open == texts(get(recovery, "resumable")).len() {
+        return "  $open backfill(s) will resume from their last committed cursor on the next migrate\n"
+    }
+    if p.dialect != "mysql" { return "  $open migration(s) recorded as failed or interrupted\n" }
+    "  $open migration(s) await a decision: the SQL that committed stays, so recover with borm recover --migration-id ID --action retry or mark_applied\n"
 }
 
 pub fn status(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
     let files = migration_files(p)?
     let url = database_url(p, args)?
+    let mysql = p.dialect == "mysql"
     let snapshot = if absent_db(p, url) { object([]) } else { migration_run("status", p, url, object([]))? }
     let applied = migration_names(snapshot, "applied")
     let details = Map.new<str, std.json.Value>()
     for entry in items(get(snapshot, "applied")) { details.insert(migration_name(entry), entry.clone()) }
     let local: Vec<str> = []
+    let todo: Vec<str> = []
     let rows: Vec<std.json.Value> = []
     let applied_count: u64 = 0
     let pending_count: u64 = 0
@@ -58,24 +191,37 @@ pub fn status(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proc
         local.push(file.name.clone())
         let row = details.get(file.name) ?? std.json.Value.Null
         let state = if applied.contains(file.name) { "applied" } else { "pending" }
-        if state == "applied" { applied_count += 1 } else { pending_count += 1 }
+        if state == "applied" {
+            applied_count += 1
+        } else {
+            pending_count += 1
+            todo.push(file.name.clone())
+        }
         if !args.has("quiet-summary") { human.push("  $state ${file.name}\n") }
-        let (parts, _) = sql_parts_for(file.sql, p.dialect == "postgresql")
+        let parts = migration_parts(file, p.dialect)?
+        let commits = if mysql { implicit_commits(parts) } else { 0 }
         rows.push(object([
             ("name", string(file.name)), ("state", string(state)), ("checksum", get(row, "checksum")),
             ("localChecksum", string(file.checksum)), ("statements", unsigned(parts.len())),
-            ("appliedAt", get(row, "applied_at")),
+            ("implicitCommits", unsigned(commits)), ("appliedAt", get(row, "applied_at")),
         ]))
     }
     let orphans = set_difference(applied, local)
+    let risks = risk_scan(files, todo, p.dialect)?
+    let recovery = recovery_state(snapshot)
     let issues = integrity(p, files)?
     let counts = issue_counts(issues)
     human.push("  ${files.len()} file(s), $applied_count applied, $pending_count pending, ${orphans.len()} orphaned\n")
+    if mysql && uint(risks, "implicitCommits") > 0 {
+        human.push("  MySQL commits ${uint(risks, "implicitCommits")} pending statement(s) as they run, and a failure leaves them applied\n")
+    }
+    human.push(recovery_line(p, recovery))
     let result = report(object([
         ("connection", connection(p, url, true)), ("directory", string(p.directory)), ("migrations", array(rows)),
         ("counts", object([("files", unsigned(files.len())), ("applied", unsigned(applied_count)),
             ("pending", unsigned(pending_count)), ("orphans", unsigned(orphans.len()))])),
-        ("orphans", strings(orphans)), ("journal", reconciliation(p, files)?),
+        ("backfills", get(snapshot, "backfills")), ("orphans", strings(orphans)), ("journal", reconciliation(p, files)?),
+        ("risks", risks.clone()), ("execution", execution(p, risks)), ("recovery", recovery),
         ("integrity", counts), ("issues", array(issues)), ("siblings", siblings()),
     ]), human)
     if args.has("exit-code") && pending_count > 0 {
@@ -94,6 +240,7 @@ pub fn migrate(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Pro
         ]), "no migrations in ${p.directory}\n")
     }
     let url = database_url(p, args)?
+    let mysql = p.dialect == "mysql"
     let dry = args.has("dry-run")
     let before = if absent_db(p, url) { object([]) } else { migration_run("status", p, url, object([]))? }
     let applied = migration_names(before, "applied")
@@ -101,33 +248,61 @@ pub fn migrate(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Pro
     for file in files { names.push(file.name.clone()) }
     let pending = set_difference(names, applied)
     let orphans = set_difference(applied, names)
-    let risks = risk_scan(files, pending, p.dialect == "postgresql")
+    let risks = risk_scan(files, pending, p.dialect)?
+    let recovery = recovery_state(before)
     let data = object([
         ("directory", string(p.directory)), ("connection", connection(p, url, dry)),
         ("files", unsigned(files.len())), ("applied", strings(applied)),
         ("pending", strings(pending)), ("orphans", strings(orphans)),
-        ("risks", risks.clone()), ("dryRun", boolean(dry)), ("result", .Null), ("remaining", .Null),
+        ("risks", risks.clone()), ("execution", execution(p, risks)),
+        ("recovery", recovery.clone()), ("dryRun", boolean(dry)), ("result", .Null), ("remaining", .Null),
     ])
     let human = "migrate ${p.directory}\n  ${files.len()} file(s), ${pending.len()} pending\n"
-    for name in pending { human.push("  pending $name\n") }
+    for file in files {
+        if !pending.contains(file.name) { continue }
+        if mysql {
+            let parts = migration_parts(file, p.dialect)?
+            human.push("  pending ${file.name} (${implicit_commits(parts)} statement(s) commit as they run)\n")
+        } else {
+            human.push("  pending ${file.name}\n")
+        }
+    }
+    let detail = risk_lines(risks)
+    if mysql && uint(risks, "implicitCommits") > 0 {
+        human.push("  MySQL commits ${uint(risks, "implicitCommits")} statement(s) as they run; a failure leaves them applied and the file awaiting a decision\n")
+    }
+    if !detail.is_empty() { human.push(detail) }
+    human.push(recovery_line(p, recovery))
     if dry { return report(data, "${human}  dry run: nothing executed\n") }
     let allowed = args.has("allow-destructive") || bool_or(p.doc, "allowDestructive", false) || args.has("skip-risk-check")
     if uint(risks, "count") > 0 && (!allowed || args.has("fail-on-destructive")) {
-        fail confirm("${pending.len()} pending migration(s) contain destructive statements",
-            "Review them, then re-run with --allow-destructive.", data)
+        let hint = if mysql {
+            "Review them, then re-run with --allow-destructive. MySQL commits each statement as it runs, so nothing rolls back afterwards."
+        } else {
+            "Review them, then re-run with --allow-destructive."
+        }
+        fail confirm("${pending.len()} pending migration(s) contain destructive statements", hint, data)
     }
-    let result = migration_run("apply", p, url, object([])) catch {
-        error => fail Error { code: error.code, message: error.message.clone(), data: data.clone() }
-    }
+    let result = migration_run("apply", p, url, object([])) catch { error => {
+        let left = if mysql { partial_state(p, url, data) } else { data.clone() }
+        let hint = if mysql {
+            "Rerun migrate to resume an unchanged backfill. For failed versioned SQL, inspect committed changes before using recover."
+        } else {
+            error.hint.clone()
+        }
+        fail Error { code: error.code, message: error.message.clone(), hint: hint, data: left }
+    } }
     let ran = migration_names(result, "applied")
     let remaining = if url == ":memory:" { set_difference(pending, ran) }
         else { migration_names(migration_run("status", p, url, object([]))?, "pending") }
     let payload = with_fields(data, [
-        ("result", object([("count", unsigned(ran.len())), ("names", strings(ran)), ("reported", boolean(true))])),
+        ("result", object([("count", unsigned(ran.len())), ("names", strings(ran)),
+            ("elapsedMs", unsigned(uint(result, "elapsed_ms"))), ("reported", boolean(true))])),
         ("remaining", strings(remaining)),
     ])
     if !remaining.is_empty() {
-        fail Error { code: 1, message: "${remaining.len()} migration(s) still pending after apply", data: payload }
+        let tail = if mysql { ". MySQL had already committed the statements that ran, so the schema may hold part of an unfinished file." } else { "" }
+        fail Error { code: 1, message: "${remaining.len()} migration(s) still pending after apply$tail", data: payload }
     }
     report(payload, "${human}  applied: ${ran.len()}\n")
 }

@@ -14,7 +14,7 @@ priv fn nobody() -> Person { Person { id: -1i64, name: "<none>" } }
 
 /// A repository function. It takes a scope and knows nothing about transactions: the caller decides
 /// whether this statement commits on its own or joins an enclosing transaction.
-priv fn insert_person(s: Scope, id: i64, name: str) -> i64 needs { sql.Db } fails { Error, sql.Error } {
+priv fn insert_person(s: Scope, id: i64, name: str) -> i64 needs { TxState, sql.Db } fails { Error, sql.Error } {
     let q: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
     let _ = q.bind(id)?
     q.push(", ")
@@ -62,7 +62,7 @@ priv fn no_rows() -> sql.Rows {
 }
 
 test "the connection scope sends numbered SQL with binds in order" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let s = Scope.conn()
         assert !s.in_transaction()
         assert s.transport() is .Direct
@@ -80,7 +80,7 @@ test "the connection scope sends numbered SQL with binds in order" {
 }
 
 test "the same body runs inside a transaction with identical SQL and different routing" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let tx = conn.in_tx(sql.TxScope.In(3u64))
         assert tx.in_transaction()
@@ -105,7 +105,7 @@ test "the same body runs inside a transaction with identical SQL and different r
 }
 
 test "one SQLite scope numbers the same statement with question marks" {
-    provide { sql.Recorder(.Sqlite) } {
+    provide { TxState.Live, sql.Recorder(.Sqlite) } {
         let s = Scope.conn()
         insert_person(s, 7i64, "ada")?
         let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
@@ -118,7 +118,7 @@ test "one SQLite scope numbers the same statement with question marks" {
 }
 
 test "typed reads decode every row, one row, an optional row and a single cell" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let s = Scope.conn()
         sql.RecorderCtrl.push_rows(two_people())
         let all: Vec<Person> = s.query_as<Person>(people_query(1i64)?)?
@@ -149,7 +149,7 @@ test "typed reads decode every row, one row, an optional row and a single cell" 
 }
 
 test "a read that expects one row refuses an ambiguous or missing result" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let s = Scope.conn()
         sql.RecorderCtrl.push_rows(two_people())
         let dup: Person = s.query_one<Person>(people_query(1i64)?) catch {
@@ -179,7 +179,7 @@ test "a read that expects one row refuses an ambiguous or missing result" {
 }
 
 test "mutations through a returning read use the returning kind" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let s = Scope.conn()
         sql.RecorderCtrl.push_rows(two_people())
         let all: Vec<Person> = s.returning_all<Person>(people_query(1i64)?)?
@@ -206,7 +206,7 @@ test "mutations through a returning read use the returning kind" {
 }
 
 test "a dialect without RETURNING is told so before the statement is sent" {
-    provide { sql.Recorder(.Mysql) } {
+    provide { TxState.Live, sql.Recorder(.Mysql) } {
         let s = Scope.conn()
         let before: u64 = sql.RecorderCtrl.call_count()
         let who: Person = s.returning_one<Person>(people_query(1i64)?) catch {
@@ -221,7 +221,7 @@ test "a dialect without RETURNING is told so before the statement is sent" {
 }
 
 test "a tighter bind ceiling stops a statement before it reaches the driver" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let tight = conn.limited(Limits { max_statements: 2u64, max_binds: 2u64, max_request_binds: 8u64 })
         let before: u64 = sql.RecorderCtrl.call_count()
@@ -273,7 +273,7 @@ test "limits narrow to the tighter ceiling and zero means uncapped" {
 }
 
 test "an empty or oversized submission is refused before it is sent" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let capped = conn.limited(Limits { max_statements: 2u64, max_binds: 8u64, max_request_binds: 3u64 })
         let before: u64 = sql.RecorderCtrl.call_count()
@@ -302,7 +302,7 @@ test "an empty or oversized submission is refused before it is sent" {
 }
 
 test "a scope renders its own dialect and caps the render by its own ceiling" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let pg: Sql = three_binds()?
         assert conn.render(pg)? == "SELECT $1, $2, $3"
@@ -323,7 +323,7 @@ test "a scope renders its own dialect and caps the render by its own ceiling" {
 }
 
 test "a scope checks a whole submission before any of it is sent" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let before: u64 = sql.RecorderCtrl.call_count()
         let none: Vec<sql.BatchOp> = []
@@ -360,7 +360,7 @@ priv fn one_bind() -> Sql fails { sql.Error } {
 }
 
 test "a scope drives a real SQLite connection end to end" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
         let s = Scope.conn()
         assert s.dialect() == .Sqlite

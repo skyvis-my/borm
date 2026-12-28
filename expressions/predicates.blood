@@ -337,29 +337,54 @@ pub fn not(p: Pred) -> Pred {
 /// an inner `OR` cannot change precedence. One part is returned without extra parentheses; no
 /// parts gives an empty condition. Propagates the first recorded error.
 pub fn and_all(parts: [Pred]) -> Pred {
-    Pred { e: join_bool(parts, " AND ") }
+    Pred { e: join_all(preds_of(parts), " AND ") }
 }
 
 /// Join non-empty conditions with ` OR `, with the same empty-eliding and parenthesizing rules as
 /// `and_all`.
 pub fn or_all(parts: [Pred]) -> Pred {
-    Pred { e: join_bool(parts, " OR ") }
+    Pred { e: join_all(preds_of(parts), " OR ") }
 }
 
-priv fn join_bool(parts: [Pred], sep: str) -> Expr {
+/// Copy `parts` into the ordered list `join_all` consumes.
+priv fn preds_of(parts: [Pred]) -> Vec<Pred> {
+    let out: Vec<Pred> = Vec.new<Pred>()
     let n: u64 = parts.len()
-    let live: u64 = 0u64
     for i in 0u64..n {
-        if !parts[i].e.is_empty() { live += 1u64 }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// Copy the present slots of `parts` into the ordered list `join_all` consumes, dropping absent
+/// ones without touching their text or binds.
+priv fn preds_of_opt(parts: [Option<Pred>]) -> Vec<Pred> {
+    let out: Vec<Pred> = Vec.new<Pred>()
+    let n: u64 = parts.len()
+    for i in 0u64..n {
+        if parts[i] is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Join the non-empty conditions of `preds` with `sep` in list order, parenthesizing each one when
+/// more than one survives so an inner `OR` cannot change precedence. One survivor is emitted without
+/// extra parentheses and none gives an empty fragment; the first recorded error wins and each
+/// condition's binds keep their relative position in the joined fragment.
+priv fn join_all(preds: Vec<Pred>, sep: str) -> Expr {
+    let live: u64 = 0u64
+    let n: u64 = preds.len()
+    for i in 0u64..n {
+        if !preds[i].e.is_empty() { live += 1u64 }
     }
     let out: Expr = empty()
     if live == 0u64 { return out }
     let written: u64 = 0u64
     for i in 0u64..n {
-        if parts[i].e.is_empty() { continue }
+        if preds[i].e.is_empty() { continue }
         if written > 0u64 { push_text(mut out, sep) }
         if live > 1u64 { push_text(mut out, "(") }
-        push_expr(mut out, parts[i].e)
+        push_expr(mut out, preds[i].e)
         if live > 1u64 { push_text(mut out, ")") }
         written += 1u64
     }
@@ -382,3 +407,151 @@ pub fn always_true() -> Pred { Pred { e: text("1 = 1") } }
 
 /// Constant condition `1 = 0`.
 pub fn always_false() -> Pred { Pred { e: text("1 = 0") } }
+
+/// An optional filter slot: `Option.None` means the caller has no value for this filter, so it is
+/// left out of the clause entirely rather than becoming a SQL constant.
+///
+/// A slot is produced by `optional`, by `Pred.into_opt`, or by any `Option` a caller already holds
+/// (`Option<Pred>` from a map lookup, a parsed query parameter, a feature flag). Present slots are
+/// joined by `and_opt`, `or_opt`, and `Filters` in list order, and the binds of a joined slot follow
+/// that same order, so an omitted filter removes its SQL *and* its binds and never shifts the
+/// numbering of the filters that survive.
+pub fn Pred.of_opt(move slot: Option<Pred>) -> Pred {
+    match move slot {
+        Option.Some(p) => p,
+        Option.None => Pred { e: empty() },
+    }
+}
+
+/// The condition as a filter slot, normalising "no condition" to `Option.None` so an elided fragment
+/// cannot be mistaken for a filter that renders. An errored condition is always present: its failure
+/// has to reach the renderer.
+pub fn Pred.into_opt(move p: Pred) -> Option<Pred> {
+    if p.e.is_empty() { Option.None } else { Option.Some(move p) }
+}
+
+/// A filter slot holding `p` only when `cond` holds. This is the `Option`-shaped twin of `when`, for
+/// callers who build a slot list up front and hand it to `and_opt` or `Filters.add_opt`.
+pub fn optional(cond: bool, move p: Pred) -> Option<Pred> {
+    if cond { Option.Some(move p) } else { Option.None }
+}
+
+/// Join the present, non-empty slots with ` AND `. Eliding follows `and_all`, so a list where every
+/// slot is absent gives an empty condition rather than a bare `WHERE`; use `Pred.fallback` when an
+/// all-absent list must select nothing instead of everything. Marks the fragment dynamic because
+/// which slots are present is data.
+pub fn and_opt(parts: [Option<Pred>]) -> Pred {
+    Pred { e: mark_join_opt(parts, " AND ") }
+}
+
+/// Join the present, non-empty slots with ` OR `, with the eliding, parenthesizing and bind-order
+/// rules of `and_opt`. An all-absent list elides, which under `OR` means "no restriction": pair it
+/// with `Pred.fallback(..., always_false())` when a filter set that narrows results must not open up
+/// when the caller supplies nothing.
+pub fn or_opt(parts: [Option<Pred>]) -> Pred {
+    Pred { e: mark_join_opt(parts, " OR ") }
+}
+
+/// `join_all` over the present slots, marked dynamic for the same reason as `in_list`: the emitted
+/// text depends on which slots the caller happened to have.
+priv fn mark_join_opt(parts: [Option<Pred>], sep: str) -> Expr {
+    let out: Expr = join_all(preds_of_opt(parts), sep)
+    mark_dynamic(mut out)
+    out
+}
+
+/// `p`, or `fallback` when `p` carries no condition at all (every slot was absent). An errored `p`
+/// keeps its error rather than being replaced by the fallback, so a broken filter cannot be papered
+/// over by a constant.
+pub fn Pred.fallback(p: Pred, move fallback: Pred) -> Pred {
+    if p.e.is_empty() { move fallback } else { p.clone() }
+}
+
+/// A composable, insertion-ordered set of optional filters: the conditional AND/OR combinator for a
+/// list whose length and contents come from request data.
+///
+/// `Filters.and()` joins its members with ` AND ` and `Filters.or()` with ` OR `; either mode drops
+/// absent slots and empty conditions, and each surviving member is parenthesized when more than one
+/// remains, so an inner `OR` in one member cannot widen a conjunctive set (or vice versa). Members are
+/// rendered in the order they were added, which fixes their placeholder numbering on every dialect —
+/// including MySQL, whose bare `?` placeholders carry order only in the text.
+@derive(Eq, Show)
+pub struct Filters {
+    priv conj: bool,
+    priv parts: Vec<Pred>,
+}
+
+/// An empty conjunctive set (members joined with ` AND `).
+pub fn Filters.and() -> Filters {
+    Filters { conj: true, parts: Vec.new<Pred>() }
+}
+
+/// An empty disjunctive set (members joined with ` OR `).
+pub fn Filters.or() -> Filters {
+    Filters { conj: false, parts: Vec.new<Pred>() }
+}
+
+/// Add `p`, dropping it when it means "no condition". A condition carrying a recorded error is kept,
+/// so the failure still surfaces at render time instead of silently narrowing to fewer filters.
+pub fn Filters.add(mut f: Filters, move p: Pred) {
+    if !p.e.is_empty() { f.parts.push(move p) }
+}
+
+/// Add a filter slot; an absent slot contributes neither SQL text nor binds.
+pub fn Filters.add_opt(mut f: Filters, move slot: Option<Pred>) {
+    f.add(Pred.of_opt(move slot))
+}
+
+/// Add `p` only when `cond` holds, so a caller-side test stays next to the filter it guards.
+pub fn Filters.when(mut f: Filters, cond: bool, move p: Pred) {
+    if cond { f.add(move p) }
+}
+
+/// Number of filters that will render (absent slots and elided conditions are not counted).
+pub fn Filters.count(f: Filters) -> u64 { f.parts.len() }
+
+/// True when nothing was added, so `finish` yields an elidable condition.
+pub fn Filters.is_empty(f: Filters) -> bool { f.parts.len() == 0u64 }
+
+/// True when members are joined with ` AND ` rather than ` OR `.
+pub fn Filters.is_conjunctive(f: Filters) -> bool { f.conj }
+
+/// The first error recorded by any member.
+pub fn Filters.error(f: Filters) -> Option<Error> {
+    let n: u64 = f.parts.len()
+    for i in 0u64..n {
+        let e: Option<Error> = f.parts[i].error()
+        match e {
+            Option.Some(err) => return Option.Some(err.clone()),
+            Option.None => {},
+        }
+    }
+    Option.None
+}
+
+/// True when no member carries an error.
+pub fn Filters.is_ok(f: Filters) -> bool { f.error().is_none() }
+
+/// Number of bind slots across the members, in render order.
+pub fn Filters.bind_count(f: Filters) -> u64 {
+    let out: u64 = 0u64
+    let n: u64 = f.parts.len()
+    for i in 0u64..n {
+        out += f.parts[i].bind_count()
+    }
+    out
+}
+
+/// Join the members in insertion order for their mode. Empty when nothing was added.
+pub fn Filters.finish(move f: Filters) -> Pred {
+    let sep: str = if f.conj { " AND " } else { " OR " }
+    let out: Expr = mark_join_vec(f.parts, sep)
+    Pred { e: out }
+}
+
+/// `join_all` over an already-collected member list, marked dynamic like `mark_join_opt`.
+priv fn mark_join_vec(preds: Vec<Pred>, sep: str) -> Expr {
+    let out: Expr = join_all(preds, sep)
+    mark_dynamic(mut out)
+    out
+}

@@ -1,0 +1,190 @@
+namespace bf_codecs
+
+test "server metadata becomes cells without inventing any" {
+    let cols = [
+        Column { label: "n", oid: 23, format_code: 0 },
+        Column { label: "nothing", oid: 23, format_code: 0 },
+        Column { label: "big", oid: 20, format_code: 1 },
+        Column { label: "amount", oid: 1700, format_code: 0 }
+    ]
+    let values: Vec<Option<Vec<u8>>> = [
+        .Some(bytes_of("42")),
+        .None,
+        .Some([0, 0, 0, 0, 0, 0, 0, 20]),
+        .Some(bytes_of("1.50"))
+    ]
+    let row = Row.adopt(cols, mut values, [Kind.Int32, Kind.Int32, Kind.Int64, Kind.Numeric])?
+    assert row.len() == 4
+    assert row.label(0) == "n"
+    assert row.i32(0)? == 42
+    assert row.is_null(1)
+    assert row.opt_i32(1)?.is_none()
+    assert row.i64(2)? == 20
+    assert row.decimal_text(3)? == "1.50"
+    assert row.oid(1) == 23
+    assert cols[0].format() == .Some(Format.Text)
+    assert cols[3].kind() == .Some(Kind.Numeric)
+    for slot in mut values {
+        assert slot.is_none()
+    }
+}
+
+test "opt-in checks refuse what the server did not send" {
+    let cols = [Column { label: "n", oid: 23, format_code: 0 }, Column { label: "s", oid: 25, format_code: 0 }]
+    let values: Vec<Option<Vec<u8>>> = [.Some(bytes_of("42")), .Some(bytes_of("hi"))]
+    let wrong: Result<Row, Bad> = try { .Ok(Row.adopt(cols, mut values, [Kind.Text, Kind.Text])?) } catch { b => .Err(b) }
+    match wrong {
+        .Err(b) => {
+            assert b.why == Why.Kind
+            assert b.at == 0
+            assert b.col == "n"
+            assert b.oid == 23
+            assert Bad.code(b) == "kind"
+        }
+        .Ok(_) => assert false
+    }
+    let free = Row.described(cols, mut values)?
+    assert free.i32(0)? == 42
+    assert free.text(1)? == "hi"
+
+    let short: Vec<Option<Vec<u8>>> = [.Some(bytes_of("42"))]
+    let arity: Result<Row, Bad> = try { .Ok(Row.described(cols, mut short)?) } catch { b => .Err(b) }
+    match arity {
+        .Err(b) => {
+            assert b.why == Why.Arity
+            assert b.want == 2
+            assert b.got == 1
+        }
+        .Ok(_) => assert false
+    }
+    let ragged: Result<Row, Bad> = try { .Ok(Row.adopt(cols, mut values, [Kind.Int32])?) } catch { b => .Err(b) }
+    match ragged {
+        .Err(b) => assert b.why == Why.Arity
+        .Ok(_) => assert false
+    }
+}
+
+test "a format code outside text and binary is refused, not guessed" {
+    let cols = [Column { label: "o", oid: 23, format_code: 7 }]
+    let unknown = Column { label: "o", oid: 99999, format_code: 7 }
+    assert unknown.format().is_none()
+    assert unknown.kind().is_none()
+    let values: Vec<Option<Vec<u8>>> = [.Some(bytes_of("42"))]
+    let fault: Result<Row, Bad> = try { .Ok(Row.described(cols, mut values)?) } catch { b => .Err(b) }
+    match fault {
+        .Err(b) => {
+            assert b.why == Why.Format
+            assert b.at == 0
+            assert b.got == 7
+            assert Bad.code(b) == "format"
+        }
+        .Ok(_) => assert false
+    }
+    assert !values[0].is_none()
+}
+
+test "live driver rows bridge from their own describe output" {
+    provide { std.sys.Host } {
+        let conn = pg.connect(pg.Config.from_url(std.os.env("BF_PG_TEST_URL")?)?)?
+        defer conn.close()
+        let result = conn.query("SELECT 42::int4 AS n, 'spaced out'::text AS s, 7.500::numeric AS amount, ARRAY[4,NULL,7]::integer[] AS xs, NULL::int4 AS nothing", [], 0, .Auto)?
+        assert result.rows.len() == 1
+        let cols: Vec<Column> = Vec.with_capacity(result.fields.len())
+        for f in result.fields {
+            cols.push(Column { label: f.name.clone(), oid: f.type_oid, format_code: f.format })
+        }
+        assert cols.len() == 5
+        assert cols[0].label == "n"
+        assert cols[2].oid == 1700
+        assert cols[4].oid == 23
+        for c in cols {
+            assert c.format() == .Some(Format.Text)
+        }
+        let mismatch: Result<Row, Bad> = try { .Ok(Row.adopt(cols.view_of(), mut result.rows[0], [Kind.Text, Kind.Text, Kind.Numeric, Kind.Array, Kind.Int32])?) } catch { b => .Err(b) }
+        match mismatch {
+            .Err(b) => {
+                assert b.why == Why.Kind
+                assert b.at == 0
+                assert b.col == "n"
+                assert b.oid == 23
+            }
+            .Ok(_) => assert false
+        }
+        let row = Row.adopt(cols.view_of(), mut result.rows[0], [Kind.Int32, Kind.Text, Kind.Numeric, Kind.Array, Kind.Int32])?
+        assert row.len() == 5
+        assert row.label(1) == "s"
+        assert row.i32(0)? == 42
+        assert row.text(1)? == "spaced out"
+        assert row.decimal_text(2)? == "7.500"
+        let xs = row.i32s(3)?
+        assert xs.items.len() == 3
+        assert xs.items[0] == .Some(4)
+        assert xs.items[1].is_none()
+        assert xs.items[2] == .Some(7)
+        assert row.is_null(4)
+        assert row.opt_i32(4)?.is_none()
+        let strict: Result<i32, Bad> = try { .Ok(row.i32(4)?) } catch { b => .Err(b) }
+        match strict {
+            .Err(b) => assert b.why == Why.Null
+            .Ok(_) => assert false
+        }
+        let absent: Result<i32, Bad> = try { .Ok(row.i32(9)?) } catch { b => .Err(b) }
+        match absent {
+            .Err(b) => {
+                assert b.why == Why.NoColumn
+                assert b.got == 5
+            }
+            .Ok(_) => assert false
+        }
+        let vacated = Row.described(cols.view_of(), mut result.rows[0])?
+        assert vacated.len() == 5
+        assert vacated.is_null(0)
+        let lost: Result<i32, Bad> = try { .Ok(vacated.i32(0)?) } catch { b => .Err(b) }
+        match lost {
+            .Err(b) => assert b.why == Why.Null
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "live server send functions bridge as checked binary cells" {
+    provide { std.sys.Host } {
+        let conn = pg.connect(pg.Config.from_url(std.os.env("BF_PG_TEST_URL")?)?)?
+        defer conn.close()
+        let result = conn.query("SELECT numeric_send(100.0100::numeric), int4send(42), uuid_send('123e4567-e89b-42d3-a456-426614174000'::uuid), NULL::int4 AS nothing", [], 0, .Auto)?
+        assert result.fields.len() == 4
+        assert result.fields[0].name == "numeric_send"
+        assert result.fields[3].type_oid == 23
+        let oids = [1700u32, 23, 2950, 23]
+        let cols: Vec<Column> = []
+        for i in 0..result.fields.len() {
+            cols.push(Column { label: result.fields[i].name.clone(), oid: oids[i], format_code: 1 })
+        }
+        let bytea = Column { label: "numeric_send", oid: result.fields[0].type_oid, format_code: 1 }
+        let held: Vec<Option<Vec<u8>>> = [.Some(bytes_of("100.0100"))]
+        let refused: Result<Row, Bad> = try { .Ok(Row.adopt([bytea], mut held, [Kind.Numeric])?) } catch { b => .Err(b) }
+        match refused {
+            .Err(b) => {
+                assert b.why == Why.Kind
+                assert b.oid == 17
+                assert b.format == Format.Binary
+            }
+            .Ok(_) => assert false
+        }
+        assert held[0].is_some()
+        let sent = result.rows[0]
+        let values: Vec<Option<Vec<u8>>> = []
+        for i in 0..cols.len() {
+            match sent[i] {
+                .Some(raw) => values.push(.Some(read_blob(raw, .Text)?))
+                .None => values.push(.None)
+            }
+        }
+        let row = Row.adopt(cols.view_of(), mut values, [Kind.Numeric, Kind.Int32, Kind.Uuid, Kind.Int32])?
+        assert row.decimal_text(0)? == "100.0100"
+        assert row.i32(1)? == 42
+        assert row.uuid(2)?.text() == "123e4567-e89b-42d3-a456-426614174000"
+        assert row.is_null(3)
+        assert row.opt_i32(3)?.is_none()
+    }
+}

@@ -1,0 +1,145 @@
+namespace bf_codecs
+
+/// One result column, holding exactly what the server reported for it in `RowDescription` (`'T'`).
+///
+/// A driver's own field descriptor maps onto this one to one — name, type OID, and the format code
+/// it asks each `DataRow` to follow — so bridging a row neither invents metadata nor copies any.
+/// Only the three facts a [`Cell`] needs are kept: `table_oid`, `col_attr` and the type
+/// size/modifier describe the column's declaration, not the bytes of its values.
+///
+/// `format_code` stays the raw wire number rather than a [`Format`] because a code outside `0` and
+/// `1` is a fault to report, not a format to represent.
+pub struct Column {
+    /// The output name the server gave the column, `""` for an unnamed expression.
+    pub label: str
+    /// The type OID the server resolved for the column.
+    pub oid: u32
+    /// `0` for text, `1` for binary: the format code from the describe message.
+    pub format_code: u16
+}
+
+/// The format the server reported, `.None` when the code is neither text nor binary.
+pub fn Column.format(c: Column) -> Option<Format> {
+    Format.of_wire(c.format_code.to_i16())
+}
+
+/// The kind the server's OID names, `.None` for an OID these codecs do not know.
+pub fn Column.kind(c: Column) -> Option<Kind> {
+    oid_kind(c.oid)
+}
+
+/// Bridge one row of driver output into a [`Row`], taking each column's OID and format from the
+/// metadata the server reported and each payload from the `DataRow`.
+///
+/// Nothing here is checked against what the caller expected: the point is that the cells say what
+/// the wire said. A `NULL` — a value the driver reports as absent — becomes [`Cell.nil`], which
+/// keeps the reported OID and format and no payload, so a strict reader still reports [`Why.Null`]
+/// and an `opt_` reader reports `.None` rather than a zero value.
+///
+/// Payloads are moved out of `values`, leaving `.None` in the slots they vacated, so one buffer can
+/// be refilled for the next row. Two faults are possible before any value is decoded, and neither
+/// is a caller mistake to catch: [`Why.Arity`] when `values` and `columns` disagree, and
+/// [`Why.Format`] when a reported code is not text or binary.
+pub fn Row.described(columns: [Column], mut values: Vec<Option<Vec<u8>>>) -> Row fails { Bad } {
+    bridge(columns, mut values, [])?
+}
+
+/// As [`Row.described`], with the caller's expectation checked against the server before any cell
+/// is placed. The check is opt-in per call: [`Row.described`] trusts the wire and this one does not.
+///
+/// `want` names the [`Kind`] expected at each position, and must be either empty — trust every
+/// column, exactly as [`Row.described`] does — or one kind per column. Each checked column is
+/// refused before its bytes are decoded, and each fault names the column and carries both the
+/// reported OID and format, so the message says what the server sent and what the plan wanted:
+///
+/// - [`Why.Arity`]: `want` is neither empty nor one kind per column.
+/// - [`Why.Kind`]: the reported OID is not one `want[i]` covers.
+/// - [`Why.Format`]: the reported format code is not text or binary, or `want[i]` has no reader for
+///   the binary layout the server picked.
+///
+/// A `NULL` is not a fault at this point: `want` checks the column's type, and its nullability
+/// belongs to the reader that asks for the value.
+pub fn Row.adopt(columns: [Column], mut values: Vec<Option<Vec<u8>>>, want: [Kind]) -> Row fails { Bad } {
+    bridge(columns, mut values, want)?
+}
+
+priv fn bridge(columns: [Column], mut values: Vec<Option<Vec<u8>>>, want: [Kind]) -> Row fails { Bad } {
+    let cols = columns.len()
+    if values.len() != cols {
+        fail Bad {
+            why: .Arity
+            site: .Column
+            at: values.len()
+            want: cols
+            got: values.len()
+            note: "columns and values disagree"
+        }
+    }
+    if want.len() != 0 && want.len() != cols {
+        fail Bad {
+            why: .Arity
+            site: .Column
+            at: want.len()
+            want: cols
+            got: want.len()
+            note: "expected kinds disagree with columns"
+        }
+    }
+
+    // Validate the whole descriptor before moving any payload out of the driver row.
+    for i in 0..cols {
+        let column = columns[i]
+        let format = match column.format() {
+            .Some(f) => f
+            .None => fail Bad {
+                why: .Format
+                site: .Column
+                at: i
+                col: column.label.clone()
+                oid: column.oid
+                want: 1
+                got: column.format_code.to_u64()
+                note: "format code is neither text nor binary"
+            }
+        }
+        if want.len() == cols {
+            check(i, column, format, want[i])?
+        }
+    }
+    let out = Row.with_capacity(cols)
+    for i in 0..cols {
+        let column = columns[i]
+        let format = column.format() ?? Format.Text
+        let cell = match std.mem.take(mut values[i]) {
+            .None => Cell.nil(column.oid, format)
+            .Some(raw) => Cell { oid: column.oid, format: format, null: false, raw: raw }
+        }
+        out.push(column.label.clone(), move cell)
+    }
+    out
+}
+
+priv fn check(at: u64, column: Column, format: Format, want: Kind) fails { Bad } {
+    if !want.accepts(column.oid) {
+        fail Bad {
+            why: .Kind
+            site: .Column
+            at: at
+            col: column.label.clone()
+            kind: want
+            oid: column.oid
+            format: format
+        }
+    }
+    if format == Format.Binary && !Kind.reads_binary(want) {
+        fail Bad {
+            why: .Format
+            site: .Column
+            at: at
+            col: column.label.clone()
+            kind: want
+            oid: column.oid
+            format: format
+        }
+    }
+}

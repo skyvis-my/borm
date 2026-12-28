@@ -4,7 +4,8 @@ pub fn plan_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails
     let target = project_schema(p, args)?
     let base = base_schema(p, args)?
     let steps = plan_steps(base.model, target.model, renames(p, args)?)?
-    let rendered = render_sql(steps, !args.has("no-breakpoints"), [])
+    let rendered = render_sql(steps, p.dialect != "mysql" && !args.has("no-breakpoints"), [])
+    let impact = review_impact(steps, p.dialect, args)?
     let stats = plan_summary(steps)
     let count = uint(stats, "destructive")
     if args.has("fail-on-destructive") && count > 0 {
@@ -14,7 +15,7 @@ pub fn plan_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails
     let data = object([
         ("dialect", string(p.dialect)), ("from", string(base.source)), ("to", string(target.source)),
         ("directory", string(p.directory)), ("changed", boolean(!steps.is_empty())),
-        ("summary", stats), ("steps", array(steps)), ("statements", strings(statements(steps))),
+        ("impact", impact), ("summary", stats), ("steps", array(steps)), ("statements", strings(statements(steps))),
         ("sql", string(rendered)), ("onDisk", reconciliation(p, files)?),
     ])
     let human = if args.has("sql-only") { rendered.clone() } else { "plan ${base.source} -> ${target.source}\n${describe_plan(steps)}" }
@@ -37,10 +38,11 @@ pub fn diff_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails
     let before = schema_file(from)?
     let after = schema_file(to)?
     let steps = plan_steps(before, after, renames(p, args)?)?
+    let impact = review_impact(steps, txt(after, "dialect"), args)?
     let changes = structural(before, after)
     let description = describe_changes(changes)
     let changed = !steps.is_empty() || !description.is_empty()
-    let rendered = render_sql(steps, true, [])
+    let rendered = render_sql(steps, txt(after, "dialect") != "mysql", [])
     if args.has("fail-on-change") && changed {
         let reasons = if description.is_empty() { "${steps.len()} plan step(s)" } else { std.text.join(description, "\n  ") }
         fail Error { code: 3, message: "documents differ: $to\n  $reasons", hint: "Drop --fail-on-change to accept the difference." }
@@ -48,7 +50,7 @@ pub fn diff_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails
     let data = object([
         ("before", object([("path", string(from)), ("origin", string("schema")), ("summary", schema_summary(before))])),
         ("after", object([("path", string(to)), ("origin", string("schema")), ("summary", schema_summary(after))])),
-        ("changed", boolean(changed)), ("structural", changes), ("summary", plan_summary(steps)),
+        ("impact", impact), ("changed", boolean(changed)), ("structural", changes), ("summary", plan_summary(steps)),
         ("steps", array(steps)), ("sql", string(rendered)),
     ])
     let human = if args.has("sql-only") { rendered.clone() } else { "diff $from -> $to\n" }
@@ -69,9 +71,14 @@ pub fn generate(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Cl
 }
 
 priv fn generate_locked(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    // A rolled-forward snapshot and journal change both the base schema and the
+    // next migration number, so the pending set settles before either is read.
+    // A dry run publishes nothing, so it must not recover either.
+    let recovered = if args.has("dry-run") { "" } else { recover_publication(p)? }
     let base = base_schema(p, args)?
     let target = project_schema(p, args)?
     let steps = plan_steps(base.model, target.model, renames(p, args)?)?
+    let impact = review_impact(steps, p.dialect, args)?
     let stats = plan_summary(steps)
     let files = migration_files(p)?
     let prior = journal(p)?
@@ -85,9 +92,11 @@ priv fn generate_locked(p: Project, args: Args) -> Report needs { std.sys.Fs, st
     let payload = object([
         ("dialect", string(p.dialect)), ("base", string(base.source)), ("target", string(target.source)),
         ("directory", string(p.directory)), ("tag", string(tag)), ("changed", boolean(!steps.is_empty())),
-        ("summary", stats.clone()), ("steps", array(steps)), ("files", paths.clone()), ("dryRun", boolean(args.has("dry-run"))),
+        ("impact", impact), ("summary", stats.clone()), ("steps", array(steps)), ("files", paths.clone()), ("dryRun", boolean(args.has("dry-run"))),
+        ("recovered", nullable(recovered)), ("pending", boolean(generation_pending(p))),
     ])
     let human = "generate $tag\n${describe_plan(steps)}"
+    if !recovered.is_empty() { human.push("  note: $recovered\n") }
     if steps.is_empty() { return report(payload, human) }
     let count = uint(stats, "destructive")
     if args.has("fail-on-destructive") && count > 0 {
@@ -99,7 +108,7 @@ priv fn generate_locked(p: Project, args: Args) -> Report needs { std.sys.Fs, st
     }
     let header: Vec<str> = ["borm migration $tag", "dialect: ${p.dialect}"]
     if count > 0 { header.push("contains $count destructive statement(s) - review before applying") }
-    let breaks = !args.has("no-breakpoints")
+    let breaks = p.dialect != "mysql" && !args.has("no-breakpoints")
     let sql = render_sql(steps, breaks, header)
     let serialized = snapshot_text(target.model)?
     let digest = checksum(sql)
@@ -113,15 +122,27 @@ priv fn generate_locked(p: Project, args: Args) -> Report needs { std.sys.Fs, st
     let checksums = std.json.object()
     for file in files { checksums.push(file.name, string(file.checksum)) }
     checksums.push("$tag.sql", string(digest))
-    write(sql_path, sql)?
-    write(snap_path, serialized)?
-    write_json(std.path.join(p.meta, "checksums.json"), object([
+    let checksums_path = std.path.join(p.meta, "checksums.json")
+    let checksums_doc = object([
         ("version", unsigned(1)), ("algorithm", string("sha256")), ("files", checksums.finish()),
-    ]))?
-    write_json(journal_path, final_journal)?
+    ])
+    // One staged set, published in this order: a reader that arrives between two
+    // renames still finds a journal that only names files it can already see.
+    let set: Vec<PublicationFile> = [
+        PublicationFile { target: sql_path.clone(), content: sql.clone(), fresh: true },
+        PublicationFile { target: snap_path.clone(), content: serialized.clone(), fresh: true },
+        PublicationFile { target: checksums_path.clone(), content: pretty(checksums_doc), fresh: false },
+        PublicationFile { target: journal_path.clone(), content: pretty(final_journal), fresh: false },
+    ]
+    let publication = plan_publication(p, tag, set)?
+    publication.stage()?
+    publication.commit()?
+    publication.apply()?
     human.push("  wrote $sql_path\n  wrote $snap_path\n  next: borm migrate\n")
+    if generation_pending(p) { human.push("  warning: ${pending_manifest(p)} is still marked pending\n") }
     report(with_fields(payload, [
         ("written", with_fields(paths, [("checksum", string(digest))])),
         ("journal", final_journal), ("next", string("borm migrate")),
+        ("pending", boolean(generation_pending(p))),
     ]), human)
 }

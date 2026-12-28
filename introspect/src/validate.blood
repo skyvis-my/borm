@@ -31,6 +31,12 @@ priv fn warn(mut found: Vec<Issue>, path: str, detail: str) {
     found.push(Issue { level: "warning", path: path.clone(), message: detail.clone() })
 }
 
+/// A name reduced to the form MySQL compares it by: it reads column, index and table names without
+/// regard to case, so two that differ only in case are one name there.
+priv fn fold(name: str, mysql: bool) -> str {
+    if mysql { std.text.lower(name) } else { name.clone() }
+}
+
 priv fn required_fields(value: std.json.Value, keys: [str], path: str, mut found: Vec<Issue>) {
     for key in keys {
         if value.get_view(key).is_none() {
@@ -46,8 +52,9 @@ priv fn issues(root: std.json.Value) -> Vec<Issue> {
         return found
     }
     let dialect = text(root, "dialect")
-    if dialect != "postgres" && dialect != "sqlite" {
-        invalid(mut found, "$.dialect", "expected sqlite or postgres")
+    let mysql = dialect == "mysql"
+    if !mysql && dialect != "postgres" && dialect != "sqlite" {
+        invalid(mut found, "$.dialect", "expected sqlite, postgres or mysql")
     }
     let tables = field(root, "tables")
     if !tables.is_array() {
@@ -65,16 +72,17 @@ priv fn issues(root: std.json.Value) -> Vec<Issue> {
         }
         let name = text(table, "name")
         let label = qualify(text(table, "schema"), name)
-        if !name.is_empty() && !seen.insert(label.clone()) {
+        let key = fold(label, mysql)
+        if !name.is_empty() && !seen.insert(key) {
             invalid(mut found, "$path.name", "duplicate table $label")
         }
-        validate_table(table, path, mut found)
+        validate_table(table, path, mysql, mut found)
     }
-    validate_references(entries, mut found)
+    validate_references(entries, mysql, mut found)
     found
 }
 
-priv fn validate_table(table: std.json.Value, path: str, mut found: Vec<Issue>) {
+priv fn validate_table(table: std.json.Value, path: str, mysql: bool, mut found: Vec<Issue>) {
     required_fields(table, ["name", "schema", "columns", "primaryKey", "indexes", "foreignKeys"], path, mut found)
     let name = text(table, "name")
     if name.is_empty() {
@@ -84,6 +92,8 @@ priv fn validate_table(table: std.json.Value, path: str, mut found: Vec<Issue>) 
     let schema = field(table, "schema")
     if !schema.is_null() && !schema.is_str() {
         invalid(mut found, "$path.schema", "schema must be a string or null")
+    } else if mysql && !text(table, "schema").is_empty() {
+        invalid(mut found, "$path.schema", "a mysql database is the whole schema, so tables are unqualified")
     }
     if name == "_bloodflow_migrations" || name == "_bloodflow_backfill_progress" {
         warn(mut found, "$path.name", "$name is migration state and is excluded by pull()")
@@ -95,20 +105,20 @@ priv fn validate_table(table: std.json.Value, path: str, mut found: Vec<Issue>) 
     }
     let known = Set.new<str>()
     for i in 0..columns.len() {
-        let name = validate_column(columns[i], "$path.columns[$i]", mut found)
+        let name = validate_column(columns[i], "$path.columns[$i]", mysql, mut found)
         if !name.is_empty() { known.insert(name.clone()) }
     }
     let primary = field(table, "primaryKey")
     validate_primary(primary, known, "$path.primaryKey", mut found)
-    validate_indexes(field(table, "indexes"), primary, known, "$path.indexes", mut found)
-    validate_keys(field(table, "foreignKeys"), known, "$path.foreignKeys", mut found)
+    validate_indexes(field(table, "indexes"), primary, known, "$path.indexes", mysql, mut found)
+    validate_keys(field(table, "foreignKeys"), known, "$path.foreignKeys", mysql, mut found)
     let checks = field(table, "checkConstraints")
     if !checks.is_null() && !checks.is_array() {
         invalid(mut found, "$path.checkConstraints", "expected a list or null")
     }
 }
 
-priv fn validate_column(column: std.json.Value, path: str, mut found: Vec<Issue>) -> str {
+priv fn validate_column(column: std.json.Value, path: str, mysql: bool, mut found: Vec<Issue>) -> str {
     if !column.is_object() {
         invalid(mut found, path, "expected an object")
         return ""
@@ -120,6 +130,11 @@ priv fn validate_column(column: std.json.Value, path: str, mut found: Vec<Issue>
         return ""
     }
     if !field(column, "type").is_str() { invalid(mut found, "$path.type", "type must be a string") }
+    else if mysql && field(column, "type").as_str() is .Some(spelling) {
+        if mysql_type_problem(spelling) is .Some(reason) {
+            invalid(mut found, "$path.type", reason)
+        }
+    }
     if !field(column, "nullable").is_bool() { invalid(mut found, "$path.nullable", "nullable must be a boolean") }
     let default_value = field(column, "default")
     if !default_value.is_null() && !default_value.is_str() {
@@ -141,17 +156,23 @@ priv fn validate_column(column: std.json.Value, path: str, mut found: Vec<Issue>
     }
     let identity = field(column, "identity")
     if !identity.is_null() {
-        let value = identity.as_str() ?? ""
-        if value != "always" && value != "by-default" {
-            invalid(mut found, "$path.identity", "expected always, by-default or null")
-        }
-        if !default_value.is_null() {
-            invalid(mut found, "$path.default", "identity columns must not set a default")
+        if mysql {
+            invalid(mut found, "$path.identity", "mysql has no identity columns")
+        } else {
+            let value = identity.as_str() ?? ""
+            if value != "always" && value != "by-default" {
+                invalid(mut found, "$path.identity", "expected always, by-default or null")
+            }
+            if !default_value.is_null() {
+                invalid(mut found, "$path.default", "identity columns must not set a default")
+            }
         }
     }
     let sequence = field(column, "sequence")
     if !sequence.is_null() {
-        if !sequence.is_object() || !field(sequence, "name").is_str() {
+        if mysql {
+            invalid(mut found, "$path.sequence", "mysql has no sequences")
+        } else if !sequence.is_object() || !field(sequence, "name").is_str() {
             invalid(mut found, "$path.sequence", "must be an object with a name, or null")
         } else if identity.is_null() && default_value.is_null() {
             warn(mut found, "$path.sequence", "sequence without a column default")
@@ -187,7 +208,7 @@ priv fn validate_primary(primary: std.json.Value, known: Set<str>, path: str, mu
     if duplicate { invalid(mut found, path, "duplicate column names") }
 }
 
-priv fn validate_indexes(indexes: std.json.Value, primary: std.json.Value, known: Set<str>, path: str, mut found: Vec<Issue>) {
+priv fn validate_indexes(indexes: std.json.Value, primary: std.json.Value, known: Set<str>, path: str, mysql: bool, mut found: Vec<Issue>) {
     if !indexes.is_array() {
         invalid(mut found, path, "expected a list")
         return
@@ -202,9 +223,10 @@ priv fn validate_indexes(indexes: std.json.Value, primary: std.json.Value, known
             continue
         }
         let name = text(entry, "name")
+        let key = fold(name, mysql)
         if name.is_empty() {
             invalid(mut found, "$at.name", "index name must be non-empty")
-        } else if !seen.insert(name.clone()) {
+        } else if !seen.insert(key) {
             invalid(mut found, "$at.name", "duplicate index '$name'")
         }
         let origin = text(entry, "origin")
@@ -230,7 +252,9 @@ priv fn validate_indexes(indexes: std.json.Value, primary: std.json.Value, known
         if flag(entry, "primary") && columns != primary {
             invalid(mut found, "$at.columns", "primary index must match primaryKey")
         }
-        if flag(entry, "partial") && text(entry, "predicate").is_empty() && text(entry, "definition").is_empty() {
+        if mysql && flag(entry, "partial") {
+            invalid(mut found, "$at.partial", "mysql has no partial indexes")
+        } else if flag(entry, "partial") && text(entry, "predicate").is_empty() && text(entry, "definition").is_empty() {
             warn(mut found, "$at.predicate", "partial index without a predicate")
         }
     }
@@ -240,7 +264,7 @@ priv fn valid_action(action: str) -> bool {
     action == "NO ACTION" || action == "RESTRICT" || action == "CASCADE" || action == "SET NULL" || action == "SET DEFAULT"
 }
 
-priv fn validate_keys(keys: std.json.Value, known: Set<str>, path: str, mut found: Vec<Issue>) {
+priv fn validate_keys(keys: std.json.Value, known: Set<str>, path: str, mysql: bool, mut found: Vec<Issue>) {
     if !keys.is_array() {
         invalid(mut found, path, "expected a list")
         return
@@ -265,6 +289,9 @@ priv fn validate_keys(keys: std.json.Value, known: Set<str>, path: str, mut foun
         if text(entry, "referencedTable").is_empty() {
             invalid(mut found, "$at.referencedTable", "must be a non-empty string")
         }
+        if mysql && !text(entry, "referencedSchema").is_empty() {
+            invalid(mut found, "$at.referencedSchema", "mysql keys reference a table, never a schema")
+        }
         let referenced = field(entry, "referencedColumns")
         if !referenced.is_array() {
             invalid(mut found, "$at.referencedColumns", "expected a list")
@@ -274,6 +301,9 @@ priv fn validate_keys(keys: std.json.Value, known: Set<str>, path: str, mut foun
         if !valid_action(text(entry, "onUpdate")) || !valid_action(text(entry, "onDelete")) {
             invalid(mut found, at, "unsupported referential action")
         }
+        if mysql && (text(entry, "onUpdate") == "SET DEFAULT" || text(entry, "onDelete") == "SET DEFAULT") {
+            invalid(mut found, at, "mysql has no SET DEFAULT referential action")
+        }
         let match_type = field(entry, "match")
         let match_text = match_type.as_str() ?? ""
         if !match_type.is_null() && match_text != "NONE" && match_text != "SIMPLE" && match_text != "PARTIAL" && match_text != "FULL" {
@@ -282,7 +312,7 @@ priv fn validate_keys(keys: std.json.Value, known: Set<str>, path: str, mut foun
     }
 }
 
-priv fn validate_references(tables: Vec<std.json.Value>, mut found: Vec<Issue>) {
+priv fn validate_references(tables: Vec<std.json.Value>, mysql: bool, mut found: Vec<Issue>) {
     let known = Map.new<str, Set<str>>()
     for table in tables {
         if !table.is_object() { continue }
@@ -291,7 +321,7 @@ priv fn validate_references(tables: Vec<std.json.Value>, mut found: Vec<Issue>) 
             if field(column, "name").as_str() is .Some(name) { columns.insert(name.clone()) }
         }
         if field(table, "name").as_str() is .Some(name) {
-            known.insert(qualify(text(table, "schema"), name), move columns)
+            known.insert(fold(qualify(text(table, "schema"), name), mysql), move columns)
         }
     }
     for i in 0..tables.len() {
@@ -305,7 +335,7 @@ priv fn validate_references(tables: Vec<std.json.Value>, mut found: Vec<Issue>) 
             let schema = if referenced_schema.is_empty() { text(table, "schema") } else { referenced_schema.clone() }
             let name = text(key, "referencedTable")
             let target = qualify(schema, name)
-            let .Some(columns) = known.get_view(target) else {
+            let .Some(columns) = known.get_view(fold(target, mysql)) else {
                 warn(mut found, path, "references $target, which is outside the schema")
                 continue
             }
@@ -317,4 +347,178 @@ priv fn validate_references(tables: Vec<std.json.Value>, mut found: Vec<Issue>) 
             }
         }
     }
+}
+
+/// Screen a column type the way MySQL 8 reports one, as an `information_schema.COLUMNS.COLUMN_TYPE`
+/// value: a lowercase keyword, an optional parameter list, and `unsigned` or `zerofill` after it. The
+/// rest of the model is read against the type as written, so a PostgreSQL or SQLite spelling and any
+/// shape the server never prints are refused rather than approximated.
+priv fn mysql_type_problem(spelling: str) -> Option<str> {
+    if spelling.is_empty() {
+        return .Some("expected a mysql column type such as int or varchar(255)")
+    }
+    let modifiers = "mysql writes a column type as a keyword, its parameters and unsigned or zerofill"
+    let end = spelling.len()
+    let zerofill = spelling.ends_with(" zerofill")
+    if zerofill { end -= 9 }
+    let unsigned = spelling[0..end].ends_with(" unsigned")
+    if unsigned { end -= 9 }
+    let core = spelling[0..end]
+    if core.is_empty() || core.ends_with(" zerofill") || core.ends_with(" unsigned") {
+        return .Some(modifiers)
+    }
+    let open = core.find("(") ?? core.len()
+    if open == core.len() { return mysql_shape_problem(core, "", unsigned, zerofill) }
+    if !core.ends_with(")") {
+        return .Some("unbalanced parentheses in the mysql column type '$spelling'")
+    }
+    mysql_shape_problem(core[0..open], core[open + 1..core.len() - 1], unsigned, zerofill)
+}
+
+priv fn mysql_shape_problem(keyword: str, params: str, unsigned: bool, zerofill: bool) -> Option<str> {
+    if keyword != std.text.lower(keyword) {
+        return .Some("mysql reports column types in lowercase")
+    }
+    let numeric = match keyword {
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => true,
+        "decimal" | "numeric" | "float" | "double" => true,
+        _ => false
+    }
+    if (unsigned || zerofill) && !numeric {
+        return .Some("mysql takes unsigned only on a numeric column type")
+    }
+    if zerofill && !unsigned {
+        return .Some("mysql reports zerofill beside unsigned")
+    }
+    match keyword {
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => mysql_number(params, 255, keyword),
+        "decimal" | "numeric" => mysql_scaled(params, 65, 30, keyword),
+        "float" => mysql_scaled(params, 24, 30, keyword),
+        "double" => mysql_scaled(params, 53, 30, keyword),
+        "bit" => mysql_number(params, 64, keyword),
+        "char" | "binary" => mysql_sized(params, 255, keyword),
+        "varchar" => mysql_sized(params, 16383, keyword),
+        "varbinary" => mysql_sized(params, 65535, keyword),
+        "time" | "datetime" | "timestamp" => mysql_number(params, 6, keyword),
+        "enum" => mysql_members(params, 65535, keyword),
+        "set" => mysql_members(params, 64, keyword),
+        "boolean" | "tinytext" | "text" | "mediumtext" | "longtext" => mysql_bare(params, keyword),
+        "tinyblob" | "blob" | "mediumblob" | "longblob" => mysql_bare(params, keyword),
+        "json" | "date" | "geometry" | "point" | "linestring" | "polygon" => mysql_bare(params, keyword),
+        "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection" => mysql_bare(params, keyword),
+        "year" => {
+            if params.is_empty() || params == "4" { return .None }
+            .Some("mysql 8 reports year or year(4)")
+        },
+        "integer" => .Some("mysql reports int, not integer"),
+        "bool" => .Some("mysql reports boolean or tinyint(1)"),
+        "real" => .Some("mysql reports double, not real"),
+        "serial" | "smallserial" | "bigserial" => .Some("mysql reports auto increment outside the column type"),
+        _ => .Some("'$keyword' is not a mysql column type")
+    }
+}
+
+/// A number MySQL prints in parentheses and bounds, present or absent.
+priv fn mysql_number(params: str, max: u64, label: str) -> Option<str> {
+    if params.is_empty() { return .None }
+    let .Some(size) = mysql_digits(params) else {
+        return .Some("mysql wants a whole number on $label")
+    }
+    if size > max {
+        return .Some("mysql $label takes $max at most, not $size")
+    }
+    .None
+}
+
+/// A number MySQL always prints, so a bare `varchar` is a type no catalog reported.
+priv fn mysql_sized(params: str, max: u64, label: str) -> Option<str> {
+    if params.is_empty() {
+        return .Some("mysql reports $label with its length")
+    }
+    mysql_number(params, max, label)
+}
+
+/// The precision and optional scale MySQL prints on an approximate or exact decimal type.
+priv fn mysql_scaled(params: str, max_precision: u64, max_scale: u64, label: str) -> Option<str> {
+    if params.is_empty() { return .None }
+    let parts = params.split(",")
+    if parts.len() > 2 {
+        return .Some("mysql writes $label(precision) or $label(precision,scale)")
+    }
+    let .Some(precision) = mysql_digits(parts[0]) else {
+        return .Some("mysql wants a whole number on $label")
+    }
+    if precision == 0 || precision > max_precision {
+        return .Some("mysql $label precision is 1 to $max_precision, not $precision")
+    }
+    if parts.len() == 1 { return .None }
+    let .Some(scale) = mysql_digits(parts[1]) else {
+        return .Some("mysql wants a whole number on the $label scale")
+    }
+    if scale > max_scale {
+        return .Some("mysql $label scale is $max_scale at most, not $scale")
+    }
+    if scale > precision {
+        return .Some("mysql $label scale stays within its precision")
+    }
+    .None
+}
+
+/// A keyword MySQL prints with nothing in parentheses: `text`, never `text(200)`.
+priv fn mysql_bare(params: str, label: str) -> Option<str> {
+    if params.is_empty() { return .None }
+    .Some("mysql reports $label without a size")
+}
+
+/// The quoted member list MySQL prints for `enum` and `set`, where a member escapes a quote by doubling
+/// it and may also carry the backslash form from the column definition.
+priv fn mysql_members(params: str, max: u64, label: str) -> Option<str> {
+    if params.is_empty() {
+        return .Some("mysql needs at least one member on $label")
+    }
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < params.len() {
+        if params.byte(at) != '\'' {
+            return .Some("mysql quotes each $label member")
+        }
+        let .Some(after) = mysql_quoted_end(params, at + 1) else {
+            return .Some("unbalanced quotes in the mysql $label list")
+        }
+        count += 1
+        if after >= params.len() { break }
+        if after + 1 >= params.len() || params.byte(after) != ',' {
+            return .Some("mysql separates $label members with commas")
+        }
+        at = after + 1
+    }
+    if count > max {
+        return .Some("mysql $label takes $max members at most, not $count")
+    }
+    .None
+}
+
+/// The index just past the closing quote of a member whose opening quote sits at `from`. A quote that is
+/// doubled stays inside the member, and a backslash carries the escape form a definition may keep.
+priv fn mysql_quoted_end(list: str, from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at < list.len() {
+        let c = list.byte(at)
+        if c == '\\' { at += 2 } else if c == '\'' {
+            if at + 1 < list.len() && list.byte(at + 1) == '\'' { at += 2 } else { return .Some(at + 1) }
+        } else { at += 1 }
+    }
+    .None
+}
+
+/// A whole number exactly as a catalog prints one: digits only, and small enough to bound against.
+priv fn mysql_digits(part: str) -> Option<u64> {
+    if part.is_empty() || part.len() > 10 { return .None }
+    let value: u64 = 0
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    .Some(value)
 }

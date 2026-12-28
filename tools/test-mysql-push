@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$MYSQL_UNIX_PORT" == /tmp/borm-mysql.*/mysql.sock ]]
+root=$(mktemp -d /tmp/borm-push.XXXXXXXX)
+trap 'rm -rf "$root"' EXIT
+unset BORM_DB_URL
+cli() { ./build/borm --config "$root/borm.json" --json "$@"; }
+db() { mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -NB bf_push -e "$1"; }
+cols() { db "SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='bf_push' AND table_name='posts'"; }
+width() { db "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema='bf_push' AND table_name='posts' AND column_name='title'"; }
+ledger() { db "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='bf_push' AND table_name LIKE '\\_bloodflow%'"; }
+mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -e 'CREATE DATABASE bf_push'
+echo '{"db":"mysql://root@localhost/bf_push","schema":"schema.json"}' >"$root/borm.json"
+cat >"$root/schema.json" <<'JSON'
+{"dialect":"mysql","tables":[{"name":"posts","columns":[
+ {"name":"id","type":"int unsigned","autoincrement":true,"nullable":false},
+ {"name":"title","type":"varchar(80)","nullable":false},
+ {"name":"body","type":"text","nullable":true}],
+ "primaryKey":["id"],"indexes":[{"name":"by_title","columns":["title"]}]}]}
+JSON
+cli push --dry-run | jq -e '.dryRun and .changed and .executed==null and .verification==null and (.steps|length)>=1' >/dev/null
+[[ -z $(db 'SHOW TABLES') ]]
+cli push --snapshot-out pushed.json | jq -e '.ok and .verification.matches and .verification.remainingSteps==0 and .executed.statements>=1 and .executed.transactional==false and has("snapshotOut")' >/dev/null
+[[ $(cols) == id,title,body ]]
+[[ $(width) == 80 ]]
+jq -e '.dialect=="mysql" and (.tables[]|select(.name=="posts")|.primaryKey.columns==["id"] and .columns[0].autoincrement)' "$root/pushed.json" >/dev/null
+db 'INSERT INTO posts(title,body) VALUES ("alpha","a"),("beta",NULL)'
+[[ $(ledger) == 0 ]]
+[[ ! -e "$root/migrations" ]]
+cli push | jq -e '.changed==false and (.steps|length)==0 and .verification==null and .executed==null' >/dev/null
+[[ $(db 'SELECT COUNT(*) FROM posts') == 2 ]]
+jq '.tables[0].columns[1].type="varchar(160)"' "$root/schema.json" >"$root/next" && mv "$root/next" "$root/schema.json"
+cli push --no-verify | jq -e '.changed and (.blocked|length)==0 and .verification==null' >/dev/null
+[[ $(width) == 160 ]] && [[ $(db 'SELECT COUNT(*) FROM posts') == 2 ]]
+cli push --dry-run | jq -e '.changed==false' >/dev/null
+jq '.tables[0].columns |= [.[0], .[1]]' "$root/schema.json" >"$root/next" && mv "$root/next" "$root/schema.json"
+if cli push >"$root/gate"; then exit 1; fi
+jq -e '.ok==false and (.blocked|length)==1 and .summary.destructive==1' "$root/gate" >/dev/null
+grep -qi 'destructive' "$root/gate"
+[[ $(cols) == id,title,body ]]
+cli push --dry-run >"$root/gate"
+jq -e '.dryRun and .executed==null and (.blocked|length)==1' "$root/gate" >/dev/null
+[[ $(cols) == id,title,body ]]
+cli push --allow-destructive | jq -e '.verification.matches and (.blocked|length)==0' >/dev/null
+[[ $(cols) == id,title ]]
+[[ $(db 'SELECT COUNT(*) FROM posts') == 2 ]]
+cli push | jq -e '.changed==false and .verification==null and (.blocked|length)==0' >/dev/null
+[[ $(ledger) == 0 ]] && [[ ! -e "$root/migrations" ]]
+echo "MySQL push dry-run, create with snapshot, verification, no-op, modify and destructive gate passed"

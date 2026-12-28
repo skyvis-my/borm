@@ -1,0 +1,273 @@
+/// Nested write graphs: one parent write whose generated key feeds the child writes hanging off it,
+/// checked node by node against the row count each one promised, and committed or rolled back as a
+/// single unit by the transaction around it.
+namespace bf_transactions
+
+/// How many rows a node must affect for the graph to continue. Both bounds are inclusive and `max` of
+/// `None` is unbounded, so `Affected.at_least(1)` accepts any hit and `Affected.one()` demands exactly
+/// one. A node outside its range fails the graph with `Error.AffectedRows`.
+@derive(Copy, Eq, Show)
+pub struct Affected {
+    pub min: i64,
+    pub max: Option<i64>,
+}
+
+pub fn Affected.exactly(n: i64) -> Affected { Affected { min: n, max: .Some(n) } }
+pub fn Affected.one() -> Affected { Affected.exactly(1i64) }
+pub fn Affected.at_least(n: i64) -> Affected { Affected { min: n, max: Option.None } }
+pub fn Affected.at_most(n: i64) -> Affected { Affected { min: 0i64, max: .Some(n) } }
+pub fn Affected.any() -> Affected { Affected.at_least(0i64) }
+
+pub fn Affected.matches(a: Affected, got: i64) -> bool {
+    if got < a.min { return false }
+    match a.max {
+        .Some(hi) => got <= hi,
+        .None => true,
+    }
+}
+
+/// One write in a graph, and where it sits in the graph.
+///
+/// `stmt` is written once, before any of it runs: `key_slot` names a bind in it that is filled from the
+/// key `parent` generated, at the moment the node runs. `keyed` says the statement carries `RETURNING`
+/// and that its first returned column is the key its own children read.
+@derive(Eq, Show)
+pub struct Node {
+    /// The statement, with a reserved bind where the parent key belongs.
+    pub stmt: Sql,
+    /// The node this one hangs from, `None` for a root. Always a smaller id, so a graph cannot be
+    /// cyclic and every node is reachable.
+    pub parent: Option<u64>,
+    /// Zero-based bind slot in `stmt` that receives the parent's key, or `None` if it takes no key.
+    pub key_slot: Option<u64>,
+    /// Rows this node has to affect.
+    pub want: Affected,
+    /// Whether to run `stmt` as a returning mutation and hand its first column to the children.
+    pub keyed: bool,
+}
+
+/// Bind the placeholder that will receive the parent node's generated key, returning the zero-based slot
+/// to put in `Node.key_slot`. The value bound here is a placeholder and never reaches the database.
+pub fn bind_parent_key(mut q: Sql) -> u64 fails { sql.Error } {
+    let slot: u64 = q.bind(0i64)?
+    slot
+}
+
+/// A write graph: nodes in the order they run, each naming the node it hangs from.
+///
+/// A graph is a value. It can be built once and applied to different scopes, spliced under another
+/// graph's node, or run inside a savepoint, which is how a graph written in one module composes into a
+/// unit of work owned by another.
+@derive(Eq, Show)
+pub struct Graph {
+    priv nodes: Vec<Node>,
+}
+
+pub fn Graph.new() -> Graph { Graph { nodes: [] } }
+
+/// Nodes in the graph, which is also the order `Graph.apply` runs them in.
+pub fn Graph.len(g: Graph) -> u64 { g.nodes.len() }
+pub fn Graph.is_empty(g: Graph) -> bool { g.nodes.len() == 0u64 }
+
+/// The node at `at`, for reading its statement or its place in the graph.
+pub fn Graph.node(g: Graph, at: u64) -> Option<view Node> { g.nodes.get_view(at) }
+
+/// Add a node with no parent and return its id. Pass the reserved slot as `key_slot` when the graph is
+/// meant to be spliced under someone else's parent: an adopted root takes the key of whoever adopts it,
+/// and a root left parentless at apply time fails validation instead of running.
+pub fn Graph.add_root(mut g: Graph, move q: Sql, key_slot: Option<u64>, want: Affected, keyed: bool) -> u64 {
+    let at: u64 = g.nodes.len()
+    g.nodes.push(Node { stmt: q, parent: Option.None, key_slot, want, keyed })
+    at
+}
+
+/// Add a node under `parent` and return its id, which is what a child of this node names in turn.
+///
+/// `key_slot` is the bind reserved by `bind_parent_key`; pass `None` for a child that needs no key. The
+/// check that `parent` exists, precedes this node and generates a key runs in `Graph.validate`, before
+/// any statement is dispatched.
+pub fn Graph.add(mut g: Graph, parent: u64, move q: Sql, key_slot: Option<u64>, want: Affected, keyed: bool) -> u64 {
+    let at: u64 = g.nodes.len()
+    g.nodes.push(Node { stmt: q, parent: .Some(parent), key_slot, want, keyed })
+    at
+}
+
+/// Append `other` underneath `parent`, or as another root tree when `parent` is `None`, renumbering its
+/// nodes so both graphs stay usable on their own. Returns the id `other`'s first node took here.
+pub fn Graph.splice(mut g: Graph, parent: Option<u64>, move other: Graph) -> u64 fails { Error } {
+    if parent is .Some(p) && p >= g.nodes.len() { fail Error.BadNode { at: p, len: g.nodes.len() } }
+    let base: u64 = g.nodes.len()
+    for n in other.nodes {
+        let moved: Option<u64> = match n.parent {
+            .Some(p) => .Some(p + base),
+            .None => parent,
+        }
+        g.nodes.push(Node {
+            stmt: n.stmt.clone(),
+            parent: moved,
+            key_slot: n.key_slot,
+            want: n.want,
+            keyed: n.keyed,
+        })
+    }
+    base
+}
+
+/// Reject a graph whose edges or bind slots could not run, so a wiring mistake surfaces as a typed
+/// `bf_transactions.Error` instead of a database error halfway through the unit of work.
+pub fn Graph.validate(g: Graph) -> () fails { Error } {
+    for at in 0u64..g.nodes.len() {
+        let .Some(n) = g.nodes.get_view(at) else { break }
+        if n.key_slot is .Some(slot) {
+            let binds: u64 = n.stmt.bind_count()
+            if slot >= binds { fail Error.BindSlot { at: slot, len: binds } }
+            match n.parent {
+                .None => fail Error.MissingParentKey { at },
+                .Some(parent) => {
+                    if parent >= at { fail Error.BadNode { at: parent, len: at } }
+                    let .Some(p) = g.nodes.get_view(parent) else { fail Error.BadNode { at: parent, len: at } }
+                    if !p.keyed { fail Error.ParentNotKeyed { at, parent } }
+                }
+            }
+        }
+        if n.parent is .Some(parent) && parent >= at { fail Error.BadNode { at: parent, len: at } }
+    }
+}
+
+/// Run every node against `s`, parents before children, and return what each one affected.
+///
+/// Nothing is committed here: atomicity comes from the scope. Inside a transaction the whole graph
+/// commits or rolls back together, and on a connection each node is its own submission. A node that
+/// misses its `want` range stops the walk with `Error.AffectedRows`, so the enclosing transaction
+/// discards the nodes that already ran.
+pub fn Graph.apply(g: Graph, s: Scope) -> Report needs { TxState, sql.Db } fails { Error, sql.Error } {
+    Graph.validate(g)?
+    let out: Report = Report.new()
+    for at in 0u64..g.nodes.len() {
+        let .Some(n) = g.nodes.get_view(at) else { break }
+        let parent_key: Option<i64> = match n.parent {
+            .Some(p) => out.key(p),
+            .None => Option.None,
+        }
+        let pair: (i64, Option<i64>) = run_node(s, n, at, parent_key)?
+        out.record(at, n.parent, pair.0, pair.1)
+    }
+    out
+}
+
+/// Run the graph as one transaction: every node lands together, or none does.
+///
+/// A failing node — a statement the database rejected, or a row count outside its `want` range —
+/// propagates after `sql.Db.rollback`, so the tables are exactly as they were before `commit` was
+/// called. Needs `InteractiveTx`, so a batch-only wiring cannot reach this at compile time.
+pub fn Graph.commit(g: Graph) -> Report needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error } {
+    transaction(|mut t| Graph.apply(g, t.scope())?)?
+}
+
+/// Run the graph as one transaction opened with `o`.
+pub fn Graph.commit_with(g: Graph, o: BeginOptions) -> Report needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error } {
+    transaction_with(o, |mut t| Graph.apply(g, t.scope())?)?
+}
+
+/// One node's outcome, in the order the graph ran.
+@derive(Copy, Eq, Show)
+pub struct NodeResult {
+    /// The node's id in its graph.
+    pub node: u64,
+    /// How far below a root it sat, so a root is `0`.
+    pub depth: u64,
+    /// Rows the statement affected.
+    pub rows: i64,
+    /// The key it generated, `None` unless the node was `keyed`.
+    pub key: Option<i64>,
+}
+
+/// What a graph did, per node. Empty for a graph that failed before any node ran.
+@derive(Eq, Show)
+pub struct Report {
+    priv items: Vec<NodeResult>,
+}
+
+pub fn Report.new() -> Report { Report { items: [] } }
+pub fn Report.items(r: Report) -> [NodeResult] { r.items.view_of() }
+pub fn Report.len(r: Report) -> u64 { r.items.len() }
+pub fn Report.is_empty(r: Report) -> bool { r.items.len() == 0u64 }
+
+/// The result recorded for node `at`.
+pub fn Report.result(r: Report, at: u64) -> Option<view NodeResult> { r.items.get_view(at) }
+
+/// The key node `at` generated, for a caller that wants to hang more writes off a committed graph.
+pub fn Report.key(r: Report, at: u64) -> Option<i64> {
+    let v: Option<view NodeResult> = r.items.get_view(at)
+    match v { .Some(x) => x.key, .None => Option.None }
+}
+
+/// Rows node `at` affected.
+pub fn Report.rows(r: Report, at: u64) -> Option<i64> {
+    let v: Option<view NodeResult> = r.items.get_view(at)
+    match v { .Some(x) => .Some(x.rows), .None => Option.None }
+}
+
+/// Rows affected by the whole graph.
+pub fn Report.total_rows(r: Report) -> i64 {
+    let total: i64 = 0i64
+    for x in r.items { total += x.rows }
+    total
+}
+
+/// The deepest `depth` recorded, which is the graph's height minus one.
+pub fn Report.height(r: Report) -> u64 {
+    let top: u64 = 0u64
+    for x in r.items { if x.depth + 1u64 > top { top = x.depth + 1u64 } }
+    top
+}
+
+pub fn Report.discard(move r: Report) { let Report { items } = move r; }
+
+priv fn Report.record(mut r: Report, at: u64, parent: Option<u64>, rows: i64, key: Option<i64>) {
+    let depth: u64 = 0u64
+    if parent is .Some(p) {
+        match r.items.get_view(p) {
+            .Some(x) => depth = x.depth + 1u64,
+            .None => {},
+        }
+    }
+    r.items.push(NodeResult { node: at, depth, rows, key })
+}
+
+/// Run one node: fill its reserved bind from the parent key, submit it through the scope, and check the
+/// row count it promised. A keyed node reports the first column of the row it returned.
+priv fn run_node(s: Scope, n: view Node, at: u64, parent_key: Option<i64>) -> (i64, Option<i64>) needs { TxState, sql.Db } fails { Error, sql.Error } {
+    let q: Sql = n.stmt.clone()
+    if n.key_slot is .Some(slot) {
+        match parent_key {
+            .Some(k) => Sql.set_bind(mut q, slot, sql.int(k))?,
+            .None => fail Error.MissingParentKey { at },
+        }
+    }
+    let kind: sql.BatchKind = if n.keyed { .Returning } else { .Exec }
+    if n.keyed && !s.dialect().caps().has_returning {
+        fail Error.Unsupported { what: Unsupported.Returning, dialect: s.dialect() }
+    }
+    let accepted: Sql = Scope.accepts(s, move q)?
+    let out: Rendered = Sql.render_all_within(accepted, s.dialect(), Scope.max_binds(s))?
+    ensure_active(s)?
+    let ran: sql.BatchOut = sql.Db.run(s.tx(), kind, out.sql, out.params.view_of(), s.stmt_id())?
+    let got: i64 = match ran {
+        .Exec { changes } => changes,
+        .Rows { rows } => rows.len().to_i64(),
+    }
+    if !n.want.matches(got) { fail Error.AffectedRows { at, got, expect: n.want } }
+    let key: Option<i64> = match ran {
+        .Rows { rows } => first_i64(rows),
+        .Exec { changes: _ } => Option.None,
+    }
+    (got, key)
+}
+
+/// The first column of the first returned row, as an integer key.
+priv fn first_i64(rows: sql.Rows) -> Option<i64> {
+    if rows.items.len() == 0u64 { return Option.None }
+    let cell: Option<sql.Val> = try rows.items[0].vals.get(0u64)
+    match cell { .Some(v) => v.as_i64(), .None => Option.None }
+}

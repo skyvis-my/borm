@@ -1,0 +1,50 @@
+namespace bf_migrate
+
+test "mysql splitting keeps quoted separators and distinguishes subtraction from comments" {
+    let sql = "CREATE TABLE `a;b` (id int); # skip ;\n INSERT INTO `a;b` VALUES (9--1); -- skip ;\n"
+    let mask = code_mask(sql, "fixture", true)?
+    let parts = statements(sql, mask)
+    assert parts.len() == 2
+}
+
+test "mysql refuses session changes and executable comments but binds only outside literals" {
+    assert (try mysql_sql("USE other", "0001")).is_err()
+    assert (try mysql_sql("DELIMITER //", "0001")).is_err()
+    assert (try code_mask("/*! SET autocommit=0 */", "0001", true)).is_err()
+    assert mysql_sql("SELECT :migration_id, ':migration_id'", "0001")? == "SELECT '0001', ':migration_id'"
+    let source = "-- borm: transactional=true\nCREATE TABLE t(id int)"
+    assert (try read_directives(source, code_mask(source, "0001", true)?, "0001", true)).is_err()
+}
+
+test "mysql binds the cursor a resumable pass resumes from and nothing else" {
+    assert mysql_sql("UPDATE items SET visits = visits + 1 WHERE id = :cursor", "0001", .Some("42"))? == "UPDATE items SET visits = visits + 1 WHERE id = '42'"
+    assert mysql_sql("SELECT :migration_id, :cursor", "0001", .Some("O'Neil"))? == "SELECT '0001', 'O''Neil'"
+    assert mysql_sql("UPDATE items SET note = ':cursor' WHERE id = :cursor", "0001", .Some("7"))? == "UPDATE items SET note = ':cursor' WHERE id = '7'"
+    assert (try mysql_sql("UPDATE items SET visits = 1 WHERE id = :cursor", "0001")).is_err()
+    assert (try mysql_sql("UPDATE items SET visits = 1 WHERE id = :cursor", "0001", .None)).is_err()
+    assert (try mysql_sql("UPDATE items SET note = :note WHERE id = 1", "0001", .Some("1"))).is_err()
+}
+
+test "mysql resumable files are limited to statements that cannot commit implicitly" {
+    assert mysql_sql("INSERT INTO marks VALUES (:cursor)", "0001", .Some("3"))? == "INSERT INTO marks VALUES ('3')"
+    assert mysql_sql("replace into marks SELECT :cursor", "0001", .Some("3"))? == "replace into marks SELECT '3'"
+    assert mysql_sql("WITH b AS (SELECT id FROM marks) DELETE FROM b", "0001", .Some("3"))? == "WITH b AS (SELECT id FROM marks) DELETE FROM b"
+    let commented = "-- drop table marks\nUPDATE marks SET seen = 'create index' WHERE id = :cursor"
+    assert mysql_sql(commented, "0001", .Some("9"))? == "-- drop table marks\nUPDATE marks SET seen = 'create index' WHERE id = '9'"
+    assert (try mysql_sql("CREATE TABLE marks(id int)", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("ALTER TABLE marks ADD COLUMN c int", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("DROP INDEX i ON marks", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("TRUNCATE TABLE marks", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("RENAME TABLE marks TO old", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("LOAD DATA INFILE 'f' INTO TABLE marks", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("ANALYZE TABLE marks", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("CALL rebuild_marks()", "0001", .Some("1"))).is_err()
+    assert (try mysql_sql("LOCK TABLES marks READ", "0001", .Some("1"))).is_err()
+    assert mysql_sql("CREATE TABLE marks(id int)", "0001")? == "CREATE TABLE marks(id int)"
+}
+
+test "mysql push preflight distinguishes quoted delimiters from a second statement" {
+    check_mysql_push("ALTER TABLE `x` ADD COLUMN tag varchar(32) DEFAULT 'a;b'")?
+    assert (try check_mysql_push("ALTER TABLE `x` ADD COLUMN n int; DROP TABLE y")).is_err()
+    assert (try check_mysql_push("SET autocommit=0")).is_err()
+}

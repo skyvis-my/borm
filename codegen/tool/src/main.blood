@@ -14,6 +14,7 @@ Options:
   --queries FILE...     JSON query descriptions
   --out DIR             output directory (default: gen/<group>)
   --config FILE         group configuration
+  --describe            JSON query contracts for database verification, no writes
   --check               report drift without writing
   --no-prune            keep outputs this generator no longer produces
   --mysql               also emit mysql.blood with anonymous ? markers
@@ -37,6 +38,7 @@ priv struct Options {
     json: bool = false
     quiet: bool = false
     unknown_text: bool = false
+    describe: bool = false
     check: bool = false
     no_prune: bool = false
     mysql: bool = false
@@ -44,6 +46,8 @@ priv struct Options {
 }
 
 priv struct Group {
+    write_models: bool = false
+    pg_codecs: bool = false
     name: str
     tables: Vec<str>
     queries: Vec<str>
@@ -73,6 +77,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         reports.push(move report)
     }
     if opts.json {
+        if opts.describe && diags.errors > 0 { std.sys.Stdio.eprintln(diags.render().trim()) }
         let summary = "errors=${diags.errors} warnings=${diags.warnings} info=0"
         let output = std.json.object()
         output.push("ok", .Bool { value: diags.errors == 0 })
@@ -108,6 +113,9 @@ priv fn parse_options(args: [str]) -> Option<Options> needs { std.sys.Stdio } {
         }
         if opts.command.is_empty() && (flag == "generate" || flag == "explain") {
             opts.command = flag.clone()
+        } else if flag == "--describe" && opts.command == "generate" {
+            opts.describe = true
+            opts.json = true
         } else if flag == "--json" || flag == "--quiet" || flag == "--check" || flag == "--no-prune" || flag == "--mysql" {
             if equals < original.len() || ((flag == "--check" || flag == "--no-prune" || flag == "--mysql") && opts.command != "generate") {
                 return usage("unexpected argument '$original'")
@@ -210,7 +218,7 @@ priv fn groups_for(opts: Options, mut diags: Diagnostics) -> Vec<Group> needs { 
         }
         let dir = string_field(entry, "out")
         if dir.is_empty() { dir = std.path.join("gen", name) }
-        out.push(Group { name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
+        out.push(Group { write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
     }
     out
 }
@@ -275,6 +283,7 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
     check_collisions(group.name, tables, queries, opts.mysql, mut diags)
     if diags.errors != errors { return .None }
 
+    if opts.describe { return .Some(describe_group(group.name, queries)) }
     let sources = sorted_keys(inputs)
     let listed = if sources.is_empty() { "none" } else { std.text.join(sources, ", ") }
     let files: Map<str, str> = Map.new()
@@ -286,6 +295,12 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
         files.insert(move rel, emit_query(group.name, query, query.source, mut diags))
     }
     files.insert("metadata.blood", emit_metadata(group.name, tables, queries, listed))
+    if group.write_models {
+        files.insert("writes.blood", emit_write_models(group.name, tables, listed))
+    }
+    if group.pg_codecs && !queries.is_empty() {
+        files.insert("pg_codecs.blood", emit_pg_codecs(group.name, queries, listed, mut diags))
+    }
     if opts.mysql && !queries.is_empty() {
         files.insert("mysql.blood", emit_mysql(group.name, queries, listed))
     }

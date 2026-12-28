@@ -95,6 +95,7 @@ priv fn resolve_journal(path: str, journal: std.json.Value) -> Vec<ResolvedEntry
     let folder = parent_path(path)
     let root = journal_root(path)
     let out: Vec<ResolvedEntry> = []
+    let referenced: Set<str> = Set.new()
     let items = list(get(journal, "entries"))
     for i in 0..items.len() {
         let item = items[i]
@@ -114,7 +115,14 @@ priv fn resolve_journal(path: str, journal: std.json.Value) -> Vec<ResolvedEntry
             snapshot = move fallback_path
         }
         let migration = resolve_sql(root, tag, prefix)?
+        referenced.insert(leaf(snapshot))
         out.push(ResolvedEntry { raw: item.clone(), tag: move tag, snapshot: move snapshot, sql: move migration })
+    }
+    for child in dir_entries(folder)? {
+        if child.name.ends_with("_snapshot.json") && !referenced.contains(child.name) &&
+            path_kind(std.path.join(folder, child.name)) == .Some(.File) {
+            fail diagnostic("chain_error", "orphan snapshot ${child.name} is absent from $path")
+        }
     }
     out
 }

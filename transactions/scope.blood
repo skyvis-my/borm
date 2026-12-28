@@ -184,7 +184,7 @@ pub fn Scope.render(s: Scope, q: Sql) -> str fails { Error } {
 
 /// Run a statement, discarding any rows it returns. One `Db.run` call, no round trip for the
 /// transaction preamble, because the scope already says where it runs.
-pub fn Scope.exec(s: Scope, move q: Sql) -> i64 needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.exec(s: Scope, move q: Sql) -> i64 needs { TxState, sql.Db } fails { Error, sql.Error } {
     let out: sql.BatchOut = dispatch(s, sql.BatchKind.Exec, move q)?
     match out {
         .Exec { changes } => changes,
@@ -193,69 +193,70 @@ pub fn Scope.exec(s: Scope, move q: Sql) -> i64 needs { sql.Db } fails { Error, 
 }
 
 /// Run a statement that returns no rows, failing if the backend reports a result set.
-pub fn Scope.run(s: Scope, move q: Sql) -> () needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.run(s: Scope, move q: Sql) -> () needs { TxState, sql.Db } fails { Error, sql.Error } {
     let _ = Scope.exec(s, move q)?
 }
 
 /// Run a query and decode every row.
-pub fn Scope.query_as<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.query_as<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { TxState, sql.Db } fails { Error, sql.Error } {
     let rows: sql.Rows = query_rows(s, sql.BatchKind.Query, move q)?
     decode_rows<T>(rows)?
 }
 
 /// Run a query and decode exactly one row. `sql.Error.NotFound` when there is none, `sql.Error.Decode`
 /// when there is more than one.
-pub fn Scope.query_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.query_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { TxState, sql.Db } fails { Error, sql.Error } {
     let rows: Vec<T> = Scope.query_as<T>(s, move q)?
     exactly_one(rows)?
 }
 
 /// Run a query and decode at most one row.
-pub fn Scope.query_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.query_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { TxState, sql.Db } fails { Error, sql.Error } {
     let rows: Vec<T> = Scope.query_as<T>(s, move q)?
     if rows.len() == 0u64 { return Option.None }
     Option.Some(exactly_one(rows)?)
 }
 
 /// Run a query expected to yield one row of one column, decoded through `sql.FromVal`.
-pub fn Scope.scalar<T: sql.FromVal>(s: Scope, move q: Sql) -> T needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.scalar<T: sql.FromVal>(s: Scope, move q: Sql) -> T needs { TxState, sql.Db } fails { Error, sql.Error } {
     let rows: sql.Rows = query_rows(s, sql.BatchKind.Query, move q)?
     one_cell<T>(rows)?
 }
 
 /// Run a query expected to yield at most one row of one column.
-pub fn Scope.scalar_opt<T: sql.FromVal>(s: Scope, move q: Sql) -> Option<T> needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.scalar_opt<T: sql.FromVal>(s: Scope, move q: Sql) -> Option<T> needs { TxState, sql.Db } fails { Error, sql.Error } {
     let rows: sql.Rows = query_rows(s, sql.BatchKind.Query, move q)?
     if rows.len() == 0u64 { return Option.None }
     Option.Some(one_cell<T>(rows)?)
 }
 
 /// Run a mutation and decode every row it returns.
-pub fn Scope.returning_all<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.returning_all<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { TxState, sql.Db } fails { Error, sql.Error } {
     check_returning(s.dialect)?
     let rows: sql.Rows = query_rows(s, sql.BatchKind.Returning, move q)?
     decode_rows<T>(rows)?
 }
 
 /// Run a mutation and decode exactly one returned row.
-pub fn Scope.returning_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.returning_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { TxState, sql.Db } fails { Error, sql.Error } {
     exactly_one(Scope.returning_all<T>(s, move q)?)?
 }
 
 /// Run a mutation and decode at most one returned row.
-pub fn Scope.returning_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { sql.Db } fails { Error, sql.Error } {
+pub fn Scope.returning_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { TxState, sql.Db } fails { Error, sql.Error } {
     let rows: Vec<T> = Scope.returning_all<T>(s, move q)?
     if rows.len() == 0u64 { return Option.None }
     Option.Some(exactly_one(rows)?)
 }
 
-priv fn dispatch(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.BatchOut needs { sql.Db } fails { Error, sql.Error } {
+priv fn dispatch(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.BatchOut needs { TxState, sql.Db } fails { Error, sql.Error } {
+    ensure_active(s)?
     let accepted: Sql = Scope.accepts(s, move q)?
     let out: Rendered = Sql.render_all_within(accepted, s.dialect, Scope.max_binds(s))?
     sql.Db.run(s.tx, kind, out.sql, out.params.view_of(), s.stmt)?
 }
 
-priv fn query_rows(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.Rows needs { sql.Db } fails { Error, sql.Error } {
+priv fn query_rows(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.Rows needs { TxState, sql.Db } fails { Error, sql.Error } {
     result_rows(dispatch(s, kind, move q)?)?
 }
 

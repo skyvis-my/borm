@@ -130,6 +130,7 @@ declaration order. `merge_states` combines the parents of a squashed migration a
 | `enum` columns resolve to the enum's `schema` and unqualified type name; a schema-qualified type keeps `typeSchema`. | `v10-entities-chain` (`role`, `state`) |
 | Renames are reported from 0.x `_meta` maps or 1.x `"a.b->c.d"` strings. A rename string with anything but one arrow, or mismatched arity, is malformed. | `pg-v6-rename`, `v8-entities-chain` |
 | `turso` and `d1` normalize to `sqlite`; `pg`/`postgres` to `postgresql`; an unrecognized value reports `unsupported_dialect`. | `sqlite-v6`, `pg-v7-*` |
+| A native document may arrive in the introspection model's spelling: an empty table `schema` becomes `null`, a check's `definition` becomes `value`, and a generated column's `mode`/`expression` become `kind`/`as`. | `fixtures/native/mysql.snapshot.json`, `bf_introspect` models read by `borm pull` |
 
 ## Compatibility matrix
 

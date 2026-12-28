@@ -195,6 +195,14 @@ pub fn render_sql(steps: [std.json.Value], breaks: bool, header: [str]) -> str {
         let sql = txt(step, "sql").trim().clone()
         if sql.is_empty() { continue }
         if chunk > 0 { out.push(separator) }
+        // A trigger may have appeared since this migration was generated.
+        // Check the live catalog inside the rebuild transaction before DROP.
+        if txt(step, "operation") == "rebuild_swap" {
+            let name = txt(step, "table").replace("'", "''")
+            out.push("CREATE TEMP TABLE borm_trigger_guard (n INTEGER CONSTRAINT rebuild_would_drop_triggers CHECK (n = 0));\n")
+            out.push("INSERT OR ROLLBACK INTO temp.borm_trigger_guard SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='$name' COLLATE NOCASE;\n")
+            out.push("DROP TABLE temp.borm_trigger_guard;\n")
+        }
         out.push(sql)
         if !sql.ends_with(";") { out.push(";") }
         chunk += 1

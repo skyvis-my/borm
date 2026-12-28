@@ -55,7 +55,8 @@ priv fn render_row(block: std.json.Value) -> str {
     } else { "-" }
     let verdict = if flag(block, "gated") { field(block, "verdict") } else { "context" }
     let n = count(get(block, "cells"), "paired")
-    let text = "${padded(field(block, "arm"), 17)} ${padded(label, 16)} ${padded("$n", 5, false)} ${fixed(number(over, "p50"), 7)} ${fixed(number(over, "p95"), 7)} ${fixed(number(over, "p99"), 7)} ${fixed(throughput, 7)} ${padded(ci_text, 16, false)}  $verdict"
+    let rounds = count(get(block, "cells"), "rounds")
+    let text = "${padded(field(block, "arm"), 17)} ${padded(label, 16)} ${padded("$n/${rounds}r", 8, false)} ${fixed(number(over, "p50"), 7)} ${fixed(number(over, "p95"), 7)} ${fixed(number(over, "p99"), 7)} ${fixed(throughput, 7)} ${padded(ci_text, 16, false)}  $verdict"
     let notes = names(get(block, "breaches"))
     if notes.is_empty() { notes = names(get(block, "reasons")) }
     if !notes.is_empty() {
@@ -137,7 +138,8 @@ priv fn render_comparison(mut lines: Vec<str>, delta: std.json.Value) {
     for c in items(get(delta, "changes")) {
         let flags = names(get(c, "flags"))
         if !flags.is_empty() {
-            lines.push("  ${field(c, "arm")} [${field(c, "workload")}]: ${std.text.join(flags, "; ")}")
+            let scope = if flag(c, "gated") { "" } else { " (context, not enforced)" }
+            lines.push("  ${field(c, "arm")} [${field(c, "workload")}]$scope: ${std.text.join(flags, "; ")}")
         }
     }
     for m in names(get(delta, "missing")) { lines.push("  reference block no longer present: $m") }
@@ -152,11 +154,15 @@ priv fn render(report: std.json.Value) -> str {
         "Borm performance contract — ${field(report, "verdict")}",
         "  build ${shown(get(id, "git_sha"))} | blood ${shown(get(id, "blood"))} | pg ${shown(get(id, "postgres"))} | host ${shown(get(id, "host"))}",
         "  matrix rounds=${shown(get(id, "rounds"))} iterations=${shown(get(id, "iterations"))} warmup=${shown(get(id, "warmup"))} seed=${shown(get(id, "seed"))} pool_max_size=${shown(get(id, "pool_max_size"))} | ${count(cells, "records")} records, ${count(cells, "groups")} cells",
-        "  gates vs ${field(gates, "baseline")}: p50 <= ${limit_label(limits, "p50_overhead_pct_max")}%, p95 <= ${limit_label(limits, "p95_overhead_pct_max")}%, p99 <= ${limit_label(limits, "p99_overhead_pct_max")}%, throughput >= ${limit_label(limits, "throughput_ratio_min")}",
+        "  gates vs ${field(gates, "baseline")}: p50 <= ${limit_label(limits, "p50_overhead_pct_max")}%, p95 <= ${limit_label(limits, "p95_overhead_pct_max")}%, p99 <= ${limit_label(limits, "p99_overhead_pct_max")}%, throughput >= ${limit_label(limits, "throughput_ratio_min")} | min cells ${shown(get(get(gates, "inconclusive"), "min_cells"))}, min rounds ${shown(get(get(gates, "inconclusive"), "min_rounds"))}, ${keys(get(gates, "budgets")).len()} workload budget(s)",
         "",
     ]
     render_integrity(mut lines, get(report, "integrity"))
-    let header = "arm               workload             n    p50%    p95%    p99%    thr%       p95 95% CI  verdict"
+    let unmatched = names(get(gates, "unmatched_budgets"))
+    if !unmatched.is_empty() {
+        lines.push("  warning: budgets name no measured workload: ${std.text.join(unmatched, ", ")}")
+    }
+    let header = "arm               workload             n/r    p50%    p95%    p99%    thr%       p95 95% CI  verdict"
     let aggregate = items(get(report, "aggregate"))
     let by_workload = items(get(report, "by_workload"))
     by_workload.sort_by(workload_order)

@@ -12,8 +12,10 @@ pub fn Key.values(k: Key) -> Vec<Value> { k.tuple.clone() }
 
 pub fn Key.tag(k: Key) -> str { key_tag(k.tuple.clone()) }
 
+/// `<table identifier>.<quoted column>`, where the table side is whatever `Plan.table_ident`
+/// rendered: one quoted name, or a qualifier and a name each quoted on its own.
 priv fn qualified(d: Dialect, table: str, column: str) -> str {
-    "${d.quote_ident(table)}.${d.quote_ident(column)}"
+    "${table}.${d.quote_ident(column)}"
 }
 
 priv fn path_eq(a: [str], b: [str]) -> bool {
@@ -24,6 +26,23 @@ priv fn path_eq(a: [str], b: [str]) -> bool {
     true
 }
 
+priv fn push_path(path: [str], move last: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in path { out.push(p.clone()) }
+    out.push(last)
+    out
+}
+
+/// A row cap only repeats when the ordering can single out one row. Checked when the level declares
+/// unique keys and carries an ordering to judge; an empty key list means unknown, not unconstrained.
+priv fn check_tie(table: Table, order: [OrderTerm], move path: Vec<str>) -> () fails { RelationsError } {
+    if table.unique_keys.is_empty() || order.is_empty() { return }
+    let columns: Vec<str> = []
+    for term in order { columns.push(term.column.clone()) }
+    if table.unique_in(columns.view_of()) { return }
+    fail RelationsError.TieBreakerRequired { path }
+}
+
 /// A level of an eager plan, already resolved against the schema: which table to read, which
 /// columns to project, and which parent columns select it.
 @derive(Eq, Show)
@@ -32,6 +51,8 @@ pub struct Stage {
     pub parent: u64
     pub path: Vec<str>
     pub relation: str
+    /// The table to read, named by its reference: the bare name, or `schema.name` when the schema
+    /// qualified it. SQL renders each part quoted under the target dialect.
     pub table: str
     pub columns: Vec<str>
     pub cardinality: Cardinality
@@ -60,13 +81,14 @@ pub struct Plan {
 }
 
 pub fn Plan.new(move schema: Schema, move root: str) -> Plan fails { RelationsError } {
-    let .Some(table) = schema.table(root) else { fail RelationsError.UnknownTable { name: root } }
+    let reference = schema.resolve(root)?
+    let .Some(table) = schema.table(reference) else { fail RelationsError.UnknownTable { name: reference } }
     let stage = Stage {
         index: 0,
         parent: 0,
         path: [],
         relation: "",
-        table: table.name.clone(),
+        table: table.reference(),
         columns: table.columns.clone(),
         cardinality: Cardinality.Many,
         parent_keys: [],
@@ -132,6 +154,10 @@ pub fn Plan.with_root(move p: Plan, move opts: Eager) -> Plan fails { RelationsE
     p.stages[0].filters = p.check_filters(table, opts.filters.view_of(), root.path.clone())?
     p.stages[0].order = p.check_order(table, opts.order.view_of())?
     p.stages[0].limit = opts.limit
+    if opts.limit.is_some() {
+        let root_path: Vec<str> = []
+        check_tie(table, p.stages[0].order.view_of(), root_path)?
+    }
     p
 }
 
@@ -174,6 +200,9 @@ pub fn Plan.eager(move p: Plan, move path: Vec<str>, move opts: Eager) -> Plan f
     if opts.limit.is_some() && order.is_empty() {
         fail RelationsError.OrderRequired { path: path.clone() }
     }
+    if opts.limit.is_some() {
+        check_tie(target, order.view_of(), path.clone())?
+    }
 
     for key in parent_keys {
         if !p.stages[parent_index].columns.contains(key) {
@@ -185,7 +214,7 @@ pub fn Plan.eager(move p: Plan, move path: Vec<str>, move opts: Eager) -> Plan f
         parent: parent_index,
         path: path.clone(),
         relation: name,
-        table: target.name.clone(),
+        table: target.reference(),
         columns,
         cardinality: rel.cardinality,
         parent_keys,
@@ -197,9 +226,60 @@ pub fn Plan.eager(move p: Plan, move path: Vec<str>, move opts: Eager) -> Plan f
     p
 }
 
+/// Plan a many-to-many hop directly: `via` names the relation from the parent path to the junction
+/// table and `to` the relation from the junction table to the targets. Both levels go through the
+/// same two-stage engine as `eager`, so the whole hop costs two round trips however many parents or
+/// targets there are.
+pub fn Plan.eager_junction(move p: Plan, move path: Vec<str>, move via: str, move to: str,
+    move via_opts: Eager, move opts: Eager) -> Plan fails { RelationsError } {
+    let .Some(owner) = p.stage_for(path.view_of()) else {
+        fail RelationsError.MissingAncestor { path }
+    }
+    let .Some(left) = p.schema.relation(owner.table.clone(), via.clone()) else {
+        fail RelationsError.UnknownRelation { table: owner.table.clone(), name: via }
+    }
+    let hop = push_path(path.view_of(), via.clone())
+    if left.cardinality is .One {
+        fail RelationsError.CardinalityMismatch {
+            path: hop.clone(), declared: left.cardinality, asked: Cardinality.Many
+        }
+    }
+    p.eager(hop.clone(), via_opts)?.eager(push_path(hop.view_of(), to), opts)?
+}
+
+/// The rows a junction hop reaches from `parent`, flattened over the junction level and deduplicated
+/// by the key that matched them, so a many-to-many reads as one list instead of a walk through the
+/// join rows. `path` is the planned two-step path, ending in the target relation.
+pub fn Plan.junction_rows(p: Plan, parent: Loaded, move path: Vec<str>) -> Vec<Loaded> fails { RelationsError } {
+    if path.len() < 2 { fail RelationsError.MissingAncestor { path } }
+    let .Some(stage) = p.stage_for(path.view_of()) else { fail RelationsError.NotLoaded { path } }
+    let hop = path[path.len() - 2].clone()
+    let last = path[path.len() - 1].clone()
+    let out: Vec<Loaded> = []
+    let seen = Set.new<str>()
+    for link in parent.many(hop.clone())? {
+        // A many-side group can hold distinct rows sharing the same join key.
+        // Skip duplicate links, preserving every target in the first group.
+        let key = link.row.key(stage.parent_keys.view_of())
+        if !seen.insert(key_tag(key.view_of())) { continue }
+        for target in link.level(last.clone())?.rows { out.push(target.clone()) }
+    }
+    out
+}
+
 priv fn Plan.table_of(p: Plan, move name: str) -> Table fails { RelationsError } {
-    let .Some(t) = p.schema.table(name) else { fail RelationsError.UnknownTable { name } }
+    let reference = p.schema.resolve(name)?
+    let .Some(t) = p.schema.table(reference) else { fail RelationsError.UnknownTable { name: reference } }
     t
+}
+
+/// The rendered table identifier for a reference under `d`. The qualifier and the name come from
+/// the registered table as separate parts, so each is quoted on its own and a dot inside either one
+/// stays inside its span. A reference with no table behind it renders as one name rather than
+/// guessing where the separator was.
+priv fn Plan.table_ident(p: Plan, reference: str, d: Dialect) -> str {
+    let .Some(t) = p.schema.table(reference) else { return d.quote_ident(reference) }
+    d.quote_table(t.schema, t.name)
 }
 
 /// The projection for a level, always extended with the columns that match it back to its parent.
@@ -320,11 +400,11 @@ pub fn Plan.query_for_parent(p: Plan, index: u64, key: Key, move dialect: Dialec
     p.render(stage, [key.clone()], dialect)
 }
 
-priv fn render_order(mut sql: Sql, stage: Stage, d: Dialect) {
+priv fn render_order(mut sql: Sql, stage: Stage, table: str, d: Dialect) {
     for i in 0..stage.order.len() {
         if i > 0 { sql.raw(", ") }
         let .Some(term) = stage.order.get_view(i) else { break }
-        sql.raw(qualified(d, stage.table, term.column.clone()))
+        sql.raw(qualified(d, table, term.column.clone()))
         sql.raw(" ")
         sql.raw(term.direction.sql())
     }
@@ -332,6 +412,7 @@ priv fn render_order(mut sql: Sql, stage: Stage, d: Dialect) {
 
 priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Query {
     let sql = Sql.new(dialect)
+    let tid = p.table_ident(stage.table, dialect)
     let ranked = stage.per_parent() && keys.len() > 1
     let rank = "__bf_rank"
     if ranked {
@@ -346,31 +427,31 @@ priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Que
     sql.raw("SELECT ")
     for i in 0..stage.columns.len() {
         if i > 0 { sql.raw(", ") }
-        sql.raw(qualified(dialect, stage.table, stage.columns[i]))
+        sql.raw(qualified(dialect, tid, stage.columns[i]))
     }
     if ranked {
         sql.raw(", ROW_NUMBER() OVER (PARTITION BY ")
         for i in 0..stage.own_keys.len() {
             if i > 0 { sql.raw(", ") }
-            sql.raw(qualified(dialect, stage.table, stage.own_keys[i]))
+            sql.raw(qualified(dialect, tid, stage.own_keys[i]))
         }
         sql.raw(" ORDER BY ")
-        render_order(mut sql, stage, dialect)
+        render_order(mut sql, stage, tid, dialect)
         sql.raw(") AS ")
         sql.raw(dialect.quote_ident(rank))
     }
     sql.raw(" FROM ")
-    sql.raw(dialect.quote_ident(stage.table))
+    sql.raw(tid)
 
     let filtered = false
     if !stage.is_root() && !keys.is_empty() {
         sql.raw(" WHERE ")
-        p.render_keys(mut sql, stage, keys, dialect)
+        p.render_keys(mut sql, stage, keys, tid, dialect)
         filtered = true
     }
     for f in stage.filters.view_of() {
         sql.raw(if filtered { " AND " } else { " WHERE " })
-        p.render_filter(mut sql, stage.table, f, dialect)
+        p.render_filter(mut sql, tid, f, dialect)
         filtered = true
     }
     if ranked {
@@ -383,7 +464,7 @@ priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Que
     } else {
         if !stage.order.is_empty() {
             sql.raw(" ORDER BY ")
-            render_order(mut sql, stage, dialect)
+            render_order(mut sql, stage, tid, dialect)
         }
         if stage.limit is .Some(n) {
             sql.raw(" LIMIT ")
@@ -396,10 +477,10 @@ priv fn Plan.render(p: Plan, stage: Stage, keys: [Key], dialect: Dialect) -> Que
 /// The key predicate for one level: one column uses `IN`, and a composite key uses a row-value
 /// `IN` where the server has a row-value constructor (PostgreSQL, MySQL 8) or an OR of AND groups
 /// where it does not (SQLite).
-priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], dialect: Dialect) {
+priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], table: str, dialect: Dialect) {
     if stage.own_keys.len() == 1 {
         let only = stage.own_keys[0].clone()
-        sql.raw(qualified(dialect, stage.table, only))
+        sql.raw(qualified(dialect, table, only))
         sql.raw(" IN (")
         for i in 0..keys.len() {
             if i > 0 { sql.raw(", ") }
@@ -413,7 +494,7 @@ priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], diale
         sql.raw("(")
         for j in 0..stage.own_keys.len() {
             if j > 0 { sql.raw(", ") }
-            sql.raw(qualified(dialect, stage.table, stage.own_keys[j]))
+            sql.raw(qualified(dialect, table, stage.own_keys[j]))
         }
         sql.raw(") IN (")
         for i in 0..keys.len() {
@@ -428,7 +509,7 @@ priv fn Plan.render_keys(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], diale
         for i in 0..keys.len() {
             if i > 0 { sql.raw(" OR ") }
             sql.raw("(")
-            p.render_tuple_eq(mut sql, stage, keys, i, dialect)
+            p.render_tuple_eq(mut sql, stage, keys, i, table, dialect)
             sql.raw(")")
         }
         sql.raw(")")
@@ -443,16 +524,18 @@ priv fn Plan.render_tuple(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: 
     }
 }
 
-priv fn Plan.render_tuple_eq(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: u64, dialect: Dialect) {
+priv fn Plan.render_tuple_eq(p: Plan, mut sql: Sql, stage: Stage, keys: [Key], at: u64, table: str, dialect: Dialect) {
     for j in 0..stage.own_keys.len() {
         if j > 0 { sql.raw(" AND ") }
-        sql.raw(qualified(dialect, stage.table, stage.own_keys[j]))
+        sql.raw(qualified(dialect, table, stage.own_keys[j]))
         sql.raw(" = ")
         let v = keys[at].tuple.get_cloned(j) ?? Value.null()
         sql.bind(stage.own_keys[j].clone(), v)
     }
 }
 
+/// One predicate of a level's filter list. `table` is the rendered identifier from
+/// `Plan.table_ident`, so a qualified table qualifies its columns correctly here too.
 priv fn Plan.render_filter(p: Plan, mut sql: Sql, table: str, f: Filter, dialect: Dialect) {
     match f {
         .IsNull { column } => {

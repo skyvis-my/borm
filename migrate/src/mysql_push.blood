@@ -1,0 +1,43 @@
+namespace bf_migrate
+
+/// One session owns the same database lock as migrate, without creating history tables.
+pub linear struct MySqlPush {
+    priv conn: Connection
+}
+
+pub fn open_mysql_push(url: str) -> MySqlPush needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let conn = open(url, false, false, true)?
+    configure(mut conn, 30_000) catch { e => {
+        close(move conn)
+        fail e
+    } }
+    advisory_lock(mut conn, 30_000) catch { e => {
+        close(move conn)
+        fail e
+    } }
+    MySqlPush { conn: move conn }
+}
+
+pub fn close_mysql_push(move session: MySqlPush) needs { std.sys.Process } {
+    let MySqlPush { conn } = move session
+    close(move conn)
+}
+
+/// Each planner step must contain exactly one statement, including when a default
+/// contains a quoted semicolon. Check the entire plan before committing any DDL.
+pub fn check_mysql_push(sql: str) fails { Error } {
+    let upper = std.text.upper(sql.trim())
+    if !upper.starts_with("CREATE ") && !upper.starts_with("ALTER ") && !upper.starts_with("DROP ") {
+        fail Error.Source("push expects CREATE, ALTER or DROP statements")
+    }
+    let mask = code_mask(sql, "push", true)?
+    mysql_guard(sql, mask, "push", false)?
+    for i in 0..sql.len() {
+        if mask[i] == 1 && sql.byte(i) == 59 { fail Error.Source("push expects a single DDL statement per step") }
+    }
+}
+
+pub fn execute_mysql_push(mut session: MySqlPush, sql: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    check_mysql_push(sql)?
+    exec(mut session.conn, sql)?
+}

@@ -125,6 +125,40 @@ test "several filters on one statement are AND-joined" {
     assert q.binds == [Value.Int(4)]
 }
 
+test "a raw or is grouped when a statement ANDs it with other filters" {
+    let loose = "nick IS NULL OR score > 0"
+    let del = (Delete { table: users(), filters: [Predicate.raw(loose), Predicate.cmp(.Eq, "id", Value.Int(4))] }).build(.Postgres)?
+    assert del.sql == "DELETE FROM \"app\".\"users\" WHERE (nick IS NULL OR score > 0) AND \"id\" = $1"
+    assert del.binds == [Value.Int(4)]
+    let upd = Update {
+        table: users()
+        sets: [Assignment.set("nick", Value.Text("n"))]
+        filters: [Predicate.cmp(.Eq, "id", Value.Int(4)), Predicate.raw(loose)]
+    }.build(.Postgres)?
+    assert upd.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1 WHERE \"id\" = $2 AND (nick IS NULL OR score > 0)"
+    assert upd.binds == [Value.Text("n"), Value.Int(4)]
+    let lite = (Delete { table: users(), filters: [Predicate.raw(loose), Predicate.cmp(.Eq, "id", Value.Int(4))] }).build(.Sqlite)?
+    assert lite.sql == "DELETE FROM \"app\".\"users\" WHERE (nick IS NULL OR score > 0) AND \"id\" = ?1"
+}
+
+test "a raw or is grouped inside every composite it joins" {
+    let loose = Predicate.raw("verified OR flagged")
+    let in_and = Predicate.And([loose.clone(), Predicate.is_null("nick")])
+    assert sql_of(in_and)? == "DELETE FROM \"app\".\"users\" WHERE ((verified OR flagged) AND \"nick\" IS NULL)"
+    assert in_and.bind_count() == 0
+    let in_or = Predicate.Or([loose.clone(), Predicate.cmp(.Eq, "id", Value.Int(1))])
+    assert sql_of(in_or)? == "DELETE FROM \"app\".\"users\" WHERE ((verified OR flagged) OR \"id\" = $1)"
+    let deep = Predicate.And([
+        Predicate.cmp(.Gt, "score", Value.Float(2.0)),
+        Predicate.Or([loose.clone(), Predicate.And([Predicate.is_null("nick"), loose.clone()])]),
+    ])
+    assert sql_of(deep)? == "DELETE FROM \"app\".\"users\" WHERE (\"score\" > $1 AND ((verified OR flagged) OR (\"nick\" IS NULL AND (verified OR flagged))))"
+    assert deep.bind_count() == 1
+    assert sql_of(Predicate.not(loose.clone()))? == "DELETE FROM \"app\".\"users\" WHERE NOT (verified OR flagged)"
+    let bad = try sql_of(Predicate.And([Predicate.raw("id = $1"), loose]))
+    assert bad.err() == .Some(BuildError.RawPlaceholder { sql: "id = $1" })
+}
+
 test "combining no predicates is no filter" {
     assert Predicate.and([]).is_none()
     assert Predicate.or([]).is_none()

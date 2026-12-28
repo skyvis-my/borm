@@ -1,0 +1,196 @@
+/// Argument vector for the `mysql` command-line client.
+///
+/// `args` reduces a connection target to the options every Borm call shares:
+/// `--batch` prints tab-separated rows, one per line, `--raw` turns off the escaping of
+/// tab, newline, backslash and NUL that batch mode otherwise applies, and
+/// `--skip-column-names` drops the header row, so a caller reads exactly the stored values
+/// with no framing to strip. Because escaping is off, a value containing a tab or a newline
+/// is indistinguishable from a delimiter, and a read must be projected onto a known column
+/// count. `--default-character-set=utf8mb4` fixes the result charset regardless of the
+/// server or locale default, and `--binary-mode` keeps piped input from being parsed as
+/// client commands, except `\C` and `DELIMITER`, which stay live. `--skip-reconnect` makes a
+/// lost connection an error instead of a reconnect that silently drops session state and an
+/// open transaction, and `--unbuffered` flushes after each query so a caller can read
+/// results while a multi-statement script still has statements left.
+///
+/// Only options are returned. The program name and the SQL stay with the caller, which
+/// writes the statement to stdin; no value is positional and no `--` separator is needed,
+/// because every option here carries its value with `=`.
+///
+/// Three target forms are accepted:
+///
+/// - `app_db` — a bare database name, leaving the server choice to the client.
+/// - `mysql://[user@]host[:port]/db` — a bracketed IPv6 host is allowed, and its brackets
+///   are removed because the client wants a bare address. Port `0` is refused: the client
+///   gives it a special meaning.
+/// - `mysql:///db` — no host and no port are emitted, so the option files and
+///   `MYSQL_UNIX_PORT` decide how to connect. Nothing here reads the environment, so a
+///   caller that wants a particular socket or port sets it on the child process.
+///
+/// Surrounding whitespace is trimmed, since targets usually come from a config file.
+///
+/// A password never enters argv, where any local process can read it, so
+/// `mysql://user:pw@host/db` is refused along with every other credential in a target; the
+/// password has to come from `MYSQL_PWD`, a login path, or an option file. Client options
+/// are refused as well — a query string, a fragment, a nested path, an embedded space, or a
+/// value that starts with `-` — so a target from config or user input cannot smuggle a flag
+/// such as `--load-data` or undo `--skip-reconnect`. User, host and database are matched
+/// against byte allow-lists and are never percent-decoded, so an encoded character is
+/// refused instead of reinterpreted. For the same reason no `--no-defaults` is emitted: a
+/// bare or `mysql:///db` target is expected to pick up the local client configuration.
+namespace bf_mysql_client
+
+/// `mysql://`, stripped before the authority is scanned.
+priv const SCHEME: str = "mysql://"
+priv const SLASH: u8 = 47
+priv const AT: u8 = 64
+priv const COLON: u8 = 58
+priv const CLOSE: u8 = 93
+priv const DASH: u8 = 45
+priv const ZERO: u8 = 48
+priv const NINE: u8 = 57
+
+/// A target that cannot be turned into safe arguments.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Empty, an unknown scheme, or carrying a password, an extra option, or a character
+    /// outside the allow-lists.
+    Invalid
+}
+
+/// The database a target names, plus the connection pieces it names. An absent `host` leaves
+/// the connection entirely to the client's own configuration.
+priv struct Target {
+    user: Option<str>
+    host: Option<str>
+    port: Option<str>
+    database: str
+}
+
+/// A `host[:port]` authority, with the brackets already removed from an IPv6 literal.
+priv struct HostPort {
+    host: str
+    port: Option<str>
+}
+
+/// Arguments for one `mysql` invocation: the shared defaults, then the connection options,
+/// then the database.
+pub fn args(url: str) -> Vec<str> fails { Error } {
+    let target = resolve(url.trim().clone())?
+    let out: Vec<str> = []
+    for flag in ["--batch", "--raw", "--skip-column-names", "--default-character-set=utf8mb4", "--binary-mode", "--skip-reconnect", "--unbuffered"] {
+        out.push(flag.clone())
+    }
+    if target.user is .Some(user) { out.push("--user=$user") }
+    if target.host is .Some(host) { out.push("--host=$host") }
+    if target.port is .Some(port) { out.push("--port=$port") }
+    out.push("--database=${target.database}")
+    out
+}
+
+priv fn resolve(url: str) -> Target fails { Error } {
+    if url.starts_with(SCHEME) { return from_url(url)? }
+    from_name(url)?
+}
+
+/// A bare database name, with nothing for the client to inherit from a URL.
+priv fn from_name(name: str) -> Target fails { Error } {
+    if !token(name) { fail .Invalid }
+    Target { user: .None, host: .None, port: .None, database: name.clone() }
+}
+
+/// `mysql://[user@]host[:port]/db`. An empty authority is the local-configuration form, so
+/// only the database survives.
+priv fn from_url(url: str) -> Target fails { Error } {
+    let head = SCHEME.len()
+    let end = url.len()
+    let slash = find_byte(url, SLASH, head, end)
+    if slash == end { fail .Invalid }
+    let database = url[slash + 1..end]
+    if !token(database) { fail .Invalid }
+    let user: Option<str> = .None
+    let host_from = head
+    let at = find_byte(url, AT, head, slash)
+    if at < slash {
+        if !token(url[head..at]) { fail .Invalid }
+        user = .Some(url[head..at].clone())
+        host_from = at + 1
+    }
+    if host_from == slash {
+        if user.is_some() { fail .Invalid }
+        return Target { user: .None, host: .None, port: .None, database: database.clone() }
+    }
+    let authority = host_port(url[host_from..slash].clone())?
+    Target { user: user, host: .Some(authority.host), port: authority.port, database: database.clone() }
+}
+
+priv fn host_port(value: str) -> HostPort fails { Error } {
+    if value.starts_with("[") {
+        let close = find_byte(value, CLOSE, 1, value.len())
+        if close == value.len() { fail .Invalid }
+        let host = value[1..close]
+        if !address6(host) { fail .Invalid }
+        let tail = value[close + 1..value.len()]
+        if tail.is_empty() { return HostPort { host: host.clone(), port: .None } }
+        if tail.byte(0) != COLON { fail .Invalid }
+        let port = port_number(tail[1..tail.len()].clone())?
+        return HostPort { host: host.clone(), port: .Some(port.clone()) }
+    }
+    let colon = find_byte(value, COLON, 0, value.len())
+    if colon == value.len() {
+        if !token(value) { fail .Invalid }
+        return HostPort { host: value.clone(), port: .None }
+    }
+    if !token(value[0..colon]) { fail .Invalid }
+    let port = port_number(value[colon + 1..value.len()].clone())?
+    HostPort { host: value[0..colon].clone(), port: .Some(port.clone()) }
+}
+
+/// A TCP port, checked against the range the client accepts and returned in the form the
+/// target spelled it in.
+priv fn port_number(value: str) -> str fails { Error } {
+    if value.is_empty() || value.len() > 5 { fail .Invalid }
+    let number: u64 = 0
+    for i in 0..value.len() {
+        let digit = value.byte(i)
+        if digit < ZERO || digit > NINE { fail .Invalid }
+        number = number * 10 + (digit - ZERO).to_u64()
+    }
+    if number == 0 || number > 65_535 { fail .Invalid }
+    value.clone()
+}
+
+/// A user, host or database name: non-empty, allow-listed, and never shaped like an option.
+priv fn token(value: str) -> bool {
+    if value.is_empty() || value.byte(0) == DASH { return false }
+    for i in 0..value.len() {
+        if !plain_byte(value.byte(i)) { return false }
+    }
+    true
+}
+
+/// The body of a bracketed IPv6 host: the name allow-list plus the `:` separators. A zone
+/// identifier is refused with the `%` it needs.
+priv fn address6(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c != COLON && !plain_byte(c) { return false }
+    }
+    true
+}
+
+/// `A-Za-z0-9_$-.`, which is the whole of what a name may hold.
+priv fn plain_byte(c: u8) -> bool {
+    (c >= ZERO && c <= NINE) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c == DASH || c == 46
+}
+
+/// `needle` within `value[from..until]`, or `until` when the range holds none.
+priv fn find_byte(value: str, needle: u8, from: u64, until: u64) -> u64 {
+    let i = from
+    while i < until {
+        if value.byte(i) == needle { return i }
+        i += 1
+    }
+    until
+}

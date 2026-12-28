@@ -1,0 +1,158 @@
+namespace bf_migrate
+
+/// MySQL's counterpart to `sql_for`: bind the migration id, plus the cursor a resumable pass resumes
+/// from, and refuse anything that would take control away from the runner.
+///
+/// The session runs with `NO_BACKSLASH_ESCAPES` (see `configure`), which is already how `code_mask`
+/// reads a MySQL file, so the two agree on where every quote ends and a backslash is ordinary text.
+/// That is what makes `literal`'s doubled quotes sufficient for both values, and why a backslash in
+/// code is read as a client command rather than an escape.
+///
+/// The statement reaches the server as one string with the values written into it, so a placeholder
+/// has to have a value to take. `:cursor` belongs to a resumable file's batch SQL, where the runner
+/// supplies the committed cursor, and the file is then held to DML so the cursor and the rows the pass
+/// wrote stay in one transaction (see `mysql_guard`).
+priv fn mysql_sql(statement: str, id: str, backfill: Option<str> = .None) -> str fails { Error } {
+    let mask = code_mask(statement, id, true)?
+    mysql_guard(statement, mask, id, backfill.is_some())?
+    let text: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < statement.len() {
+        let colon = mask[i] == 1 && statement.byte(i) == 58 && (i == 0 || statement.byte(i - 1) != 58)
+        if colon && i + 1 < statement.len() && name_start(statement.byte(i + 1)) {
+            let end = i + 2
+            while end < statement.len() && mask[end] == 1 && name_continue(statement.byte(end)) { end += 1 }
+            let var = statement[i + 1..end]
+            let binding = match var {
+                "migration_id" => literal(id),
+                "cursor" => match backfill {
+                    .Some(value) => literal(value),
+                    .None => fail Error.Database("$id: :cursor has no value outside a resumable file's batch SQL"),
+                },
+                _ => fail Error.Database("$id: unbound parameter :$var"),
+            }
+            text.push(statement[start..i])
+            text.push(binding)
+            start = end
+            i = end
+            continue
+        }
+        let ch = statement.byte(i)
+        if mask[i] != 1 {
+            i += 1
+            continue
+        }
+        if ch == 63 {
+            fail Error.Database("$id: unbound parameter ?")
+        }
+        // `@` is never an identifier byte. `$` is one, but only after the first character, so a `$`
+        // opening a token is a parameter and not part of a name.
+        if ch == 64 || (ch == 36 && (i == 0 || !name_continue(statement.byte(i - 1)))) {
+            fail Error.Source("$id: MySQL migrations may not read parameters, or session and user variables")
+        }
+        i += 1
+    }
+    text.push(statement[start..statement.len()])
+    text
+}
+
+/// Reject what the runner cannot account for. History, timeouts, and the surrounding transaction are
+/// written around the file's own SQL, so a statement that commits, switches schema, or sets a session
+/// variable leaves that bookkeeping describing a state the runner no longer controls.
+///
+/// A resumable pass adds a second constraint: the cursor it commits only means something if the rows
+/// the pass wrote can be undone with it, and MySQL ends the transaction around anything but DML on its
+/// own. So the statement's verb has to be one that only reads or writes rows.
+///
+/// Only code is read: a `use` inside a quoted value, a comment, or a backtick identifier is data. The
+/// client looks for its own commands at the start of a line, so that is where the words count, and a
+/// value that ran to the end of a line does not reopen one.
+priv fn mysql_guard(statement: str, mask: [u8], id: str, resumable: bool) fails { Error } {
+    let i: u64 = 0
+    let line_start = true
+    let head = true
+    while i < statement.len() {
+        let ch = statement.byte(i)
+        if mask[i] == 2 {
+            let ends_line = false
+            while i < statement.len() && mask[i] == 2 {
+                if statement.byte(i) == 10 { ends_line = true }
+                i += 1
+            }
+            line_start = ends_line
+            continue
+        }
+        if ch == 10 {
+            line_start = true
+            i += 1
+            continue
+        }
+        if whitespace(ch) {
+            i += 1
+            continue
+        }
+        if mask[i] != 1 {
+            line_start = false
+            i += 1
+            continue
+        }
+        if ch == 92 {
+            fail Error.Source("$id: database client commands are not allowed in migrations")
+        }
+        if !name_start(ch) {
+            line_start = false
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < statement.len() && mask[end] == 1 && name_continue(statement.byte(end)) { end += 1 }
+        let word = std.text.lower(statement[i..end])
+        if head {
+            head = false
+            if blocked_head(word) {
+                fail Error.Source("$id: '${word}' is not allowed; the runner owns transactions, locking, and session settings")
+            }
+            if resumable && !dml_word(word) {
+                fail Error.Source("$id: a resumable file is limited to INSERT, REPLACE, UPDATE, DELETE, and SELECT; '${word}' commits implicitly on MySQL, ending the pass outside the transaction its cursor is written in")
+            }
+        }
+        if line_start && client_word(word) {
+            fail Error.Source("$id: '${word}' opens a mysql client command when a line starts with it; move it onto the previous line or quote the name with backticks")
+        }
+        line_start = false
+        i = end
+    }
+}
+
+/// Statement-opening keywords that are transaction or session control. `SET` and `RESET` name the same
+/// settings the runner applies in `configure`, before any file runs.
+priv fn blocked_head(word: str) -> bool {
+    match word {
+        "begin" | "commit" | "rollback" | "savepoint" | "release" | "start" | "xa" => true,
+        "set" | "reset" | "use" | "lock" | "unlock" | "flush" => true,
+        _ => false,
+    }
+}
+
+/// Statement verbs that only read or write rows, so MySQL keeps the transaction the runner opened.
+/// `with` is included because it opens a CTE in front of one of them. `load` names a row source but
+/// commits before and after it, and `call` runs whatever the procedure holds, so neither is allowed.
+priv fn dml_word(word: str) -> bool {
+    match word {
+        "insert" | "replace" | "update" | "delete" | "select" | "with" => true,
+        _ => false,
+    }
+}
+
+/// `mysql` reads these as its own commands when a line begins with them. They end or redirect the
+/// session, run something else, or move the statement boundary the split relies on.
+priv fn client_word(word: str) -> bool {
+    match word {
+        "delimiter" | "source" | "system" | "shell" | "edit" | "query" => true,
+        "pager" | "nopager" | "tee" | "notee" | "prompt" | "nowarning" => true,
+        "connect" | "rehash" | "charset" | "clear" | "print" | "status" => true,
+        "go" | "quit" | "exit" | "help" => true,
+        _ => false,
+    }
+}

@@ -34,7 +34,9 @@ priv fn stamp() -> str needs { std.sys.Clock } {
 }
 
 priv fn has_table(mut conn: Connection, name: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    let sql = if conn.postgres {
+    let sql = if conn.mysql {
+        "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ${literal(name)})"
+    } else if conn.postgres {
         "SELECT 1 WHERE to_regclass(${literal(name)}) IS NOT NULL"
     } else {
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ${literal(name)}"
@@ -44,7 +46,26 @@ priv fn has_table(mut conn: Connection, name: str) -> bool needs { std.sys.Proce
 
 priv fn tables(mut conn: Connection) needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if !has_table(mut conn, HISTORY_TABLE)? {
-        exec(mut conn, """
+        // MySQL refuses a key over an unsized column, and its INTEGER is 32-bit, so the ledger
+        // takes lengths and BIGINT where the shared script relies on SQLite's 64-bit INTEGER.
+        let ddl = if conn.mysql {
+            """
+            CREATE TABLE IF NOT EXISTS $HISTORY_TABLE (
+                migration_id VARCHAR(255) NOT NULL,
+                checksum VARCHAR(255) NOT NULL,
+                status VARCHAR(32) NOT NULL CHECK (status IN ('pending', 'applied', 'failed')),
+                kind VARCHAR(32) NOT NULL CHECK (kind IN ('versioned', 'baseline', 'resumable')),
+                started_at VARCHAR(64) NOT NULL,
+                applied_at VARCHAR(64),
+                duration_ms BIGINT,
+                attempts BIGINT NOT NULL DEFAULT 0,
+                batch BIGINT NOT NULL,
+                error TEXT,
+                PRIMARY KEY (migration_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        } else {
+            """
             CREATE TABLE IF NOT EXISTS _bloodflow_migrations (
                 migration_id TEXT PRIMARY KEY,
                 checksum TEXT NOT NULL,
@@ -57,17 +78,32 @@ priv fn tables(mut conn: Connection) needs { std.sys.Process, std.sys.Clock } fa
                 batch INTEGER NOT NULL,
                 error TEXT
             )
-            """)?
+            """
+        }
+        exec(mut conn, ddl)?
     }
     if !has_table(mut conn, PROGRESS_TABLE)? {
-        exec(mut conn, """
+        let ddl = if conn.mysql {
+            """
+            CREATE TABLE IF NOT EXISTS $PROGRESS_TABLE (
+                migration_id VARCHAR(255) NOT NULL,
+                `cursor` TEXT NOT NULL,
+                passes BIGINT NOT NULL DEFAULT 0,
+                updated_at VARCHAR(64) NOT NULL,
+                PRIMARY KEY (migration_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        } else {
+            """
             CREATE TABLE IF NOT EXISTS _bloodflow_backfill_progress (
                 migration_id TEXT PRIMARY KEY,
                 cursor TEXT NOT NULL,
                 passes INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             )
-            """)?
+            """
+        }
+        exec(mut conn, ddl)?
     }
 }
 
@@ -85,6 +121,11 @@ priv fn json_function(conn: Connection) -> str {
     if conn.postgres { "json_build_object" } else { "json_object" }
 }
 
+/// `cursor` is reserved in MySQL, so the progress column has to be quoted there.
+priv fn cursor_column(conn: Connection) -> str {
+    if conn.mysql { "`cursor`" } else { "cursor" }
+}
+
 priv fn history(mut conn: Connection) -> Vec<HistoryRow> needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if !has_table(mut conn, HISTORY_TABLE)? { return [] }
     let func = json_function(conn)
@@ -99,15 +140,17 @@ priv fn history(mut conn: Connection) -> Vec<HistoryRow> needs { std.sys.Process
 priv fn progress(mut conn: Connection) -> Vec<Progress> needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if !has_table(mut conn, PROGRESS_TABLE)? { return [] }
     let func = json_function(conn)
+    let col = cursor_column(conn)
     json_rows(query(mut conn, """
-        SELECT $func('migration_id', migration_id, 'cursor', cursor, 'passes', passes, 'updated_at', updated_at)
+        SELECT $func('migration_id', migration_id, 'cursor', $col, 'passes', passes, 'updated_at', updated_at)
         FROM $PROGRESS_TABLE ORDER BY migration_id
         """)?)?
 }
 
 priv fn cursor(mut conn: Connection, id: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let func = if conn.postgres { "to_json" } else { "json_quote" }
-    let raw = query(mut conn, "SELECT $func(cursor) FROM $PROGRESS_TABLE WHERE migration_id = ${literal(id)}")?
+    let col = cursor_column(conn)
+    let raw = query(mut conn, "SELECT $func($col) FROM $PROGRESS_TABLE WHERE migration_id = ${literal(id)}")?
     if raw.is_empty() { return .None }
     .Some(std.json.decode<str>(raw) catch { _ => fail Error.Database("$id: database returned an invalid cursor") })
 }
@@ -126,6 +169,26 @@ priv struct Attempt {
 }
 
 priv fn record_pending(mut conn: Connection, a: Attempt) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.mysql {
+        // MySQL has no guarded ON DUPLICATE KEY UPDATE, so each assignment keeps an applied row as
+        // it is. The re-attempt values repeat the literal arguments instead of going through
+        // VALUES(), deprecated in 8.0.20, or a row alias, which needs 8.0.19; literal() stays exact
+        // because the session runs with NO_BACKSLASH_ESCAPES.
+        exec(mut conn, """
+            INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, attempts, batch)
+            VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'pending', ${literal(a.kind)}, ${literal(a.started_at)}, 1, ${a.batch})
+            ON DUPLICATE KEY UPDATE status = IF(status = 'applied', status, 'pending'),
+              checksum = IF(status = 'applied', checksum, ${literal(a.checksum)}),
+              kind = IF(status = 'applied', kind, ${literal(a.kind)}),
+              started_at = IF(status = 'applied', started_at, ${literal(a.started_at)}),
+              applied_at = IF(status = 'applied', applied_at, NULL),
+              duration_ms = IF(status = 'applied', duration_ms, NULL),
+              attempts = IF(status = 'applied', attempts, attempts + 1),
+              batch = IF(status = 'applied', batch, ${a.batch}),
+              error = IF(status = 'applied', error, NULL)
+            """)?
+        return
+    }
     exec(mut conn, """
         INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, attempts, batch)
         VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'pending', ${literal(a.kind)}, ${literal(a.started_at)}, 1, ${a.batch})
@@ -146,6 +209,23 @@ priv fn record_applied(mut conn: Connection, a: Attempt, duration: u64) needs { 
 
 priv fn record_failed(mut conn: Connection, a: Attempt, duration: u64, reason: str, increment: bool) needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let added: u64 = if increment { 1 } else { 0 }
+    if conn.mysql {
+        exec(mut conn, """
+            INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, duration_ms, attempts, batch, error)
+            VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'failed', ${literal(a.kind)}, ${literal(a.started_at)},
+                    $duration, 1, ${a.batch}, ${literal(reason)})
+            ON DUPLICATE KEY UPDATE status = IF(status = 'applied', status, 'failed'),
+              checksum = IF(status = 'applied', checksum, ${literal(a.checksum)}),
+              kind = IF(status = 'applied', kind, ${literal(a.kind)}),
+              started_at = IF(status = 'applied', started_at, ${literal(a.started_at)}),
+              applied_at = IF(status = 'applied', applied_at, NULL),
+              duration_ms = IF(status = 'applied', duration_ms, $duration),
+              attempts = IF(status = 'applied', attempts, attempts + $added),
+              batch = IF(status = 'applied', batch, ${a.batch}),
+              error = IF(status = 'applied', error, ${literal(reason)})
+            """)?
+        return
+    }
     exec(mut conn, """
         INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, duration_ms, attempts, batch, error)
         VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'failed', ${literal(a.kind)}, ${literal(a.started_at)},
@@ -158,6 +238,16 @@ priv fn record_failed(mut conn: Connection, a: Attempt, duration: u64, reason: s
 }
 
 priv fn record_baseline(mut conn: Connection, a: Attempt) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.mysql {
+        exec(mut conn, """
+            INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, applied_at, duration_ms, attempts, batch)
+            VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'applied', ${literal(a.kind)}, ${literal(a.started_at)},
+                    ${literal(a.started_at)}, 0, 0, ${a.batch})
+            ON DUPLICATE KEY UPDATE checksum = ${literal(a.checksum)}, status = 'applied',
+              started_at = ${literal(a.started_at)}, applied_at = ${literal(a.started_at)}, duration_ms = 0, error = NULL
+            """)?
+        return
+    }
     exec(mut conn, """
         INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, applied_at, duration_ms, attempts, batch)
         VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'applied', ${literal(a.kind)}, ${literal(a.started_at)},
@@ -168,6 +258,12 @@ priv fn record_baseline(mut conn: Connection, a: Attempt) needs { std.sys.Proces
 }
 
 priv fn identity(mut conn: Connection) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.mysql {
+        // MySQL has no schema inside a database, so the selected database is the whole identity.
+        let name = query(mut conn, "SELECT COALESCE(DATABASE(), '')")?
+        if name.is_empty() { fail Error.Database("the MySQL session has no database selected") }
+        return name
+    }
     if conn.postgres {
         return query(mut conn, "SELECT current_database() || '.' || current_schema()")?
     }

@@ -1,0 +1,86 @@
+namespace bf_introspect
+
+/// Read one JSON column named model through an existing MySQL 8 executor.
+/// An empty schema reads the connection's DATABASE(). A MySQL database is the whole
+/// schema, so every table reports an empty schema name. Requires MySQL 8.0.16 or later
+/// for CHECK_CONSTRAINTS and a session group_concat_max_len above the 1024 byte default.
+/// Set NO_BACKSLASH_ESCAPES so the quoted names and defaults below stay literal.
+pub fn mysql_query(schema: str, exclude: Vec<str>, include_bookkeeping: bool = false) -> str fails { Error } {
+    require_catalog_name(schema)?
+    let target = if schema.is_empty() { "DATABASE()" } else { literal(schema) }
+    let excluded = table_filter("t.TABLE_NAME", exclude, include_bookkeeping)?
+    let keys = mysql_keys_ctes()
+    let indexes = mysql_index_ctes()
+    """
+WITH tables AS (
+    SELECT t.TABLE_SCHEMA AS sch, t.TABLE_NAME AS tbl,
+           CASE WHEN t.TABLE_TYPE = 'VIEW' THEN 'view' ELSE 'table' END AS kind
+    FROM information_schema.TABLES t
+    WHERE t.TABLE_SCHEMA = $target
+      AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
+      $excluded
+), $keys, $indexes, mysql_columns AS (
+    -- GROUP_CONCAT is the only ordered array constructor MySQL 8 has, so entries
+    -- concatenate as JSON text and are parsed back once at the boundary.
+    SELECT c.TABLE_NAME AS tbl, CAST(CONCAT('[', GROUP_CONCAT(JSON_OBJECT(
+        'name', c.COLUMN_NAME, 'type', c.COLUMN_TYPE,
+        'nullable', CAST(CASE WHEN c.IS_NULLABLE = 'YES' THEN 'true' ELSE 'false' END AS JSON),
+        'default', CASE
+            WHEN c.GENERATION_EXPRESSION <> '' OR c.COLUMN_DEFAULT IS NULL THEN NULL
+            WHEN c.EXTRA LIKE '%DEFAULT_GENERATED%' THEN c.COLUMN_DEFAULT
+            WHEN c.DATA_TYPE IN ('date', 'time', 'datetime', 'timestamp')
+                 AND UPPER(c.COLUMN_DEFAULT) LIKE 'CURRENT%TIMESTAMP%' THEN c.COLUMN_DEFAULT
+            WHEN c.DATA_TYPE IN ('char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext',
+                                 'binary', 'varbinary', 'tinyblob', 'blob', 'mediumblob', 'longblob',
+                                 'enum', 'set', 'date', 'time', 'datetime', 'timestamp')
+                 THEN CONCAT(CHAR(39), REPLACE(c.COLUMN_DEFAULT, CHAR(39), CHAR(39,39)), CHAR(39))
+            ELSE c.COLUMN_DEFAULT
+        END,
+        'generated', CASE WHEN c.GENERATION_EXPRESSION <> '' THEN JSON_OBJECT(
+            'mode', CASE WHEN UPPER(c.EXTRA) LIKE '%STORED%' THEN 'stored' ELSE 'virtual' END,
+            'expression', c.GENERATION_EXPRESSION) END,
+        'autoincrement', CAST(IF(c.EXTRA LIKE '%auto_increment%', 'true', 'false') AS JSON), 'identity', NULL, 'sequence', NULL,
+        'hidden', CAST(IF(c.EXTRA LIKE '%INVISIBLE%', 'true', 'false') AS JSON)
+    ) ORDER BY c.ORDINAL_POSITION SEPARATOR ','), ']') AS JSON) AS items
+    FROM information_schema.COLUMNS c
+    WHERE c.TABLE_SCHEMA = $target
+    GROUP BY c.TABLE_NAME
+), mysql_primary AS (
+    SELECT k.TABLE_NAME AS tbl, CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(k.COLUMN_NAME)
+        ORDER BY k.ORDINAL_POSITION SEPARATOR ','), ']') AS JSON) AS items
+    FROM information_schema.KEY_COLUMN_USAGE k
+    WHERE k.TABLE_SCHEMA = $target AND k.CONSTRAINT_NAME = 'PRIMARY' AND k.COLUMN_NAME IS NOT NULL
+    GROUP BY k.TABLE_NAME
+), mysql_checks AS (
+    SELECT tc.TABLE_NAME AS tbl, CAST(CONCAT('[', GROUP_CONCAT(JSON_OBJECT(
+        'name', tc.CONSTRAINT_NAME, 'definition', cc.CHECK_CLAUSE,
+        'validated', CAST(CASE WHEN tc.ENFORCED = 'YES' THEN 'true' ELSE 'false' END AS JSON)
+    ) ORDER BY tc.CONSTRAINT_NAME SEPARATOR ','), ']') AS JSON) AS items
+    FROM information_schema.TABLE_CONSTRAINTS tc
+    JOIN information_schema.CHECK_CONSTRAINTS cc
+      ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+    WHERE tc.CONSTRAINT_SCHEMA = $target AND tc.CONSTRAINT_TYPE = 'CHECK'
+    GROUP BY tc.TABLE_NAME
+), mysql_model AS (
+    SELECT t.tbl AS tbl, JSON_OBJECT(
+        'name', t.tbl, 'schema', '', 'kind', t.kind,
+        'columns', COALESCE(c.items, CAST('[]' AS JSON)),
+        'primaryKey', COALESCE(p.items, CAST('[]' AS JSON)),
+        'indexes', COALESCE(CAST(i.items AS JSON), CAST('[]' AS JSON)),
+        'foreignKeys', COALESCE(CAST(k.items AS JSON), CAST('[]' AS JSON)),
+        'checkConstraints', COALESCE(ck.items, CAST('[]' AS JSON)),
+        'definition', v.VIEW_DEFINITION
+    ) AS entry
+    FROM tables t
+    LEFT JOIN information_schema.VIEWS v ON v.TABLE_SCHEMA=t.sch AND v.TABLE_NAME=t.tbl
+    LEFT JOIN mysql_columns c ON c.tbl = t.tbl
+    LEFT JOIN mysql_primary p ON p.tbl = t.tbl
+    LEFT JOIN mysql_checks ck ON ck.tbl = t.tbl
+    LEFT JOIN mysql_indexes i ON i.tbl = t.tbl
+    LEFT JOIN mysql_keys k ON k.tbl = t.tbl
+)
+SELECT JSON_OBJECT('dialect', 'mysql', 'tables', COALESCE(CAST(CONCAT('[', (
+    SELECT GROUP_CONCAT(m.entry ORDER BY m.tbl SEPARATOR ',') FROM mysql_model m
+), ']') AS JSON), CAST('[]' AS JSON))) AS model;
+"""
+}

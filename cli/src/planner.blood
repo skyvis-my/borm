@@ -55,7 +55,7 @@ pub fn plan_steps(before: std.json.Value, after: std.json.Value, rename_map: str
             array([object([("kind", string(kind)), ("detail", string(detail)), ("severity", string("destructive"))])])
         }
         out.push(with_fields(step, [
-            ("index", unsigned(out.len())), ("kind", string(statement_kind(sql))),
+            ("index", unsigned(out.len())), ("operation", get(step, "kind")), ("kind", string(statement_kind(sql))),
             ("risks", risks), ("table", get(step, "table")),
         ]))
     }
@@ -97,4 +97,22 @@ pub fn describe_plan(steps: [std.json.Value]) -> str {
         if !reason.is_empty() { out.push("    $reason\n") }
     }
     out
+}
+
+/// Keep the diff planner's operation names for impact analysis. The presentation
+/// layer also exposes a broader SQL category under "kind".
+pub fn review_impact(steps: [std.json.Value], dialect: str, args: Args) -> std.json.Value fails { Error } {
+    let native: Vec<std.json.Value> = []
+    for step in steps { native.push(with_fields(step, [("kind", get(step, "operation"))])) }
+    let engine = if dialect == "d1" { "sqlite" } else if dialect.is_empty() { "auto" } else { dialect.clone() }
+    let raw = bf_diff.assess_dialect(std.json.encode(native), engine) catch {
+        error => fail invalid(bf_diff.message(error))
+    }
+    let impact = parse(raw, "migration impact")?
+    if args.has("fail-on-backfill") && bool_or(impact, "backfill_required", false) {
+        fail confirm("plan requires a data backfill",
+            "Separate expansion, data migration and enforcement. Review the verification steps before applying.",
+            object([("impact", impact)]))
+    }
+    impact
 }

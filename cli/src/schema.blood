@@ -102,8 +102,13 @@ pub fn project_schema(p: Project, args: Args) -> SchemaSource needs { std.sys.Fs
     SchemaSource { model: combined, source: std.text.join(entries, ", ") }
 }
 
+/// Every flat snapshot the project keeps, oldest name first.
+pub fn snapshot_files(p: Project) -> Vec<str> needs { std.sys.Fs } {
+    list(p.meta, "_snapshot.json")
+}
+
 pub fn latest_snapshot(p: Project) -> str needs { std.sys.Fs } {
-    let paths = list(p.meta, "_snapshot.json")
+    let paths = snapshot_files(p)
     if paths.is_empty() { "" } else { paths[paths.len() - 1].clone() }
 }
 
@@ -112,7 +117,17 @@ pub fn base_schema(p: Project, args: Args) -> SchemaSource needs { std.sys.Fs } 
     if !from.is_empty() {
         return SchemaSource { model: schema_file(resolve(p.root, from))?, source: from }
     }
-    let snapshot = latest_snapshot(p)
+    let baseline = generation_baseline(p, items(get(journal(p)?, "entries")), snapshot_files(p))
+    if bool_or(baseline, "refused", false) {
+        let head = txt(baseline, "head")
+        let hint = if head.is_empty() { "Restore ${p.meta}/_journal.json, or remove the snapshots it is meant to index." }
+            else { "Restore the snapshot for journal entry '$head', or pass --from a schema document." }
+        fail Error {
+            code: 3, message: "unusable generation baseline: ${txt(baseline, "reason")}",
+            hint: hint,
+        }
+    }
+    let snapshot = txt(baseline, "latest")
     if snapshot.is_empty() {
         return SchemaSource { model: empty_schema(p.dialect), source: "empty schema" }
     }

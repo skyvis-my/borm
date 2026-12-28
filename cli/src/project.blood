@@ -36,15 +36,38 @@ pub fn list(directory: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
     paths
 }
 
+pub const MYSQL_URL_PREFIX: str = "mysql://"
+
 pub fn dialect_name(name: str) -> str fails { Error } {
     match std.text.ascii_lower_str(name.trim()) {
         "sqlite" => "sqlite",
         "postgres" => "postgresql",
         "pg" => "postgresql",
         "postgresql" => "postgresql",
+        "mysql" => "mysql",
         "d1" => "d1",
-        other => fail invalid("unknown dialect '$other'; expected sqlite, postgresql or d1"),
+        other => fail invalid("unknown dialect '$other'; expected ${std.text.join(DIALECTS.split(" "), ", ")}"),
     }
+}
+
+/// The dialect a connection URL names, or empty when the URL leaves it open.
+pub fn url_dialect(url: str) -> str {
+    if url.starts_with("postgresql://") || url.starts_with("postgres://") { "postgresql" }
+    else if url.starts_with(MYSQL_URL_PREFIX) { "mysql" }
+    else { "" }
+}
+
+/// Strip userinfo so a password cannot reach a report, an error, or a terminal.
+pub fn redact_url(url: str) -> str {
+    let at = url.find("@") ?? url.len()
+    if at == url.len() { return url.clone() }
+    let scheme = url.find("://") ?? 0
+    let prefix = if scheme > 0 && scheme < at { url[0..scheme+3].clone() } else { "" }
+    "${prefix}***@${url[at+1..url.len()]}"
+}
+
+pub fn mysql_target(url: str) -> Vec<str> fails { Error } {
+    bf_mysql_client.args(url) catch { _ => fail invalid("invalid MySQL target, expected mysql://[user@]host[:port]/database without a password") }
 }
 
 priv fn discover(start: str) -> str needs { std.sys.Fs } {
@@ -86,7 +109,8 @@ pub fn project(args: Args, required: bool) -> Project needs { std.sys.Fs, std.sy
     let env_key = txt_or(doc, "dbEnv", txt(doc, "db_url_env"))
     let env_url = std.sys.Env.var(env_key) ?? ""
     let url = args.pick("db-url", if env_url.is_empty() { configured } else { env_url })
-    let inferred = if url.starts_with("postgresql://") || url.starts_with("postgres://") { "postgresql" } else { "sqlite" }
+    let hinted = url_dialect(url)
+    let inferred = if hinted.is_empty() { "sqlite" } else { hinted }
     let dialect = dialect_name(args.pick("dialect", txt_or(doc, "dialect", inferred)))?
     let default_dir = resolve(root, txt_or(doc, "out", "migrations"))
     let folder = resolve(root, args.pick("directory", default_dir))
@@ -117,6 +141,10 @@ pub fn database_url(p: Project, args: Args) -> str needs { std.sys.Env } fails {
     if raw.is_empty() {
         fail Error { code: 1, message: "no connection URL configured", hint: "Pass --db-url or configure db/dbEnv." }
     }
+    if p.dialect == "mysql" {
+        let _ = mysql_target(raw)?
+        return raw.trim().clone()
+    }
     if p.dialect != "sqlite" && p.dialect != "d1" { return raw }
     if raw == ":memory:" || raw.starts_with("file:") { return raw }
     if raw.starts_with("sqlite:///") {
@@ -138,6 +166,8 @@ pub fn connection(p: Project, url: str, readonly: bool) -> std.json.Value needs 
             let pieces = rest.split("@")
             target = pieces[pieces.len() - 1].split("?")[0].clone()
         }
+    } else if driver == "mysql" {
+        target = redact_url(url)
     }
     object([
         ("driver", string(driver)), ("dialect", string(p.dialect)),

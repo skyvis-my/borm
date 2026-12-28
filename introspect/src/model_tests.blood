@@ -70,11 +70,70 @@ test "validation checks schema-scoped table names and resolves referenced column
 
 test "validation handles empty, missing and malformed fields without trapping" {
     assert validate("{\"dialect\":\"postgres\",\"tables\":[]}")? == "[]"
+    assert validate("{\"dialect\":\"mysql\",\"tables\":[]}")? == "[]"
     assert validate("[]")?.contains("must be an object")
     assert validate("{\"dialect\":\"invalid\",\"tables\":true}")?.contains("$.tables")
     assert validate("{\"dialect\":\"sqlite\",\"tables\":[{\"name\":\"x\",\"foreignKeys\":1}]}")?.contains("missing required key")
     let malformed = try validate("{")
     assert malformed.is_err()
+}
+
+priv fn mysql_type_model(spelling: str) -> str {
+    """
+{"dialect":"mysql","tables":[{"name":"t","schema":"","columns":[{"name":"c","type":"$spelling","nullable":false,"default":null}],"primaryKey":[],"indexes":[],"foreignKeys":[],"checkConstraints":[]}]}
+"""
+}
+
+test "mysql model validation accepts the column types a catalog reports" {
+    for spelling in [
+        "int", "int(11)", "int unsigned", "bigint unsigned", "tinyint(1)", "mediumint unsigned",
+        "decimal", "decimal(10,2) unsigned", "float(8,1)", "double", "bit", "bit(8)", "boolean",
+        "char(1)", "varchar(191)", "varbinary(16)", "binary(4)", "text", "longtext", "blob",
+        "enum('admin','member')", "enum('a''b','c')", "set('a','b')", "date", "datetime(6)",
+        "timestamp(3)", "time", "year", "year(4)", "json", "point", "int unsigned zerofill",
+    ] {
+        assert validate(mysql_type_model(spelling))? == "[]"
+    }
+}
+
+test "mysql model validation refuses types from another server or shape" {
+    for spelling in [
+        "character varying(255)", "integer", "bool", "real", "serial", "jsonb", "uuid", "text[]",
+        "timestamp with time zone", "TIMESTAMP", "varchar", "char", "varchar(20000)", "decimal(70)",
+        "decimal(10,40)", "decimal(4,8)", "decimal(10,2,1)", "timestamp(9)", "bit(65)",
+        "boolean(1)", "text(200)", "json(4)", "enum(admin)", "enum('a',)", "enum()", "enum('a' 'b')",
+        "year(2)", "tinyint(300)", "int(", "int unsigned unsigned", "int zerofill", "text unsigned",
+        "varchar ", "set('a'",
+    ] {
+        let model = mysql_type_model(spelling)
+        assert validate(model)?.contains("$.tables[0].columns[0].type")
+        assert (try assert_valid(model)).is_err()
+    }
+}
+
+test "mysql model validation refuses what only another server has" {
+    let model = """
+{"dialect":"mysql","tables":[
+  {"name":"Users","schema":"","columns":[{"name":"id","type":"int","nullable":false,"default":null,"identity":"always","sequence":{"name":"users_seq"}}],"primaryKey":["id"],"indexes":[{"name":"ix","columns":["id"],"origin":"explicit","unique":false,"primary":false,"partial":true},{"name":"IX","columns":["id"],"origin":"explicit","unique":false,"primary":false,"partial":false}],"foreignKeys":[{"columns":["id"],"referencedSchema":"shop","referencedTable":"orders","referencedColumns":["id"],"onUpdate":"SET DEFAULT","onDelete":"NO ACTION"}],"checkConstraints":[]},
+  {"name":"users","schema":"","columns":[{"name":"id","type":"int","nullable":false,"default":null}],"primaryKey":["id"],"indexes":[],"foreignKeys":[],"checkConstraints":[]}
+]}
+"""
+    let found = validate(model)?
+    assert found.contains("duplicate table")
+    assert found.contains("mysql has no identity columns")
+    assert found.contains("mysql has no sequences")
+    assert found.contains("mysql has no partial indexes")
+    assert found.contains("duplicate index")
+    assert found.contains("mysql keys reference a table, never a schema")
+    assert found.contains("mysql has no SET DEFAULT referential action")
+    assert (try assert_valid(model)).is_err()
+
+    let qualified = model.replace("\"schema\":\"\"", "\"schema\":\"shop\"")
+    assert validate(qualified)?.contains("tables are unqualified")
+
+    let other = model.replace("\"dialect\":\"mysql\"", "\"dialect\":\"postgres\"")
+    assert !validate(other)?.contains("mysql")
+    assert validate(other)?.contains("outside the schema")
 }
 
 test "SQLite structural rendering preserves defaults, constraints and index predicates" {

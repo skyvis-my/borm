@@ -196,9 +196,9 @@ evidence:
 6. **No migration or introspection surface.** `Conn.script` runs a file of statements;
    catalog reads, `PRAGMA table_info` decoding and drift detection belong to scopes 14
    and 15.
-7. **No streaming.** `Conn.all` materialises the whole result. `bsqlite.Statement.step` is
-   reachable through `Conn.with_engine`, but there is no cursor-shaped API here, so a
-   1000-row read holds all 1000 rows.
+7. **Materialized and streamed reads.** `Conn.all` retains the whole result.
+   Use `Conn.stream` or `Conn.stream_sql` to visit one row at a time. Return
+   `Flow.Stop` to release the statement early. The connection owns the cursor.
 8. **`Exec.rows` is zero on the bound-write path.** The engine returns a change count for
    `exec_params`, not a row count, so only `Conn.script` and the read paths fill it.
    Documented on the struct; a caller must test `changes` after a bound write.

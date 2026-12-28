@@ -10,22 +10,39 @@ pub fn report(data: std.json.Value, human: str) -> Report {
     Report { data: data.clone(), human: human.clone() }
 }
 
+/// Keep unsupported commands away from the SQLite and PostgreSQL executors.
+priv const MYSQL_COMMANDS: str = "pull push migrate status baseline recover check export plan diff generate explain"
+
+priv fn mysql_guard(command: str, dialect: str) fails { Error } {
+    if dialect == "mysql" && !MYSQL_COMMANDS.split(" ").contains(command) {
+        fail Error {
+            code: 3, message: "borm $command does not support MySQL",
+            hint: "MySQL commands: ${std.text.join(MYSQL_COMMANDS.split(" "), ", ")}. Review `borm plan` before generating a migration.",
+        }
+    }
+}
+
 priv fn dispatch(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net } fails { Error } {
     match args.command {
         "init" => return init(args)?,
         "check" => return check(args)?,
-        "studio" => return studio(args)?,
-        "benchmark" => return benchmark(args)?,
         _ => {},
     }
     let p = project(args, args.command != "diff")?
+    if (args.command != "generate" || args.has("dry-run")) && generation_pending(p) {
+        fail failure("migration publication is incomplete. Run borm generate to recover before reading migration history")
+    }
+    mysql_guard(args.command, p.dialect)?
     match args.command {
+        "studio" => return studio(args)?,
+        "benchmark" => return benchmark(args)?,
         "plan" => plan_command(p, args)?,
         "diff" => diff_command(p, args)?,
         "generate" => generate(p, args)?,
         "status" => status(p, args)?,
         "migrate" => migrate(p, args)?,
         "baseline" => baseline(p, args)?,
+        "recover" => recover_migration(p, args)?,
         "verify" => verify(p, args)?,
         "pull" => pull(p, args)?,
         "push" => push(p, args)?,

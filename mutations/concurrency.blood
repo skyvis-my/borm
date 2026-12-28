@@ -1,0 +1,71 @@
+namespace bf_mutations
+
+/// Why a guarded write did not land the way its caller expected.
+///
+/// Rendering is not in question here — the statement was built and sent — so this is not a
+/// `BuildError`. Each variant carries the version that was matched against and the row count that came
+/// back, which is what a retry loop needs to re-read and decide.
+@derive(Eq, Show)
+pub enum ApplyError {
+    /// Nothing matched: the row is gone, or its version moved on since the caller read it.
+    Stale { column: str, expected: i64, affected: u64 }
+    /// More rows matched than one guarded write may touch. A version column is not a row selector.
+    Ambiguous { column: str, expected: i64, affected: u64 }
+}
+
+/// An update guarded by a version column, ready to run and to check its own row count against.
+///
+/// There is deliberately no next version in here: the statement increments in SQL, so the host never
+/// computes `expected + 1` and cannot overflow or drift from what the server stored.
+@derive(Eq, Show)
+pub struct Versioned {
+    /// The statement to run: its `SET` bumps the column and its `WHERE` matches it.
+    pub query: Query
+    /// The guarded column.
+    pub column: str
+    /// The version the caller read.
+    pub expected: i64
+    /// Whether one row at most may match. False only for a bump scoped to the whole table by opt-in.
+    pub expect_one: bool = true
+}
+
+/// Guard an update with an optimistic-concurrency check on `column`.
+///
+/// Appends `"column" = <expected>` to the filters and `"column" = "column" + 1` to the SET list, so the
+/// write lands only while the stored version is the one that was read, and moves it on in the same
+/// statement. The caller's own filters still have to name a scope: a version guard is not one, so an
+/// update with neither is refused exactly as `build_strict` refuses it.
+pub fn Update.bump_version(move u: Update, d: Dialect, column: str, expected: i64) -> Versioned
+    fails { BuildError } {
+    u.bump_version_upto(d, d.params_limit(), column, expected)?
+}
+
+/// Guarded build under an explicit bind ceiling.
+pub fn Update.bump_version_upto(move u: Update, d: Dialect, limit: u64, column: str, expected: i64)
+    -> Versioned fails { BuildError } {
+    check_scope(u.filters, u.all_rows, u.table)?
+    let single = u.filters.len() > 0 && !u.all_rows
+    u.sets.push(Assignment.raw(column, "${d.quote(column)?} + 1"))
+    u.filters.push(Predicate.cmp(.Eq, column, Value.Int(expected)))
+    Versioned {
+        query: u.build_upto(d, limit)?
+        column: column.clone()
+        expected
+        expect_one: single
+    }
+}
+
+/// Check the affected-row count a driver reported for a guarded write.
+///
+/// Zero rows is `ApplyError.Stale`, and more than one is `ApplyError.Ambiguous` unless the caller
+/// opted into a whole-table bump. On success the count is returned, so a bulk bump reports how many rows
+/// actually moved.
+pub fn Versioned.verify(v: Versioned, affected: u64) -> u64 fails { ApplyError } {
+    if affected == 0 {
+        fail .Stale { column: v.column.clone(), expected: v.expected, affected }
+    }
+    if v.expect_one && affected > 1 {
+        fail .Ambiguous { column: v.column.clone(), expected: v.expected, affected }
+    }
+    affected
+}

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$MYSQL_UNIX_PORT" == /tmp/borm-mysql.*/mysql.sock ]]
+root=$(mktemp -d /tmp/borm-mysql-cli.XXXXXXXX)
+trap 'rm -rf "$root"' EXIT
+cli() { ./build/borm --config "$root/borm.json" --json "$@"; }
+db() { mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -NB borm -e "$1"; }
+unset BORM_DB_URL
+./build/borm init --dir "$root/sample" --db-url mysql://root@localhost/borm --json | jq -e '.dialect == "mysql"' >/dev/null
+./build/borm --config "$root/sample/borm.json" export --format sql --out migrations/0001_init.sql >/dev/null
+db 'CREATE DATABASE sample'
+./build/borm --config "$root/sample/borm.json" migrate --db-url mysql://root@localhost/sample >/dev/null
+[[ $(db "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema='sample'") == 1 ]]
+mkdir "$root/migrations"
+echo '{"db":"mysql://root@localhost/borm","schema":"schema.json"}' >"$root/borm.json"
+cat >"$root/migrations/0001_catalog.sql" <<'SQL'
+CREATE TABLE accounts (id INT PRIMARY KEY AUTO_INCREMENT, email VARCHAR(100) NOT NULL UNIQUE,
+  label VARCHAR(40) DEFAULT 'buyer''s note', normalized VARCHAR(100) GENERATED ALWAYS AS (lower(email)) STORED);
+CREATE TABLE orders (id INT PRIMARY KEY, account_id INT, amount DECIMAL(9,2) DEFAULT 0,
+  CONSTRAINT fk_owner FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+  CONSTRAINT positive CHECK (amount >= 0), INDEX by_amount (amount DESC, id));
+INSERT INTO accounts(email) VALUES ('buyer;test@example.org');
+SQL
+cli status | jq -e '.counts.pending == 1' >/dev/null
+[[ -z $(db 'SHOW TABLES') ]]
+cli migrate --dry-run | jq -e '.dryRun' >/dev/null
+cli migrate | jq -e '.result.count == 1' >/dev/null
+cli migrate | jq -e '.result.count == 0' >/dev/null
+cli pull --print --with-history-table | jq -e '.schema.tables | any(.name=="_bloodflow_migrations")' >/dev/null
+cli pull --print --exclude orders | jq -e '.schema.tables | map(.name)==["accounts"]' >/dev/null
+cli pull --out schema.json --snapshot-out catalog.snapshot.json | jq -e '.dialect == "mysql" and .summary.tables == 2' >/dev/null
+jq -e '.tables[] | select(.name=="orders") | .primaryKey==["id"] and .foreignKeys[0].referencedTable=="accounts" and (.indexes | any(.name=="by_amount"))' "$root/schema.json" >/dev/null
+# STATISTICS is the only carrier of a key sort order, so the pulled model must keep the composite part
+# order and the per-part DESC on every field the renderer reads: columns, keyParts and definition.
+jq -e '.tables[] | select(.name=="orders") | .indexes[] | select(.name=="by_amount")
+  | .columns==["amount","id"] and .keyParts=="`amount` DESC, `id`"
+  and (.definition | endswith("(`amount` DESC, `id`)"))' "$root/schema.json" >/dev/null
+jq -e '.dialect=="mysql" and (.tables[] | select(.name=="accounts") | .columns[0].autoincrement)' "$root/catalog.snapshot.json" >/dev/null
+cli export --format sql --out replay.sql >/dev/null
+db 'CREATE DATABASE replay'
+mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot replay <"$root/replay.sql"
+[[ $(db 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema="replay"') == 2 ]]
+db "INSERT INTO replay.accounts(email) VALUES ('Buyer')"
+[[ $(db "SELECT CONCAT_WS(':', id,label,normalized) FROM replay.accounts") == "1:buyer's note:buyer" ]]
+[[ $(db "SELECT COLLATION FROM information_schema.statistics WHERE table_schema='replay' AND index_name='by_amount' AND seq_in_index=1") == D ]]
+[[ $(db "SELECT NON_UNIQUE FROM information_schema.statistics WHERE table_schema='replay' AND index_name='email'") == 0 ]]
+echo 'CREATE TABLE partial_work (id INT); INSERT INTO missing_table VALUES (1);' >"$root/migrations/0002_partial.sql"
+if cli migrate >"$root/error"; then exit 1; fi
+[[ $(db "SELECT status FROM _bloodflow_migrations WHERE migration_id='0002_partial'") == failed ]]
+if cli migrate >"$root/error"; then exit 1; fi
+grep -qi recover "$root/error"
+cli status | jq -e '.recovery.needsRecovery' >/dev/null
+[[ $(db "SELECT attempts FROM _bloodflow_migrations WHERE migration_id='0002_partial'") == 1 ]]
+cli recover --migration-id 0002_partial --action retry --yes >/dev/null
+echo 'ALTER TABLE partial_work ADD COLUMN note TEXT;' >"$root/migrations/0002_partial.sql"
+cli migrate | jq -e '.result.count == 1' >/dev/null
+echo 'ALTER TABLE accounts ADD COLUMN existing INT;' >"$root/migrations/0003_existing.sql"
+db 'ALTER TABLE accounts ADD COLUMN existing INT'
+cli baseline --yes --force | jq -e '.result.count == 1' >/dev/null
+cli status | jq -e '.counts.applied == 3 and .counts.pending == 0' >/dev/null
+printf '# comment ;\nDROP TABLE accounts;\n' >"$root/migrations/0004_drop.sql"
+cli migrate --dry-run | jq -e '.risks.count==1 and .execution.implicitCommits==1' >/dev/null
+if cli migrate >"$root/error"; then exit 1; fi
+[[ $(db "SELECT COUNT(*) FROM accounts") == 1 ]]
+echo "MySQL migration, recovery, baseline, catalog and replay passed"

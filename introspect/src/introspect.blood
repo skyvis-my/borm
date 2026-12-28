@@ -18,7 +18,7 @@ pub fn message(e: Error) -> str {
     }
 }
 
-/// Read the catalog with sqlite3 or psql. An empty schema means SQLite main or all
+/// Read the catalog with sqlite3, mysql or psql. An empty schema means SQLite main or all
 /// user schemas in PostgreSQL.
 pub fn pull(dialect: str, url: str, schema: str) -> str needs { std.sys.Process } fails { Error } {
     pull_excluding(dialect, url, schema, [])?
@@ -26,9 +26,10 @@ pub fn pull(dialect: str, url: str, schema: str) -> str needs { std.sys.Process 
 
 pub fn pull_excluding(dialect: str, url: str, schema: str, exclude: Vec<str>, include_bookkeeping: bool = false) -> str needs { std.sys.Process } fails { Error } {
     let raw = match dialect {
+        "mysql" => read_mysql(url, schema, exclude, include_bookkeeping)?,
         "sqlite" | "d1" => read_sqlite(url, schema, exclude, include_bookkeeping)?,
         "postgres" | "postgresql" => read_postgres(url, schema, exclude, include_bookkeeping)?,
-        _ => fail .Unsupported { detail: "unknown dialect '$dialect'. Expected sqlite or postgres" },
+        _ => fail .Unsupported { detail: "unknown dialect '$dialect'. Expected sqlite, mysql or postgres" },
     }
     let value = std.json.Value.parse(raw) catch {
         std.json.Bad { .. } => fail .Catalog { detail: "catalog query did not return a JSON schema" },
@@ -112,4 +113,11 @@ priv fn array(v: std.json.Value) -> Vec<std.json.Value> {
 
 priv fn items(v: std.json.Value, name: str) -> Vec<std.json.Value> {
     array(field(v, name))
+}
+
+priv fn read_mysql(url: str, schema: str, exclude: Vec<str>, include_bookkeeping: bool) -> str needs { std.sys.Process } fails { Error } {
+    let args = bf_mysql_client.args(url) catch { _ => fail .Unsupported { detail: "invalid MySQL database target, use mysql://[user@]host[:port]/database without an inline password" } }
+    let sql = mysql_query(schema, exclude, include_bookkeeping)?
+    args.push("--execute=SET SESSION group_concat_max_len=16777216; SET SESSION sql_mode=CONCAT_WS(',', @@sql_mode,'NO_BACKSLASH_ESCAPES'); $sql")
+    run_catalog("mysql", args)?
 }

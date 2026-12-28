@@ -246,13 +246,21 @@ FROM (VALUES (0)) AS anchor LEFT JOIN $name ON true
     studio_pg_records(studio_pg_sql(s, wrapped, false)?)?
 }
 
+priv fn studio_supported(dialect: str) -> bool {
+    dialect == "sqlite" || dialect == "d1" || dialect == "postgresql"
+}
+
+priv fn studio_refusal(dialect: str) -> str {
+    "Studio runs SQLite and PostgreSQL statements only, not $dialect"
+}
+
 priv fn studio_execute(s: Studio, statement: str, tokens: Vec<str>, json_plan: bool) -> StudioRows
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let started = std.sys.Clock.now()
-    let result = if s.project.dialect == "postgresql" {
-        studio_postgres(s, statement, tokens, json_plan)?
-    } else {
-        studio_sqlite(s, statement, tokens)?
+    let result = match s.project.dialect {
+        "postgresql" => studio_postgres(s, statement, tokens, json_plan)?,
+        "sqlite" | "d1" => studio_sqlite(s, statement, tokens)?,
+        other => fail failure(studio_refusal(other)),
     }
     let elapsed = (std.sys.Clock.now() - started).to_f64() / 1e6
     result.elapsed = .Number { value: std.json.Number { text: std.text.fmt_f64_fixed(elapsed, 3) } }
@@ -274,6 +282,7 @@ priv fn studio_plan(s: Studio, statement: str) -> std.json.Value needs { std.sys
 
 pub fn studio_explain(s: Studio, sql: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if s.url.is_empty() { fail failure("no database connection") }
+    if !studio_supported(s.project.dialect) { fail failure(studio_refusal(s.project.dialect)) }
     studio_check_text(sql)?
     let (parts, _) = sql_parts_for(sql, s.project.dialect == "postgresql")
     if parts.len() != 1 { fail failure("expected exactly one statement, got ${parts.len()}") }
@@ -283,6 +292,9 @@ pub fn studio_explain(s: Studio, sql: str) -> std.json.Value needs { std.sys.Pro
 pub fn studio_query(s: Studio, source: str, explain: bool) -> std.json.Value
     needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if s.url.is_empty() { return studio_error(503, "no database connection (offline studio)") }
+    if !studio_supported(s.project.dialect) {
+        return studio_error(501, studio_refusal(s.project.dialect))
+    }
     studio_check_text(source)?
     let postgres = s.project.dialect == "postgresql"
     let (parts, tokens) = sql_parts_for(source, postgres)

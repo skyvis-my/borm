@@ -44,13 +44,13 @@ priv fn no_opt_slot<T>() -> OptSlot<T> { OptSlot<T> { at: 999u64 } }
 
 priv fn no_one_slot<T>() -> OneSlot<T> { OneSlot<T> { at: 999u64 } }
 
-priv fn count_people(s: Scope) -> i64 needs { sql.Db } fails { Error, sql.Error } {
+priv fn count_people(s: Scope) -> i64 needs { TxState, sql.Db } fails { Error, sql.Error } {
     let q: Sql = bcount()
     Scope.scalar<i64>(s, move q)?
 }
 
 test "a batch renders every statement for its dialect and keeps binds in order" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let a: Sql = bins(1i64, "ada")?
         let b: Sql = bins(2i64, "bob")?
@@ -99,7 +99,7 @@ test "a batch renders every statement for its dialect and keeps binds in order" 
 }
 
 test "batch slots read back rows, exactly one row, an optional row and nothing at all" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let a: Sql = bsel(1i64)?
         let b: Sql = bsel(2i64)?
@@ -122,7 +122,7 @@ test "batch slots read back rows, exactly one row, an optional row and nothing a
 }
 
 test "a slot read as the wrong shape names the mismatch and an index past the submission is refused" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let a: Sql = bins(1i64, "ada")?
         let batch: Batch = conn.batch()
@@ -154,7 +154,7 @@ test "a slot read as the wrong shape names the mismatch and an index past the su
 }
 
 test "a batch built from a transaction scope routes every statement into that transaction" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let tx: Scope = conn.in_tx(sql.TxScope.In(4u64))
         let a: Sql = bins(1i64, "ada")?
@@ -185,7 +185,7 @@ test "a batch built from a transaction scope routes every statement into that tr
 }
 
 test "an envelope batch carries its own start and commit around the work" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let a: Sql = bins(1i64, "ada")?
         let o: BeginOptions = BeginOptions.with_isolation(BeginOptions.plain(), Isolation.Serializable)
@@ -211,7 +211,7 @@ test "an envelope batch carries its own start and commit around the work" {
 }
 
 test "an envelope refuses a scope that already runs inside a transaction" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let tx: Scope = conn.in_tx(sql.TxScope.In(6u64))
         let before: u64 = sql.RecorderCtrl.call_count()
@@ -228,7 +228,7 @@ test "an envelope refuses a scope that already runs inside a transaction" {
 }
 
 test "submission ceilings stop a batch before it is sent" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let empty: Batch = conn.batch()
         let before: u64 = sql.RecorderCtrl.call_count()
@@ -264,7 +264,7 @@ test "submission ceilings stop a batch before it is sent" {
 }
 
 test "batches run against a real SQLite connection, and only an envelope is atomic" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory } {
         let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
         let s = Scope.conn()
         let good: Sql = bins(1i64, "ada")?
@@ -311,7 +311,7 @@ priv fn one_name(name: str) -> sql.Rows {
 }
 
 test "a scalar slot needs no derived row type and reads back through the batch results" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let counted: Sql = bcount()
         let named: Sql = bsel(1i64)?
@@ -351,7 +351,7 @@ test "a scalar slot needs no derived row type and reads back through the batch r
 }
 
 test "consume submits a write-only batch, and a scalar reads back on a real connection" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory } {
         let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
         let s = Scope.conn()
         let ada: Sql = bins(1i64, "ada")?
@@ -379,7 +379,7 @@ test "consume submits a write-only batch, and a scalar reads back on a real conn
 }
 
 test "a batch queues RETURNING mutations and reads the touched rows back" {
-    provide { sql.Recorder(.Postgres) } {
+    provide { TxState.Live, sql.Recorder(.Postgres) } {
         let conn = Scope.conn()
         let a: Sql = bins(1i64, "ada")?
         let b: Sql = bins(2i64, "bob")?
@@ -411,7 +411,7 @@ test "a batch queues RETURNING mutations and reads the touched rows back" {
 }
 
 test "a returning slot is refused on a dialect without RETURNING, before the batch is queued" {
-    provide { sql.Recorder(.Mysql) } {
+    provide { TxState.Live, sql.Recorder(.Mysql) } {
         let lite: bf_transactions.Scope = Scope.at(.Mysql, sql.TxScope.Auto, .None, Transport.Direct)
         let a: Sql = bins(1i64, "ada")?
         let b: Sql = bins(2i64, "bob")?

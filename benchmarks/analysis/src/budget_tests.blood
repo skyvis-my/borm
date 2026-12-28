@@ -1,0 +1,213 @@
+namespace bf_analysis
+
+priv fn round_grid(per_round: u64, timings: Vec<u64>, workload: str = "select_1") -> Vec<Record> {
+    let out: Vec<Record> = []
+    for i in 0..timings.len() {
+        for arm in ["pg_raw", "pg_raw_typed", "sql_pg_text", "sql_pg_prepared"] {
+            let raw = arm == "pg_raw"
+            let time = if arm == "sql_pg_text" { timings[i] } else { 100000u64 }
+            out.push(Record {
+                workload: workload.clone(), round: i / per_round, iteration: i % per_round, arm: arm.clone(), ok: true,
+                work: [uint(1), uint(1), uint(1), uint(if raw { 0 } else { 7 }), uint(if raw { 1 } else { 32 })],
+                metrics: [time.to_f64(), time.to_f64(), 1000.0, 80.0, 12.0, 32000.0],
+            })
+        }
+    }
+    out
+}
+
+priv fn budget_gates() -> std.json.Value fails { AnalysisError } {
+    parse("""
+    {
+        "baseline": "pg_raw_typed", "floor": "pg_raw",
+        "metrics": {"primary": "total_ns", "secondary": ["exec_ns"]},
+        "limits": {"p50_overhead_pct_max": 0.5, "p95_overhead_pct_max": 1.0,
+                   "p99_overhead_pct_max": 2.0, "throughput_ratio_min": 0.99},
+        "inconclusive": {"min_cells": 24, "min_rounds": 4, "max_dropped_fraction": 0.25,
+                         "max_unstable_fraction": 0.02, "max_outlier_fraction": 0.2, "max_ci_over_point": 0.5},
+        "regression": {"p50_delta_pp_max": 0.5, "p95_delta_pp_max": 1.0,
+                       "p99_delta_pp_max": 2.0, "throughput_delta_pct_max": 1.0},
+        "confidence": {"level": 0.95, "bootstrap_draws": 200, "seed": 7},
+        "required_workloads": ["select_1"]
+    }
+    """, "fixture gates")?
+}
+
+priv fn with_budgets(move gates: std.json.Value, text: str) -> std.json.Value fails { AnalysisError } {
+    put(mut gates, "budgets", parse(text, "fixture budgets")?)
+    gates
+}
+
+priv fn tail_budget() -> str {
+    """
+    {"rows_1000": {"limits": {"p95_overhead_pct_max": 5.0}}}
+    """
+}
+
+priv fn orphan_budget() -> str {
+    """
+    {"gone_workload": {"limits": {"p95_overhead_pct_max": 50.0}}}
+    """
+}
+
+priv fn regression_budget() -> str {
+    """
+    {"select_1": {"regression": {"p50_delta_pp_max": 5.0, "p95_delta_pp_max": 5.0,
+                                 "p99_delta_pp_max": 5.0, "throughput_delta_pct_max": 5.0}}}
+    """
+}
+
+priv fn budget_report(gates: std.json.Value, per_round: u64, timings: Vec<u64>, workload: str,
+                      opts: Options) -> std.json.Value fails { AnalysisError } {
+    let records = round_grid(per_round, timings, workload.clone())
+    analyze(records, fixture_manifest(timings.len(), workload), fixture_gates(gates, workload), opts)?
+}
+
+priv fn workload_block(report: std.json.Value, arm: str, workload: str) -> std.json.Value {
+    for block in items(get(report, "by_workload")) {
+        if field(block, "arm") == arm && field(block, "workload") == workload { return block.clone() }
+    }
+    .Null
+}
+
+priv fn slow_tail() -> Vec<u64> {
+    let timings = Vec.filled(60, 100100u64)
+    for i in 45..50u64 { timings[i] = 101500 }
+    timings
+}
+
+test "a tail the global contract rejects passes under that workload's own budget" {
+    let gates = budget_gates()?
+    let plain = budget_report(gates.clone(), 15, slow_tail(), "select_1", Options {})?
+    let strict = workload_block(plain, "sql_pg_text", "select_1")
+    assert field(strict, "budget") == "default"
+    assert field(strict, "verdict") == "FAIL"
+    assert has_note(strict, "breaches", "p95 overhead")
+    assert flag(strict, "gated") && field(arm_block(plain), "verdict") == "FAIL"
+    assert names(get(get(plain, "gates"), "delegated")).is_empty()
+    assert field(plain, "verdict") == "FAIL"
+
+    let budgeted = with_budgets(gates, tail_budget())?
+    let report = budget_report(budgeted, 15, slow_tail(), "rows_1000", Options {})?
+    let wide = workload_block(report, "sql_pg_text", "rows_1000")
+    assert field(wide, "budget") == "rows_1000"
+    assert number(get(wide, "limits"), "p95_overhead_pct_max") == 5.0
+    assert number(get(wide, "overhead_pct"), "p95") == 1.5
+    assert field(wide, "verdict") == "PASS"
+    assert names(get(get(report, "gates"), "delegated")) == ["rows_1000"]
+    assert !flag(arm_block(report), "gated")
+    assert field(report, "verdict") == "PASS"
+    assert render(report).contains("workload budget(s)")
+}
+
+test "a budget naming no measured workload is reported and never applied" {
+    let gates = with_budgets(budget_gates()?, orphan_budget())?
+    let report = budget_report(gates, 15, slow_tail(), "select_1", Options {})?
+    let block = workload_block(report, "sql_pg_text", "select_1")
+    assert field(block, "budget") == "default"
+    assert field(block, "verdict") == "FAIL"
+    assert names(get(get(report, "gates"), "unmatched_budgets")) == ["gone_workload"]
+    assert names(get(get(report, "gates"), "delegated")).is_empty()
+    assert render(report).contains("budgets name no measured workload")
+}
+
+test "rounds below the minimum leave the verdict inconclusive instead of narrow" {
+    let gates = budget_gates()?
+    let inside = Vec.filled(60, 100100u64)
+    let thin = budget_report(gates.clone(), 30, inside.clone(), "select_1", Options {})?
+    let block = workload_block(thin, "sql_pg_text", "select_1")
+    assert count(get(block, "cells"), "paired") == 60
+    assert count(get(block, "cells"), "rounds") == 2
+    assert count(get(block, "cells"), "min_rounds") == 4
+    assert field(block, "verdict") == "INCONCLUSIVE"
+    assert has_note(block, "reasons", "only 2 distinct round(s)")
+    assert field(thin, "verdict") == "INCONCLUSIVE"
+    assert exit_code(field(thin, "verdict")) == 2u8
+    let relaxed = budget_report(gates, 30, inside, "select_1", Options { min_rounds: .Some(2) })?
+    assert field(workload_block(relaxed, "sql_pg_text", "select_1"), "verdict") == "PASS"
+    assert field(relaxed, "verdict") == "PASS"
+}
+
+test "only rounds with usable pairs count toward the minimum" {
+    let gates = budget_gates()?
+    let lost = round_grid(10, Vec.filled(60, 100100u64))
+    for i in 0..lost.len() {
+        if lost[i].round < 2 && lost[i].arm == "sql_pg_text" { lost[i].ok = false }
+    }
+    let four = analyze(lost.clone(), fixture_manifest(60), fixture_gates(gates.clone()), Options {})?
+    let block = workload_block(four, "sql_pg_text", "select_1")
+    assert count(get(block, "cells"), "paired") == 40
+    assert count(get(block, "cells"), "rounds") == 4
+    assert count(get(block, "cells"), "dropped") == 0
+    assert field(block, "verdict") == "PASS"
+
+    for i in 0..lost.len() {
+        if lost[i].round == 2 && lost[i].arm == "sql_pg_text" { lost[i].ok = false }
+    }
+    let three = analyze(lost, fixture_manifest(60), fixture_gates(gates), Options {})?
+    let short = workload_block(three, "sql_pg_text", "select_1")
+    assert count(get(short, "cells"), "paired") == 30
+    assert count(get(short, "cells"), "rounds") == 3
+    assert field(short, "verdict") == "INCONCLUSIVE"
+    assert has_note(short, "reasons", "only 3 distinct round(s)")
+}
+
+test "budgets override, disable with null and inherit whatever they omit" {
+    let budgets = parse("""
+    {"w": {"limits": {"p95_overhead_pct_max": 3.0, "throughput_ratio_min": null},
+           "inconclusive": {"min_rounds": 9}},
+     "default": {"limits": {"p50_overhead_pct_max": 7.0}}}
+    """, "budgets")?
+    let base = parse("""
+    {"p50_overhead_pct_max": 0.5, "p95_overhead_pct_max": 1.0, "throughput_ratio_min": 0.99}
+    """, "limits")?
+    assert budget_key(budgets.clone(), "w") == "w"
+    assert budget_key(budgets.clone(), "elsewhere") == "default"
+    let own = budget_section(budgets.clone(), base.clone(), "limits", "w")
+    assert number(own, "p95_overhead_pct_max") == 3.0
+    assert number(own, "throughput_ratio_min").is_nan()
+    assert number(own, "p50_overhead_pct_max") == 0.5
+    assert count(budget_section(budgets.clone(), base.clone(), "inconclusive", "w"), "min_rounds") == 9
+    assert number(budget_section(budgets.clone(), base.clone(), "regression", "w"), "p50_delta_pp_max").is_nan()
+    let inherited = budget_section(budgets.clone(), base.clone(), "limits", "elsewhere")
+    assert number(inherited, "p50_overhead_pct_max") == 7.0
+    assert number(inherited, "p95_overhead_pct_max") == 1.0
+    assert count(budget_section(budgets.clone(), base.clone(), "inconclusive", "w"), "min_cells") == 0
+    assert number(budget_section(.Null, base, "limits", "w"), "p95_overhead_pct_max") == 1.0
+}
+
+test "regression budgets apply to the workload they name" {
+    let gates = budget_gates()?
+    let clean = budget_report(gates.clone(), 15, Vec.filled(60, 100100u64), "select_1", Options {})?
+    let slow = budget_report(gates.clone(), 15, Vec.filled(60, 103000u64), "select_1", Options {})?
+    let strict = compare(slow.clone(), clean.clone(), gates.clone())
+    assert field(strict, "verdict") == "FAIL"
+    let pooled = false
+    for change in items(get(strict, "changes")) {
+        if field(change, "workload") == "__all_workloads__" { pooled = flag(change, "gated") }
+    }
+    assert pooled
+    assert get(strict, "changes").len() > items(get(clean, "aggregate")).len()
+
+    let widened = with_budgets(move gates, regression_budget())?
+    let relaxed = compare(slow, clean, widened)
+    assert field(relaxed, "verdict") == "FAIL" // The pooled budget remains strict.
+    let seen: u64 = 0
+    for change in items(get(relaxed, "changes")) {
+        if field(change, "workload") == "select_1" && field(change, "arm") == "sql_pg_text" {
+            assert get(change, "flags").len() == 0
+            seen += 1
+        }
+    }
+    assert seen == 1
+}
+
+test "the command line carries the minimum round count" {
+    let opts = parse_options(["--dir", "artifacts", "--min-rounds=3"])?
+    assert opts.directory == "artifacts"
+    assert opts.min_rounds == .Some(3)
+    assert parse_options(["--min-rounds", "0"])?.min_rounds == .Some(0)
+    assert (try parse_options(["--min-round", "2"])).is_err()
+    assert (try parse_options(["--min-rounds", "seven"])).is_err()
+    assert usage(false).contains("--min-rounds N")
+}

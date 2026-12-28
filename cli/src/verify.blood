@@ -41,6 +41,10 @@ pub fn check(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.
     if configured_url(p.doc).is_empty() && txt_or(p.doc, "dbEnv", txt(p.doc, "db_url_env")).is_empty() {
         issues.push(check_finding("warning", p.path, "no connection URL configured (db/dbEnv)"))
     }
+    if generation_pending(p) {
+        issues.push(check_finding("error", p.meta, "incomplete migration publication. Run borm generate to recover"))
+        return check_report(string(p.path), p.root, p.dialect, .Null, .Null, .Null, issues, args)
+    }
     let files = migration_files(p)?
     let summary: std.json.Value = .Null
     let pending: std.json.Value = .Null
@@ -108,12 +112,12 @@ priv fn verify_snapshots(p: Project, mut checks: Vec<std.json.Value>) -> std.jso
         return .Null
     } }
     let entries = items(get(log, "entries"))
-    let files = list(p.meta, "_snapshot.json")
+    let files = snapshot_files(p)
     let missing: Vec<str> = []
     let bad: Vec<str> = []
     for entry in entries {
         let tag = txt(entry, "tag")
-        let path = std.path.join(p.meta, "${tag_of(tag)}_snapshot.json")
+        let path = snapshot_path(p, tag)
         if !exists(path) { missing.push(move tag) }
         else {
             let _ = schema_file(path) catch { error => {
@@ -122,14 +126,26 @@ priv fn verify_snapshots(p: Project, mut checks: Vec<std.json.Value>) -> std.jso
             } }
         }
     }
-    let state = if !bad.is_empty() { "fail" } else if !missing.is_empty() { "warn" } else { "pass" }
+    let baseline = generation_baseline(p, entries, files)
+    let orphans = texts(get(baseline, "orphans"))
+    let refusal = if bool_or(baseline, "refused", false) { "unusable generation baseline: ${txt(baseline, "reason")}" } else { "" }
+    let state = if !bad.is_empty() || !refusal.is_empty() { "fail" } else if !missing.is_empty() || !orphans.is_empty() { "warn" } else { "pass" }
     let details: Vec<std.json.Value> = []
     for message in missing { details.push(object([("message", string("missing snapshot for $message"))])) }
     for message in bad { details.push(object([("message", string(message))])) }
-    checks.push(verified("snapshots", state, "${entries.len()} journal entries, ${files.len()} snapshot files", details))
+    for path in orphans { details.push(object([("message", string("orphan snapshot ${leaf(path)} has no journal entry"))])) }
+    let rejected: Vec<std.json.Value> = []
+    if !refusal.is_empty() {
+        rejected.push(object([("path", string(p.meta)), ("message", string(refusal))]))
+        details.push(object([("message", string(refusal))]))
+    }
+    let counts = "${entries.len()} journal entries, ${files.len()} snapshot files"
+    let detail = if refusal.is_empty() { counts } else { "$counts; $refusal" }
+    checks.push(verified("snapshots", state, detail, details))
     object([
         ("entries", unsigned(entries.len())), ("files", unsigned(files.len())), ("missing", strings(missing)),
-        ("unreadable", strings(bad)), ("rejected", array([])),
+        ("unreadable", strings(bad)), ("orphans", strings(orphans)), ("rejected", array(rejected)),
+        ("baseline", baseline),
     ])
 }
 
@@ -198,9 +214,9 @@ pub fn verify(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proc
         replay_for_verify(p, args, target, url, mut checks) catch { error => checks.push(verified("replay", "fail", error.message, [])) }
     }
     if args.has("live") {
-        let result = if target is .Null { verified("live", "skip", "no target schema", []) }
+        let result = if target is .Null { verified("live", "fail", "--live needs a target schema: none could be compiled", []) }
             else { match try database_url(p, args) {
-                .Err(error) => verified("live", "skip", error.message, []),
+                .Err(error) => verified("live", "fail", "--live needs a connection: ${error.message}", []),
                 .Ok(url) => compare_live("live", p, args, url, target) catch { error => verified("live", "fail", error.message, []) },
             } }
         checks.push(move result)

@@ -135,12 +135,24 @@ pub fn emit_query(group: str, compiled: CompiledQuery, file: str, mut diags: Dia
     let name = query.name
     let qname = blood_ident(name)
     let row = row_type(name)
-    let out = header(group, Header { title: "Compiled query '$name'.", inputs: "$file#$name" })
+    let write = compiled.write
+    let reading = write.statement == "select"
+    let title = if reading { "Compiled query '$name'." } else { "Compiled ${std.text.upper(write.statement)} '$name'." }
+    let out = header(group, Header { title: move title, inputs: "$file#$name" })
     out.push("// Input SQL, as given:\n")
     for line in query.sql.trim().lines() {
         if line.is_empty() { out.push("//\n") } else { out.push("//   $line\n") }
     }
-    out.push("// Compiled: ${query.params.len()} parameter(s), ${compiled.projections.len()} projected column(s).\n")
+    if reading {
+        out.push("// Compiled: ${query.params.len()} parameter(s), ${compiled.projections.len()} projected column(s).\n")
+    } else {
+        out.push("// Compiled: ${query.params.len()} parameter(s), ${compiled.projections.len()} returned column(s).\n")
+        out.push("// Writes: $name is a ${write.statement} on '${write.target}'")
+        if !write.writes.is_empty() { out.push(" (${std.text.join(write.writes, ", ")})") }
+        if write.rows > 1 { out.push(" over ${write.rows} VALUES rows") }
+        if !write.action.is_empty() { out.push(", on conflict DO ${std.text.upper(write.action)}") }
+        out.push(if compiled.projections.is_empty() { ", so nothing comes back\n" } else { "\n" })
+    }
     if !compiled.scope.refs.is_empty() {
         let refs: Vec<str> = []
         for ref in compiled.scope.refs {
@@ -158,11 +170,12 @@ pub fn emit_query(group: str, compiled: CompiledQuery, file: str, mut diags: Dia
     }
     out.push("\n")
     let fields = row_fields(compiled, file, mut diags)
-    emit_row(mut out, compiled, fields, row)
+    let returns = !compiled.projections.is_empty()
+    if returns { emit_row(mut out, compiled, fields, row) }
     emit_static(mut out, compiled, qname, .Postgres)
     emit_static(mut out, compiled, qname, .Sqlite)
     emit_binder(mut out, query, qname)
-    emit_decoder(mut out, compiled, fields, row, qname)
+    if returns { emit_decoder(mut out, compiled, fields, row, qname) }
     emit_query_meta(mut out, compiled, qname)
     out
 }

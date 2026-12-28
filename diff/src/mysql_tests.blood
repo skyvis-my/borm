@@ -1,0 +1,96 @@
+namespace bf_diff
+
+priv fn statements(changes: str) -> str fails { Error } {
+    let sql: Vec<str> = []
+    for change in decode_steps(changes)? {
+        sql.push(change.sql.clone())
+    }
+    std.text.join(sql, "\n")
+}
+
+test "MySQL creates a new table with AUTO_INCREMENT carried in the column definition" {
+    let bare = "{\"dialect\":\"mysql\",\"tables\":[]}"
+    let after = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"user\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false,\"autoIncrement\":true},{\"name\":\"email\",\"type\":\"varchar(255)\",\"nullable\":false}],\"primaryKey\":[\"id\"]}]}"
+    let steps = decode_steps(plan(bare, after, "{}")?)?
+    assert steps.len() == 1
+    assert steps[0].kind == "create_table"
+    assert steps[0].phase == "expand"
+    assert !steps[0].destructive
+    assert steps[0].sql.starts_with("CREATE TABLE `user`")
+    assert steps[0].sql.contains("AUTO_INCREMENT")
+    assert steps[0].sql.contains("NOT NULL")
+    assert steps[0].sql.contains("PRIMARY KEY")
+    let upper = std.text.upper(statements(plan(bare, after, "{}")?)?)
+    assert !upper.contains("SERIAL") && !upper.contains("SEQUENCE") && !upper.contains("GENERATED")
+}
+
+test "MySQL resizes a column with MODIFY COLUMN instead of PostgreSQL ALTER COLUMN" {
+    let before = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false},{\"name\":\"email\",\"type\":\"varchar(255)\",\"nullable\":false}],\"primaryKey\":[\"id\"]}]}"
+    let after = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false},{\"name\":\"email\",\"type\":\"varchar(512)\",\"nullable\":false}],\"primaryKey\":[\"id\"]}]}"
+    let steps = decode_steps(plan(before, after, "{}")?)?
+    assert steps.len() == 1
+    let upper = std.text.upper(steps[0].sql)
+    assert upper.contains("MODIFY COLUMN `EMAIL`")
+    assert upper.contains("VARCHAR(512)")
+    assert !upper.contains("ALTER COLUMN") && !upper.contains("SET DATA TYPE") && !upper.contains("USING")
+}
+
+test "MySQL follows declared renames with table and column RENAME statements" {
+    let before = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"user\",\"columns\":[\"mail varchar(255)\"]}]}"
+    let after = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"account\",\"columns\":[\"email varchar(255)\"]}]}"
+    let renames = "[{\"from\":\"user.mail\",\"to\":\"account.email\"},{\"from\":\"user\",\"to\":\"account\"}]"
+    let changes = plan(before, after, renames)?
+    let steps = decode_steps(changes)?
+    assert steps.len() == 2
+    assert steps[0].sql == "ALTER TABLE `user` RENAME TO `account`"
+    assert steps[1].kind == "rename_column"
+    assert steps[1].sql == "ALTER TABLE `account` RENAME COLUMN `mail` TO `email`"
+    assert !steps[1].destructive
+    let script = statements(changes)?
+    assert !script.contains("DROP COLUMN") && !script.contains("ADD COLUMN")
+    assert (try plan(before, after, "[{\"from\":\"user.mail\",\"to\":\"other.email\"},{\"from\":\"user\",\"to\":\"account\"}]")).is_err()
+}
+
+test "MySQL drops and creates indexes with the ON clause that names the table" {
+    let keyed = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false},{\"name\":\"email\",\"type\":\"varchar(255)\"}],\"primaryKey\":[\"id\"],\"indexes\":[{\"name\":\"email_idx\",\"columns\":[\"email\"]}]}]}"
+    let plain = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false},{\"name\":\"email\",\"type\":\"varchar(255)\"}],\"primaryKey\":[\"id\"]}]}"
+    let dropped = decode_steps(plan(keyed, plain, "{}")?)?
+    assert dropped.len() == 1
+    assert dropped[0].kind == "drop_index"
+    assert dropped[0].sql == "DROP INDEX `email_idx` ON `t`"
+    let added = decode_steps(plan(plain, keyed, "{}")?)?
+    assert added.len() == 1
+    assert added[0].kind == "create_index"
+    assert added[0].phase == "post"
+    assert added[0].sql == "CREATE INDEX `email_idx` ON `t` (`email`)"
+}
+
+test "MySQL plans nothing for a schema it already matches and refuses cross-dialect diffs" {
+    let doc = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"user\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false,\"autoIncrement\":true},{\"name\":\"email\",\"type\":\"varchar(255)\",\"nullable\":false},{\"name\":\"bio\",\"type\":\"text\"}],\"primaryKey\":[\"id\"],\"indexes\":[{\"name\":\"email_idx\",\"columns\":[\"email\"],\"unique\":true}]}]}"
+    let noop = plan(doc, doc, "{}")?
+    assert decode_steps(noop)?.is_empty()
+    let empty = "{\"dialect\":\"mysql\",\"tables\":[]}"
+    let postgres = "{\"dialect\":\"postgresql\",\"tables\":[]}"
+    let result = try plan(postgres, empty, "{}")
+    let .Err(error) = result else { fail invalid("accepted a MySQL schema diffed against a PostgreSQL schema") }
+    assert message(error).contains("cannot diff")
+}
+
+test "MySQL quotes reserved identifiers with backticks and never with double quotes" {
+    let bare = "{\"dialect\":\"mysql\",\"tables\":[]}"
+    let reserved = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"order\",\"columns\":[{\"name\":\"select\",\"type\":\"int\",\"nullable\":false},{\"name\":\"group\",\"type\":\"varchar(8)\"}],\"primaryKey\":[\"select\"]}]}"
+    let trimmed = "{\"dialect\":\"mysql\",\"tables\":[{\"name\":\"order\",\"columns\":[{\"name\":\"select\",\"type\":\"int\",\"nullable\":false}],\"primaryKey\":[\"select\"]}]}"
+    let created = decode_steps(plan(bare, reserved, "{}")?)?
+    assert created.len() == 1
+    assert created[0].sql.contains("CREATE TABLE `order`")
+    assert created[0].sql.contains("`select`")
+    assert created[0].sql.contains("`group`")
+    let altered = decode_steps(plan(reserved, trimmed, "{}")?)?
+    assert altered.len() == 1
+    assert altered[0].sql == "ALTER TABLE `order` DROP COLUMN `group`"
+    let gone = decode_steps(plan(reserved, bare, "{}")?)?
+    assert gone.len() == 1
+    assert gone[0].sql == "DROP TABLE `order`"
+    let quoted = statements(plan(bare, reserved, "{}")?)?
+    assert !quoted.contains("\"")
+}

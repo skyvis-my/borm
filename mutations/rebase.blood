@@ -1,0 +1,144 @@
+namespace bf_mutations
+
+/// The introducer whose trailing digits carry a bind number, or `.None` for a dialect whose marker is
+/// bare and positional, so its text carries no number to move.
+pub fn Dialect.numbered_marker(d: Dialect) -> Option<str> {
+    match d {
+        .Postgres => .Some("$"),
+        .Sqlite => .Some("?"),
+        .Mysql => .None,
+    }
+}
+
+/// Shift a rendered statement's placeholder numbers by `offset`, so its k-th bind is written
+/// `offset + k`, and validate that the text numbers densely from 1 in bind order.
+///
+/// This is what composes one builder's `Query` into a larger statement that is not first: `binds` is
+/// indexed by placeholder *number*, so embedding means renumbering the text, never reordering the
+/// values. `offset == 0` therefore validates without rewriting, which is what an embedded source that
+/// already starts the bind run needs.
+///
+/// The input is builder SQL. Quoted identifiers and string literals keep their
+/// contents, including escaped delimiters and text that resembles a marker.
+pub fn Query.renumbered(q: Query, d: Dialect, offset: u64) -> Query fails { BuildError } {
+    match d.numbered_marker() {
+        .None => {
+            if offset > 0 { fail .UnnumberedMarkers { dialect: d } }
+            q
+        }
+        .Some(marker) => {
+            let sql: str = ""
+            let next: u64 = 1
+            let start: u64 = 0
+            let i: u64 = 0
+            while i < q.sql.len() {
+                let ch = q.sql.byte(i)
+                if ch == 34 || ch == 39 || ch == 96 {
+                    i += 1
+                    while i < q.sql.len() {
+                        let c = q.sql.byte(i)
+                        i += 1
+                        if c != ch { continue }
+                        if i == q.sql.len() || q.sql.byte(i) != ch { break }
+                        i += 1
+                    }
+                    continue
+                }
+                if ch != marker.byte(0) { i += 1; continue }
+                let part = q.sql[i + 1..]
+                let span = digit_span(part)
+                if span == 0 { fail .MarkerUnnumbered { dialect: d, sql: q.sql.clone() } }
+                let n = digits_value(part, span)
+                if n == 0 || n > next { fail .PlaceholderOrder { found: n, expected: next } }
+                if offset > u64.MAX - n { fail .BindLimit { binds: u64.MAX, limit: d.params_limit() } }
+                sql.push(q.sql[start..i])
+                sql.push(d.placeholder(n + offset))
+                i += span + 1
+                start = i
+                if n == next { next += 1 }
+            }
+            sql.push(q.sql[start..])
+            if next - 1 != q.binds.len() {
+                fail .PlaceholderGap { bound: q.binds.len(), referenced: next - 1 }
+            }
+            Query { sql, binds: q.binds.clone() }
+        }
+    }
+}
+
+/// How many leading bytes of `text` are decimal digits.
+priv fn digit_span(text: str) -> u64 {
+    let n: u64 = 0
+    let more: bool = true
+    while more {
+        if n < text.len() && is_digit(text.byte(n)) { n += 1 } else { more = false }
+    }
+    n
+}
+
+/// `text` interpreted as decimal, reading only its first `span` bytes.
+priv fn digits_value(text: str, span: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..span {
+        let digit = (text.byte(i) - 48).to_u64()
+        if n > (u64.MAX - digit) / 10 { return u64.MAX }
+        n = n * 10 + digit
+    }
+    n
+}
+
+/// ASCII 0-9, so a marker's number ends exactly where a name or an operator begins.
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+/// Bind `v` as the next placeholder and return its 1-based number without writing the marker, so a
+/// numbered dialect can point the same bind from two places in one statement.
+priv fn reserve_bind(mut binds: Vec<Value>, move v: Value) -> u64 {
+    binds.push(v)
+    binds.len()
+}
+
+/// A NOT NULL column with no default has to receive a value from every row of the statement, so it has
+/// to be named in that statement's column list. An empty column list is the whole check, which is why
+/// `DEFAULT VALUES` fails here too instead of at the server.
+priv fn check_required_columns(t: Table, cols: Vec<str>) fails { BuildError } {
+    if t.columns.len() == 0 { return }
+    for col in t.columns {
+        if col.nullable || col.has_default { continue }
+        if !cols.contains(col.name) { fail .MissingRequired { column: col.name.clone() } }
+    }
+}
+
+/// Binds a conflict clause contributes, wherever it is attached.
+priv fn conflict_binds(move conflict: Option<Conflict>) -> u64 {
+    match conflict {
+        .None => 0,
+        .Some(c) => match c {
+            .DoNothing(_) => 0,
+            .DoUpdate { sets, check, .. } => {
+                let guarded = match check {
+                    .None => 0,
+                    .Some(p) => p.bind_count(),
+                }
+                sets_bind_count(sets) + guarded
+            }
+        },
+    }
+}
+
+/// True when `sql` is a statement that produces rows rather than one that consumes them: a `SELECT`, a
+/// leading CTE, or a `VALUES` list. The keyword has to be a whole word, so a column named
+/// `selected` cannot read as a source.
+priv fn source_is_select(sql: str) -> bool {
+    let head = sql.trim()
+    keyword_head(head, "SELECT") || keyword_head(head, "WITH") || keyword_head(head, "VALUES")
+}
+
+priv fn keyword_head(text: str, word: str) -> bool {
+    if text.len() <= word.len() { return false }
+    if text.starts_with(word) == false { return false }
+    let b = text.byte(word.len())
+    let name_char = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+    name_char == false
+}

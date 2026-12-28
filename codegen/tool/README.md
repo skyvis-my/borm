@@ -147,7 +147,10 @@ and passes the returned cells through the generated row decoder.
 
 ## SQL coverage
 
-The generator accepts static SELECT queries and opens no database connections. Supply types for
-projections from expressions, CTEs, and derived tables. FULL and NATURAL joins report
+The generator accepts static SELECT, INSERT VALUES, UPDATE and DELETE statements,
+including supported ON CONFLICT and RETURNING clauses. UPDATE and DELETE require WHERE.
+It infers simple derived tables, CTEs and common aggregates. Declare unresolved expressions
+explicitly. See [typed SQL workflows](../../docs/typed-workflows.md) for optional PostgreSQL
+verification, native decoders, and write models. FULL and NATURAL joins report
 `unsupported_join`. Decimal, timestamp, UUID and JSON fields use textual Blood representations,
 with the logical SQL type preserved in metadata. Type mappings live in `src/types.blood`.

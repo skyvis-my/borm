@@ -1,8 +1,9 @@
 # Borm migrations
 
-The `bf_migrate` package applies ordered, checksummed SQL migrations to SQLite and PostgreSQL.
-It runs the system `sqlite3` or `psql` client in a dedicated session. Use a recent SQLite
-client with JSON functions and a PostgreSQL client compatible with the database.
+The `bf_migrate` package applies ordered, checksummed SQL migrations to SQLite, PostgreSQL and
+MySQL 8. It runs the system `sqlite3`, `psql`, or `mysql` client in a dedicated session. Use a
+recent SQLite client with JSON functions, a PostgreSQL client compatible with the database, and a
+MySQL 8 client.
 
 ```blood
 let applied = bf_migrate.run("apply", "sqlite", "app.db", "migrations", "{}")?
@@ -10,9 +11,9 @@ let report = bf_migrate.run("status", "sqlite", "app.db", "migrations", "{}")?
 ```
 
 `run` needs `std.sys.Fs`, `std.sys.Process`, `std.sys.Env` and `std.sys.Clock`. It accepts a
-SQLite path or URI, or a PostgreSQL connection URL with the `postgres` or `postgresql`
-dialect. Options and reports are JSON. Match on `bf_migrate.Error` to handle a particular
-failure, and use `bf_migrate.message(error)` for its diagnostic.
+SQLite path or URI, a PostgreSQL connection URL with the `postgres` or `postgresql` dialect, or a
+MySQL URL with the `mysql` dialect. Options and reports are JSON. Match on `bf_migrate.Error` to
+handle a particular failure, and use `bf_migrate.message(error)` for its diagnostic.
 
 | Action | Behavior and report |
 | --- | --- |
@@ -45,7 +46,7 @@ dollar-quoted bodies, and nested block comments.
 | `non_transactional` | Commit each statement separately. |
 | `concurrent_index` | Apply outside a transaction for PostgreSQL `CREATE INDEX CONCURRENTLY`. |
 | `resumable` | Commit one backfill batch at a time until its cursor stops advancing. |
-| `timeout=250ms` / `5s` / `2m` | Apply a wall-clock limit to a SQLite unit or a PostgreSQL per-statement timeout. |
+| `timeout=250ms` / `5s` / `2m` | Apply a wall-clock limit to a SQLite or MySQL unit or a PostgreSQL per-statement timeout. |
 | `lock_timeout=5s` | Limit lock waits within the file. |
 | `max_passes=200` | Cap the number of batches attempted in one call. |
 | `cursor=1000` | Start the first backfill batch at this position. |
@@ -54,18 +55,24 @@ File-level timeout, lock timeout, and pass limits override the call defaults. Re
 refer to `:cursor` and `:migration_id` and writes its next cursor to
 `_bloodflow_backfill_progress` itself. The cursor is opaque text. Batch SQL and cursor changes
 commit together. The final batch, applied history, and removal of progress commit together.
+MySQL binds both names into the statement text and quotes the column as `` `cursor` `` because
+the word is reserved there.
 
 ## History, locking, and recovery
 
 The existing `_bloodflow_migrations` and `_bloodflow_backfill_progress` tables retain their
-schema. History stores the checksum, status, kind, attempts, batch, error, durations, and
-fixed-width UTC timestamps. Applied files are skipped on replay.
+schema. MySQL creates them as InnoDB tables, quoting `cursor`. History stores the checksum,
+status, kind, attempts, batch, error, durations, and fixed-width UTC timestamps. Applied files
+are skipped on replay.
 
 PostgreSQL holds the session advisory lock for `borm:migrate` across the run. SQLite
 holds a reserved lock on the adjacent `<database>.bloodflow.lock` file across the run, and
-uses `BEGIN IMMEDIATE` and SQLite's busy timeout for each unit in the database itself.
-Keep the lock file in place while any runner may be active. Status takes neither run lock.
+uses `BEGIN IMMEDIATE` and SQLite's busy timeout for each unit in the database itself. MySQL
+holds a named `GET_LOCK` on the session across the run and sets `innodb_lock_wait_timeout`
+per unit. Keep the lock file in place while any runner may be active. Status takes neither run lock.
 
+- In managed PostgreSQL and SQLite migrations, let the runner own the transaction.
+  Remove explicit transaction boundaries such as `BEGIN` and `COMMIT` from the file.
 - A failed transactional file rolls back its SQL and is automatically retried by the next
   apply. SQLite table rebuilds run inside a transaction and abort if their
   `PRAGMA foreign_key_check` finds a violation.
@@ -73,17 +80,69 @@ Keep the lock file in place while any runner may be active. Status takes neither
   requires an explicit recovery decision. `retry` clears its attempt so a later apply can
   execute it again. For a concurrent index migration it also removes invalid indexes left by
   interrupted PostgreSQL builds. `mark_applied` records the current state as accepted.
-- A backfill resumes from its last committed cursor. Increasing `max_passes` allows a
-  stopped backfill to make more progress on the next call.
+- A backfill resumes from its last committed cursor on any dialect, so an interrupted apply
+  needs no recovery decision. Increasing `max_passes` allows a stopped backfill to make more
+  progress on the next call.
 - `rechecksum` accepts an edited file's new checksum in history. Use it after confirming
   the edit does not change the intended database state.
+
+## MySQL
+
+Pass `mysql` as the dialect and either `mysql:///orders` for the local server or
+`mysql://bf@db.internal:3306/orders`. The URL never carries a password. The `mysql` client supplies
+credentials, port and socket from its own defaults, and a database it cannot reach or authenticate
+to fails as `.Database`.
+
+`apply`, `status`, `baseline` and `recover` behave as above: same history table and checksums,
+pending files in numeric order, drift and out-of-order blocking, and the same recovery actions.
+
+MySQL migrations run in autocommit mode because DDL commits implicitly. An explicit
+`transactional` directive is rejected. A failure can leave earlier
+statements applied. Inspect the database before running
+`borm recover --migration-id ID --action retry --yes` to clear the
+attempt for replay, or use `mark_applied` to accept a manually completed
+migration. Neither action undoes committed SQL.
+
+A `resumable` file is the exception. Its batches are transactional DML passes: each one runs
+`BEGIN`, the batch SQL, and `COMMIT` on InnoDB, so committed rows always match their stored
+cursor and a stopped pass leaves nothing to undo. `:cursor` and `:migration_id` are bound into
+the statement text, and the next cursor is written to the backtick-quoted `` `cursor` `` column
+of `_bloodflow_backfill_progress`. `cursor`, `max_passes`, and timeout directives behave as
+above, and the next `borm migrate` resumes automatically. Keep DDL out of a resumable
+file; it commits on its own and breaks the pass. Editing the file while a backfill is
+unfinished is reported as drift.
+
+For example, this MySQL migration processes a fixed range of 1,000 IDs per
+pass. It assumes a positive integer primary key and a stable set of rows.
+The final pass leaves the cursor unchanged, which signals completion.
+
+```sql
+-- borm: resumable=true
+-- borm: cursor=0
+-- borm: max_passes=200
+UPDATE accounts SET normalized_email = LOWER(email)
+WHERE id > :cursor AND id <= :cursor + 1000;
+
+UPDATE _bloodflow_backfill_progress
+SET `cursor` = CAST(:cursor + 1000 AS CHAR)
+WHERE migration_id = :migration_id
+  AND EXISTS (SELECT 1 FROM accounts WHERE id > :cursor);
+```
+
+`concurrent_index` is PostgreSQL-only. Do not mark a MySQL file with it.
+
+The engine sets `NO_BACKSLASH_ESCAPES` for the session so a backslash is ordinary text, which is
+already how the scanner reads a file: a quoted value ends only at its matching or doubled quote,
+never at `\'`, and semicolons split statements only outside quotes and comments.
 
 ## Tests
 
 ```sh
 blood test --engine native -k bf_migrate.sqlite
 make migrations
+make mysql-migrations
 ```
 
 SQLite tests use disposable files. The PostgreSQL test uses the disposable database supplied
 by `make migrations`, or by `BF_PG_MIGRATE_TEST_URL`, and creates and drops its own schema.
+`make mysql-migrations` exercises the MySQL workflow on a disposable MySQL 8 server.

@@ -1,0 +1,460 @@
+namespace bf_diff
+
+/// Machine-readable impact of one plan: every finding records the plan phase it belongs
+/// to, the reason it exists, the remediation that clears it, and whether it gates later phases.
+@derive(std.Json)
+pub struct ImpactFinding {
+    pub id: str,
+    pub index: u64,
+    pub table: str,
+    pub column: str,
+    pub kind: str,
+    pub phase: str,
+    pub statement: str,
+    pub required: bool,
+    pub blocking: bool,
+    pub severity: str,
+    pub reason: str,
+    pub remediation: str,
+    pub verification: str,
+}
+
+@derive(std.Json)
+pub struct DestructiveApproval {
+    pub id: str,
+    pub index: u64,
+    pub table: str,
+    pub column: str,
+    pub kind: str,
+    pub phase: str,
+    pub statement: str,
+    pub data_loss: str,
+    pub reversible: bool,
+    pub approval_required: bool,
+    pub reason: str,
+    pub remediation: str,
+}
+
+@derive(std.Json)
+pub struct LockRisk {
+    pub id: str,
+    pub table: str,
+    pub phase: str,
+    pub mode: str,
+    pub duration: str,
+    pub statements: u64,
+    pub blocks_reads: bool,
+    pub blocks_writes: bool,
+    pub severity: str,
+    pub reason: str,
+    pub remediation: str,
+}
+
+@derive(std.Json)
+pub struct PhaseGate {
+    pub name: str,
+    pub order: u64,
+    pub statements: u64,
+    pub blocking_findings: u64,
+    pub approvals: u64,
+    pub lock_risks: u64,
+    pub gated_on: str,
+    pub apply: str,
+    pub blocked_until: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct MigrationImpact {
+    pub dialect: str,
+    pub risk: str,
+    pub score: u64,
+    pub statements: u64,
+    pub destructive: u64,
+    pub tables_affected: Vec<str>,
+    pub phases: Vec<PhaseGate>,
+    pub backfill_required: bool,
+    pub backfill_blockers: Vec<ImpactFinding>,
+    pub approval_required: bool,
+    pub destructive_approvals: Vec<DestructiveApproval>,
+    pub lock_risks: Vec<LockRisk>,
+    pub downtime_possible: bool,
+    pub remediations: Vec<str>,
+}
+
+priv struct LockProfile {
+    mode: str,
+    duration: str,
+    blocks_reads: bool,
+    blocks_writes: bool,
+    severity: str,
+    reason: str,
+    remediation: str,
+}
+
+priv struct BackfillRule {
+    applies: bool,
+    blocking: bool,
+    severity: str,
+    reason: str,
+    remediation: str,
+    verification: str,
+}
+
+priv fn impact_ident(token: str) -> str {
+    let start = if !token.is_empty() && (token.byte(0) == 34 || token.byte(0) == 96) { 1 } else { 0 }
+    let last = token.len()
+    let end = if last > start && (token.byte(last - 1) == 34 || token.byte(last - 1) == 96) { last - 1 } else { last }
+    if end <= start {
+        return ""
+    }
+    token[start..end].clone()
+}
+
+priv fn impact_column(sql: str) -> str {
+    let markers = ["ALTER COLUMN ", "ADD COLUMN ", "DROP COLUMN ", "RENAME COLUMN ", "CHANGE COLUMN ", "MODIFY COLUMN ", "MODIFY ", "ADD "]
+    for marker in markers {
+        let at = sql.find(marker) ?? sql.len()
+        if at < sql.len() {
+            let rest = sql[at + marker.len()..sql.len()]
+            let end = rest.find(" ") ?? rest.find("(") ?? rest.find("\n") ?? rest.len()
+            let name = impact_ident(rest[0..end])
+            if !name.is_empty() && name != "CONSTRAINT" && name != "INDEX" && name != "UNIQUE" {
+                return name
+            }
+        }
+    }
+    ""
+}
+
+priv fn impact_statement(sql: str) -> str {
+    let end = sql.find("\n") ?? sql.len()
+    sql[0..end].clone()
+}
+
+priv fn impact_quoted(dialect: str, name: str) -> str {
+    if name.is_empty() { "" } else if dialect == "postgresql" { "\"${name}\"" } else { "`${name}`" }
+}
+
+priv fn impact_label(table: str, column: str) -> str {
+    if column.is_empty() { table.clone() } else { "${table}.${column}" }
+}
+
+priv fn infer_dialect(steps: [Change]) -> str {
+    for change in steps {
+        if change.sql.contains("PRAGMA ") || change.kind.starts_with("rebuild") {
+            return "sqlite"
+        }
+    }
+    for change in steps {
+        if change.sql.contains("SET DATA TYPE") || change.sql.contains("CONSTRAINT") || change.sql.contains("serial") {
+            return "postgresql"
+        }
+    }
+    for change in steps {
+        if change.sql.contains("AUTO_INCREMENT") || change.sql.contains("MODIFY ") || change.sql.contains("DROP PRIMARY KEY") ||
+            change.kind == "change_primary_key" || change.kind == "add_check" || change.kind == "drop_check" || change.sql.contains("`") {
+            return "mysql"
+        }
+    }
+    for change in steps {
+        if change.sql.contains("\"") {
+            return "postgresql"
+        }
+    }
+    "unknown"
+}
+
+priv fn backfill_rule(dialect: str, kind: str, phase: str, table: str, column: str) -> BackfillRule {
+    let none = BackfillRule { applies: false, blocking: false, severity: "", reason: "", remediation: "", verification: "" }
+    let label = impact_label(table, column)
+    let probe = if column.is_empty() {
+        ""
+    } else {
+        "SELECT count(*) FROM ${impact_quoted(dialect, table)} WHERE ${impact_quoted(dialect, column)} IS NULL must return 0 before this statement runs"
+    }
+    match kind {
+        "set_not_null" => BackfillRule {
+            applies: true, blocking: true, severity: "blocking", verification: probe,
+            reason: "$label is enforced NOT NULL in the $phase phase, so the statement fails while any stored row still holds NULL",
+            remediation: "Backfill $label in bounded batches, verify the result, then apply the $phase enforcement statement",
+        },
+        "add_column" => BackfillRule {
+            applies: true, blocking: false, severity: "warning", verification: probe,
+            reason: "$label is added as NULL because it has no default, so every existing row is left without a value for it",
+            remediation: "Populate $label for the pre-existing rows after the expand phase and before any contract-phase constraint depends on it",
+        },
+        "backfill" => BackfillRule {
+            applies: true, blocking: true, severity: "blocking", verification: "",
+            reason: "the plan stages $label in a shadow column and its data only exists once the backfill statement has run for every row",
+            remediation: "Run the backfill UPDATE in committed batches with a saved cursor between expand and contract, then re-assess before contracting",
+        },
+        "rebuild_copy" => BackfillRule {
+            applies: true, blocking: true, severity: "blocking", verification: "",
+            reason: "SQLite moves $label rows through a staging table, so the copy has to complete and be verified before the swap renames it",
+            remediation: "Compare row counts and a checksum of the staging table against the original before the swap, and re-run the copy from the saved cursor if it stops",
+        },
+        _ => none,
+    }
+}
+
+priv fn loss_kind(kind: str) -> str {
+    match kind {
+        "drop_table" | "rebuild_create" | "rebuild_copy" | "rebuild_swap" | "rebuild_rename" | "change_primary_key" => "rows",
+        "drop_column" | "alter_column_type" => "values",
+        "drop_foreign_key" | "drop_primary_key" | "drop_check" | "rename_constraint" => "constraint",
+        "drop_index" => "index",
+        "drop_identity" => "sequence",
+        _ => "none",
+    }
+}
+
+priv fn loss_reversible(loss: str) -> bool {
+    loss == "constraint" || loss == "index"
+}
+
+priv fn approval_action(kind: str, label: str, table: str, phase: str) -> str {
+    match kind {
+        "drop_table" => "Archive or export the rows of $table, confirm no service reads it, and apply the drop as its own $phase release",
+        "drop_column" => "Export $label or declare it in renames so the values survive, then drop it once no query selects it",
+        "alter_column_type" => "Copy $label into a new column and cast there, or reconcile the values that the cast truncates or rejects before applying",
+        "change_primary_key" => "Verify every key and foreign reference of $label, take a restore point, and apply the key change in a write-quiesced window",
+        "rebuild_swap" | "rebuild_create" | "rebuild_rename" | "rebuild_copy" => "Back up the database file and verify row counts before the swap renames the staging table over $table",
+        "drop_index" => "Recreate $label from the target schema if a query plan regresses, and build the replacement first",
+        "drop_foreign_key" | "drop_primary_key" | "drop_check" => "Find the orphan rows the removed rule would have rejected, clean them up, and re-add the rule in a later release",
+        "drop_identity" => "Confirm every insert for $label supplies its own id before the sequence disappears",
+        _ => "Confirm the statement is intended, take a restore point, and keep the previous release ready to roll back",
+    }
+}
+
+priv fn lock_profile(dialect: str, kind: str, sql: str) -> LockProfile {
+    if kind == "create_table" || kind == "pragma" {
+        return LockProfile { mode: "", duration: "", blocks_reads: false, blocks_writes: false, severity: "", reason: "", remediation: "" }
+    }
+    let rebuild = has_text(["rebuild_create", "rebuild_copy", "rebuild_swap", "rebuild_rename"], kind)
+    let rewrite = rebuild || has_text(["alter_column_type", "change_primary_key", "drop_column", "drop_table", "drop_not_null"], kind)
+    if kind == "backfill" {
+        let mode = if dialect == "mysql" { "IX and row locks" } else if dialect == "sqlite" { "EXCLUSIVE write transaction" } else { "ROW EXCLUSIVE plus row locks" }
+        return LockProfile {
+            mode: mode, duration: "per committed batch", blocks_reads: false, blocks_writes: false, severity: "info",
+            reason: "$kind rewrites every row it copies, so row locks, dead tuples or undo grow with the batch size",
+            remediation: "Cap the batch size, commit after every batch, and watch lock waits and replication lag between batches",
+        }
+    }
+    if kind == "create_index" && sql.contains("CONCURRENTLY") {
+        return LockProfile {
+            mode: "SHARE UPDATE EXCLUSIVE", duration: "index build", blocks_reads: true, blocks_writes: false, severity: "info",
+            reason: "$kind only waits for existing writers and keeps reads and writes available while it builds",
+            remediation: "Run it outside a transaction, watch for an INVALID index if it fails, and re-build with CONCURRENTLY",
+        }
+    }
+    let mode = if dialect == "mysql" { "MDL_EXCLUSIVE" } else if dialect == "sqlite" { "EXCLUSIVE write lock" } else if dialect == "postgresql" { "ACCESS EXCLUSIVE" } else { "table-level exclusive lock" }
+    if kind == "create_index" {
+        mode = if dialect == "mysql" { "MDL shared plus index build" } else if dialect == "sqlite" { "EXCLUSIVE write lock" } else { "SHARE" }
+    }
+    let duration = if dialect == "sqlite" { if rebuild { "whole rebuild transaction" } else { "single write transaction" } } else if rewrite {
+        if dialect == "mysql" { "table copy" } else if dialect == "postgresql" { "table rewrite" } else { "table rebuild" }
+    } else { "brief" }
+    let blocks_reads = if dialect == "sqlite" { false } else { true }
+    LockProfile {
+        mode: mode, duration: duration.clone(), blocks_reads: blocks_reads, blocks_writes: true,
+        severity: if duration == "brief" || duration == "single write transaction" { "warning" } else { "blocking" },
+        reason: "$kind on $mode runs for $duration, so queries that arrive behind it queue until it finishes",
+        remediation: if dialect == "mysql" {
+            "Use ALGORITHM=INPLACE, LOCK=NONE where the change allows it, otherwise schedule a write-quiesced window for the copy"
+        } else if dialect == "sqlite" {
+            "Keep the rebuild to one short transaction, checkpoint and back up first, and retry writers that hit SQLITE_BUSY"
+        } else if dialect == "postgresql" {
+            "Hold it in a short transaction with lock_timeout and retries so a queued statement cannot block the table"
+        } else {
+            "Apply it in a window where the table can be quiesced, and retry on lock contention"
+        },
+    }
+}
+
+priv fn find_key(keys: [str], key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn push_unique(mut items: Vec<str>, value: str) {
+    if !value.is_empty() && !items.contains(value) {
+        items.push(value.clone())
+    }
+}
+
+priv fn phase_order(name: str) -> u64 {
+    match name {
+        "pre" => 0,
+        "expand" => 1,
+        "backfill" => 2,
+        "contract" => 3,
+        "post" => 4,
+        _ => 5,
+    }
+}
+
+priv fn phase_apply(name: str) -> str {
+    match name {
+        "pre" => "session settings only; no table rows are touched",
+        "expand" => "ship with the deployment; additive and readable by the previous release",
+        "backfill" => "run after expand in committed batches with a saved cursor",
+        "contract" => "apply only after every backfill blocker is verified and each destructive statement is approved",
+        "post" => "apply after contract to restore keys, indexes and identities",
+        _ => "apply in plan order",
+    }
+}
+
+priv fn build_impact(steps: [Change], dialect: str) -> MigrationImpact {
+    let blockers: Vec<ImpactFinding> = []
+    let approvals: Vec<DestructiveApproval> = []
+    let locks: Vec<LockRisk> = []
+    let lock_keys: Vec<str> = []
+    let tables: Vec<str> = []
+    let remediations: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    let blocking_count: Map<str, u64> = Map.new()
+    let approval_count: Map<str, u64> = Map.new()
+    let lock_count: Map<str, u64> = Map.new()
+    let destructive: Vec<str> = []
+    let index: u64 = 0
+    for change in steps {
+        let column = impact_column(change.sql)
+        let label = impact_label(change.table, column)
+        let statement = impact_statement(change.sql)
+        if !change.table.is_empty() && !tables.contains(change.table) {
+            tables.push(change.table.clone())
+        }
+        let seen = counts.lookup(change.phase) ?? 0
+        counts.insert(change.phase.clone(), seen + 1)
+        let rule = backfill_rule(dialect, change.kind, change.phase, change.table, column)
+        if rule.applies && rule.blocking {
+            blockers.push(ImpactFinding {
+                id: "backfill-${blockers.len()}", index: index, table: change.table.clone(), column: column.clone(),
+                kind: change.kind.clone(), phase: change.phase.clone(), statement: statement.clone(),
+                required: true, blocking: rule.blocking, severity: rule.severity, reason: rule.reason,
+                remediation: rule.remediation.clone(), verification: rule.verification,
+            })
+            let blocked = blocking_count.lookup(change.phase) ?? 0
+            blocking_count.insert(change.phase.clone(), blocked + 1)
+            push_unique(mut remediations, rule.remediation)
+        }
+        if change.destructive {
+            let loss = loss_kind(change.kind)
+            approvals.push(DestructiveApproval {
+                id: "approval-${approvals.len()}", index: index, table: change.table.clone(), column: column.clone(),
+                kind: change.kind.clone(), phase: change.phase.clone(), statement: statement.clone(),
+                data_loss: loss.clone(), reversible: loss_reversible(loss), approval_required: true,
+                reason: change.reason.clone(), remediation: approval_action(change.kind, label, change.table, change.phase),
+            })
+            let approved = approval_count.lookup(change.phase) ?? 0
+            approval_count.insert(change.phase.clone(), approved + 1)
+            push_unique(mut remediations, approval_action(change.kind, label, change.table, change.phase))
+            if loss == "rows" && !destructive.contains(change.table) {
+                destructive.push(change.table.clone())
+            }
+        }
+        let profile = lock_profile(dialect, change.kind, change.sql)
+        if !profile.mode.is_empty() && !change.table.is_empty() {
+            let key = "${change.table}|${profile.mode}|${change.phase}"
+            if find_key(lock_keys, key) is .Some(at) {
+                locks[at].statements += 1
+            } else {
+                lock_keys.push(key)
+                locks.push(LockRisk {
+                    id: "lock-${locks.len()}", table: change.table.clone(), phase: change.phase.clone(),
+                    mode: profile.mode.clone(), duration: profile.duration.clone(), statements: 1,
+                    blocks_reads: profile.blocks_reads, blocks_writes: profile.blocks_writes,
+                    severity: profile.severity.clone(), reason: profile.reason, remediation: profile.remediation.clone(),
+                })
+                let locked = lock_count.lookup(change.phase) ?? 0
+                lock_count.insert(change.phase.clone(), locked + 1)
+                push_unique(mut remediations, profile.remediation)
+            }
+        }
+        index += 1
+    }
+
+    let phases: Vec<PhaseGate> = []
+    for name in ["pre", "expand", "backfill", "contract", "post"] {
+        let statements = counts.lookup(name) ?? 0
+        let blocking = blocking_count.lookup(name) ?? 0
+        if statements == 0 && blocking == 0 {
+            continue
+        }
+        let gated_on = match name {
+            "backfill" => "expand",
+            "contract" => if blocking > 0 || !blockers.is_empty() { "backfill" } else { "expand" },
+            "post" => "contract",
+            _ => "",
+        }
+        let until: Vec<str> = []
+        for blocker in blockers {
+            if blocker.phase == name || (name == "contract" && blocker.phase == "backfill") {
+                push_unique(mut until, blocker.verification)
+            }
+        }
+        phases.push(PhaseGate {
+            name: name.clone(), order: phase_order(name), statements: statements, blocking_findings: blocking,
+            approvals: approval_count.lookup(name) ?? 0, lock_risks: lock_count.lookup(name) ?? 0,
+            gated_on: gated_on, apply: phase_apply(name), blocked_until: until,
+        })
+    }
+
+    let score: u64 = 0
+    for blocker in blockers {
+        score += if blocker.severity == "blocking" { 4 } else { 2 }
+    }
+    for approval in approvals {
+        score += match approval.data_loss {
+            "rows" => 8,
+            "values" => 5,
+            "none" => 1,
+            _ => 2,
+        }
+    }
+    for lock in locks {
+        score += if lock.severity == "blocking" { 5 } else if lock.severity == "warning" { 2 } else { 1 }
+    }
+    let downtime = !destructive.is_empty()
+    for lock in locks {
+        if lock.severity == "blocking" && lock.blocks_writes {
+            downtime = true
+        }
+    }
+    tables.sort()
+    MigrationImpact {
+        dialect: dialect.clone(), risk: if score >= 16 { "high" } else if score >= 6 { "medium" } else { "low" },
+        score: score, statements: steps.len(), destructive: approvals.len(), tables_affected: tables,
+        phases: phases, backfill_required: !blockers.is_empty(), backfill_blockers: blockers,
+        approval_required: !approvals.is_empty(), destructive_approvals: approvals, lock_risks: locks,
+        downtime_possible: downtime, remediations: remediations,
+    }
+}
+
+/// Assess a plan document and report required backfill blockers, destructive approvals and locking risk as JSON.
+pub fn assess(changes: str) -> str fails { Error } {
+    let steps = decode_steps(changes)?
+    std.json.encode(build_impact(steps, infer_dialect(steps)))
+}
+
+/// Assess a plan document for an explicit dialect, or "auto" to infer it from the statements.
+pub fn assess_dialect(changes: str, dialect: str) -> str fails { Error } {
+    let steps = decode_steps(changes)?
+    let name = if dialect == "auto" { infer_dialect(steps) } else if has_text(["sqlite", "postgresql", "mysql"], dialect) {
+        dialect.clone()
+    } else {
+        fail invalid("unknown dialect '$dialect'; use sqlite, postgresql, mysql or auto")
+    }
+    std.json.encode(build_impact(steps, name))
+}
+
+/// Plan a migration and assess its impact in one call, using the exact target dialect.
+pub fn assess_plan(before: str, after: str, renames: str) -> str fails { Error } {
+    let changes = plan(before, after, renames)?
+    let target = parse_schema(after)?
+    assess_dialect(changes, dialect_name(target.dialect))?
+}

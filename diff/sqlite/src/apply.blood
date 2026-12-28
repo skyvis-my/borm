@@ -90,13 +90,194 @@ priv fn verify_keys(mut conn: bf_sqlite.Conn) needs { std.sys.Fs } fails { Error
     fail invalid("plan left $total orphaned row(s): ${std.text.join(sample, "; ")}$more")
 }
 
+priv fn same_name(a: str, b: str) -> bool {
+    std.text.lower(a) == std.text.lower(b)
+}
+
+priv fn words_of(sql: str) -> Vec<str> {
+    std.text.split_whitespace(sql.replace(";", " "))
+}
+
+priv fn schema_stripped(name: str) -> str {
+    if (try name.find(".")) is .Ok(at) {
+        return plain_name(name[at + 1..name.len()].clone())
+    }
+    name.clone()
+}
+
+priv fn plain_name(token: str) -> str {
+    if token.len() < 2 {
+        return token.clone()
+    }
+    let open = token.byte(0)
+    let close: u8 = if open == 34 { 34 } else if open == 96 { 96 } else if open == 91 { 93 } else { 0 }
+    if close == 0 || token.byte(token.len() - 1) != close {
+        return schema_stripped(token)
+    }
+    schema_stripped(token[1..token.len() - 1].clone())
+}
+
+/// Index of the object name, stepping over an `IF [NOT] EXISTS` clause.
+priv fn name_slot(words: [str], from: u64) -> u64 {
+    let i: u64 = from
+    if i < words.len() && same_name(words[i], "if") {
+        i += 1
+        if i < words.len() && same_name(words[i], "not") { i += 1 }
+        if i < words.len() && same_name(words[i], "exists") { i += 1 }
+    }
+    i
+}
+
+/// The object a leading `DROP TABLE [IF EXISTS] <name>` statement names, or "" if the
+/// statement does not have that shape.
+priv fn object_after(words: [str], first: str, second: str) -> str {
+    if words.len() < 3 || !same_name(words[0], first) || !same_name(words[1], second) {
+        return ""
+    }
+    let at = name_slot(words, 2)
+    if at >= words.len() {
+        return ""
+    }
+    plain_name(words[at])
+}
+
+/// The live table an `ALTER TABLE <staging> RENAME TO <name>` publishes. Column renames
+/// name a column after RENAME, so they never match here.
+priv fn renamed_into(words: [str]) -> str {
+    if words.len() < 5 || !same_name(words[0], "alter") || !same_name(words[1], "table") {
+        return ""
+    }
+    let i: u64 = 2
+    while i + 2 < words.len() {
+        if same_name(words[i], "rename") && same_name(words[i + 1], "to") {
+            return plain_name(words[i + 2])
+        }
+        i += 1
+    }
+    ""
+}
+
+/// [name, host] for a trigger statement. The host is empty for DROP TRIGGER, which names
+/// no table, and for a CREATE whose ON clause this scan cannot follow.
+priv fn trigger_ref(sql: str) -> Vec<str> {
+    let words = words_of(sql)
+    if words.len() < 3 || !same_name(words[1], "trigger") ||
+       (!same_name(words[0], "create") && !same_name(words[0], "drop")) {
+        return []
+    }
+    let at = name_slot(words, 2)
+    if at >= words.len() {
+        return []
+    }
+    let name = plain_name(words[at])
+    if same_name(words[0], "drop") {
+        return [name, ""]
+    }
+    let i: u64 = at + 1
+    while i < words.len() && !same_name(words[i], "begin") {
+        if same_name(words[i], "on") && i + 1 < words.len() {
+            return [name.clone(), plain_name(words[i + 1])]
+        }
+        i += 1
+    }
+    [name, ""]
+}
+
+priv fn is_trigger_ddl(sql: str) -> bool {
+    !trigger_ref(sql).is_empty()
+}
+
+/// Tables a rebuild destroys: named by a rebuild step, plus every bare DROP TABLE in the
+/// same plan, because hand-written recipes leave the later steps unlabelled.
+priv fn rebuild_targets(steps: [InputStep]) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in steps {
+        if !step.kind.starts_with("rebuild_") {
+            continue
+        }
+        push_name(mut out, step.table)
+        let words = words_of(step.sql)
+        push_name(mut out, object_after(words, "drop", "table"))
+        push_name(mut out, renamed_into(words))
+    }
+    for step in steps {
+        if !step.kind.is_empty() {
+            continue
+        }
+        push_name(mut out, object_after(words_of(step.sql), "drop", "table"))
+    }
+    out
+}
+
+priv fn push_name(mut names: Vec<str>, value: str) {
+    if value.is_empty() {
+        return
+    }
+    for held in names {
+        if same_name(held, value) {
+            return
+        }
+    }
+    names.push(value.clone())
+}
+
+/// Read the catalog under the same write lock as the swap. A catalog error
+/// must abort the rebuild before any trigger can disappear.
+priv fn existing_triggers(mut conn: bf_sqlite.Conn, table: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_query(mut conn, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'")?
+    let names: Vec<str> = []
+    for row in rows.rows {
+        if same_name(row.values[1].as_text() ?? "", table) {
+            names.push(row.values[0].as_text() ?? "?")
+        }
+    }
+    names
+}
+
+/// DROP TABLE takes the table's triggers with it, so a rebuild may only proceed when the
+/// plan recreates each trigger the live database actually holds.
+priv fn guard_rebuild(mut conn: bf_sqlite.Conn, steps: [InputStep]) needs { std.sys.Fs } fails { Error } {
+    for table in rebuild_targets(steps) {
+        let managed: Set<str> = Set.new()
+        for step in steps {
+            let bits = trigger_ref(step.sql)
+            if bits.len() == 2 && !bits[0].is_empty() && (bits[1].is_empty() || same_name(bits[1], table)) {
+                managed.insert(std.text.lower(bits[0]))
+            }
+        }
+        let lost: Vec<str> = []
+        for name in existing_triggers(mut conn, table)? {
+            if !managed.contains(std.text.lower(name)) {
+                lost.push(name.clone())
+            }
+        }
+        if !lost.is_empty() {
+            fail invalid("rebuilding '$table' would drop the trigger(s) ${std.text.join(lost, ", ")}: SQLite removes a table's triggers with DROP TABLE and this plan never recreates them. Recreate them after the swap or move the rebuild to custom SQL.")
+        }
+    }
+}
+
+priv fn exec_step(mut conn: bf_sqlite.Conn, sql: str) needs { std.sys.Fs } fails { Error } {
+    match try conn.run(sql, []) {
+        .Ok(_) => {},
+        .Err(err) => {
+            let detail = bf_sqlite.Error.message(err)
+            if is_trigger_ddl(sql) {
+                fail invalid("trigger DDL failed: $detail; the plan cannot recreate the table's triggers, so apply it with an engine that runs trigger DDL")
+            }
+            fail invalid(detail)
+        },
+    }
+}
+
 priv fn is_session_pragma(name: str) -> bool {
     name == "foreign_keys" || name == "legacy_alter_table"
 }
 
-priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool) needs { std.sys.Fs } fails { Error } {
+priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool, rebuild: bool) needs { std.sys.Fs } fails { Error } {
     sqlite_exec(mut conn, if nested { "SAVEPOINT borm_apply" } else { "BEGIN IMMEDIATE" })?
     errdefer rollback_apply(mut conn, nested)
+    if rebuild { guard_rebuild(mut conn, steps)? }
     let checked = false
     for change in steps {
         let pragma = pragma_parts(change.sql)
@@ -107,7 +288,7 @@ priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool) nee
         } else if !setting.is_empty() {
             sqlite_query(mut conn, change.sql)?
         } else {
-            sqlite_exec(mut conn, change.sql)?
+            exec_step(mut conn, change.sql)?
         }
     }
     if !checked {
@@ -119,6 +300,7 @@ priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool) nee
 /// Apply a SQLite plan atomically and preserve the connection's session settings.
 /// Ordinary work joins an existing transaction through a savepoint. A rebuild
 /// needs connection-level PRAGMAs and must start outside an existing transaction.
+/// A rebuild also refuses while the live table carries triggers this plan never recreates.
 pub fn apply_plan(mut conn: bf_sqlite.Conn, changes: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     let steps = decode_steps(changes)?
     let executed: Vec<str> = []
@@ -156,10 +338,10 @@ pub fn apply_plan(mut conn: bf_sqlite.Conn, changes: str) -> Vec<str> needs { st
         if legacy >= 0 {
             sqlite_exec(mut conn, "PRAGMA legacy_alter_table = OFF")?
         }
-        run_work(mut conn, work, nested)?
+        run_work(mut conn, work, nested, rebuild)?
         pragma_restore(mut conn, foreign, legacy)?
     } else {
-        run_work(mut conn, work, nested)?
+        run_work(mut conn, work, nested, rebuild)?
     }
     executed
 }
@@ -178,6 +360,7 @@ pub fn message(error: Error) -> str {
 priv struct InputStep {
     sql: str = "",
     kind: str = "",
+    table: str = "",
 }
 
 priv fn decode_steps(changes: str) -> Vec<InputStep> fails { Error } {

@@ -1,0 +1,285 @@
+namespace bf_cli
+
+/// Crash-recoverable publication of a generated migration set.
+///
+/// One `borm generate` replaces four files: the SQL, the snapshot, the
+/// checksums and the journal. Each write is atomic on its own, so a crash
+/// between them leaves a folder where the journal, the checksums and the SQL
+/// describe different migrations, and `borm migrate` then applies a set nothing
+/// vouches for.
+///
+/// The set is therefore staged before it is published: every artifact is
+/// written durably into `_borm_pending` beside its own destination, and only
+/// when the whole set is on disk and verified does a durable marker at
+/// `meta/_pending.json` record which phase the publication reached.
+///
+/// - `stage` nothing was published, so recovery deletes the staged files and the
+///   previous migration set survives untouched.
+/// - `publish` the set owns its destinations, so recovery replays the renames.
+///
+/// Flipping to `publish` is the point of no return, and it only happens after
+/// every preflight check in plan_publication passed. Hold the generation lock
+/// for the whole plan/stage/commit/apply sequence, and recover before reading
+/// any base state, because a rolled-forward snapshot and journal change what the
+/// next migration number should be.
+pub const STAGING_LEAF: str = "_borm_pending"
+pub const PENDING_LEAF: str = "_pending.json"
+pub const STAGED_SUFFIX: str = ".part"
+pub const PUBLICATION_VERSION: str = "1"
+
+priv const PHASE_STAGE: str = "stage"
+priv const PHASE_PUBLISH: str = "publish"
+priv const SAFE_HINT: str = "No migration file was changed, so the previous set is still intact."
+priv const PENDING_HINT: str = "The staged set is still pending; run `borm generate` again to finish publishing it."
+priv const MARKER_HINT: str = "Compare the listed files under _borm_pending with the migration folder, then delete the pending marker once they agree."
+
+/// One destination a generation wants to publish. `fresh` files must not exist
+/// yet, which is what keeps a rerun from overwriting applied history.
+pub struct PublicationFile {
+    pub target: str,
+    pub content: str,
+    pub fresh: bool,
+}
+
+/// A destination plus the staged copy and checksum that prove it was written.
+/// `content` is only held while staging, and `previous` is the digest the
+/// destination had before publishing started, so recovery can tell "not yet
+/// published" apart from "someone else wrote here".
+pub struct Artifact {
+    pub target: str,
+    pub staged: str,
+    pub digest: str,
+    pub content: str,
+    pub previous: str,
+    pub replaces: bool,
+}
+
+pub struct Publication {
+    pub tag: str,
+    pub manifest: str,
+    pub artifacts: Vec<Artifact>,
+}
+
+priv fn aborted(message: str) -> Error {
+    Error { code: 1, message: message.clone(), hint: SAFE_HINT.clone() }
+}
+
+priv fn stalled(message: str) -> Error {
+    Error { code: 1, message: message.clone(), hint: PENDING_HINT.clone() }
+}
+
+priv fn marker(message: str) -> Error {
+    Error { code: 1, message: message.clone(), hint: MARKER_HINT.clone() }
+}
+
+pub fn pending_manifest(p: Project) -> str {
+    std.path.join(p.meta, PENDING_LEAF)
+}
+
+/// True while a staged generation is waiting to be finished or discarded.
+/// Readers use it to stop before trusting a migration set a crash split.
+pub fn generation_pending(p: Project) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(pending_manifest(p)) ?? false
+}
+
+priv fn staging_parent(target: str) -> str {
+    std.path.join(std.path.parent(target) ?? ".", STAGING_LEAF)
+}
+
+/// Staged beside the destination so publishing is a rename on one filesystem,
+/// and named so the `.sql` and `_snapshot.json` scans skip it.
+priv fn staged_path(target: str) -> str {
+    std.path.join(staging_parent(target), "${leaf(target)}$STAGED_SUFFIX")
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn sync_directory(dir: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch {
+        std.sys.IoError { .. } => fail stalled("$dir: could not sync the directory after a rename")
+    }
+}
+
+priv fn write_durable_text(path: str, content: str) needs { std.sys.Fs } fails { Error } {
+    mkdir(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_durable(path, std.bytes.of_str(content), std.os.SyncMode.Ordered) catch {
+        std.sys.IoError { .. } => fail aborted("$path: could not write the staged file")
+    }
+}
+
+priv fn digest_of(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    checksum(read(path)?)
+}
+
+priv fn matches_digest(path: str, digest: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if !exists(path) { return false }
+    digest_of(path)? == digest
+}
+
+/// Check the whole set, and every destination, before a single byte is written.
+/// The only thing it creates is the staging folders, which are invisible to the
+/// migration scans and are cleared again by recovery.
+pub fn plan_publication(p: Project, tag: str, files: [PublicationFile]) -> Publication needs { std.sys.Fs } fails { Error } {
+    if tag.is_empty() { fail aborted("a publication needs the migration tag it belongs to") }
+    if files.is_empty() { fail aborted("$tag: a publication needs at least one file") }
+    let artifacts: Vec<Artifact> = []
+    let known = Set.new<str>()
+    for file in files {
+        let parent = std.path.parent(file.target) ?? ""
+        if file.target.is_empty() || parent.is_empty() {
+            fail aborted("$tag: a generated file has no destination path")
+        }
+        if file.content.is_empty() { fail aborted("$tag: ${file.target} would be published empty") }
+        let staging = staging_parent(file.target)
+        if file.target == staging || file.target.starts_with("$staging/") {
+            fail aborted("$tag: ${file.target} is inside its own staging folder")
+        }
+        if !known.insert(file.target.clone()) { fail aborted("$tag: ${file.target} is listed twice") }
+        if directory_exists(file.target) { fail aborted("$tag: ${file.target} is a directory, not a migration file") }
+        if file.fresh && exists(file.target) { fail aborted("$tag: ${file.target} already exists") }
+        mkdir(staging)?
+        let replaces = exists(file.target)
+        let previous = if replaces { digest_of(file.target)? } else { "" }
+        artifacts.push(Artifact {
+            target: file.target.clone(), staged: staged_path(file.target), digest: checksum(file.content),
+            content: file.content.clone(), previous: previous.clone(), replaces: replaces,
+        })
+    }
+    Publication { tag: tag.clone(), manifest: pending_manifest(p), artifacts: move artifacts }
+}
+
+/// Write every artifact beside its destination and record the reversible intent.
+pub fn Publication.stage(set: Publication) needs { std.sys.Fs } fails { Error } {
+    for art in set.artifacts {
+        if !art.replaces && exists(art.target) {
+            fail aborted("${art.target}: appeared while ${set.tag} was being generated")
+        }
+    }
+    for art in set.artifacts {
+        write_durable_text(art.staged, art.content)?
+        if digest_of(art.staged)? != art.digest {
+            fail aborted("${art.staged}: the staged file does not match its checksum")
+        }
+    }
+    write_manifest(set, PHASE_STAGE)?
+}
+
+/// Point of no return: from here a crash is finished by replaying the renames,
+/// never by discarding them, so nothing below may fail after this returns.
+pub fn Publication.commit(set: Publication) needs { std.sys.Fs } fails { Error } {
+    write_manifest(set, PHASE_PUBLISH)?
+}
+
+priv fn write_manifest(set: Publication, phase: str) needs { std.sys.Fs } fails { Error } {
+    let listed: Vec<std.json.Value> = []
+    for art in set.artifacts {
+        listed.push(object([
+            ("target", string(art.target)), ("staged", string(art.staged)), ("sha256", string(art.digest)),
+            ("previous", string(art.previous)), ("replaces", boolean(art.replaces)),
+        ]))
+    }
+    write_durable_text(set.manifest, pretty(object([
+        ("version", string(PUBLICATION_VERSION)), ("tag", string(set.tag)),
+        ("phase", string(phase)), ("files", array(listed)),
+    ])))?
+}
+
+/// Read the marker back as a Publication, refusing anything this version cannot
+/// replay rather than guessing at a half-written set.
+priv fn read_publication(p: Project, manifest: str) -> (str, Publication) needs { std.sys.Fs } fails { Error } {
+    let record = read_json(manifest)?
+    let version = txt(record, "version")
+    let phase = txt(record, "phase")
+    if version != PUBLICATION_VERSION { fail marker("$manifest: publication version '$version' cannot be replayed") }
+    if phase != PHASE_STAGE && phase != PHASE_PUBLISH { fail marker("$manifest: unknown publication phase '$phase'") }
+    let listed = items(get(record, "files"))
+    let tag = txt(record, "tag")
+    if tag.is_empty() || tag != leaf(tag) || tag.contains("\\") || listed.len() != 4 {
+        fail marker("$manifest: invalid generation tag or incomplete file set")
+    }
+    let targets = [
+        std.path.join(p.directory, "$tag.sql"), snapshot_path(p, tag),
+        std.path.join(p.meta, "checksums.json"), std.path.join(p.meta, "_journal.json"),
+    ]
+    let artifacts: Vec<Artifact> = []
+    for entry in listed {
+        let target = txt(entry, "target")
+        let staged = txt(entry, "staged")
+        let digest = txt(entry, "sha256")
+        let parent = std.path.parent(target) ?? ""
+        if target != targets[artifacts.len()] || parent.is_empty() || digest.len() != 64 || staged != staged_path(target) {
+            let detail = if target.is_empty() { "a file has no target path" } else { "$target is not staged where this version stages" }
+            fail marker("$manifest: $detail")
+        }
+        artifacts.push(Artifact {
+            target: target.clone(), staged: staged.clone(), digest: digest.clone(),
+            content: "", previous: txt(entry, "previous"), replaces: bool_or(entry, "replaces", false),
+        })
+    }
+    (phase.clone(), Publication { tag: txt(record, "tag"), manifest: manifest.clone(), artifacts: move artifacts })
+}
+
+/// Rename the staged set into place. Idempotent: a destination that already
+/// holds the recorded bytes is done, so a crash mid-publish converges on retry.
+/// A destination holding anything else - not the new bytes, not the old ones -
+/// stopped being ours to overwrite, so publishing stops there instead.
+priv fn replay(set: Publication) needs { std.sys.Fs } fails { Error } {
+    for art in set.artifacts {
+        let parent = std.path.parent(art.target) ?? "."
+        mkdir(parent)?
+        if matches_digest(art.target, art.digest)? {
+            let _ = remove_quiet(art.staged)
+            continue
+        }
+        let untouched = true
+        if exists(art.target) { untouched = matches_digest(art.target, art.previous)? }
+        if !untouched {
+            let moved = if art.previous.is_empty() { "appeared" } else { "changed" }
+            fail marker("${art.target}: the file being published $moved meanwhile, so ${set.tag} stopped there")
+        }
+        if !exists(art.staged) {
+            fail marker("${art.staged}: the staged file for ${art.target} is missing")
+        }
+        if digest_of(art.staged)? != art.digest {
+            fail marker("${art.staged}: the staged file no longer matches the marker")
+        }
+        std.sys.Fs.rename(art.staged, art.target) catch {
+            std.sys.IoError { .. } => fail stalled("${art.staged}: could not publish ${art.target}")
+        }
+        sync_directory(parent)?
+    }
+}
+
+priv fn finish_publication(path: str) needs { std.sys.Fs } fails { Error } {
+    if !remove_quiet(path) { fail stalled("$path: could not clear the publication marker") }
+    sync_directory(std.path.parent(path) ?? ".")?
+}
+
+/// Publish the staged set and clear the marker.
+pub fn Publication.apply(set: Publication) needs { std.sys.Fs } fails { Error } {
+    replay(set)?
+    finish_publication(set.manifest)?
+}
+
+/// Resolve a generation a crash interrupted, before any base state is read.
+/// Returns a note for the report, empty when the project had nothing pending.
+pub fn recover_publication(p: Project) -> str needs { std.sys.Fs } fails { Error } {
+    let manifest = pending_manifest(p)
+    if !exists(manifest) {
+        return ""
+    }
+    let (phase, set) = read_publication(p, manifest)?
+    if phase != PHASE_PUBLISH {
+        for art in set.artifacts { let _ = remove_quiet(art.staged) }
+        finish_publication(manifest)?
+        return "discarded the unpublished generation ${set.tag}, so every previous migration file is intact"
+    }
+    replay(set)?
+    finish_publication(manifest)?
+    "published the generation ${set.tag} that an earlier run left half-written"
+}

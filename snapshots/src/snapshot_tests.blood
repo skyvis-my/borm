@@ -5,15 +5,10 @@ priv fn test_root() -> str needs { std.sys.Fs } {
     "fixtures"
 }
 
-test "legacy snapshots normalize to the Borm format" {
-    let legacy = "{\"format\":\"bloodflow.snapshot\",\"dialect\":\"sqlite\",\"tables\":[]}"
-    assert loads(legacy)? == loads("{\"format\":\"borm.snapshot\",\"dialect\":\"sqlite\",\"tables\":[]}")?
-}
-
 test "native snapshots are emitted byte-for-byte and round trip" {
     provide { std.sys.Host } {
         let root = test_root()
-        for name in ["basic", "full", "sqlite"] {
+        for name in ["basic", "full", "mysql", "sqlite"] {
             let path = "$root/native/$name.snapshot.json"
             let snapshot = load(path)?
             assert snapshot == std.sys.Fs.read_text(path)?
@@ -21,6 +16,40 @@ test "native snapshots are emitted byte-for-byte and round trip" {
             assert format_of(snapshot)? == "borm"
         }
     }
+}
+
+test "legacy snapshots normalize to the Borm format" {
+    let legacy = "{\"format\":\"bloodflow.snapshot\",\"dialect\":\"sqlite\",\"tables\":[]}"
+    assert loads(legacy)? == loads("{\"format\":\"borm.snapshot\",\"dialect\":\"sqlite\",\"tables\":[]}")?
+}
+
+test "a MySQL introspection model reads and writes as a canonical snapshot" {
+    let model = parse("{\"format\":\"borm.snapshot\",\"formatVersion\":1,\"dialect\":\"mysql\",\"tables\":[{\"name\":\"orders\",\"schema\":\"\",\"kind\":\"table\",\"columns\":[{\"name\":\"id\",\"type\":\"int\",\"nullable\":false,\"default\":null,\"generated\":null,\"identity\":null,\"sequence\":null,\"hidden\":false},{\"name\":\"parent_id\",\"type\":\"int\",\"nullable\":true,\"default\":null,\"generated\":null,\"identity\":null,\"sequence\":null,\"hidden\":false},{\"name\":\"amount\",\"type\":\"decimal(9,2)\",\"nullable\":false,\"default\":\"0.00\",\"generated\":null,\"identity\":null,\"sequence\":null,\"hidden\":false},{\"name\":\"gross\",\"type\":\"decimal(11,2)\",\"nullable\":false,\"default\":null,\"generated\":{\"mode\":\"stored\",\"expression\":\"(`amount` * 1.10)\"},\"identity\":null,\"sequence\":null,\"hidden\":false}],\"primaryKey\":{\"columns\":[\"id\"]},\"indexes\":[{\"name\":\"by_amount\",\"columns\":[\"amount\",\"id\"],\"unique\":false,\"primary\":false,\"origin\":\"explicit\",\"partial\":false,\"predicate\":null,\"method\":null,\"expressions\":false,\"constraint\":null,\"definition\":null}],\"foreignKeys\":[{\"name\":\"orders_parent_id_orders_id_fk\",\"columns\":[\"parent_id\"],\"referencedSchema\":null,\"referencedTable\":\"orders\",\"referencedColumns\":[\"id\"],\"onUpdate\":\"RESTRICT\",\"onDelete\":\"CASCADE\",\"match\":\"SIMPLE\",\"deferrable\":false,\"deferred\":false,\"definition\":null}],\"checkConstraints\":[{\"name\":\"positive\",\"definition\":\"(`amount` >= 0)\",\"validated\":true}],\"definition\":null}]}")?
+    let snapshot = loads(model.encode())?
+    assert snapshot == loads(snapshot)?
+    assert format_of(snapshot)? == "borm"
+    let doc = parse(snapshot)?
+    assert field(doc, "dialect") == "mysql"
+    let table = get(doc, "tables").at(0)?
+    assert keys(table) == ["name", "schema", "columns", "primaryKey", "indexes", "foreignKeys", "uniqueConstraints", "checkConstraints", "isRLSEnabled"]
+    assert get(table, "schema").is_null()
+    assert !has(table, "kind")
+    assert !has(table, "definition")
+    assert keys(get(table, "primaryKey")) == ["columns"]
+    assert field(get(table, "checkConstraints").at(0)?, "value") == "(`amount` >= 0)"
+    let column = get(table, "columns").at(3)?
+    assert keys(column) == ["name", "type", "nullable", "default", "generated"]
+    let generated = get(column, "generated")
+    assert field(generated, "kind") == "stored"
+    assert field(generated, "as") == "(`amount` * 1.10)"
+    let index = get(get(table, "indexes").at(0)?, "columns").at(0)?
+    assert keys(get(table, "indexes").at(0)?) == ["name", "columns", "unique"]
+    assert keys(index) == ["expression", "isExpression", "ascending", "nullsFirst"]
+    let key = get(table, "foreignKeys").at(0)?
+    assert field(key, "onDelete") == "CASCADE"
+    assert field(key, "onUpdate") == "RESTRICT"
+    assert !has(key, "referencedSchema")
+    assert !has(key, "match")
 }
 
 priv struct HistoryFixture {
@@ -217,6 +246,19 @@ test "freeform maps sort recursively and arrays keep their order" {
     assert keys(column) == ["name", "type", "nullable", "default", "identity"]
     assert get(column, "default").encode() == "{\"a\":{\"c\":5,\"d\":4},\"z\":[{\"name\":2,\"type\":1},3]}"
     assert get(column, "identity").encode() == "{\"a\":3,\"z\":{\"a\":1,\"b\":2}}"
+}
+
+test "an orphan snapshot cannot silently advance the journal baseline" {
+    provide { std.sys.MemFs } {
+        write_fixture("/history", "meta/_journal.json", "{\"entries\":[]}")?
+        write_fixture("/history", "meta/9999_snapshot.json", "{}")?
+        let .Err(error) = try load_migrations("/history") else {
+            assert false
+            return
+        }
+        assert error.code == "chain_error"
+        assert error.detail.contains("9999_snapshot.json")
+    }
 }
 
 test "journal warnings are retained and empty histories have no latest state" {

@@ -1,0 +1,79 @@
+namespace bf_mutations
+
+/// A table with the revision column an optimistic write guards on.
+priv fn notices() -> Table {
+    Table {
+        name: "notices"
+        columns: [
+            Column { name: "id", kind: .Int },
+            Column { name: "title", kind: .Text },
+            Column { name: "rev", kind: .Int },
+        ]
+    }
+}
+
+priv fn titled() -> Update {
+    Update {
+        table: notices()
+        sets: [Assignment.set("title", Value.Text("a"))]
+        filters: [Predicate.cmp(.Eq, "id", Value.Int(7))]
+    }
+}
+
+priv fn unscoped() -> Update {
+    Update { table: notices(), sets: [Assignment.set("title", Value.Text("a"))] }
+}
+
+test "a version guard matches the read version and bumps it in the same statement" {
+    let g = titled().bump_version(.Postgres, "rev", 3)?
+    assert g.query.sql == "UPDATE \"notices\" SET \"title\" = $1, \"rev\" = \"rev\" + 1 WHERE \"id\" = $2 AND \"rev\" = $3"
+    assert g.query.binds == [Value.Text("a"), Value.Int(7), Value.Int(3)]
+    assert g.query.prepared().params == 3
+    assert g.column == "rev"
+    assert g.expected == 3
+    assert g.expect_one
+}
+
+test "the bump follows each dialect's quoting and placeholders" {
+    assert titled().bump_version(.Sqlite, "rev", -2)?.query.sql
+        == "UPDATE \"notices\" SET \"title\" = ?1, \"rev\" = \"rev\" + 1 WHERE \"id\" = ?2 AND \"rev\" = ?3"
+    let m = titled().bump_version(.Mysql, "rev", 3)?.query
+    assert m.sql == "UPDATE `notices` SET `title` = ?, `rev` = `rev` + 1 WHERE `id` = ? AND `rev` = ?"
+    assert m.binds == [Value.Text("a"), Value.Int(7), Value.Int(3)]
+    assert titled().bump_version(.Postgres, "rev", 3)?.query.binds[2] == Value.Int(3)
+}
+
+test "the bump is never the row scope" {
+    assert (try unscoped().bump_version(.Postgres, "rev", 1)).err() == .Some(BuildError.NoPredicate { table: "notices" })
+    let opted = unscoped().confirm_all_rows().bump_version(.Postgres, "rev", 1)?
+    assert opted.query.sql == "UPDATE \"notices\" SET \"title\" = $1, \"rev\" = \"rev\" + 1 WHERE \"rev\" = $2"
+    assert opted.expect_one == false
+    assert opted.verify(4)? == 4
+    assert (try unscoped().confirm_all_rows().build_strict(.Postgres)).err().is_none()
+}
+
+test "the bump alone satisfies the empty set-list rule" {
+    let g = Update { table: anonymous(), filters: [Predicate.cmp(.Eq, "id", Value.Int(1))] }
+        .bump_version(.Sqlite, "version", 0)?
+    assert g.query.sql == "UPDATE \"audit\" SET \"version\" = \"version\" + 1 WHERE \"id\" = ?1 AND \"version\" = ?2"
+    assert g.query.binds == [Value.Int(1), Value.Int(0)]
+}
+
+test "a guarded write checks its own columns" {
+    let missing = try Update { table: users(), filters: [Predicate.cmp(.Eq, "id", Value.Int(1))] }
+        .bump_version(.Postgres, "rev", 1)
+    assert missing.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "rev" })
+    let twice = try titled().set("rev", Value.Int(4)).bump_version(.Postgres, "rev", 1)
+    assert twice.err() == .Some(BuildError.DuplicateColumn { column: "rev" })
+    let tight = try titled().bump_version_upto(.Postgres, 2, "rev", 1)
+    assert tight.err() == .Some(BuildError.BindLimit { binds: 3, limit: 2 })
+}
+
+test "one row landing is the only accepted outcome of a keyed bump" {
+    let g = titled().bump_version(.Postgres, "rev", 3)?
+    assert g.verify(1)? == 1
+    assert (try g.verify(0)).err()
+        == .Some(ApplyError.Stale { column: "rev", expected: 3, affected: 0 })
+    assert (try g.verify(2)).err()
+        == .Some(ApplyError.Ambiguous { column: "rev", expected: 3, affected: 2 })
+}

@@ -41,8 +41,45 @@ pub fn tag_of(name: str) -> str {
     name[0..at].clone()
 }
 
+/// The snapshot a journal tag maps onto in this meta layout.
+pub fn snapshot_path(p: Project, tag: str) -> str {
+    std.path.join(p.meta, "${tag_of(tag)}_snapshot.json")
+}
+
 pub fn check_finding(severity: str, path: str, message: str) -> std.json.Value {
     object([("severity", string(severity)), ("path", string(path)), ("message", string(message))])
+}
+
+/// Which snapshot `borm generate` would base the next migration on, and whether the recorded
+/// journal backs that choice. Hand-written SQL without snapshots needs no journal.
+pub fn generation_baseline(p: Project, entries: [std.json.Value], snapshots: [str]) -> std.json.Value needs { std.sys.Fs } {
+    let claimed = Set.new<str>()
+    for entry in entries {
+        let number = tag_of(txt(entry, "tag"))
+        if !number.is_empty() { let _ = claimed.insert(number.clone()) }
+    }
+    let orphans: Vec<str> = []
+    for path in snapshots {
+        if !claimed.contains(tag_of(leaf(path))) { orphans.push(path.clone()) }
+    }
+    let head = if entries.is_empty() { "" } else { txt(entries[entries.len() - 1], "tag") }
+    let expected = if head.is_empty() { "" } else { snapshot_path(p, head) }
+    let latest = if snapshots.is_empty() { "" } else { snapshots[snapshots.len() - 1].clone() }
+    let reason = if !head.is_empty() && snapshots.is_empty() {
+        "the journal records ${entries.len()} migration(s) but ${p.meta} holds no snapshots"
+    } else if !head.is_empty() && !exists(expected) {
+        "the snapshot ${leaf(expected)} for the newest journal entry '$head' is missing, so ${leaf(latest)} would be used"
+    } else if !head.is_empty() && latest != expected {
+        "${leaf(latest)} sorts after ${leaf(expected)}, the snapshot for the newest journal entry '$head'"
+    } else if entries.is_empty() && !snapshots.is_empty() {
+        "the journal records no entries, but ${p.meta} holds ${snapshots.len()} snapshot(s), newest ${leaf(latest)}"
+    } else { "" }
+    let recorded = exists(std.path.join(p.meta, "_journal.json"))
+    object([
+        ("recorded", boolean(recorded)), ("entries", unsigned(entries.len())), ("snapshots", unsigned(snapshots.len())),
+        ("head", nullable(head)), ("expected", nullable(expected)), ("latest", nullable(latest)),
+        ("orphans", strings(orphans)), ("refused", boolean(!reason.is_empty())), ("reason", string(reason)),
+    ])
 }
 
 pub fn integrity(p: Project, files: [Migration]) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Error } {
@@ -53,6 +90,7 @@ pub fn integrity(p: Project, files: [Migration]) -> Vec<std.json.Value> needs { 
         return findings
     }
     let journal_path = std.path.join(p.meta, "_journal.json")
+    let recorded = exists(journal_path)
     let data = journal(p) catch {
         error => {
             findings.push(check_finding("error", journal_path, error.message))
@@ -64,6 +102,23 @@ pub fn integrity(p: Project, files: [Migration]) -> Vec<std.json.Value> needs { 
     let checksums = get(sidecar, "files")
     let tags = Set.new<str>()
     let entries = items(get(data, "entries"))
+    let snapshots = snapshot_files(p)
+    let baseline = generation_baseline(p, entries, snapshots)
+    if !recorded {
+        if !snapshots.is_empty() {
+            findings.push(check_finding("error", journal_path, "${snapshots.len()} snapshot(s) in ${p.meta} have no journal: ${leaf(journal_path)} is missing, so borm generate has no trustworthy baseline. Restore the journal, or remove the snapshots to keep hand-written SQL"))
+        } else if !files.is_empty() {
+            findings.push(check_finding("warning", journal_path, "no generated journal for ${files.len()} hand-written migration file(s)"))
+        }
+    } else if bool_or(baseline, "refused", false) {
+        findings.push(check_finding("error", p.meta, "unusable generation baseline: ${txt(baseline, "reason")}"))
+    }
+    if !exists(checksums_path) && !files.is_empty() {
+        findings.push(check_finding("warning", checksums_path, "no checksum sidecar: ${files.len()} migration file(s) have no recorded checksum"))
+    }
+    for path in texts(get(baseline, "orphans")) {
+        findings.push(check_finding("warning", path, "snapshot has no journal entry"))
+    }
     for i in 0..entries.len() {
         let entry = entries[i]
         let tag = txt(entry, "tag")
@@ -80,11 +135,13 @@ pub fn integrity(p: Project, files: [Migration]) -> Vec<std.json.Value> needs { 
             let expected = txt(entry, "checksum")
             if !expected.is_empty() && expected != file.checksum {
                 findings.push(check_finding("error", file.path, "content changed after generation (journal checksum mismatch)"))
+            } else if expected.is_empty() && txt_or(checksums, file.name, txt(sidecar, file.name)).is_empty() {
+                findings.push(check_finding("warning", journal_path, "journal entry '$tag' records no checksum for ${file.name}"))
             }
             break
         }
         if !found { findings.push(check_finding("error", journal_path, "no .sql file for tag '$tag'")) }
-        let snapshot = std.path.join(p.meta, "${tag_of(tag)}_snapshot.json")
+        let snapshot = snapshot_path(p, tag)
         if !exists(snapshot) {
             findings.push(check_finding("warning", snapshot, "missing snapshot for tag '$tag'"))
         } else {
@@ -95,7 +152,7 @@ pub fn integrity(p: Project, files: [Migration]) -> Vec<std.json.Value> needs { 
         }
     }
     for file in files {
-        if !tags.contains(file.stem) && exists(journal_path) {
+        if !tags.contains(file.stem) && recorded {
             findings.push(check_finding("warning", file.path, "not listed in the journal"))
         }
         let expected = txt_or(checksums, file.name, txt(sidecar, file.name))
@@ -112,11 +169,12 @@ pub fn integrity(p: Project, files: [Migration]) -> Vec<std.json.Value> needs { 
 
 pub fn reconciliation(p: Project, files: [Migration]) -> std.json.Value needs { std.sys.Fs } fails { Error } {
     let entries = items(get(journal(p)?, "entries"))
-    let snapshots = list(p.meta, "_snapshot.json")
+    let snapshots = snapshot_files(p)
     let latest: std.json.Value = if snapshots.is_empty() { .Null } else { string(snapshots[snapshots.len() - 1]) }
     object([
         ("files", unsigned(files.len)), ("journalEntries", unsigned(entries.len())),
         ("snapshots", unsigned(snapshots.len())), ("latestSnapshot", latest),
+        ("baseline", generation_baseline(p, entries, snapshots)),
     ])
 }
 

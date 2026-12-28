@@ -7,6 +7,7 @@ priv struct Options {
     level: Option<f64> = .None
     draws: Option<u64> = .None
     min_cells: Option<u64> = .None
+    min_rounds: Option<u64> = .None
     json: str = ""
     compare: str = ""
     quiet: bool = false
@@ -24,6 +25,8 @@ priv fn options_for(gates: std.json.Value, measured: Vec<str>, opts: Options) ->
     if !(level > 0.0 && level < 1.0) { fail AnalysisError { detail: "confidence level must be between 0 and 1" } }
     let inconclusive = get(gates, "inconclusive")
     if opts.min_cells is .Some(minimum) { put(mut inconclusive, "min_cells", uint(minimum)) }
+    if opts.min_rounds is .Some(minimum) { put(mut inconclusive, "min_rounds", uint(minimum)) }
+    let budgets = get(gates, "budgets")
     let gated = names(get(gates, "gated"))
     if gated.is_empty() {
         for arm in measured {
@@ -34,7 +37,7 @@ priv fn options_for(gates: std.json.Value, measured: Vec<str>, opts: Options) ->
     Settings {
         baseline: move baseline, floor: field(gates, "floor"), gated: move gated,
         primary: field(metrics, "primary"), secondary: names(get(metrics, "secondary")),
-        limits: get(gates, "limits"), inconclusive: move inconclusive, level: level,
+        limits: get(gates, "limits"), inconclusive: move inconclusive, budgets: move budgets, level: level,
         draws: opts.draws ?? (get(confidence, "bootstrap_draws").as_u64() ?? 1000),
         seed: get(confidence, "seed").as_u64() ?? 20261228,
     }
@@ -139,6 +142,15 @@ priv fn analyze(move records: Vec<Record>, manifest: std.json.Value, gates: std.
     }
     resolve(mut blocks, setup, field(gates, "baseline"))
     resolve(mut aggregate, setup, field(gates, "baseline"))
+    let matched: Vec<str> = []
+    let unmatched: Vec<str> = []
+    for name in keys(setup.budgets) {
+        if name == "default" { continue }
+        if required.contains(name) { matched.push(name.clone()) } else { unmatched.push(name.clone()) }
+    }
+    if !matched.is_empty() {
+        for block in mut aggregate { put(mut block, "gated", boolean(false)) }
+    }
     let verdict = field(integ, "verdict")
     for block in blocks {
         if flag(block, "gated") { verdict = worst(verdict, field(block, "verdict")) }
@@ -156,6 +168,8 @@ priv fn analyze(move records: Vec<Record>, manifest: std.json.Value, gates: std.
         ("gates", obj([("baseline", string(setup.baseline)), ("floor", get(gates, "floor")),
                        ("gated", strings(setup.gated)), ("limits", setup.limits.clone()),
                        ("inconclusive", setup.inconclusive.clone()), ("metrics", get(gates, "metrics")),
+                       ("budgets", get(gates, "budgets")), ("delegated", strings(matched)),
+                       ("unmatched_budgets", strings(unmatched)),
                        ("confidence", obj([("level", real(setup.level, 1e12)), ("draws", uint(setup.draws)), ("seed", uint(setup.seed))]))])),
         ("arms", array(move arm_output)),
         ("cells", obj([("records", uint(record_count)), ("groups", uint(cells.len())), ("unstable", uint(equal.unstable)),
@@ -170,6 +184,12 @@ priv fn analyze(move records: Vec<Record>, manifest: std.json.Value, gates: std.
     ])
 }
 
+priv fn comparable(report: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = items(get(report, "aggregate"))
+    for block in items(get(report, "by_workload")) { out.push(block.clone()) }
+    out
+}
+
 priv fn compare(current: std.json.Value, previous: std.json.Value, gates: std.json.Value) -> std.json.Value {
     let drift: Vec<std.json.Value> = []
     let a = get(current, "identity")
@@ -182,18 +202,19 @@ priv fn compare(current: std.json.Value, previous: std.json.Value, gates: std.js
         }
     }
     let prior: Map<(str, str), std.json.Value> = Map.new()
-    for block in items(get(previous, "aggregate")) {
+    for block in comparable(previous) {
         prior.insert((field(block, "arm"), field(block, "workload")), block.clone())
     }
     let changes: Vec<std.json.Value> = []
     let verdict = "PASS"
-    let reg = get(gates, "regression")
-    for block in items(get(current, "aggregate")) {
+    let budgets = get(gates, "budgets")
+    for block in comparable(current) {
         let arm = field(block, "arm")
         let workload = field(block, "workload")
         let .Some(ref_block) = prior.shift_remove((arm.clone(), workload.clone())) else { continue }
         let now = get(block, "overhead_pct")
         let was = get(ref_block, "overhead_pct")
+        let reg = budget_section(budgets, get(gates, "regression"), "regression", workload)
         let deltas = object()
         let flags: Vec<str> = []
         for (q, _) in QUANTILES {
@@ -214,9 +235,9 @@ priv fn compare(current: std.json.Value, previous: std.json.Value, gates: std.js
                 flags.push("throughput -${decimal(drop, 3, false)}% since the reference run (> ${shown(get(reg, "throughput_delta_pct_max"))}%)")
             }
         }
-        if !flags.is_empty() { verdict = "FAIL" }
-        changes.push(obj([("arm", string(arm)), ("workload", string(workload)), ("deltas_pp", move deltas),
-                          ("flags", strings(flags))]))
+        if !flags.is_empty() && flag(block, "gated") { verdict = "FAIL" }
+        changes.push(obj([("arm", string(arm)), ("workload", string(workload)), ("gated", boolean(flag(block, "gated"))),
+                          ("deltas_pp", move deltas), ("flags", strings(flags))]))
     }
     let missing: Vec<str> = []
     for (arm, workload) in prior.keys_view() { missing.push("$arm $workload") }

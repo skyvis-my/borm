@@ -65,7 +65,8 @@ pub struct TimeZ {
 /// so `months` and `days` stay separate from the clock part, exactly as `interval` stores them.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct Interval {
-    /// Clock time in microseconds.
+    /// Clock time in microseconds, which is not capped at a day: an `interval` of `25 hours` keeps
+    /// `90000000000` here and prints `25:00:00` rather than borrowing a day from [`Interval.days`].
     pub micros: i64
     /// Days.
     pub days: i64
@@ -225,6 +226,10 @@ pub fn Interval.microseconds(v: Interval) -> i64 {
 }
 
 /// `1 year 2 mons 3 days 04:05:06`, the spelling this package writes; see the README.
+///
+/// Every [`Interval`] has a text that reads back as itself, including a negative clock
+/// (`-00:01:00` is minus one minute) and one longer than a day, so a value that leaves as text
+/// arrives with the same three fields.
 pub fn Interval.text(v: Interval) -> str {
     let out = std.bytes.Bytes.new()
     push_interval_text(mut out, v)
@@ -408,17 +413,21 @@ priv fn push_instant_text(mut out: std.bytes.Bytes, i: Instant, offset: i64) fai
 }
 
 /// `HH:MM:SS[.ffffff]`, with a leading `-` when the count is negative.
+///
+/// The hour group is the whole hour count, so an `interval` clock past a day prints `25:00:00`
+/// rather than a clock reading, and `clock_from_text` has to accept that back.
 priv fn push_hms(mut out: std.bytes.Bytes, micros: i64) {
-    let v = if micros < 0 { 0 - micros } else { micros }
-    if micros < 0 {
+    let neg = micros < 0
+    let v = us_magnitude(micros)
+    if neg {
         out.push_byte('-')
     }
-    put_group(mut out, (v / USEC_PER_HOUR).to_u64(), 2)
+    put_group(mut out, v / USEC_PER_HOUR.to_u64(), 2)
     out.push_byte(':')
-    put_group(mut out, ((v / USEC_PER_MIN) % 60).to_u64(), 2)
+    put_group(mut out, (v / USEC_PER_MIN.to_u64()) % 60, 2)
     out.push_byte(':')
-    put_group(mut out, ((v / USEC_PER_SEC) % 60).to_u64(), 2)
-    let frac = v % USEC_PER_SEC
+    put_group(mut out, (v / USEC_PER_SEC.to_u64()) % 60, 2)
+    let frac = v % USEC_PER_SEC.to_u64()
     if frac > 0 {
         out.push_byte('.')
         let text = std.text.show(frac)
@@ -426,6 +435,12 @@ priv fn push_hms(mut out: std.bytes.Bytes, micros: i64) {
         let end = last_non_zero(wide)
         out.push_str(wide[0..end])
     }
+}
+
+/// How far `micros` is from zero, unsigned because the largest count an `interval` clock carries is
+/// `i64.MIN`, whose size no positive `i64` holds.
+priv fn us_magnitude(micros: i64) -> u64 {
+    if micros < 0 { std.u64.MAX - micros.to_u64() + 1 } else { micros.to_u64() }
 }
 
 /// `+HH`, `+HH:MM` or `+HH:MM:SS`, the way a zone offset is printed.
@@ -625,31 +640,60 @@ priv fn num_of(s: str, fmt: Format, kind: Kind, at: u64) -> i64 fails { Bad } {
 }
 
 /// `HH:MM:SS[.ffffff]` as microseconds, with `24:00:00` only for a bare `time`.
+///
+/// A `time`, `timestamp` or `timetz` clock is a reading of one, so it stays inside a day and cannot
+/// be signed. An `interval` clock is a span: the leading `-` belongs to the whole of it, which is
+/// how `-00:01:00` means minus a minute instead of losing its sign, and it may run past a day.
 priv fn clock_from_text(s: str, fmt: Format, at: u64, kind: Kind) -> i64 fails { Bad } {
-    let parts = owned_split(s, ":")
+    let signed = kind == Kind.Interval && (s.starts_with("-") || s.starts_with("+"))
+    let neg = signed && s.starts_with("-")
+    let body = if signed { s[1..s.len()].clone() } else { s.clone() }
+    let head = if signed { at + 1 } else { at }
+    let parts = owned_split(body, ":")
     if parts.len() < 2 || parts.len() > 3 {
         fail Bad { why: .Date, kind: kind, format: fmt, offset: at, len: s.len(), note: "expected HH:MM:SS" }
     }
-    let h_at = at + parts[0].len() + 1
+    let h_at = head + parts[0].len() + 1
     let s_at = h_at + parts[1].len() + 1
-    let hour = num_of(parts[0], fmt, kind, at)?
+    let hour = num_of(parts[0], fmt, kind, head)?
     let minute = num_of(parts[1], fmt, kind, h_at)?
     let secs: i64 = 0
     let micro: i64 = 0
     if parts.len() == 3 {
         let tail = parts[2]
         let dot = point_at(tail)
-        let whole: Option<i64> = try num_of(tail[0..dot], fmt, kind, s_at)
-        secs = whole ?? 0
+        secs = num_of(tail[0..dot], fmt, kind, s_at)?
         if dot < tail.len() {
             micro = frac_us(tail[dot + 1..tail.len()], fmt, kind, s_at + dot + 1)?
         }
+    }
+    if kind == Kind.Interval {
+        check_field(hour, 0, std.i64.MAX / USEC_PER_HOUR, kind, "hour")?
+        check_field(minute, 0, 59, kind, "minute")?
+        check_field(secs, 0, 59, kind, "second")?
+        check_field(micro, 0, 999999, kind, "microsecond")?
+        return span_from_fields(hour, minute, secs, micro, neg, fmt, head)?
     }
     let hi = if kind == Kind.Time { 24 } else { 23 }
     check_field(hour, 0, hi, kind, "hour")?
     check_field(minute, 0, 59, kind, "minute")?
     check_field(secs, 0, 59, kind, "second")?
     clock_to_micros(hour, minute, secs, micro)
+}
+
+/// An `interval` clock from fields that are each within their own range, summed as a magnitude so
+/// that the text `push_hms` writes for `i64.MIN` microseconds reads back as `i64.MIN`.
+priv fn span_from_fields(hour: i64, minute: i64, second: i64, micro: i64, neg: bool, fmt: Format, at: u64) -> i64 fails { Bad } {
+    let h_us = hour.to_u64() * USEC_PER_HOUR.to_u64()
+    let m_us = minute.to_u64() * USEC_PER_MIN.to_u64()
+    let s_us = second.to_u64() * USEC_PER_SEC.to_u64()
+    let mag = h_us + m_us + s_us + micro.to_u64()
+    let cap = if neg { std.i64.MAX.to_u64() + 1 } else { std.i64.MAX.to_u64() }
+    if mag > cap {
+        fail Bad { why: .Range, kind: .Interval, format: fmt, offset: at, got: mag, want: cap, note: "clock is longer than an interval holds" }
+    }
+    let out = if !neg { mag.to_i64() } else if mag == cap { std.i64.MIN } else { 0 - mag.to_i64() }
+    out
 }
 
 /// The fractional run of a second field, `5` meaning `500000` microseconds.
@@ -764,6 +808,8 @@ priv fn space_at(s: str, from: u64) -> u64 {
 }
 
 /// `1 year 2 mons 3 days 04:05:06`, and the ISO 8601 form `P1Y2M3DT4H5M6S`.
+///
+/// The clock part carries its own `-`, as `-1 days -01:00:00`, and may hold more than a day.
 priv fn interval_from_text(s: str, fmt: Format) -> Interval fails { Bad } {
     let body = s.trim()
     if body.is_empty() {
@@ -819,7 +865,7 @@ priv fn interval_from_iso(s: str, fmt: Format) -> Interval fails { Bad } {
         iso_scan(body[at_t + 1..body.len()], mut out, fmt, true)?
     }
     if neg {
-        Interval { micros: 0 - out.micros, days: 0 - out.days, months: 0 - out.months }
+        Interval { micros: flip_us(out.micros, fmt)?, days: 0 - out.days, months: 0 - out.months }
     } else {
         out
     }
@@ -849,7 +895,7 @@ priv fn iso_scan(s: str, mut v: Interval, fmt: Format, is_time: bool) fails { Ba
 
 priv fn add_iso(mut v: Interval, tok: str, unit: u8, fmt: Format, is_time: bool) fails { Bad } {
     if unit == 'S' && is_time {
-        v.micros += secs_us(tok, fmt)?
+        v.micros = add_us(v.micros, secs_us(tok, fmt)?, fmt)?
         return
     }
     let n = num_of(tok, fmt, .Interval, 0)?
@@ -862,12 +908,45 @@ priv fn add_iso(mut v: Interval, tok: str, unit: u8, fmt: Format, is_time: bool)
     } else if unit == 'W' && !is_time {
         v.days += n * 7
     } else if unit == 'H' && is_time {
-        v.micros += n * USEC_PER_HOUR
+        v.micros = add_us(v.micros, scale_us(n, USEC_PER_HOUR, fmt)?, fmt)?
     } else if unit == 'M' && is_time {
-        v.micros += n * USEC_PER_MIN
+        v.micros = add_us(v.micros, scale_us(n, USEC_PER_MIN, fmt)?, fmt)?
     } else {
         fail Bad { why: .Date, kind: .Interval, format: fmt, note: "unknown ISO 8601 unit" }
     }
+}
+
+/// `n` of a microsecond unit, reported rather than trapped when the product leaves an `i64`, which
+/// an ISO hour or minute field asks for as soon as the number token outgrows the range.
+priv fn scale_us(n: i64, unit: i64, fmt: Format) -> i64 fails { Bad } {
+    let hi = std.i64.MAX / unit
+    if n > hi || n < 0 - hi {
+        fail bad_span(fmt, n)
+    }
+    n * unit
+}
+
+/// `a + b` microseconds, reported rather than trapped when the sum leaves an `i64`.
+priv fn add_us(a: i64, b: i64, fmt: Format) -> i64 fails { Bad } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail bad_span(fmt, a)
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail bad_span(fmt, a)
+    }
+    a + b
+}
+
+/// `0 - v`, reporting the one count whose size no `i64` holds instead of trapping on it.
+priv fn flip_us(v: i64, fmt: Format) -> i64 fails { Bad } {
+    if v == std.i64.MIN {
+        fail bad_span(fmt, v)
+    }
+    0 - v
+}
+
+priv fn bad_span(fmt: Format, got: i64) -> Bad {
+    Bad { why: .Range, kind: .Interval, format: fmt, got: got.to_u64(), note: "interval is too long to hold in microseconds" }
 }
 
 priv fn secs_us(tok: str, fmt: Format) -> i64 fails { Bad } {

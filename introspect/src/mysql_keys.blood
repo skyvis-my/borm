@@ -1,0 +1,43 @@
+namespace bf_introspect
+
+priv fn mysql_keys_ctes() -> str {
+    """
+mysql_key_fk_ref AS (
+    SELECT k.TABLE_NAME AS tbl, k.CONSTRAINT_NAME AS name,
+           MAX(IF(k.REFERENCED_TABLE_SCHEMA = k.TABLE_SCHEMA, '', k.REFERENCED_TABLE_SCHEMA)) AS ref_schema, MAX(k.REFERENCED_TABLE_NAME) AS ref_tbl,
+           CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(k.COLUMN_NAME)
+                ORDER BY k.ORDINAL_POSITION SEPARATOR ','), ']') AS JSON) AS cols,
+           CAST(CONCAT('[', GROUP_CONCAT(JSON_QUOTE(k.REFERENCED_COLUMN_NAME)
+                ORDER BY k.ORDINAL_POSITION SEPARATOR ','), ']') AS JSON) AS ref_cols,
+           GROUP_CONCAT(CONCAT('`', REPLACE(k.COLUMN_NAME, '`', '``'), '`')
+                ORDER BY k.ORDINAL_POSITION SEPARATOR ', ') AS col_ddl,
+           GROUP_CONCAT(CONCAT('`', REPLACE(k.REFERENCED_COLUMN_NAME, '`', '``'), '`')
+                ORDER BY k.ORDINAL_POSITION SEPARATOR ', ') AS ref_ddl,
+           COALESCE(MAX(r.DELETE_RULE), 'NO ACTION') AS on_delete,
+           COALESCE(MAX(r.UPDATE_RULE), 'NO ACTION') AS on_update
+    FROM information_schema.KEY_COLUMN_USAGE k
+    JOIN tables t ON t.sch = k.TABLE_SCHEMA AND t.tbl = k.TABLE_NAME
+    LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+           ON r.CONSTRAINT_SCHEMA = k.TABLE_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+    WHERE k.REFERENCED_TABLE_NAME IS NOT NULL
+    GROUP BY k.TABLE_NAME, k.CONSTRAINT_NAME
+), mysql_key_fk_object AS (
+    SELECT f.tbl, f.name, JSON_OBJECT(
+        'name', f.name, 'columns', f.cols,
+        'referencedSchema', f.ref_schema, 'referencedTable', f.ref_tbl, 'referencedColumns', f.ref_cols,
+        'onUpdate', f.on_update, 'onDelete', f.on_delete, 'match', 'NONE',
+        'deferrable', CAST('false' AS JSON), 'deferred', CAST('false' AS JSON),
+        'definition', CONCAT(
+            'CONSTRAINT ', '`', REPLACE(f.name, '`', '``'), '`',
+            ' FOREIGN KEY (', f.col_ddl, ') REFERENCES',
+            ' `', REPLACE(f.ref_tbl, '`', '``'), '` (', f.ref_ddl, ')',
+            IF(f.on_delete = 'NO ACTION', '', CONCAT(' ON DELETE ', f.on_delete)),
+            IF(f.on_update = 'NO ACTION', '', CONCAT(' ON UPDATE ', f.on_update)))
+    ) AS entry
+    FROM mysql_key_fk_ref f
+), mysql_keys AS (
+    SELECT tbl, CAST(CONCAT('[', GROUP_CONCAT(entry ORDER BY name SEPARATOR ','), ']') AS JSON) AS items
+    FROM mysql_key_fk_object GROUP BY tbl
+)
+"""
+}

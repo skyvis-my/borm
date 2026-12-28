@@ -31,7 +31,7 @@ test "type aliases and modifiers resolve to the declared Blood shapes" {
     let unknown = resolve_type("inet", "address", src, mut fallback)
     assert unknown.variant == "Other"
     assert fallback.warnings == 1
-    let array = resolve_type("text[]", "tags", src, mut fallback)
+    let array = resolve_type("uuid[]", "tags", src, mut fallback)
     assert array.variant == "Other"
     assert fallback.items[1].code == "unsupported_type"
 }
@@ -40,6 +40,92 @@ priv fn sample_tables(mut diags: Diagnostics) -> Vec<Table> fails { std.json.Bad
     let tables = r#"{"tables":[{"name":"people","columns":["id integer","name text null"]},{"name":"dogs","columns":["owner bigint","tag bytea"]}]}"#
     let input = Input { source: Source { path: "tables" }, root: std.json.Value.parse(tables)? }
     read_tables(input, mut diags)
+}
+
+priv fn canonical_tables(mut diags: Diagnostics) -> Vec<Table> fails { std.json.Bad } {
+    let input = Input { source: Source { path: "notices.json" }, root: std.json.Value.parse(canonical_doc())? }
+    read_tables(input, mut diags)
+}
+
+priv fn canonical_doc() -> str {
+    r#"{"version":1,"tables":[{"name":"notices","columns":[{"name":"id","type":"integer","nullable":false,"default":null},
+    {"name":"ratio","type":"double_precision","nullable":true,"default":"1.5","defaultKind":"number"},
+    {"name":"code","type":"char(8)","nullable":false,"default":"'A'","defaultKind":"string"},
+    {"name":"seen_at","type":"timestamptz(6)","nullable":true,"default":"NULL","defaultKind":"null"},
+    {"name":"level","type":"enum:public.severity","nullable":false,"default":"current_timestamp","defaultKind":"raw"},
+    {"name":"total","type":"numeric(10,2)","nullable":false,"default":null},
+    {"name":"seq","type":"bigint","nullable":false,"autoIncrement":"always"},
+    {"name":"area","type":"double_precision","nullable":false,"generated":{"mode":"stored","expression":"w * h"}}],
+    "primaryKey":{"name":"notices_id_pk","columns":["id"]},
+    "indexes":[{"name":"notices_code","columns":[{"column":"code"}],"unique":true,"nullsNotDistinct":false}],
+    "foreignKeys":[],"schema":"app","checkConstraints":[{"name":"ck","expression":"total > 0","noInherit":false}]},
+    {"name":"readers","columns":[{"name":"notice","type":"integer","nullable":false,"default":null}],"indexes":[],"foreignKeys":[]}],
+    "schemas":["app"],"enums":[{"name":"severity","values":["low","high"],"schema":"app"}],
+    "views":[{"name":"loud","columns":["id"],"query":"SELECT id FROM notices","materialized":false}]}"#
+}
+
+test "a canonical bf_schema document imports types, nullability and defaults" {
+    let diags = Diagnostics {}
+    let tables = canonical_tables(mut diags)?
+    assert diags.errors == 0
+    assert diags.warnings == 0
+    assert tables.len() == 2
+    let columns = tables[0].columns
+    assert columns.len() == 8
+    assert columns[0].logical.variant == "Integer"
+    assert columns[0].nullable == .Some(false)
+    assert columns[0].default_sql.is_none()
+    assert columns[1].logical.blood == "f64"
+    assert columns[1].nullable == .Some(true)
+    assert columns[1].default_sql == .Some("1.5")
+    assert columns[2].logical.variant == "Text"
+    assert columns[2].default_sql == .Some("'A'")
+    assert columns[3].logical.variant == "TimestampWithZone"
+    assert columns[3].default_sql.is_none()
+    assert columns[4].logical.variant == "Text"
+    assert columns[4].default_sql == .Some("current_timestamp")
+    assert columns[5].logical.expression() == "borm_codegen.LogicalType.Decimal { precision: 10, scale: 2 }"
+    assert columns[6].logical.variant == "BigInt"
+    assert columns[7].nullable == .Some(false)
+    let text = emit_models("notices", tables, "notices.json")
+    assert text.contains("pub ratio: Option<f64>")
+    assert text.contains("pub level: str")
+    assert text.contains(r#"default: .Some("'A'")"#)
+    assert text.contains(r#"Row of table 'notices'"#)
+}
+
+test "generate compiles a bf_schema document straight from disk" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/notices.json", canonical_doc())?
+        assert run(["generate", "--group", "notices", "--tables", "/notices.json", "--out", "/out", "--quiet"]) == 0
+        assert std.sys.Fs.read_text("/out/models.blood")?.contains("pub ratio: Option<f64>")
+        assert std.sys.Fs.read_text("/out/metadata.blood")?.contains("notices_meta()")
+    }
+}
+
+test "an unknown schema version is refused and the simple format is preserved" {
+    let cases: [(str, u64)] = [("2", 1), (r#""1""#, 1), ("1", 0)]
+    for pair in cases {
+        let diags = Diagnostics {}
+        let raw = r#"{"version":$VER,"tables":[{"name":"people","columns":["id integer","name text null"]}]}"#
+        let input = Input { source: Source { path: "people.json" }, root: std.json.Value.parse(raw.replace(r#"$VER"#, pair.0))? }
+        let tables = read_tables(input, mut diags)
+        assert diags.errors == pair.1
+        if pair.1 == 0 {
+            assert tables.len() == 1
+            assert tables[0].columns[1].nullable == .Some(true)
+        } else {
+            assert tables.is_empty()
+            assert diags.items[0].code == "bad_schema_version"
+        }
+    }
+    let simple = Diagnostics {}
+    let bare = Input { source: Source { path: "people.json" }, root: std.json.Value.parse(r#"[{"name":"people","columns":[{"name":"id","type":"bigint","not_null":true},{"name":"score","type":"double precision","default":0}]}]"#)? }
+    let tables = read_tables(bare, mut simple)
+    assert simple.errors == 0
+    assert tables[0].columns[0].nullable == .Some(false)
+    assert tables[0].columns[1].logical.variant == "DoublePrecision"
+    assert tables[0].columns[1].default_sql == .Some("0")
 }
 
 test "compile and emit a new schema with outer joins, aliases, stars, parameters and declared expressions" {
@@ -86,13 +172,16 @@ test "refused queries retain distinct causes" {
     let diags = Diagnostics {}
     let tables = sample_tables(mut diags)?
     let cases = [
+        ("SELECT id FROM people; DELETE FROM people", "unsupported_clause"),
+        ("DELETE FROM people", "unsupported_clause"),
+        ("UPDATE people SET name = NULL RETURNING id", "unsupported_clause"),
         ("SELECT id FROM people WHERE id = $0", "zero_slot"),
         ("SELECT id FROM people WHERE id = $1 AND id = ?", "mixed_placeholder_style"),
         ("SELECT id FROM people WHERE id = ?4", "extra_placeholder"),
         ("SELECT p.id FROM people p FULL JOIN dogs d ON p.id = d.owner", "unsupported_join"),
         ("SELECT missing.* FROM people", "unknown_table_alias"),
         ("SELECT count(id) FROM people", "unlabeled_projection"),
-        ("SELECT count(id) AS total FROM people", "unresolved_projection"),
+        ("SELECT custom_fn(id) AS total FROM people", "unresolved_projection"),
         ("SELECT id FROM people p JOIN people q ON p.id = q.id", "ambiguous_column")
     ]
     for pair in cases {
@@ -211,7 +300,7 @@ test "derived-table and CTE columns accept explicit shapes while right joins loo
         params: [],
         declarations: [
             Column { name: "name", logical: move name },
-            Column { name: "owner", logical: move owner, nullable: .Some(true) }
+            Column { name: "owner", logical: move owner, nullable: .Some(false) }
         ]
     }
     let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
@@ -220,8 +309,8 @@ test "derived-table and CTE columns accept explicit shapes while right joins loo
     }
     assert diags.items.is_empty()
     assert compiled.projections[0].nullable
-    assert !compiled.projections[1].nullable
-    assert compiled.projections[2].nullable
+    assert compiled.projections[1].nullable
+    assert !compiled.projections[2].nullable
 }
 
 test "a corrupt manifest and a no-prune run never delete foreign files" {
@@ -260,4 +349,50 @@ test "MySQL CLI output uses anonymous markers and binds repeated owned values in
         assert standard.contains(r"SELECT $2 AS first, $1 AS second, $2 AS third, '$1?' AS literal")
         assert standard.contains("SELECT ?2 AS first, ?1 AS second, ?2 AS third")
     }
+}
+test "CTE and derived tables retain nullable fields and LEFT JOIN widens the derived key" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let query = Query { name: "chain", params: [], declarations: [],
+        sql: "WITH names AS (SELECT id, name FROM people) SELECT n.id, n.name, x.owner FROM names n LEFT JOIN (SELECT owner FROM dogs) x ON n.id = x.owner" }
+    let .Some(result) = compile_query(query, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert diags.errors == 0
+    assert !result.projections[0].nullable
+    assert result.projections[1].nullable
+    assert result.projections[2].nullable && result.projections[2].logical.variant == "BigInt"
+}
+
+test "aggregate shapes are inferred and qualified arguments must be in scope" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let q = Query { name: "stats", sql: "SELECT count(*) AS n, min(p.id) AS first_id, max(p.name) AS last_name, coalesce(p.name, 'guest') AS label FROM people p", params: [], declarations: [] }
+    let .Some(result) = compile_query(q, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert !result.projections[0].nullable && result.projections[0].logical.variant == "BigInt"
+    assert result.projections[1].nullable && result.projections[1].logical.variant == "Integer"
+    assert result.projections[2].nullable && !result.projections[3].nullable
+    q.sql = "SELECT max(x.id) AS n FROM people p"
+    assert compile_query(q, tables, "queries", mut diags).is_none()
+    assert diags.items[0].code == "unknown_table_alias"
+}
+
+test "static writes infer the returning shape and record their target" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    for sql in ["INSERT INTO people (id, name) VALUES (1, 'Ada') RETURNING id, name", "DELETE FROM people WHERE id = 1 RETURNING id, name"] {
+        let query = Query { name: "write_people", sql: sql.clone(), params: [], declarations: [] }
+        let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
+            assert false
+            return
+        }
+        assert compiled.write.target == "people"
+        assert compiled.projections.len() == 2
+        assert compiled.projections[1].nullable
+    }
+    assert diags.errors == 0
 }

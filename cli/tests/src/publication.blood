@@ -1,0 +1,59 @@
+namespace bf_cli_checks
+
+/// A generation publishes its SQL, snapshot, checksum sidecar, and journal entry as one
+/// unit: an interrupted run leaves nothing half-written behind and the same command works.
+fn publication(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
+    init(p)?
+    let journal_file = "migrations/meta/_journal.json"
+    let journal_before = read(p, journal_file)?
+    expect(std.json.Value.parse(journal_before)?.get("entries")?.len() == 0, "init seeded the journal with an entry")?
+
+    let sidecar = "migrations/meta/checksums.json"
+    std.sys.Fs.make_dir_all(std.path.join(p.root, sidecar))?
+    let refused = json_run(p, 1, ["generate", "--name", "published"])?
+    expect(refused.encode().contains("checksums"), "a blocked publication did not report the sidecar it could not write")?
+    expect(exists(p, sidecar)?, "a blocked publication displaced the checksums.json obstruction")?
+    let partials: Vec<str> = []
+    for directory in ["migrations", "migrations/meta", "migrations/_borm_pending", "migrations/meta/_borm_pending"] {
+        let found = listing(p, directory)?
+        for name in found {
+            if name.contains("published") || name.contains("snapshot") { partials.push("$directory/$name") }
+        }
+    }
+    expect(partials.is_empty(), "an interrupted publication left ${std.text.join(partials, ", ")} behind")?
+    expect(read(p, journal_file)? == journal_before, "an interrupted publication rewrote the journal")?
+
+    std.sys.Fs.remove_tree(std.path.join(p.root, sidecar))?
+    expect(!exists(p, sidecar)?, "the checksums.json obstruction survived removal")?
+    let made = json_run(p, 0, ["generate", "--name", "published"])?
+    expect(made.get("changed")?.as_bool() == .Some(true), "the retried publication reported no changes")?
+    expect(made.get("tag")?.as_str() == .Some("0000_published"), "the retried publication used another tag")?
+    expect(read(p, "migrations/0000_published.sql")?.contains("statement-breakpoint"), "the retried publication omitted the statement breakpoint")?
+    expect(!exists(p, "migrations/meta/_pending.json")?, "the completed publication left its pending marker behind")?
+    let snapshot = std.json.Value.parse(read(p, "migrations/meta/0000_snapshot.json")?)?
+    expect(snapshot.get("dialect")?.as_str() == .Some("sqlite"), "the retried publication stored a snapshot for another dialect")?
+    let checksums = std.json.Value.parse(read(p, sidecar)?)?
+    let digest = checksums.get("files")?.get("0000_published.sql")?.as_str()
+    expect(digest.is_some(), "the retried publication recorded no checksum")?
+    let journal = std.json.Value.parse(read(p, journal_file)?)?
+    expect(journal.get("entries")?.len() == 1, "the retried publication did not record exactly one journal entry")?
+    let entry = journal.get("entries")?.at(0)?
+    expect(entry.get("tag")?.as_str() == .Some("0000_published"), "the journal entry names another migration")?
+    expect(entry.get("checksum")?.as_str() == digest, "the journal checksum differs from the checksum sidecar")?
+
+    let _ = json_run(p, 0, ["check"])?
+    let _ = json_run(p, 0, ["status"])?
+    let _ = json_run(p, 0, ["verify"])?
+    let idle = json_run(p, 0, ["generate", "--name", "idle"])?
+    expect(idle.get("changed")?.as_bool() == .Some(false), "a completed publication generated again")?
+    expect(!exists(p, "migrations/0001_idle.sql")?, "a no-op publication wrote a migration")?
+}
+
+/// Names in one project folder, empty when the folder was never created.
+priv fn listing(p: Project, relative: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(std.path.join(p.root, relative)) ?? []
+    for entry in entries { names.push(entry.name.clone()) }
+    names
+}

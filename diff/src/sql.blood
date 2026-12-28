@@ -63,6 +63,9 @@ priv fn is_single_key(table: Table, column: Column) -> bool {
 }
 
 priv fn column_sql(dialect: Dialect, table: Table, column: Column, inline_primary: bool) -> str {
+    if dialect == .MySQL {
+        return mysql_column_definition(table, column, inline_primary)
+    }
     let declared = emit_type(dialect, column)
     let definition = "${quote(dialect, column.name)} $declared"
     let rowid = inline_primary && dialect == .SQLite && is_single_key(table, column)
@@ -79,6 +82,32 @@ priv fn column_sql(dialect: Dialect, table: Table, column: Column, inline_primar
         definition.push(" NOT NULL")
     }
     definition
+}
+
+priv fn mysql_column_definition(table: Table, column: Column, inline_primary: bool) -> str {
+    let auto = column.generated_sql.is_empty() && is_auto(.MySQL, column)
+    let definition = "${quote(.MySQL, column.name)} ${canonical_type(.MySQL, column.declared)}"
+    if !column.generated_sql.is_empty() { definition.push(" ${column.generated_sql}") }
+    if !column.nullable || auto { definition.push(" NOT NULL") }
+    else if column.generated_sql.is_empty() { definition.push(" NULL") }
+    if auto {
+        definition.push(" AUTO_INCREMENT")
+    } else if column.generated_sql.is_empty() && !column.default_sql.is_empty() {
+        definition.push(" DEFAULT ${column.default_sql}")
+    }
+    if inline_primary && is_single_key(table, column) {
+        definition.push(" PRIMARY KEY")
+    }
+    definition
+}
+
+priv fn mysql_modify_sql(table: Table, before_name: str, column: Column) -> str {
+    let alter = alter_table(.MySQL, table)
+    let definition = mysql_column_definition(table, column, false)
+    if same_name(before_name, column.name) {
+        return "$alter MODIFY COLUMN $definition"
+    }
+    "$alter CHANGE COLUMN ${quote(.MySQL, before_name)} $definition"
 }
 
 priv fn foreign_sql(dialect: Dialect, table: Table, fk: ForeignKey) -> str {
@@ -125,7 +154,8 @@ priv fn alter_column(dialect: Dialect, table: Table, name: str) -> str {
 priv fn create_index_sql(dialect: Dialect, table: Table, index: Index) -> str {
     let unique = if index.unique { "UNIQUE " } else { "" }
     let predicate = if index.predicate.is_empty() { "" } else { " WHERE ${index.predicate}" }
-    "CREATE ${unique}INDEX ${quote(dialect, index.name)} ON ${qualify(dialect, table, table.name)} (${quoted_names(dialect, index.columns)})$predicate"
+    let parts = if dialect == .MySQL && !index.parts.is_empty() { index.parts.clone() } else { quoted_names(dialect, index.columns) }
+    "CREATE ${unique}INDEX ${quote(dialect, index.name)} ON ${qualify(dialect, table, table.name)} ($parts)$predicate"
 }
 
 priv fn create_index(mut changes: Vec<Change>, dialect: Dialect, table: Table, index: Index, why: str) {
@@ -137,7 +167,8 @@ priv fn create_index(mut changes: Vec<Change>, dialect: Dialect, table: Table, i
 }
 
 priv fn drop_index(mut changes: Vec<Change>, dialect: Dialect, table: Table, index: Index, why: str, destructive: bool) {
-    step(mut changes, "contract", "drop_index", table.name, "DROP INDEX ${quote(dialect, index.name)}", destructive, why)
+    let target = if dialect == .MySQL { " ON ${quote(dialect, table.name)}" } else { "" }
+    step(mut changes, "contract", "drop_index", table.name, "DROP INDEX ${quote(dialect, index.name)}$target", destructive, why)
 }
 
 priv fn add_foreign(mut changes: Vec<Change>, table: Table, fk: ForeignKey, why: str) {
@@ -188,8 +219,36 @@ priv fn after_rebuild(mut changes: Vec<Change>) {
         "restore referential enforcement")
 }
 
+priv fn carries(triggers: [Trigger], name: str) -> bool {
+    for trigger in triggers {
+        if same_name(trigger.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trigger_names(triggers: [Trigger]) -> Vec<str> {
+    let out: Vec<str> = []
+    for trigger in triggers {
+        out.push(trigger.name.clone())
+    }
+    out
+}
+
+/// SQLite drops a table's triggers with the table, so a rebuild can only run when every
+/// trigger the old table carries is re-declared on the new one and recreated after the swap.
 priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, pairs: [ColumnPair], dropped: [u64],
-                       keys: Vec<str>, reasons: Vec<str>) {
+                       keys: Vec<str>, reasons: Vec<str>) fails { Error } {
+    let lost: Vec<str> = []
+    for trigger in source.triggers {
+        if !carries(target.triggers, trigger.name) {
+            lost.push(trigger.name.clone())
+        }
+    }
+    if !lost.is_empty() {
+        fail invalid("cannot rebuild table '${target.name}': SQLite drops the trigger(s) ${std.text.join(lost, ", ")} with the old table and '${target.name}' does not re-declare them, so the rebuild would silently lose their logic. Re-declare each one under \"triggers\" so the plan can recreate it, or move this change to custom SQL.")
+    }
     let staging = "new_${target.name}"
     let loss: Vec<str> = []
     let names: Vec<str> = []
@@ -201,6 +260,9 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
     }
     if !keys.is_empty() {
         loss.push("${std.text.join(keys, "; ")} stop being enforced by the rebuilt table.")
+    }
+    if !target.triggers.is_empty() {
+        loss.push("Triggers ${std.text.join(trigger_names(target.triggers), ", ")} are dropped with the old table and recreated after the swap.")
     }
     let destructive = !loss.is_empty()
     let warning = if destructive { " ${std.text.join(loss, " ")}" } else { "" }
@@ -232,5 +294,9 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
     for index in target.indexes {
         step(mut changes, "post", "create_index", target.name, create_index_sql(.SQLite, target, index), destructive,
             "$reason: indexes are dropped with the old table and must be recreated.")
+    }
+    for trigger in target.triggers {
+        step(mut changes, "post", "rebuild_trigger", target.name, trigger.sql.clone(), destructive,
+            "$reason: '${trigger.name}' was dropped with the old table, so it is recreated against the rebuilt one.")
     }
 }

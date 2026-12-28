@@ -17,6 +17,17 @@ pub struct Projection {
     origin: str = ""
 }
 
+/// What a write statement puts on the wire: the target table, the columns it supplies values for,
+/// how many VALUES rows it carries and, for an upsert, which conflict action it takes.
+@derive(Eq)
+pub struct Mutation {
+    statement: str = "select"
+    target: str = ""
+    action: str = ""
+    writes: Vec<str> = []
+    rows: u64 = 0
+}
+
 pub struct CompiledQuery {
     source: str
     query: Query
@@ -25,6 +36,7 @@ pub struct CompiledQuery {
     sqlite: str
     markers: Vec<Marker>
     scope: Scope
+    write: Mutation = Mutation {}
 }
 
 pub fn compile_query(query: Query, tables: [Table], path: str, mut diags: Diagnostics) -> Option<CompiledQuery> {
@@ -33,8 +45,32 @@ pub fn compile_query(query: Query, tables: [Table], path: str, mut diags: Diagno
     if !check_slots(query, scanned.markers, src, mut diags) {
         return .None
     }
-    let scope = read_scope(scanned.tokens, tables, src, mut diags)
-    let .Some(projections) = read_projections(query, scanned.tokens, scope, tables, src, mut diags) else { return .None }
+    for i in 0..scanned.tokens.len() {
+        if scanned.tokens[i].text == ";" && i + 1 < scanned.tokens.len() {
+            refuse(scanned.tokens, i + 1, src, "contains multiple statements", "declare one query per entry", mut diags)
+            return .None
+        }
+    }
+    let kind = statement_kind(scanned.tokens)
+    if !kind.is_empty() {
+        let .Some((projections, write)) = read_mutation(query, scanned.tokens, kind, tables, scanned.markers, src, mut diags) else { return .None }
+        return .Some(CompiledQuery {
+            source: path.clone(),
+            query: query.clone(),
+            projections: move projections,
+            postgres: bake(query.sql, scanned.markers, "$"),
+            sqlite: bake(query.sql, scanned.markers, "?"),
+            markers: move scanned.markers,
+            scope: Scope {}, write: move write
+        })
+    }
+    if find_word(scanned.tokens, "select", 0) >= scanned.tokens.len() {
+        let offset: Option<u64> = if scanned.tokens.is_empty() { .None } else { .Some(scanned.tokens[0].start) }
+        diags.add("error", "unsupported_statement", "${src.context} is not a SELECT, INSERT, UPDATE or DELETE statement", src, offset, "the generator bakes static reads and writes only; anything else belongs in the dynamic path")
+        return .None
+    }
+    let (scope, local) = select_scope(scanned.tokens, tables, src, mut diags)
+    let .Some(projections) = read_projections(query, scanned.tokens, scope, local, src, mut diags) else { return .None }
     .Some(CompiledQuery {
         source: path.clone(),
         query: query.clone(),
@@ -236,8 +272,6 @@ priv fn plain_path(tokens: [Token]) -> Vec<str> {
 }
 
 priv fn read_projections(query: Query, tokens: [Token], scope: Scope, tables: [Table], src: Source, mut diags: Diagnostics) -> Option<Vec<Projection>> {
-    let out: Vec<Projection> = []
-    let consumed: Set<str> = Set.new()
     let head = find_word(tokens, "select", 0)
     if head >= tokens.len || head + 1 == tokens.len {
         diags.add("error", "no_select_list", "${src.context} has no top-level SELECT list to compile", src, .None, "only SELECT queries are generated")
@@ -245,6 +279,15 @@ priv fn read_projections(query: Query, tokens: [Token], scope: Scope, tables: [T
     }
     let start = head + 1
     if tokens[start].word == "distinct" || tokens[start].word == "all" { start += 1 }
+    read_projection_list(query, tokens, start, scope, tables, src, mut diags)
+}
+
+/// Reads a comma-separated column list that starts at `start` and ends at the first top-level
+/// `FROM`, `INTO` or end of statement. Both a SELECT list and a RETURNING list have this shape.
+priv fn read_projection_list(query: Query, tokens: [Token], first: u64, scope: Scope, tables: [Table], src: Source, mut diags: Diagnostics) -> Option<Vec<Projection>> {
+    let start = first
+    let out: Vec<Projection> = []
+    let consumed: Set<str> = Set.new()
     let i = start
     while i <= tokens.len {
         let end = i == tokens.len || (tokens[i].depth == 0 && (tokens[i].word == "from" || tokens[i].word == "into" || tokens[i].text == ";"))
@@ -260,15 +303,21 @@ priv fn read_projections(query: Query, tokens: [Token], scope: Scope, tables: [T
         if end { break }
         i += 1
     }
+    if !tail_declared(query, consumed, out, "SELECT", src, mut diags) { return .None }
+    .Some(move out)
+}
+
+/// A declared column that nothing in the list produces is a shape disagreement, not a hint.
+priv fn tail_declared(query: Query, consumed: Set<str>, out: [Projection], list: str, src: Source, mut diags: Diagnostics) -> bool {
     let leftovers: Vec<str> = []
     for column in query.declarations {
         if !consumed.contains(column.name) { leftovers.push(column.name.clone()) }
     }
     if !leftovers.is_empty() {
-        diags.add("error", "extra_declared_column", "${src.context} declares ${leftovers.len()} column(s) its SELECT list does not produce: ${std.text.join(leftovers, ", ")}", src, .None, "the list projects ${out.len()} column(s)")
-        return .None
+        diags.add("error", "extra_declared_column", "${src.context} declares ${leftovers.len()} column(s) its $list list does not produce: ${std.text.join(leftovers, ", ")}", src, .None, "the list projects ${out.len()} column(s)")
+        return false
     }
-    .Some(move out)
+    true
 }
 
 priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Table], src: Source, mut diags: Diagnostics, mut out: Vec<Projection>, mut consumed: Set<str>) -> bool {
@@ -308,6 +357,7 @@ priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Ta
         } else if count >= 2 && tokens[count - 1].identifier {
             label = unquote(tokens[count - 1].text)
             path = plain_path(tokens[0..count - 1])
+            end = count - 1
         } else {
             let text = tokens[0].text
             diags.add("error", "unlabeled_projection", "${src.context} projects '$text' with no name to bind it to", src, offset, "add an alias: coalesce(bio, '') AS bio")
@@ -328,10 +378,25 @@ priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Ta
             return true
         }
     }
+    let inferred = diags.errors
+    if infer_expression(tokens[0..end], label, scope, tables, src, offset, mut diags) is .Some(proj) {
+        if !validate_projection(proj, query, src, mut consumed, mut diags) { return false }
+        out.push(move proj)
+        return true
+    }
+    if diags.errors > inferred { return false }
+    let qualifier = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
+    let loosened = !qualifier.is_empty() && scope.nullable.contains(qualifier)
     for column in query.declarations {
         if column.name == label {
             consumed.insert(label.clone())
-            out.push(Projection { label: move label, logical: column.logical.clone(), nullable: column.nullable ?? false })
+            let declared = column.nullable ?? false
+            if loosened && !declared {
+                diags.add("error", "projection_nullability_mismatch", "${src.context} declares column '$label' not null, but '$qualifier.$label' arrives through an outer join that can miss a row", src, offset, "make it nullable, or join with INNER instead of LEFT/RIGHT")
+                return false
+            }
+            let origin = if qualifier.is_empty() { label.clone() } else { "$qualifier.$label" }
+            out.push(Projection { label: label.clone(), logical: column.logical.clone(), nullable: declared || loosened, origin: move origin })
             return true
         }
     }
@@ -375,7 +440,18 @@ priv fn project(label: str, col: Column, ref: Reference, scope: Scope) -> Projec
     }
 }
 
+priv fn alias_known(scope: Scope, alias: str) -> bool {
+    for ref in scope.refs {
+        if ref.alias == alias { return true }
+    }
+    false
+}
+
 priv fn resolve_column(label: str, alias: str, name: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Option<Projection> {
+    if !alias.is_empty() && !alias_known(scope, alias) {
+        diags.add("error", "unknown_table_alias", "${src.context} projects '$alias.$name', whose qualifier is not in its FROM clause", src, offset, "aliases in scope: ${aliases(scope)}")
+        return .None
+    }
     let matches: Vec<Projection> = []
     let holders: Vec<str> = []
     let known: Set<str> = Set.new()
@@ -412,6 +488,114 @@ priv fn resolve_column(label: str, alias: str, name: str, scope: Scope, tables: 
     .Some(matches[0].clone())
 }
 
+priv struct Operand {
+    logical: Logical
+    known: bool
+    nullable: bool
+}
+
+priv fn no_logical() -> Logical { Logical { variant: "", blood: "" } }
+
+priv fn count_logical() -> Logical { Logical { variant: "BigInt", blood: "i64" } }
+
+priv fn text_logical() -> Logical { Logical { variant: "Text", blood: "str" } }
+
+priv fn untyped(nullable: bool) -> Operand {
+    Operand { logical: no_logical(), known: false, nullable: nullable }
+}
+
+priv fn origin_text(tokens: [Token], src: Source) -> str {
+    if tokens.len() == 0 || src.text.is_empty() { return "" }
+    let last = tokens[tokens.len() - 1]
+    let stop = last.start + last.text.len()
+    if tokens[0].start >= src.text.len() || stop > src.text.len() { return "" }
+    src.text[tokens[0].start..stop].clone()
+}
+
+priv fn is_call(tokens: [Token]) -> bool {
+    let n = tokens.len()
+    if n < 3 || !tokens[0].identifier || tokens[1].text != "(" || tokens[n - 1].text != ")" { return false }
+    for i in 2..n - 1 {
+        if tokens[i].depth <= tokens[0].depth { return false }
+    }
+    true
+}
+
+priv fn operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Operand {
+    if tokens.len() == 1 && !tokens[0].identifier {
+        let text = tokens[0].text
+        if text.starts_with("'") { return Operand { logical: text_logical(), known: true, nullable: false } }
+        if decimal_digits(text) { return untyped(false) }
+    }
+    if tokens.len() == 2 && tokens[0].text == "-" && !tokens[1].identifier && decimal_digits(tokens[1].text) {
+        return untyped(false)
+    }
+    let path = plain_path(tokens)
+    if path.is_empty() { return untyped(true) }
+    let qualifier = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
+    let name = path[path.len() - 1].clone()
+    if !qualifier.is_empty() && !alias_known(scope, qualifier) {
+        diags.add("error", "unknown_table_alias", "${src.context} reads '$qualifier.$name' inside an expression, whose qualifier is not in its FROM clause", src, offset, "aliases in scope: ${aliases(scope)}")
+        return untyped(true)
+    }
+    let found: Vec<Operand> = []
+    for ref in scope.refs {
+        if !qualifier.is_empty() && ref.alias != qualifier { continue }
+        if table_named(tables, ref.table) is .Some(at) {
+            for col in tables[at].columns {
+                if col.name == name {
+                    found.push(Operand { logical: col.logical.clone(), known: true, nullable: (col.nullable ?? false) || scope.nullable.contains(ref.alias) })
+                }
+            }
+        }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    let _ = resolve_column(name, qualifier, name, scope, tables, src, offset, mut diags)
+    untyped(true)
+}
+
+priv fn operands(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Vec<Operand> {
+    let out: Vec<Operand> = []
+    if tokens.len() == 0 { return out }
+    let base = tokens[0].depth
+    let start: u64 = 0
+    for i in 0..tokens.len() {
+        if tokens[i].depth == base && tokens[i].text == "," {
+            out.push(operand(tokens[start..i], scope, tables, src, offset, mut diags))
+            start = i + 1
+        }
+    }
+    out.push(operand(tokens[start..tokens.len()], scope, tables, src, offset, mut diags))
+    out
+}
+
+priv fn infer_expression(tokens: [Token], label: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Option<Projection> {
+    let origin = origin_text(tokens, src)
+    if is_call(tokens) {
+        let callee = std.text.lower(tokens[0].word)
+        if !contains_word(["count", "min", "max", "coalesce"], callee) { return .None }
+        let args = operands(tokens[2..tokens.len() - 1], scope, tables, src, offset, mut diags)
+        if callee == "count" {
+            return .Some(Projection { label: label.clone(), logical: count_logical(), nullable: false, origin: move origin })
+        }
+        if callee == "min" || callee == "max" {
+            if args.len() != 1 || !args[0].known { return .None }
+            return .Some(Projection { label: label.clone(), logical: args[0].logical.clone(), nullable: true, origin: move origin })
+        }
+        if args.len() < 2 { return .None }
+        let logical = no_logical()
+        let nullable = true
+        for arg in args {
+            if !arg.known || (!logical.variant.is_empty() && logical != arg.logical) { return .None }
+            if logical.variant.is_empty() && arg.known { logical = arg.logical.clone() }
+            if !arg.nullable { nullable = false }
+        }
+        if logical.variant.is_empty() { return .None }
+        return .Some(Projection { label: label.clone(), logical: move logical, nullable: nullable, origin: move origin })
+    }
+    .None
+}
+
 priv fn validate_projection(proj: Projection, query: Query, src: Source, mut consumed: Set<str>, mut diags: Diagnostics) -> bool {
     for col in query.declarations {
         if col.name != proj.label { continue }
@@ -428,4 +612,432 @@ priv fn validate_projection(proj: Projection, query: Query, src: Source, mut con
         return valid
     }
     true
+}
+
+// Static writes. An INSERT, UPDATE, DELETE or ON CONFLICT upsert is compiled against the declared
+// table alone: the statement text is baked as it stands, while the target, the columns it supplies
+// values for and the parameter types are checked here so the binder cannot aim a value at a column
+// that would reject it. A RETURNING list is a projection list over the target table, so it is read
+// by exactly the code a SELECT list uses.
+
+priv fn statement_kind(tokens: [Token]) -> str {
+    if tokens.is_empty() || tokens[0].depth != 0 { return "" }
+    if contains_word(["insert", "update", "delete"], tokens[0].word) { return tokens[0].word.clone() }
+    ""
+}
+
+priv fn refuse(tokens: [Token], at: u64, src: Source, message: str, hint: str, mut diags: Diagnostics) {
+    let offset: Option<u64> = if at < tokens.len { .Some(tokens[at].start) } else if tokens.is_empty() { .None } else { .Some(tokens[tokens.len - 1].start) }
+    diags.add("error", "unsupported_clause", "${src.context} $message", src, offset, hint)
+}
+
+priv fn stray_word(word: str) -> bool {
+    contains_word(["select", "insert", "update", "delete", "with", "table", "values", "using", "order", "group", "having", "limit", "offset", "for", "union", "intersect", "except", "join"], word)
+}
+
+/// Words that end a comma-separated clause. `RETURNING` is a projection list, so a clause that runs
+/// into one has already ended.
+priv fn clause_word(word: str) -> bool {
+    contains_word(["where", "returning", "from", "order", "limit", "offset", "for", "using", "conflict"], word)
+}
+
+priv fn word_end(tokens: [Token], from: u64, words: [str]) -> u64 {
+    for i in from..tokens.len {
+        if tokens[i].depth == 0 && (tokens[i].text == ";" || contains_word(words, tokens[i].word)) { return i }
+    }
+    tokens.len
+}
+
+priv fn clause_end(tokens: [Token], from: u64) -> u64 {
+    word_end(tokens, from, ["returning"])
+}
+
+priv fn list_end(tokens: [Token], from: u64) -> u64 {
+    word_end(tokens, from, ["where", "returning", "from", "order", "limit", "offset", "for", "using"])
+}
+
+/// Index of the `)` that closes the group opened at `at`, or nothing when the group is unbalanced.
+priv fn close_group(tokens: [Token], at: u64) -> Option<u64> {
+    for i in at + 1..tokens.len {
+        if tokens[i].depth > tokens[at].depth { continue }
+        return if tokens[i].text == ")" { .Some(i) } else { .None }
+    }
+    .None
+}
+
+/// Ranges of the comma-separated entries inside `from..to`, where the entries sit at `depth`.
+priv fn item_ranges(tokens: [Token], from: u64, to: u64, depth: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    for i in from..to {
+        if tokens[i].depth == depth && tokens[i].text == "," {
+            out.push((start, i))
+            start = i + 1
+        }
+    }
+    out.push((start, to))
+    out
+}
+
+priv fn marker_at(markers: [Marker], at: u64) -> Option<u64> {
+    for marker in markers {
+        if marker.start == at { return .Some(marker.slot) }
+    }
+    .None
+}
+
+priv fn column_of(table: Table, name: str) -> Option<u64> {
+    for i in 0..table.columns.len() {
+        if table.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn stop_word(word: str) -> bool {
+    contains_word(["as", "set", "values", "where", "returning", "on", "conflict", "using", "from", "into", "group", "order", "having", "limit", "offset", "select", "do", "nothing", "union", "and", "or"], word)
+}
+
+priv fn write_scope(alias: str, table: str) -> Scope {
+    Scope { refs: [Reference { alias: alias.clone(), table: table.clone() }] }
+}
+
+priv fn read_mutation(query: Query, tokens: [Token], kind: str, tables: [Table], markers: [Marker], src: Source, mut diags: Diagnostics) -> Option<(Vec<Projection>, Mutation)> {
+    if kind == "insert" { return read_insert(query, tokens, tables, markers, src, mut diags) }
+    let guard = word_end(tokens, 1, ["where", "returning"])
+    if guard >= tokens.len || tokens[guard].word != "where" {
+        refuse(tokens, guard, src, "requires a WHERE predicate", "use the mutation builder with explicit all-row confirmation for unfiltered writes", mut diags)
+        return .None
+    }
+    if kind == "update" { return read_update(query, tokens, tables, markers, src, mut diags) }
+    read_delete(query, tokens, tables, src, mut diags)
+}
+
+/// `INSERT INTO people (id, name) VALUES ($1, $2), ($3, $4) ON CONFLICT (id) DO UPDATE SET name =
+/// excluded.name RETURNING id`. One column list, one row shape repeated by every VALUES tuple.
+priv fn read_insert(query: Query, tokens: [Token], tables: [Table], markers: [Marker], src: Source, mut diags: Diagnostics) -> Option<(Vec<Projection>, Mutation)> {
+    if tokens.len < 3 || tokens[1].word != "into" {
+        diags.add("error", "unsupported_statement", "${src.context} is not an INSERT the compiler can read", src, .Some(tokens[0].start), "write INSERT INTO <table> (columns) VALUES (values)")
+        return .None
+    }
+    let .Some((found, alias, at)) = read_target(tokens, 2, tables, src, mut diags) else { return .None }
+    let table = tables[found]
+    let cols: Vec<str> = []
+    let i = at
+    if i < tokens.len && tokens[i].depth == 0 && tokens[i].text == "(" {
+        let .Some(close) = close_group(tokens, i) else {
+            refuse(tokens, i, src, "opens a column list it never closes", "balance the parentheses around the column names", mut diags)
+            return .None
+        }
+        let .Some(names) = read_write_columns(tokens, i + 1, close, table, "inserts into", src, mut diags) else { return .None }
+        cols = move names
+        i = close + 1
+    } else {
+        for column in table.columns { cols.push(column.name.clone()) }
+    }
+    if i >= tokens.len || tokens[i].depth != 0 || tokens[i].word != "values" {
+        refuse(tokens, i, src, "takes rows from somewhere other than a VALUES list", "a static write binds VALUES rows; INSERT ... SELECT belongs to the dynamic path", mut diags)
+        return .None
+    }
+    let rows: u64 = 0
+    i += 1
+    while i < tokens.len && tokens[i].depth == 0 && tokens[i].text == "(" {
+        let .Some(close) = close_group(tokens, i) else {
+            refuse(tokens, i, src, "opens a VALUES row it never closes", "balance the parentheses around each row", mut diags)
+            return .None
+        }
+        if !read_values_row(query, tokens, i + 1, close, table, cols, markers, src, mut diags) { return .None }
+        rows += 1
+        i = close + 1
+        if i < tokens.len && tokens[i].depth == 0 && tokens[i].text == "," {
+            i += 1
+            continue
+        }
+        break
+    }
+    if rows == 0 {
+        refuse(tokens, i, src, "says VALUES without giving a row", "write VALUES ($1, $2): one value per column", mut diags)
+        return .None
+    }
+    let action = ""
+    if i < tokens.len && tokens[i].depth == 0 && tokens[i].word == "on" {
+        let .Some((next, chosen)) = read_conflict(query, tokens, i + 1, table, markers, src, mut diags) else { return .None }
+        action = chosen
+        i = next
+    }
+    if i < tokens.len && tokens[i].text != ";" && tokens[i].word != "returning" {
+        refuse(tokens, i, src, "continues with '${tokens[i].text}' after its VALUES rows", "an INSERT ends with ON CONFLICT ..., a RETURNING list, or the statement itself", mut diags)
+        return .None
+    }
+    let .Some(projections) = read_returning(query, tokens, i, write_scope(alias, table.name), tables, src, mut diags) else { return .None }
+    .Some((move projections, Mutation { statement: "insert", target: table.name.clone(), action: move action, writes: move cols, rows: rows }))
+}
+
+/// Each VALUES entry binds a declared parameter, is a literal the server evaluates on its own, or
+/// defers to the column default. A parameter's declared type has to agree with the column it aims at.
+priv fn read_values_row(query: Query, tokens: [Token], at: u64, to: u64, table: Table, cols: [str], markers: [Marker], src: Source, mut diags: Diagnostics) -> bool {
+    let depth = tokens[at].depth
+    let ranges = item_ranges(tokens, at, to, depth)
+    if ranges.len() != cols.len() {
+        diags.add("error", "values_arity_mismatch", "${src.context} gives ${ranges.len()} value(s) for a row of ${cols.len()} column(s)", src, .Some(tokens[at].start), "one value per listed column, in the same order; use DEFAULT where the server fills the value")
+        return false
+    }
+    for k in 0..ranges.len() {
+        let (s, e) = ranges[k]
+        if s == e {
+            diags.add("error", "unsupported_value", "${src.context} leaves '${cols[k]}' without a value", src, .Some(tokens[at].start), "write a parameter, a literal, or DEFAULT")
+            return false
+        }
+        if e - s == 1 && tokens[s].identifier && tokens[s].word == "default" { continue }
+        if e - s == 1 && marker_at(markers, tokens[s].start) is .Some(slot) {
+            let .Some(col) = column_of(table, cols[k]) else { continue }
+            if slot >= 1 && slot <= query.params.len() && !check_write_type(query.params[slot - 1], table.columns[col], tokens[s].start, src, mut diags) { return false }
+            continue
+        }
+        for j in s..e {
+            if tokens[j].word == "select" {
+                diags.add("error", "unsupported_value", "${src.context} fills '${cols[k]}' from a subquery", src, .Some(tokens[s].start), "bind a parameter or write a literal; a row read from another table is not generated statically")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn read_write_columns(tokens: [Token], at: u64, to: u64, table: Table, subject: str, src: Source, mut diags: Diagnostics) -> Option<Vec<str>> {
+    if at >= to {
+        refuse(tokens, at, src, "names no columns", "list at least one column between the parentheses", mut diags)
+        return .None
+    }
+    let ranges = item_ranges(tokens, at, to, tokens[at].depth)
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pair in ranges {
+        let (s, e) = pair
+        if e - s != 1 || !tokens[s].identifier {
+            let offset: Option<u64> = if s < e { .Some(tokens[s].start) } else { .Some(tokens[at].start) }
+            diags.add("error", "unsupported_clause", "${src.context} $subject something that is not a column name", src, offset, "name plain columns; an expression target has no shape the compiler can check")
+            return .None
+        }
+        let name = unquote(tokens[s].text)
+        let .Some(_) = check_write_column(table, name.clone(), tokens[s].start, subject, mut seen, src, mut diags) else { return .None }
+        out.push(move name)
+    }
+    .Some(move out)
+}
+
+/// The columns a SET clause assigns, shared by UPDATE and ON CONFLICT DO UPDATE. The right-hand side
+/// is an expression the server evaluates, so only a direct parameter can be typed here.
+priv fn read_assignments(query: Query, tokens: [Token], at: u64, to: u64, table: Table, markers: [Marker], subject: str, src: Source, mut diags: Diagnostics) -> Option<Vec<str>> {
+    if at >= to {
+        refuse(tokens, at, src, "has an empty SET clause", "assign at least one column: SET name = $1", mut diags)
+        return .None
+    }
+    let ranges = item_ranges(tokens, at, to, tokens[at].depth)
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pair in ranges {
+        let (s, e) = pair
+        if e - s < 3 || !tokens[s].identifier || tokens[s + 1].text != "=" {
+            let offset: Option<u64> = if s < e { .Some(tokens[s].start) } else { .Some(tokens[at].start) }
+            diags.add("error", "unsupported_clause", "${src.context} has a SET entry that is not written as column = expression", src, offset, "assign one plain column per entry; a parenthesised column list is not generated")
+            return .None
+        }
+        let name = unquote(tokens[s].text)
+        let .Some(col) = check_write_column(table, name.clone(), tokens[s].start, subject, mut seen, src, mut diags) else { return .None }
+        let right = s + 2
+        for j in right..e {
+            if tokens[j].word == "select" {
+                diags.add("error", "unsupported_value", "${src.context} sets '$name' from a subquery", src, .Some(tokens[right].start), "bind a parameter, or use an expression over this row such as now() or hits + 1")
+                return .None
+            }
+        }
+        if e - right == 1 && marker_at(markers, tokens[right].start) is .Some(slot) {
+            if slot >= 1 && slot <= query.params.len() && !check_write_type(query.params[slot - 1], table.columns[col], tokens[right].start, src, mut diags) { return .None }
+        }
+        out.push(move name)
+    }
+    .Some(move out)
+}
+
+priv fn check_write_column(table: Table, name: str, at: u64, subject: str, mut seen: Set<str>, src: Source, mut diags: Diagnostics) -> Option<u64> {
+    let .Some(index) = column_of(table, name) else {
+        let known: Vec<str> = []
+        for column in table.columns { known.push(column.name.clone()) }
+        let close = nearest(name, known)
+        let hint = if close.is_empty() {
+            if known.is_empty() { "'${table.name}' declares no columns" } else { "declared columns: ${std.text.join(known, ", ")}" }
+        } else { "did you mean ${std.text.join(close, ", ")}?" }
+        diags.add("error", "unknown_write_column", "${src.context} $subject '$name', which '${table.name}' does not declare", src, .Some(at), hint)
+        return .None
+    }
+    if !seen.insert(name.clone()) {
+        diags.add("error", "duplicate_write_column", "${src.context} $subject '$name' more than once", src, .Some(at), "assign each column once per clause, so one value lands on one column")
+        return .None
+    }
+    .Some(index)
+}
+
+priv fn check_write_type(param: Column, col: Column, at: u64, src: Source, mut diags: Diagnostics) -> bool {
+    if agrees(col.logical, param.logical) { return true }
+    diags.add("error", "write_type_mismatch", "${src.context} binds parameter '${param.name}' as ${param.logical.variant} to column '${col.name}', which is ${col.logical.variant}", src, .Some(at), "the server would reject or coerce the value; declare the parameter with the column's type")
+    false
+}
+
+/// `ON CONFLICT [ (columns) ] [ WHERE predicate ] DO NOTHING | DO UPDATE SET ...`, returning the
+/// index the statement continues at and which action it chose.
+priv fn read_conflict(query: Query, tokens: [Token], at: u64, table: Table, markers: [Marker], src: Source, mut diags: Diagnostics) -> Option<(u64, str)> {
+    if at >= tokens.len || tokens[at].depth != 0 || tokens[at].word != "conflict" {
+        let word = if at < tokens.len { std.text.upper(tokens[at].word) } else { "END" }
+        refuse(tokens, at, src, "uses ON $word rather than ON CONFLICT", "upserts are generated for PostgreSQL's ON CONFLICT ... DO NOTHING and DO UPDATE SET", mut diags)
+        return .None
+    }
+    let i = at + 1
+    if i < tokens.len && tokens[i].depth == 0 && tokens[i].text == "(" {
+        let .Some(close) = close_group(tokens, i) else {
+            refuse(tokens, i, src, "opens a conflict target it never closes", "balance the parentheses around the key columns", mut diags)
+            return .None
+        }
+        let .Some(_) = read_write_columns(tokens, i + 1, close, table, "conflicts on", src, mut diags) else { return .None }
+        i = close + 1
+    } else if i + 1 < tokens.len && tokens[i].word == "on" && tokens[i + 1].word == "constraint" {
+        refuse(tokens, i, src, "infers the conflict target from a constraint name", "name the unique columns instead: ON CONFLICT (col) DO ...", mut diags)
+        return .None
+    }
+    if i < tokens.len && tokens[i].word == "where" {
+        i = word_end(tokens, i + 1, ["do", "returning"])
+    }
+    if i >= tokens.len || tokens[i].depth != 0 || tokens[i].word != "do" {
+        refuse(tokens, i, src, "never says what ON CONFLICT should do", "end the clause with DO NOTHING or DO UPDATE SET column = value", mut diags)
+        return .None
+    }
+    if i + 1 >= tokens.len {
+        refuse(tokens, i, src, "ends after DO", "DO takes NOTHING or UPDATE SET ...", mut diags)
+        return .None
+    }
+    if tokens[i + 1].word == "nothing" { return .Some((i + 2, "nothing")) }
+    if tokens[i + 1].word != "update" {
+        refuse(tokens, i + 1, src, "says DO ${std.text.upper(tokens[i + 1].word)} after ON CONFLICT", "the generated actions are DO NOTHING and DO UPDATE SET", mut diags)
+        return .None
+    }
+    let set = i + 2
+    if set >= tokens.len || tokens[set].word != "set" {
+        refuse(tokens, set, src, "runs DO UPDATE without SET", "write DO UPDATE SET column = excluded.column", mut diags)
+        return .None
+    }
+    let to = list_end(tokens, set + 1)
+    let .Some(_) = read_assignments(query, tokens, set + 1, to, table, markers, "conflicts into", src, mut diags) else { return .None }
+    let next = to
+    if next < tokens.len && tokens[next].word == "where" {
+        if !stray_filter(tokens, next + 1, src, mut diags) { return .None }
+        next = clause_end(tokens, next + 1)
+    }
+    .Some((next, "update"))
+}
+
+/// A write filters with plain predicates. Anything else at the top level of its WHERE clause is a
+/// shape the compiler would bake without understanding.
+priv fn stray_filter(tokens: [Token], at: u64, src: Source, mut diags: Diagnostics) -> bool {
+    let stop = clause_end(tokens, at)
+    for i in at..stop {
+        if tokens[i].depth == 0 && stray_word(tokens[i].word) {
+            diags.add("error", "unsupported_clause", "${src.context} uses '${tokens[i].text}' at the top level of its filter", src, .Some(tokens[i].start), "a static write filters with plain predicates; joins, ordering, limits and top-level subqueries are not generated")
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_target(tokens: [Token], at: u64, tables: [Table], src: Source, mut diags: Diagnostics) -> Option<(u64, str, u64)> {
+    if at >= tokens.len || !tokens[at].identifier {
+        let offset: Option<u64> = if at < tokens.len { .Some(tokens[at].start) } else { .None }
+        diags.add("error", "unknown_target_table", "${src.context} never names the table it writes", src, offset, "the statement must target one declared table")
+        return .None
+    }
+    let last = at
+    let i = at + 1
+    while i + 1 < tokens.len && tokens[i].text == "." && tokens[i + 1].identifier {
+        last = i + 1
+        i += 2
+    }
+    let name = unquote(tokens[last].text)
+    let .Some(found) = table_named(tables, name) else {
+        let known: Vec<str> = []
+        for table in tables { known.push(table.name.clone()) }
+        let close = nearest(name, known)
+        let hint = if close.is_empty() {
+            if known.is_empty() { "no tables were declared" } else { "declared tables: ${std.text.join(known, ", ")}" }
+        } else { "did you mean ${std.text.join(close, ", ")}?" }
+        diags.add("error", "unknown_target_table", "${src.context} writes to '$name', which is not a declared table", src, .Some(tokens[at].start), hint)
+        return .None
+    }
+    let alias = name.clone()
+    let next = i
+    if next < tokens.len && tokens[next].word == "as" { next += 1 }
+    if next < tokens.len && tokens[next].identifier && !stop_word(tokens[next].word) {
+        alias = unquote(tokens[next].text)
+        next += 1
+    }
+    .Some((found, alias, next))
+}
+
+/// A statement without a RETURNING list returns nothing, so a declared column is still a disagreement
+/// about the shape, exactly as an undeclared column is for a SELECT.
+priv fn read_returning(query: Query, tokens: [Token], at: u64, scope: Scope, tables: [Table], src: Source, mut diags: Diagnostics) -> Option<Vec<Projection>> {
+    let head = find_word(tokens, "returning", at)
+    if head >= tokens.len {
+        let out: Vec<Projection> = []
+        if !tail_declared(query, Set.new(), out, "RETURNING", src, mut diags) { return .None }
+        return .Some(out)
+    }
+    if head + 1 >= tokens.len || tokens[head + 1].text == ";" {
+        diags.add("error", "no_returning_list", "${src.context} opens a RETURNING list and closes it again", src, .Some(tokens[head].start), "name the columns the write should hand back, or drop the clause")
+        return .None
+    }
+    read_projection_list(query, tokens, head + 1, scope, tables, src, mut diags)
+}
+
+priv fn read_update(query: Query, tokens: [Token], tables: [Table], markers: [Marker], src: Source, mut diags: Diagnostics) -> Option<(Vec<Projection>, Mutation)> {
+    if tokens.len < 2 {
+        diags.add("error", "unsupported_statement", "${src.context} is not an UPDATE the compiler can read", src, .Some(tokens[0].start), "write UPDATE <table> SET column = value")
+        return .None
+    }
+    let .Some((found, alias, at)) = read_target(tokens, 1, tables, src, mut diags) else { return .None }
+    let table = tables[found]
+    if at >= tokens.len || tokens[at].depth != 0 || tokens[at].word != "set" {
+        refuse(tokens, at, src, "has no SET clause", "write UPDATE <table> SET column = value [WHERE ...] [RETURNING ...]", mut diags)
+        return .None
+    }
+    let to = list_end(tokens, at + 1)
+    let .Some(cols) = read_assignments(query, tokens, at + 1, to, table, markers, "sets", src, mut diags) else { return .None }
+    let next = to
+    if next < tokens.len && tokens[next].word == "where" {
+        if !stray_filter(tokens, next + 1, src, mut diags) { return .None }
+        next = clause_end(tokens, next + 1)
+    } else if next < tokens.len && tokens[next].text != ";" && tokens[next].word != "returning" {
+        refuse(tokens, next, src, "reads another table through '${tokens[next].text}'", "UPDATE ... FROM and UPDATE ... ORDER BY are not generated; assign a value the row itself can compute", mut diags)
+        return .None
+    }
+    let .Some(projections) = read_returning(query, tokens, next, write_scope(alias, table.name), tables, src, mut diags) else { return .None }
+    .Some((move projections, Mutation { statement: "update", target: table.name.clone(), writes: move cols }))
+}
+
+priv fn read_delete(query: Query, tokens: [Token], tables: [Table], src: Source, mut diags: Diagnostics) -> Option<(Vec<Projection>, Mutation)> {
+    if tokens.len < 3 || tokens[1].word != "from" {
+        let offset: Option<u64> = if tokens.is_empty() { .None } else { .Some(tokens[0].start) }
+        diags.add("error", "unsupported_statement", "${src.context} is not a DELETE the compiler can read", src, offset, "write DELETE FROM <table> [WHERE ...] [RETURNING ...]")
+        return .None
+    }
+    let .Some((found, alias, at)) = read_target(tokens, 2, tables, src, mut diags) else { return .None }
+    let table = tables[found]
+    let next = at
+    if next < tokens.len && tokens[next].text != ";" && !contains_word(["where", "returning"], tokens[next].word) {
+        refuse(tokens, next, src, "keeps deleting after '${tokens[next].text}'", "a static delete is DELETE FROM <table> [WHERE ...] [RETURNING ...]", mut diags)
+        return .None
+    }
+    if next < tokens.len && tokens[next].word == "where" {
+        if !stray_filter(tokens, next + 1, src, mut diags) { return .None }
+        next = clause_end(tokens, next + 1)
+    }
+    let .Some(projections) = read_returning(query, tokens, next, write_scope(alias, table.name), tables, src, mut diags) else { return .None }
+    .Some((move projections, Mutation { statement: "delete", target: table.name.clone() }))
 }

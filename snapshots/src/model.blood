@@ -16,6 +16,29 @@ priv fn optional_text(value: std.json.Value, key: str, context: str) fails { Err
     if !item.is_null() && !item.is_str() { fail invalid("'$key' must be a string [$context]") }
 }
 
+// The native introspection model names some fields after the catalog instead of after the
+// snapshot, so a pull reads under the canonical name first and the model name second.
+priv fn first_text(value: std.json.Value, names: Vec<str>, context: str) -> str fails { Error } {
+    let labels: Vec<str> = []
+    for name in names {
+        labels.push("'$name'")
+        let item = get(value, name)
+        if item.is_null() { continue }
+        if !item.is_str() || string(item) == "" {
+            fail invalid("'$name' is required and must be a nonempty string [$context]")
+        }
+        return string(item)
+    }
+    let label = std.text.join(labels, " or ")
+    fail invalid("$label is required and must be a nonempty string [$context]")
+}
+
+priv fn schema_value(value: std.json.Value) -> std.json.Value {
+    let item = get(value, "schema")
+    if item.is_null() || string(item) == "" { return .Null }
+    item
+}
+
 priv fn bool_field(value: std.json.Value, key: str, fallback: bool) -> std.json.Value fails { Error } {
     let item = get(value, key)
     if item.is_null() { return b(fallback) }
@@ -77,15 +100,16 @@ priv fn canonical_column(raw: std.json.Value) -> std.json.Value fails { Error } 
     copy_present(mut out, raw, ["typeSchema"])
     let dimensions = normalized_number(raw, "dimensions")?
     if truth(dimensions) { put(mut out, "dimensions", move dimensions) }
-    add_true(mut out, raw, "autoincrement")
+    if truth(get(raw, "autoIncrement")) || truth(get(raw, "auto_increment")) {
+        put(mut out, "autoincrement", b(true))
+    } else { add_true(mut out, raw, "autoincrement") }
     copy_present(mut out, raw, ["isUnique", "uniqueName", "nullsNotDistinct"])
     let generated = get(raw, "generated")
     if !generated.is_null() {
         object_required(generated, "generated")?
-        require_text(generated, "kind", "generated")?
-        require_text(generated, "as", "generated")?
         let normalized = obj()
-        copy_fields(mut normalized, generated, ["kind", "as"])
+        put(mut normalized, "kind", s(first_text(generated, ["kind", "mode"], "generated")?))
+        put(mut normalized, "as", s(first_text(generated, ["as", "expression"], "generated")?))
         put(mut out, "generated", move normalized)
     }
     add_map(mut out, raw, "identity", true)?
@@ -118,7 +142,7 @@ priv fn canonical_index(raw: std.json.Value) -> std.json.Value fails { Error } {
     for item in array_field(raw, "columns")? { cols.push(canonical_index_column(item)?) }
     put(mut out, "columns", arr(cols))
     put(mut out, "unique", bool_field(raw, "unique", false)?)
-    copy_present(mut out, raw, ["where", "method"])
+    copy_present(mut out, raw, ["where", "method", "keyParts"])
     add_true(mut out, raw, "concurrently")
     add_map(mut out, raw, "with", false)?
     out
@@ -173,8 +197,8 @@ priv fn canonical_constraint(raw: std.json.Value, kind: str) -> std.json.Value f
     let out = obj()
     copy_fields(mut out, raw, ["name"])
     if kind == "checkConstraints" {
-        require_text(raw, "value", kind)?
-        copy_fields(mut out, raw, ["value"])
+        put(mut out, "value", s(first_text(raw, ["value", "definition"], kind)?))
+        if get(raw, "validated").as_bool() == .Some(false) { put(mut out, "validated", b(false)) }
     } else {
         put(mut out, "columns", string_array(raw, "columns")?)
         copy_present(mut out, raw, ["nullsNotDistinct"])
@@ -202,7 +226,8 @@ priv fn canonical_table(raw: std.json.Value) -> std.json.Value fails { Error } {
     optional_text(raw, "schema", "table")?
     let label = "table '${qualified(field(raw, "schema"), field(raw, "name"))}'"
     let out = obj()
-    copy_fields(mut out, raw, ["name", "schema"])
+    copy_fields(mut out, raw, ["name"])
+    put(mut out, "schema", schema_value(raw))
     let cols = canonical_columns(raw)?
     let known: Set<str> = Set.new()
     for column in list(cols) {

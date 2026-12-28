@@ -1,6 +1,12 @@
 namespace bf_gen
 
+/// The schema document version `bf_schema` exports, mirrored here so an importer refuses a document it
+/// cannot read rather than guessing at a changed contract.
+pub const SCHEMA_VERSION: u64 = 1
+
 pub struct Column {
+    read_only: bool = false
+    automatic: bool = false
     name: str
     logical: Logical
     nullable: Option<bool> = .None
@@ -8,6 +14,7 @@ pub struct Column {
 }
 
 pub struct Table {
+    schema: str = ""
     name: str
     columns: Vec<Column>
 }
@@ -67,7 +74,14 @@ priv fn list_field(input: Input, key: str, mut diags: Diagnostics) -> std.json.V
     root
 }
 
+/// Read a tables list, either the simple `[{name, columns}]` format or the canonical document
+/// `bf_schema.Db.to_json()` writes. Canonical keys this tool has no model for — a table's `schema`,
+/// `primaryKey`, `indexes` and constraints, a column's `generated` and `autoIncrement` — carry no Blood
+/// type or field, so they are read past rather than refused; the bare table name is what a query names.
 pub fn read_tables(input: Input, mut diags: Diagnostics) -> Vec<Table> {
+    let prior = diags.errors
+    check_schema_version(input, mut diags)
+    if diags.errors != prior { return [] }
     let entries = list_field(input, "tables", mut diags)
     let result: Vec<Table> = []
     let names: Set<str> = Set.new()
@@ -88,10 +102,27 @@ pub fn read_tables(input: Input, mut diags: Diagnostics) -> Vec<Table> {
                 continue
             }
             let columns = descriptions(field(entry, "columns"), "table", name, input.source, mut diags)
-            result.push(Table { name: move name, columns: move columns })
+            result.push(Table { schema: string_field(entry, "schema"), name: move name, columns: move columns })
         }
     }
     result
+}
+
+priv fn check_schema_version(input: Input, mut diags: Diagnostics) {
+    if !input.root.is_object() {
+        return
+    }
+    let raw = field(input.root, "version")
+    if raw.is_null() {
+        return
+    }
+    let .Some(version) = raw.as_u64() else {
+        diags.add("error", "bad_schema_version", "${input.source.path}: \"version\" is not a whole number", input.source, .None, "a canonical document declares \"version\": $SCHEMA_VERSION")
+        return
+    }
+    if version != SCHEMA_VERSION {
+        diags.add("error", "bad_schema_version", "${input.source.path}: schema version $version is not understood; this build reads version $SCHEMA_VERSION", input.source, .None, "re-export the schema with the bf_schema release this build matches")
+    }
 }
 
 pub fn read_queries(input: Input, mut diags: Diagnostics) -> Vec<Query> {
@@ -157,7 +188,7 @@ priv fn descriptions(raw: std.json.Value, kind: str, owner: str, src: Source, mu
             let camel = field(entry, "notNull")
             nullable = if !flag.is_null() { .Some(truthy(flag)) } else if !not_null.is_null() { .Some(!truthy(not_null)) } else if !camel.is_null() { .Some(!truthy(camel)) } else { .None }
             let value = field(entry, "default")
-            if !value.is_null() {
+            if !value.is_null() && default_kind(entry) != "null" {
                 default_sql = .Some(value.as_str() ?? value.encode())
             }
         } else if entry.as_str() is .Some(short) {
@@ -204,9 +235,19 @@ priv fn descriptions(raw: std.json.Value, kind: str, owner: str, src: Source, mu
             continue
         }
         let logical = resolve_type(type_text, "$kind $owner.$name", src, mut diags)
-        out.push(Column { name: move name, logical: move logical, nullable: nullable, default_sql: move default_sql })
+        let identity = string_field(entry, "autoIncrement")
+        let read_only = !field(entry, "generated").is_null() || identity == "always"
+        let automatic = !identity.is_empty() || contains_word(["smallserial", "serial", "bigserial"], std.text.lower(type_text))
+        out.push(Column { read_only, automatic, name: move name, logical: move logical, nullable: nullable, default_sql: move default_sql })
     }
     out
+}
+
+/// The canonical `defaultKind` tag (`null`, `boolean`, `number`, `string`, `raw`), empty when the entry
+/// is a simple-format column that declares no kind.
+priv fn default_kind(entry: std.json.Value) -> str {
+    let camel = string_field(entry, "defaultKind")
+    if camel.is_empty() { string_field(entry, "default_kind") } else { camel }
 }
 
 priv fn truthy(value: std.json.Value) -> bool {

@@ -1,0 +1,57 @@
+namespace bf_mutations
+
+test "a strict update refuses a statement that names no rows" {
+    let got = try Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))] }.build_strict(.Postgres)
+    assert got.err() == .Some(BuildError.NoPredicate { table: "app.users" })
+    let lite = try Update { table: anonymous(), sets: [Assignment.set("nick", Value.Text("z"))] }.build_strict(.Sqlite)
+    assert lite.err() == .Some(BuildError.NoPredicate { table: "audit" })
+}
+
+test "the plain update path is unchanged by the strict one" {
+    let u = Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))] }
+    assert u.build(.Postgres)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1"
+    assert (try u.build_strict(.Postgres)).err().is_some()
+    assert u.all_rows == false
+}
+
+test "a strict update with a filter renders exactly what the plain path renders" {
+    let u = named()
+    assert u.build_strict(.Postgres)? == u.build(.Postgres)?
+    assert u.build_strict(.Sqlite)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = ?1 WHERE \"id\" = ?2"
+    assert (Update { returning: .All, ..u }).build_strict(.Postgres)?.sql.ends_with("RETURNING *")
+}
+
+test "a strict delete needs a predicate, and all_rows is the only way around it" {
+    let got = try Delete { table: users() }.build_strict(.Postgres)
+    assert got.err() == .Some(BuildError.NoPredicate { table: "app.users" })
+    assert Delete { table: users() }.build(.Postgres)?.sql == "DELETE FROM \"app\".\"users\""
+    let opted = Delete { table: users(), all_rows: true }.build_strict(.Postgres)?
+    assert opted.sql == "DELETE FROM \"app\".\"users\""
+    assert opted.binds.len() == 0
+    let chained = Delete { table: users() }.confirm_all_rows().build_strict(.Mysql)?
+    assert chained.sql == "DELETE FROM `app`.`users`"
+}
+
+test "all_rows grants a scope it does not remove" {
+    let d = Delete { table: users(), filters: [Predicate.cmp(.Eq, "id", Value.Int(4))], all_rows: true }
+    assert d.build_strict(.Postgres)?.sql == "DELETE FROM \"app\".\"users\" WHERE \"id\" = $1"
+    assert d.build_strict(.Postgres)?.binds == [Value.Int(4)]
+    let u = Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], all_rows: true }
+    assert u.confirm_all_rows().build_strict(.Sqlite)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = ?1"
+}
+
+test "the scope check runs before the clause and dialect checks" {
+    let wanted = Delete { table: users(), returning: .All }
+    assert (try wanted.build_strict(.Mysql)).err() == .Some(BuildError.NoPredicate { table: "app.users" })
+    assert (try wanted.confirm_all_rows().build_strict(.Mysql)).err()
+        == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })
+    let nothing = Update { table: users(), all_rows: true }
+    assert (try nothing.build_strict(.Postgres)).err() == .Some(BuildError.NoAssignments)
+}
+
+test "a strict build still honours an explicit bind ceiling" {
+    let ids: Vec<Value> = [Value.Int(1), Value.Int(2), Value.Int(3), Value.Int(4)]
+    let tight = try Delete { table: users(), filters: [Predicate.list(.In, "id", ids.clone())] }.build_strict_upto(.Postgres, 3)
+    assert tight.err() == .Some(BuildError.BindLimit { binds: 4, limit: 3 })
+    assert Delete { table: users(), filters: [Predicate.list(.In, "id", ids)] }.build_strict(.Postgres)?.binds.len() == 4
+}

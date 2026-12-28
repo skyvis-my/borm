@@ -232,8 +232,8 @@ test "the whole generated group validates with no connection" {
     let meta = schema_meta()
     assert meta.validate() == []
     assert meta.contract == borm_codegen.contract_version
-    assert meta.queries.len() == 11
-    assert meta.tables.len() == 5
+    assert meta.queries.len() == 13
+    assert meta.tables.len() == 6
 }
 
 priv fn probe(mut row: borm_codegen.Row) -> str {
@@ -248,4 +248,15 @@ priv fn probe(mut row: borm_codegen.Row) -> str {
         borm_codegen.DecodeError.UnexpectedNull { label, index } =>
             "null ${label} at ${index}"
     }
+}
+
+test "generated write shapes distinguish database defaults, omitted fields and explicit SQL NULL" {
+    let data = UsersInsert { id: 42, email: "test@example.test", bio: .Some(.None) }
+    let insert = data.statement().build(.Postgres)?
+    assert insert.binds == [.Int(42), .Text("test@example.test"), .Null]
+    assert !insert.sql.contains("age")
+    let patch = UsersPatch { bio: .Some(.None), age: .Some(0) }
+    assert (try patch.statement([]).build_strict(.Postgres)).is_err()
+    let query = patch.statement([bf_mutations.Predicate.cmp(.Eq, "id", .Int(42))]).build_strict(.Postgres)?
+    assert query.binds == [.Null, .Int(0), .Int(42)]
 }

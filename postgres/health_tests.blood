@@ -1,0 +1,166 @@
+namespace bf_postgres
+
+test "only the reusable verdict allows pooling" {
+    assert Health.Reusable.is_reusable()
+    assert !Health.Dead.is_reusable()
+    assert !Health.OpenTx.is_reusable()
+    assert !Health.AbortedTx.is_reusable()
+    assert !Health.Unreachable.is_reusable()
+    assert Health.AbortedTx != Health.OpenTx
+}
+
+test "a statement cut off mid-flight leaves a lease reusable" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let p: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move p.close()
+        setup_via(mut p, "hreuse")?
+        let lease: Lease = p.acquire()?
+        let pid: u32 = lease.pid()
+        let opened: Result<Vec<pg.QueryResult>, pg.Error> = try lease.raw("SET statement_timeout = 150")
+        let made: Result<pg.QueryResult, pg.Error> = try lease.query_sql("SELECT pg_sleep(30)", [])
+        let started: bool = match move opened {
+            .Ok(_) => true,
+            .Err(_) => false
+        }
+        let cut: bool = match move made {
+            .Err(err) => query_cancelled(err),
+            .Ok(_) => false
+        }
+        let verdict: Health = lease.health()
+        let settled: Health = p.settle(move lease)
+        assert started
+        assert cut
+        assert verdict is .Reusable
+        assert settled is .Reusable
+        assert p.broken == 0
+        assert p.stats().idle == 1
+        let again: Lease = p.acquire()?
+        let same: bool = again.pid() == pid
+        p.release(move again)
+        assert same
+        assert p.created == 1
+    }
+}
+
+test "a cancellation that aborts the transaction retires the lease" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let p: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move p.close()
+        setup_via(mut p, "habort")?
+        let lease: Lease = p.acquire()?
+        let opened: Result<Vec<pg.QueryResult>, pg.Error> = try lease.raw(
+            "BEGIN; SET LOCAL statement_timeout = 150; UPDATE bf_kv_habort SET v = v + 100")
+        let dirty: Health = lease.health()
+        let made: Result<pg.QueryResult, pg.Error> = try lease.query_sql("SELECT pg_sleep(30)", [])
+        let cut: bool = match move made {
+            .Err(err) => query_cancelled(err),
+            .Ok(_) => false
+        }
+        let started: bool = match move opened {
+            .Ok(_) => true,
+            .Err(_) => false
+        }
+        let probed: Health = lease.probe()
+        let settled: Health = p.settle(move lease)
+        assert started
+        assert cut
+        assert dirty is .OpenTx
+        assert probed is .AbortedTx
+        assert settled is .AbortedTx
+        assert p.broken == 1
+        assert p.stats().invalidated == 1
+        assert p.stats().idle == 0
+        // The write inside the abandoned transaction never reaches the next caller.
+        let sum: i64 = i64_cell(p.query(Stmt.of(r"SELECT sum(v) FROM bf_kv_habort")?, [])?, 0, 0)?
+        assert sum == 6
+        assert p.created == 2
+    }
+}
+
+test "recovering a cancelled transaction rolls it back and keeps the lease" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let p: Pool = Pool.open(url, pool.Config { max_size: 1 })?
+        defer move p.close()
+        setup_via(mut p, "hrec")?
+        let lease: Lease = p.acquire()?
+        let pid: u32 = lease.pid()
+        let opened: Result<Vec<pg.QueryResult>, pg.Error> = try lease.raw(
+            "BEGIN; SET LOCAL statement_timeout = 150; UPDATE bf_kv_hrec SET v = v + 100")
+        let made: Result<pg.QueryResult, pg.Error> = try lease.query_sql("SELECT pg_sleep(30)", [])
+        let started: bool = match move opened {
+            .Ok(_) => true,
+            .Err(_) => false
+        }
+        let cut: bool = match move made {
+            .Err(err) => query_cancelled(err),
+            .Ok(_) => false
+        }
+        let dirty: Health = lease.health()
+        let healed: Health = lease.recover()
+        let sane: bool = lease.is_sane()
+        let settled: Health = p.settle(move lease)
+        assert started
+        assert cut
+        assert dirty is .AbortedTx
+        assert healed is .Reusable
+        assert sane
+        assert settled is .Reusable
+        assert p.broken == 0
+        assert p.stats().idle == 1
+        let again: Lease = p.acquire()?
+        let same: bool = again.pid() == pid
+        let read: Result<pg.QueryResult, pg.Error> = try again.query_sql("SELECT sum(v) FROM bf_kv_hrec", [])
+        p.release(move again)
+        match move read {
+            .Ok(res) => assert i64_cell(res, 0, 0)? == 6,
+            .Err(err) => fail err
+        }
+        assert same
+        assert p.created == 1
+    }
+}
+
+test "a terminated backend is never handed back to the pool" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let p: Pool = Pool.open(url, pool.Config { max_size: 2 })?
+        defer move p.close()
+        setup_via(mut p, "hdead")?
+        let lease: Lease = p.acquire()?
+        let pid: u32 = lease.pid()
+        let gone: Result<bool, pg.Error> = try terminate(url, pid)
+        // The close reaches the client asynchronously, so the death is read from the next call rather
+        // than from one non-blocking poll, as the caller-owned cancellation tests do it.
+        let cut: Result<pg.QueryResult, pg.Error> = try lease.query_sql("SELECT 1", [])
+        let verdict: Health = lease.health()
+        let sane: bool = lease.is_sane()
+        let settled: Health = p.settle(move lease)
+        let signalled: bool = match move gone {
+            .Ok(v) => v,
+            .Err(_) => false
+        }
+        let failed: bool = match move cut {
+            .Err(_) => true,
+            .Ok(_) => false
+        }
+        assert signalled
+        assert failed
+        assert !sane
+        assert !verdict.is_reusable()
+        assert !settled.is_reusable()
+        assert p.broken == 1
+        assert p.stats().idle == 0
+        let again: Lease = p.acquire()?
+        let fresh: bool = again.pid() != pid
+        p.release(move again)
+        assert fresh
+        assert i64_cell(p.query(Stmt.of(r"SELECT sum(v) FROM bf_kv_hdead")?, [])?, 0, 0)? == 6
+    }
+}

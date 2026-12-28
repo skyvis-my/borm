@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$MYSQL_UNIX_PORT" == /tmp/borm-mysql.*/mysql.sock ]]
+root=$(mktemp -d /tmp/borm-diff.XXXXXXXX)
+trap 'rm -rf "$root"' EXIT
+unset BORM_DB_URL
+cli() { ./build/borm --config "$root/borm.json" --json "$@"; }
+db() { mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -NB bf_diff -e "$1"; }
+mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -e 'CREATE DATABASE bf_diff'
+mkdir -p "$root/migrations/meta"
+echo '{"db":"mysql://root@localhost/bf_diff","schema":"schema.json"}' >"$root/borm.json"
+cat >"$root/schema.json" <<'JSON'
+{"dialect":"mysql","tables":[{"name":"jobs","columns":[
+ {"name":"id","type":"int unsigned","autoincrement":true,"nullable":false},
+ {"name":"title","type":"varchar(50)","nullable":false},
+ {"name":"visits","type":"int","nullable":false,"default":0}],
+ "primaryKey":["id"],"indexes":[{"name":"by_title","columns":["title"]}]}]}
+JSON
+cli generate --name jobs | jq -e '.changed' >/dev/null
+cli migrate | jq -e '.result.count==1' >/dev/null
+db "INSERT INTO jobs(title) VALUES ('alpha'),('beta'),('gamma'); CREATE TABLE guard_rows (id INT PRIMARY KEY); INSERT INTO guard_rows VALUES (2)"
+cat >"$root/migrations/0002_fill.sql" <<'SQL'
+-- borm: resumable=true
+-- borm: cursor=0
+UPDATE jobs SET visits=visits+1 WHERE id=:cursor+1;
+UPDATE _bloodflow_backfill_progress SET `cursor`=CAST(:cursor+1 AS CHAR)
+ WHERE migration_id=:migration_id AND EXISTS (SELECT 1 FROM jobs WHERE id=:cursor+1);
+INSERT INTO guard_rows SELECT id FROM jobs WHERE id=:cursor+1;
+SQL
+if cli migrate >/dev/null; then exit 1; fi
+[[ $(db 'SELECT GROUP_CONCAT(visits ORDER BY id) FROM jobs') == 1,0,0 ]]
+cli status | jq -e '.recovery.needsRecovery==false and .backfills[0].cursor=="1" and .backfills[0].passes==1' >/dev/null
+cp "$root/migrations/0002_fill.sql" "$root/original"
+echo "SELECT 42;" >>"$root/migrations/0002_fill.sql"
+if cli migrate >"$root/error"; then exit 1; fi
+grep -q "checksum drift" "$root/error"
+mv "$root/original" "$root/migrations/0002_fill.sql"
+db 'DELETE FROM guard_rows WHERE id=2'
+cli migrate | jq -e '.result.count==1' >/dev/null
+[[ $(db 'SELECT GROUP_CONCAT(visits ORDER BY id) FROM jobs') == 1,1,1 ]]
+[[ $(db 'SELECT COUNT(*) FROM _bloodflow_backfill_progress') == 0 ]]
+cp "$root/schema.json" "$root/before.json"
+jq '.tables[0].columns[1].type="varchar(120)" | .tables[0].columns+=[{"name":"note","type":"text","nullable":true}] | .tables[0].indexes=[]' "$root/before.json" >"$root/schema.json"
+cli diff --from before.json --to schema.json | jq -e '.steps|length==3' >/dev/null
+cli plan | jq -e '.steps|length==3' >/dev/null
+cli generate --name widen | jq -e '.changed' >/dev/null
+cli migrate --allow-destructive | jq -e '.result.count==1' >/dev/null
+cli generate --dry-run | jq -e '.changed==false' >/dev/null
+[[ $(db "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema='bf_diff' AND table_name='jobs' AND column_name='title'") == 120 ]]
+[[ $(db 'SELECT COUNT(*) FROM jobs WHERE note IS NULL AND visits=1') == 3 ]]
+jq '.tables += [{"name":"details","columns":[{"name":"job_id","type":"int unsigned","nullable":false},{"name":"score","type":"int","nullable":true},{"name":"total","type":"int","nullable":true,"generated":{"mode":"stored","expression":"score * 2"}}],"primaryKey":["job_id"],"foreignKeys":[{"name":"owner_fk","columns":["job_id"],"referencedTable":"jobs","referencedColumns":["id"],"onDelete":"CASCADE"}],"checkConstraints":[{"name":"score_positive","definition":"score > 0"}]}]' "$root/schema.json" >"$root/next"
+mv "$root/next" "$root/schema.json"
+cli generate --name details | jq -e '.changed' >/dev/null
+cli migrate | jq -e '.result.count==1' >/dev/null
+db 'INSERT INTO details(job_id,score) VALUES (1,7)'
+[[ $(db 'SELECT total FROM details') == 14 ]]
+cli plan | jq -e '.changed==false' >/dev/null
+db 'DELETE FROM jobs WHERE id=1'
+[[ $(db 'SELECT COUNT(*) FROM details') == 0 ]]
+cat >"$root/migrations/0090_limit.sql" <<'SQL'
+-- borm: resumable=true
+-- borm: cursor=0
+-- borm: max_passes=1
+UPDATE jobs SET visits=visits+1 WHERE id=2 AND :cursor='0';
+UPDATE _bloodflow_backfill_progress SET `cursor`='1' WHERE migration_id=:migration_id;
+SQL
+if cli migrate >"$root/error"; then exit 1; fi
+grep -q 'did not converge' "$root/error"
+cli migrate | jq -e '.result.count==1' >/dev/null
+[[ $(db "SELECT visits FROM jobs WHERE id=2") == 2 ]]
+printf '%s\n' '-- borm: resumable=true' 'ALTER TABLE jobs DROP COLUMN note;' >"$root/migrations/0091_bad.sql"
+if cli migrate --allow-destructive >"$root/error"; then exit 1; fi
+grep -qi 'resumable' "$root/error"
+[[ $(db 'SELECT COUNT(*) FROM jobs WHERE note IS NULL') == 2 ]]
+echo "MySQL diff, generation, rollback and cursor resume passed"

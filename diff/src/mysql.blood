@@ -1,0 +1,236 @@
+namespace bf_diff
+
+priv struct MyCheck {
+    name: str,
+    body: str,
+}
+
+priv fn validate_type(dialect: Dialect, declared: str) fails { Error } {
+    if dialect == .MySQL {
+        let base = std.text.lower(declared)
+        if base.ends_with(" unsigned") || base.ends_with(" zerofill") {
+            let trimmed = base[0..base.len()-9].trim()
+            type_parts(trimmed)?
+            return
+        }
+    }
+    let _ = type_parts(declared)?
+}
+
+priv fn mysql_generated(raw: std.json.Value) -> str fails { Error } {
+    let generated = pick(raw, ["generated"])
+    if generated.is_null() { return "" }
+    let expression = nullable_string(pick(generated, ["expression", "as"]), "generated expression")?
+    let mode = std.text.upper(nullable_string(pick(generated, ["mode", "kind"]), "generated mode")?)
+    if expression.is_empty() || (mode != "STORED" && mode != "VIRTUAL") { fail invalid("invalid generated column") }
+    "GENERATED ALWAYS AS ($expression) $mode"
+}
+
+priv fn mysql_checks(raw: std.json.Value) -> Vec<MyCheck> fails { Error } {
+    let checks: Vec<MyCheck> = []
+    for item in named(pick(raw, ["checkConstraints", "checks"]), "checkConstraints")? {
+        let name = identifier(object_field(item.value, "name", item.key), "check name")?
+        let expr = nullable_string(pick(item.value, ["definition", "value"]), "check expression")?
+        if expr.is_empty() { fail invalid("empty MySQL check $name") }
+        let body = if std.text.upper(expr).starts_with("CHECK") { expr.clone() } else { "CHECK ($expr)" }
+        if !read_bool(pick(item.value, ["validated"]), "validated", true)? { body.push(" NOT ENFORCED") }
+        checks.push(MyCheck { name, body })
+    }
+    checks
+}
+
+priv fn mysql_index_parts(item: std.json.Value, columns: Vec<str>) -> str fails { Error } {
+    let method = std.text.lower(nullable_string(pick(item, ["method"]), "index method")?)
+    if !method.is_empty() && method != "btree" { fail invalid("unsupported MySQL index method $method") }
+    if read_bool(pick(item, ["expressions"]), "expressions", false)? { fail invalid("MySQL expression indexes require custom SQL") }
+    let parts = nullable_string(pick(item, ["keyParts"]), "index key parts")?
+    if parts.contains(";") || parts.contains("--") || parts.contains("/*") || parts.contains("#") {
+        fail invalid("invalid MySQL index key parts")
+    }
+    if parts == quoted_names(.MySQL, columns) { return "" }
+    parts
+}
+
+priv fn mysql_drop_fk(mut changes: Vec<Change>, table: Table, fk: ForeignKey, removed: bool) {
+    let name = foreign_name(table, fk)
+    step(mut changes, "expand", "drop_foreign_key", table.name,
+        "${alter_table(.MySQL, table)} DROP FOREIGN KEY ${quote(.MySQL, name)}", removed,
+        if removed { "remove foreign key $name" } else { "detach foreign key $name before changing its columns or indexes" })
+}
+
+priv fn mysql_add_fk(mut changes: Vec<Change>, table: Table, fk: ForeignKey) {
+    let name = foreign_name(table, fk)
+    step(mut changes, "post", "add_foreign_key", table.name,
+        "${alter_table(.MySQL, table)} ADD CONSTRAINT ${quote(.MySQL, name)} ${foreign_sql(.MySQL, table, fk)}", false,
+        "add foreign key $name after both tables and their indexes exist")
+}
+
+priv fn mysql_has_check(table: Table, check: MyCheck) -> bool {
+    for other in table.checks {
+        if same_name(other.name, check.name) && other.body == check.body { return true }
+    }
+    false
+}
+
+priv fn mysql_check_sql(check: MyCheck) -> str {
+    "CONSTRAINT ${quote(.MySQL, check.name)} ${check.body}"
+}
+
+priv fn mysql_create(mut changes: Vec<Change>, table: Table) {
+    let clauses: Vec<str> = []
+    for column in table.columns { clauses.push(column_sql(.MySQL, table, column, false)) }
+    if !table.primary.columns.is_empty() { clauses.push(primary_sql(.MySQL, table)) }
+    for check in table.checks { clauses.push(mysql_check_sql(check)) }
+    for index in table.indexes {
+        let unique = if index.unique { "UNIQUE " } else { "" }
+        let parts = if index.parts.is_empty() { quoted_names(.MySQL, index.columns) } else { index.parts.clone() }
+        clauses.push("${unique}INDEX ${quote(.MySQL, index.name)} ($parts)")
+    }
+    step(mut changes, "expand", "create_table", table.name,
+        "CREATE TABLE ${quote(.MySQL, table.name)} (\n  ${std.text.join(clauses, ",\n  ")}\n)", false, "create table ${table.name}")
+}
+
+/// MySQL pads DECIMAL defaults to the declared scale. Compare exact digits
+/// without converting through a floating-point representation.
+priv fn mysql_default_key(column: Column) -> str {
+    let value = default_key(column)
+    if value == "NULL" && column.nullable { return "" }
+    let base = mysql_base(mysql_shape(column.declared))
+    if base != "decimal" && base != "numeric" { return value.clone() }
+    let point = value.find(".") ?? value.len()
+    if point == value.len() { return value.clone() }
+    let end = value.len()
+    for i in 0..end {
+        let ch = value.byte(i)
+        if i == point || (i == 0 && ch == 45) { continue }
+        if ch < 48 || ch > 57 { return value.clone() }
+    }
+    while end > point + 1 && value.byte(end-1) == 48 { end -= 1 }
+    if end == point + 1 { end = point }
+    value[0..end].clone()
+}
+
+/// InnoDB creates a supporting index named for the constraint when the
+/// referencing columns do not already lead a key. Keep it while the FK exists.
+priv fn mysql_support_index(target: Table, index: Index) -> bool {
+    if index.unique || !index.parts.is_empty() || find_index_name(target.indexes, index.name).is_some() { return false }
+    for key in target.foreign {
+        if same_name(index.name, foreign_name(target, key)) && lower_names(index.columns) == lower_names(key.columns) { return true }
+    }
+    false
+}
+
+priv fn mysql_alter(mut changes: Vec<Change>, source: Table, target: Table, renames: RenameMap) {
+    let alter = alter_table(.MySQL, target)
+    let columns = match_columns(source, target, renames)
+    let translated = source.clone()
+    let mapping = column_translations(renames, source.name, target.name)
+    translated.indexes = []
+    for index in source.indexes {
+        let current = index.clone()
+        current.columns = translate_columns(index.columns, mapping)
+        if !mysql_support_index(target, current) { translated.indexes.push(current) }
+    }
+    let indexes: Vec<Change> = []
+    change_indexes(mut indexes, .MySQL, translated, target)
+    for change in indexes {
+        if change.kind == "drop_index" { changes.push(change.clone()) }
+    }
+    for check in source.checks {
+        if !mysql_has_check(target, check) {
+            step(mut changes, "contract", "drop_check", target.name, "$alter DROP CHECK ${quote(.MySQL, check.name)}", true, "remove check ${check.name}")
+        }
+    }
+    let edits: Vec<Change> = []
+    for pair in columns.kept {
+        alter_columns(mut edits, .MySQL, target, source.columns[pair.source], target.columns[pair.target], false, Set.new<str>())
+    }
+    for i in columns.added { add_column(mut edits, .MySQL, target, target.columns[i]) }
+    for i in columns.dropped { drop_column(mut edits, .MySQL, target, source.columns[i], "") }
+    let primary = translate_columns(source.primary.columns, mapping)
+    if lower_names(primary) != lower_names(target.primary.columns) {
+        // A new AUTO_INCREMENT column and the key it needs must appear in one ALTER.
+        let clauses: Vec<str> = []
+        if !primary.is_empty() { clauses.push("DROP PRIMARY KEY") }
+        let destructive = !primary.is_empty()
+        for edit in edits {
+            if edit.kind == "rename_column" {
+                changes.push(edit.clone())
+                continue
+            }
+            clauses.push(edit.sql[alter.len()+1..edit.sql.len()].clone())
+            destructive = destructive || edit.destructive
+        }
+        if !target.primary.columns.is_empty() { clauses.push("ADD ${primary_sql(.MySQL, target)}") }
+        step(mut changes, "contract", "change_primary_key", target.name,
+            "$alter ${std.text.join(clauses, ", ")}", destructive, "change the primary key and its column definitions together")
+    } else {
+        for edit in edits { changes.push(edit.clone()) }
+    }
+    for change in indexes {
+        if change.kind != "drop_index" { changes.push(change.clone()) }
+    }
+    for check in target.checks {
+        if !mysql_has_check(source, check) {
+            step(mut changes, "post", "add_check", target.name, "$alter ADD ${mysql_check_sql(check)}", false, "validate check ${check.name}")
+        }
+    }
+}
+
+priv fn mysql_plan(before: Schema, after: Schema, renames: RenameMap) -> Vec<Change> {
+    let pairs = match_tables(before, after, renames)
+    let detach: Vec<Change> = []
+    let changes: Vec<Change> = []
+    let attach: Vec<Change> = []
+    let kept = Set.new<u64>()
+    let existing = Set.new<u64>()
+    let touched = Set.new<str>()
+    for pair in pairs {
+        let source = before.tables[pair.source]
+        let target = after.tables[pair.target]
+        let _ = kept.insert(pair.source)
+        let _ = existing.insert(pair.target)
+        if !same_name(source.name, target.name) {
+            step(mut changes, "expand", "rename_table", target.name,
+                "${alter_table(.MySQL, source)} RENAME TO ${quote(.MySQL, target.name)}", false, "rename table ${source.name} without dropping rows")
+        }
+        let start = changes.len()
+        mysql_alter(mut changes, source, target, renames)
+        for i in start..changes.len() {
+            if !has_text(["rename_column", "add_column", "create_index", "rename_index", "add_check"], changes[i].kind) {
+                let _ = touched.insert(std.text.lower(target.name))
+            }
+        }
+    }
+    for pair in pairs {
+        let source = before.tables[pair.source]
+        let target = after.tables[pair.target]
+        let keys = match_foreign(source, target, renames)
+        for key in keys.dropped { mysql_drop_fk(mut detach, source, key.declared, true) }
+        for key in keys.added { mysql_add_fk(mut attach, target, key) }
+        for key in keys.kept {
+            let .Some(i) = find_foreign(target.foreign, foreign_signature(key.current)) else { continue }
+            let next = target.foreign[i]
+            if touched.contains(std.text.lower(target.name)) || touched.contains(std.text.lower(next.ref_table)) ||
+                foreign_name(source, key.declared) != foreign_name(target, next) {
+                mysql_drop_fk(mut detach, source, key.declared, false)
+                mysql_add_fk(mut attach, target, next)
+            }
+        }
+    }
+    for i in 0..after.tables.len() {
+        if existing.contains(i) { continue }
+        let table = after.tables[i]
+        mysql_create(mut changes, table)
+        for fk in table.foreign { mysql_add_fk(mut attach, table, fk) }
+    }
+    for i in 0..before.tables.len() {
+        if kept.contains(i) { continue }
+        let table = before.tables[i]
+        for fk in table.foreign { mysql_drop_fk(mut detach, table, fk, true) }
+        step(mut changes, "contract", "drop_table", table.name, "DROP TABLE ${quote(.MySQL, table.name)}", true, "drop table ${table.name} and all its rows")
+    }
+    for change in changes { detach.push(change.clone()) }
+    for change in attach { detach.push(change.clone()) }
+    detach
+}

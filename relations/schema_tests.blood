@@ -89,3 +89,33 @@ test "schema refuses a bad relation" {
         == "unknown_table"
     assert refused(try schema.with_one("", "posts", "users", [FieldPair.new("id", "id")])) == "empty_name"
 }
+
+test "schema records the unique keys a table declares" {
+    let schema = blog(Schema.new())?
+        .with_unique_keys("posts", ["id"])?
+        .with_unique_keys("posts", ["tenant_id", "title"])?
+    let .Some(posts) = schema.table("posts") else {
+        fail RelationsError.UnknownTable { name: "posts" }
+    }
+    assert posts.unique_keys == [["id"], ["tenant_id", "title"]]
+    assert posts.unique_in(["id", "title"])
+    assert posts.unique_in(["title", "tenant_id", "body"])
+    assert !posts.unique_in(["title"])
+    assert !posts.unique_in([])
+    let .Some(users) = schema.table("users") else {
+        fail RelationsError.UnknownTable { name: "users" }
+    }
+    assert users.unique_keys.is_empty()
+    assert !users.unique_in(["id"])
+}
+
+test "schema refuses a bad unique key" {
+    let base = blog(Schema.new())?
+    assert refused(try base.clone().with_unique_keys("posts", [])) == "empty_key_set"
+    assert refused(try base.clone().with_unique_keys("posts", ["id", "id"])) == "duplicate_column"
+    assert refused(try base.clone().with_unique_keys("posts", ["ghost"])) == "unknown_column"
+    assert refused(try base.clone().with_unique_keys("nowhere", ["id"])) == "unknown_table"
+    let keyed = base.clone().with_unique_keys("posts", ["id"])?
+    assert refused(try keyed.with_unique_keys("posts", ["id"])) == "duplicate_key_set"
+    assert refused(try base.with_unique_keys("posts", ["author_id", "id"])) == "ok"
+}

@@ -8,7 +8,8 @@ priv fn live_sql(step: std.json.Value) -> str fails { Error } {
     let before = pick(value, ["before"]).encode()
     let after = pick(value, ["after"]).encode()
     let renames = pick(value, ["renames"]).encode()
-    let changes = decode_steps(plan(before, after, renames)?)?
+    let expand = pick(value, ["expand_contract"]).as_bool() ?? false
+    let changes = decode_steps(plan_with(before, after, renames, expand, [3, 35])?)?
     let sql: Vec<str> = []
     for change in changes {
         sql.push(change.sql.clone())
@@ -36,20 +37,40 @@ test "generated PostgreSQL plans preserve data and enforce keys in a disposable 
             for i in 0..steps.len() {
                 let .Some(step) = steps.at_view(i) else { fail invalid("missing PostgreSQL test step") }
                 let cmd = std.sys.command("psql")
-                let sql = live_sql(step)?
-                for arg in ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", sql.clone()] {
+                let sql = live_sql(step) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("PostgreSQL $name step $i: ${message(e)}")
+                        fail e
+                    }
+                }
+                for arg in ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-f", "-"] {
                     std.sys.arg(mut cmd, arg)
                 }
-                let result = std.sys.Process.run_status(cmd)?
+                // psql 14 prints only the final result for -c. A script preserves
+                // intermediate results such as setval before the closing COMMIT.
+                let result = run_script(cmd, sql)?
                 let expected_ok = pick(step, ["success"]).as_bool() ?? false
                 let actual_ok = result.status == .Code { code: 0 }
                 let expected = pick(step, ["expect"]).as_str() ?? ""
                 if expected_ok != actual_ok || (expected_ok && result.stdout.trim() != expected) {
+                    std.sys.Stdio.eprintln("PostgreSQL $name step $i: $sql\n${result.stderr}${result.stdout}")
                     fail invalid("PostgreSQL $name step $i: ${result.stderr}${result.stdout}")
                 }
             }
             count += 1
         }
-        assert count == 8
+        assert count == 9
     }
+}
+
+priv fn run_script(cmd: std.sys.Command, source: str) -> std.sys.Output
+needs { std.sys.Process } fails { std.sys.IoError } {
+    let pipe = std.sys.spawn_stdin(cmd)?
+    std.sys.PipeChild.write_all(mut pipe, std.bytes.of_str(source)) catch {
+        e => {
+            let _ = std.sys.PipeChild.close(move pipe)?
+            fail e
+        }
+    }
+    std.sys.PipeChild.close(move pipe)?
 }

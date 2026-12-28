@@ -9,6 +9,9 @@ fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
     let _ = json_run(p, 0, ["check", "--directory", "other"])?
     let journal_file = "other/meta/_journal.json"
     let good_journal = read(p, journal_file)?
+    let snapshot_file = "other/meta/0000_snapshot.json"
+    // Read now: the snapshot is deliberately corrupted further down.
+    let good_snapshot = read(p, snapshot_file)?
     let original = std.json.Value.parse(good_journal)?
     let entry = original.get("entries")?.at(0)?
     expect(entry.get("breakpoints")?.as_bool() == .Some(false), "journal did not retain the --no-breakpoints choice")?
@@ -28,9 +31,39 @@ fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
     let corrupt = json_run(p, 3, ["check", "--directory", "other"])?
     expect(corrupt.encode().contains("0000_off_path.sql"), "corrupt sidecar omitted the affected migration")?
     write(p, check_path, good_checksums)?
-    write(p, "other/meta/0000_snapshot.json", "[1]")?
+    write(p, snapshot_file, "[1]")?
     let _ = json_run(p, 3, ["verify", "--directory", "other", "--skip-replay"])?
     let _ = json_run(p, 3, ["plan", "--directory", "other"])?
+    write(p, snapshot_file, good_snapshot)?
+    let published = std.json.Value.parse(good_checksums)?
+    expect(published.get("files")?.get("0000_off_path.sql")?.as_str().is_some(), "generate wrote SQL without publishing a checksum")?
+
+    let orphan = "other/meta/9999_snapshot.json"
+    write(p, orphan, """
+        {"dialect":"sqlite","tables":[]}
+    """)?
+    let stranded = json_run(p, 3, ["verify", "--directory", "other", "--skip-replay"])?
+    expect(stranded.encode().contains("9999_snapshot.json"), "verify accepted a snapshot no journal entry claims")?
+    let _ = json_run(p, 3, ["generate", "--directory", "other", "--name", "phantom"])?
+    expect(!exists(p, "other/0001_phantom.sql")?, "generate planned from an orphan snapshot")?
+    expect(read(p, journal_file)? == good_journal, "refusing an orphan snapshot still edited the journal")?
+    std.sys.Fs.remove(std.path.join(p.root, orphan))?
+    let _ = json_run(p, 0, ["verify", "--directory", "other", "--skip-replay"])?
+
+    std.sys.Fs.remove(std.path.join(p.root, journal_file))?
+    let lost_journal = json_run(p, 3, ["check", "--directory", "other"])?
+    expect(lost_journal.encode().contains("_journal.json"), "check hid the sidecar a missing journal made unreadable")?
+    let _ = json_run(p, 3, ["verify", "--directory", "other", "--skip-replay"])?
+    write(p, journal_file, good_journal)?
+    let _ = json_run(p, 0, ["check", "--strict", "--directory", "other"])?
+
+    std.sys.Fs.remove(std.path.join(p.root, check_path))?
+    let lost_checksums = json_run(p, 0, ["check", "--directory", "other"])?
+    expect(lost_checksums.encode().contains("checksum"), "check passed a missing checksum sidecar without saying so")?
+    let _ = json_run(p, 3, ["check", "--strict", "--directory", "other"])?
+    write(p, check_path, good_checksums)?
+    let _ = json_run(p, 0, ["check", "--strict", "--directory", "other"])?
+    let _ = json_run(p, 0, ["verify", "--directory", "other", "--skip-replay"])?
 }
 
 fn document_validation(p: Project) needs { std.sys.Process, std.sys.Fs }

@@ -27,7 +27,7 @@ priv fn eager_fails(move path: Vec<str>, move opts: Eager) -> str fails { Relati
 
 test "a bare plan is one root read" {
     let plan = Plan.new(plan_schema()?, "posts")?
-    assert plan.stage_count() == 1
+    assert plan.clone().stage_count() == 1
     assert plan.query_count() == 1
     assert plan.eager_count() == 0
     assert plan.depth_limit() == 8
@@ -163,4 +163,126 @@ test "narrow parent projections retain composite and nested join keys" {
     assert child.columns == ["body", "post_id", "post_tenant", "id"]
     let changed = p.with_root(Eager.only(["author_id"]))?
     assert changed.root().columns == ["author_id", "id", "tenant"]
+}
+
+priv fn keyed_schema() -> Schema fails { RelationsError } {
+    plan_schema()?
+        .with_unique_keys("posts", ["id"])?
+        .with_unique_keys("comments", ["id"])?
+        .with_unique_keys("comments", ["post_id", "body"])?
+}
+
+priv fn capped(move e: Eager, n: u64) -> Eager {
+    e.limit = .Some(n)
+    e
+}
+
+test "a row cap needs an order that can single out one row" {
+    let keyed = Eager.only(["id"]).with_order([OrderTerm.asc("post_id"), OrderTerm.desc("body")]).per_parent(2)
+    let plan = Plan.new(keyed_schema()?, "posts")?.eager(["comments"], keyed)?
+    let .Some(comments) = plan.stage_for(["comments"]) else { fail RelationsError.UnknownStage { index: 1 } }
+    assert comments.limit == .Some(2)
+    let single = Eager.only(["id"]).with_order([OrderTerm.asc("id")]).per_parent(2)
+    assert refused_plan(try Plan.new(keyed_schema()?, "posts")?.eager(["comments"], single.clone())) == "ok"
+    let loose = Eager.only(["id"]).with_order([OrderTerm.desc("post_id")]).per_parent(2)
+    assert refused_plan(try Plan.new(keyed_schema()?, "posts")?.eager(["comments"], loose.clone()))
+        == "tie_breaker_required"
+    // nothing is declared for these tables, so the caller keeps the choice
+    assert refused_plan(try Plan.new(plan_schema()?, "posts")?.eager(["comments"], loose)) == "ok"
+    // an order that is never capped is not judged either
+    let uncapped = Eager.only(["id"]).with_order([OrderTerm.asc("post_id")])
+    assert refused_plan(try Plan.new(keyed_schema()?, "posts")?.eager(["comments"], uncapped)) == "ok"
+    let two = Plan.new(keyed_schema()?, "posts")?.eager(["comments"], single.clone())?
+    assert refused_plan(try two.eager(["comments", "replies"], Eager.all().per_parent(2))) == "order_required"
+    assert refused_plan(try Plan.new(keyed_schema()?, "posts")?.with_root(capped(Eager.all(), 4)))
+        == "ok"
+    let by_title = capped(Eager.only(["id", "title"]).with_order([OrderTerm.asc("title")]), 4)
+    assert refused_plan(try Plan.new(keyed_schema()?, "posts")?.with_root(by_title)) == "tie_breaker_required"
+    let by_id = capped(Eager.only(["id", "title"]).with_order([OrderTerm.desc("id")]), 4)
+    assert refused_plan(try Plan.new(keyed_schema()?, "posts")?.with_root(by_id)) == "ok"
+}
+
+priv fn shop_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("posts", ["id", "title"])?
+        .with_table("post_tags", ["post_id", "tag_id"])?
+        .with_table("tags", ["id", "label"])?
+        .with_table("tag_writers", ["tag_id", "writer_id"])?
+        .with_table("writers", ["id", "name"])?
+        .with_one("first_link", "posts", "post_tags", [FieldPair.new("id", "post_id")])?
+        .with_many("post_tags", "posts", "post_tags", [FieldPair.new("id", "post_id")])?
+        .with_many("tags", "post_tags", "tags", [FieldPair.new("tag_id", "id")])?
+        .with_many("tag_writers", "tags", "tag_writers", [FieldPair.new("id", "tag_id")])?
+        .with_many("writers", "tag_writers", "writers", [FieldPair.new("writer_id", "id")])?
+        .with_one("sole_tag", "post_tags", "tags", [FieldPair.new("tag_id", "id")])?
+}
+
+test "a junction hop plans two batched stages and loads the targets" {
+    let plan = Plan.new(shop_schema()?, "posts")?
+        .eager_junction([], "post_tags", "tags", Eager.all(), Eager.all())?
+    assert plan.stage_count() == 3
+    assert plan.query_count() == 3
+    let .Some(links) = plan.stage_for(["post_tags"]) else { fail RelationsError.UnknownStage { index: 1 } }
+    assert links.table == "post_tags"
+    assert links.parent_keys == ["id"]
+    assert links.own_keys == ["post_id"]
+    let .Some(targets) = plan.stage_for(["post_tags", "tags"]) else { fail RelationsError.UnknownStage { index: 2 } }
+    assert targets.table == "tags"
+    assert targets.parent_keys == ["tag_id"]
+    assert targets.own_keys == ["id"]
+    assert targets.path == ["post_tags", "tags"]
+    let deep = plan.clone().eager_junction(["post_tags", "tags"], "tag_writers", "writers", Eager.all(), Eager.all())?
+    assert deep.stage_count() == 5
+    let .Some(writers) = deep.stage_for(["post_tags", "tags", "tag_writers", "writers"]) else {
+        fail RelationsError.UnknownStage { index: 4 }
+    }
+    assert writers.table == "writers"
+
+    let l = Loader.new(plan.clone(), Dialect.Postgres)
+    assert l.queries(0)?.len() == 1
+    l.feed(0, [
+        Row.new("posts", ["id", "title"], [Value.int(1), Value.text("a")]),
+        Row.new("posts", ["id", "title"], [Value.int(2), Value.text("b")]),
+    ])?
+    assert l.queries(1)?.len() == 1
+    l.feed(1, [
+        Row.new("post_tags", ["post_id", "tag_id"], [Value.int(1), Value.int(10)]),
+        Row.new("post_tags", ["post_id", "tag_id"], [Value.int(1), Value.int(10)]),
+        Row.new("post_tags", ["post_id", "tag_id"], [Value.int(1), Value.int(11)]),
+        Row.new("post_tags", ["post_id", "tag_id"], [Value.int(2), Value.int(10)]),
+    ])?
+    let hops = l.queries(2)?
+    assert hops.len() == 1
+    assert hops[0].values() == [Value.int(10), Value.int(11)]
+    l.feed(2, [
+        Row.new("tags", ["id", "label"], [Value.int(10), Value.text("x")]),
+        Row.new("tags", ["id", "label"], [Value.int(11), Value.text("y")]),
+    ])?
+    let run = l.finish()?
+    assert run.clean()
+    assert run.trees[0].many("post_tags")?.len() == 3
+    let flat = plan.junction_rows(run.trees[0], ["post_tags", "tags"])?
+    assert flat.len() == 2
+    assert flat[0].value("label") == Value.text("x")
+    assert flat[1].value("label") == Value.text("y")
+    let shared = plan.junction_rows(run.trees[1], ["post_tags", "tags"])?
+    assert shared.len() == 1
+    assert shared[0].value("id") == Value.int(10)
+    let shallow = try plan.junction_rows(run.trees[0], ["tags"])
+    assert shallow.is_err()
+}
+
+test "a junction hop is checked like any other level" {
+    let schema = shop_schema()?
+    let plan = Plan.new(schema, "posts")?
+    assert refused_plan(try plan.clone().eager_junction([], "ghost", "tags", Eager.all(), Eager.all()))
+        == "unknown_relation"
+    assert refused_plan(try plan.clone().eager_junction([], "post_tags", "ghost", Eager.all(), Eager.all()))
+        == "unknown_relation"
+    assert refused_plan(try plan.clone().eager_junction(["nope"], "post_tags", "tags", Eager.all(), Eager.all()))
+        == "missing_ancestor"
+    assert refused_plan(try plan.clone().eager_junction([], "first_link", "tags", Eager.all(), Eager.all()))
+        == "cardinality_mismatch"
+    assert plan.clone().eager_junction([], "post_tags", "sole_tag", Eager.all(), Eager.all())?.stage_count() == 3
+    assert plan.clone().stage_count() == 1
 }

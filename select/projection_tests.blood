@@ -34,6 +34,141 @@ test "the row shape follows the projections" {
     assert outer.from_table("x").render(.Postgres)?.sql == r#"SELECT "b_id" FROM "x""#
 }
 
+test "widths five through twelve infer their tuple shape" {
+    let r5: Select<(i64, str, bool, f64, Option<i64>)> = Select.new(row5(
+        column<i64>("id"),
+        column<str>("name"),
+        column<bool>("active"),
+        column<f64>("score"),
+        column<i64>("deleted_id").nulled()))
+    let r6: Select<(i64, str, bool, f64, Option<i64>, i64)> = Select.new(row6(
+        column<i64>("id"),
+        column<str>("name"),
+        column<bool>("active"),
+        column<f64>("score"),
+        column<i64>("deleted_id").nulled(),
+        count_star()))
+    let r7: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>)> = Select.new(row7(
+        column<i64>("id"),
+        column<str>("name"),
+        column<bool>("active"),
+        column<f64>("score"),
+        column<i64>("deleted_id").nulled(),
+        count_star(),
+        sum(column<i64>("score"))))
+    let r8: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>)> = Select.new(row8(
+        column<i64>("id"),
+        column<str>("name"),
+        column<bool>("active"),
+        column<f64>("score"),
+        column<i64>("deleted_id").nulled(),
+        count_star(),
+        sum(column<i64>("score")),
+        avg(column<f64>("score"))))
+    let r9: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>)> =
+        Select.new(row9(
+            column<i64>("id"),
+            column<str>("name"),
+            column<bool>("active"),
+            column<f64>("score"),
+            column<i64>("deleted_id").nulled(),
+            count_star(),
+            sum(column<i64>("score")),
+            avg(column<f64>("score")),
+            min(column<str>("name"))))
+    let r10: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>, Option<i64>)> =
+        Select.new(row10(
+            column<i64>("id"),
+            column<str>("name"),
+            column<bool>("active"),
+            column<f64>("score"),
+            column<i64>("deleted_id").nulled(),
+            count_star(),
+            sum(column<i64>("score")),
+            avg(column<f64>("score")),
+            min(column<str>("name")),
+            max(column<i64>("score"))))
+    let r11: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>, Option<i64>, str)> =
+        Select.new(row11(
+            column<i64>("id"),
+            column<str>("name"),
+            column<bool>("active"),
+            column<f64>("score"),
+            column<i64>("deleted_id").nulled(),
+            count_star(),
+            sum(column<i64>("score")),
+            avg(column<f64>("score")),
+            min(column<str>("name")),
+            max(column<i64>("score")),
+            qualified<str>("u", "email")))
+    let r12: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>, Option<i64>, str, i64)> =
+        Select.new(row12(
+            column<i64>("id"),
+            column<str>("name"),
+            column<bool>("active"),
+            column<f64>("score"),
+            column<i64>("deleted_id").nulled(),
+            count_star(),
+            sum(column<i64>("score")),
+            avg(column<f64>("score")),
+            min(column<str>("name")),
+            max(column<i64>("score")),
+            qualified<str>("u", "email"),
+            as_projection<i64>(Slot { expr: Fragment.sql("1") })))
+    assert r5.query.projections.len() == 5
+    assert r6.query.projections.len() == 6
+    assert r7.query.projections.len() == 7
+    assert r8.query.projections.len() == 8
+    assert r9.query.projections.len() == 9
+    assert r10.query.projections.len() == 10
+    assert r11.query.projections.len() == 11
+    assert r12.query.projections.len() == 12
+}
+
+test "row12 renders every projection in order" {
+    let s = Select.new(row12(
+        column<i64>("a"),
+        column<str>("b"),
+        column<bool>("c"),
+        column<f64>("d"),
+        count_star(),
+        sum(column<i64>("e")),
+        qualified<i64>("t2", "f"),
+        min(column<str>("g")),
+        max(column<i64>("h")),
+        column<i64>("i").aliased("renamed_i"),
+        column<i64>("j").nulled(),
+        count(column<i64>("k"))))
+        .from_table("t")
+        .render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "a", "b", "c", "d", COUNT(*), SUM("e"), "t2"."f", MIN("g"), MAX("h"), "i" AS "renamed_i", "j", COUNT("k") FROM "t""#
+    assert s.binds.is_empty()
+}
+
+test "row12 keeps the bind order of its projections" {
+    let x = expr<i64>(Fragment.sql("x * ").append(Fragment.param(Bind.F64(1.5))))
+    let y = expr<i64>(Fragment.sql("y + ").append(Fragment.param(Bind.F64(2.5))))
+    let s = Select.new(row12(
+            column<i64>("a"),
+            x.clone(),
+            column<i64>("c"),
+            column<i64>("d"),
+            column<i64>("e"),
+            y.clone(),
+            column<i64>("g"),
+            column<i64>("h"),
+            x,
+            column<i64>("j"),
+            column<i64>("k"),
+            y))
+        .from_table("t")
+        .render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "a", x * $1, "c", "d", "e", y + $2, "g", "h", x * $3, "j", "k", y + $4 FROM "t""#
+    assert s.binds == [Bind.F64(1.5), Bind.F64(2.5), Bind.F64(1.5), Bind.F64(2.5)]
+}
+
 test "a star with a table qualifier is one identifier and a literal" {
     let all: Select<str> = Select.dynamic([])
     let s = all.from_aliased("users", "u").star(.Some("u")).render(.Postgres)?

@@ -52,11 +52,30 @@ fails { std.sys.IoError, std.Malformed, Mismatch, NotFound } {
     let _ = json_run(tracked, 3, ["verify", "--live"])?
     expect(exists(p, "project-db-opened")?, "live verify skipped the configured database")?
     expect(read(p, "dev.db")? == poison, "verification changed the configured database")?
+    // An unconfigured connection must fail only the live check, never the whole run.
+    write(p, "borm.json", read(p, "borm.json")?.replace("dev.db", ""))?
+    let offline = json_run(p, 0, ["verify"])?
+    expect(check_status(offline, "live")?.is_empty(), "offline verify reported a live check without a configured database")?
+    let unconfigured = json_run(p, 3, ["verify", "--live"])?
+    expect(check_status(unconfigured, "live")? == "fail", "verify --live without a configured database passed the live check")?
+    expect(unconfigured.encode().contains("--live needs a connection"), "failed live check omitted the missing connection diagnostic")?
     let sql = read(p, "migrations/0000_core.sql")?
     write(p, "migrations/0000_core.sql", "$sql\n-- unrecorded modification\n")?
     let bad = json_run(p, 3, ["check"])?
     expect(bad.encode().contains("0000_core.sql"), "integrity failure did not identify the modified migration")?
     let _ = json_run(p, 3, ["verify", "--skip-replay"])?
+}
+
+/// The status a verify check reported, or "" when the report has no such check.
+fn check_status(report: std.json.Value, name: str) -> str fails { NotFound } {
+    let checks = report.get("checks")?
+    for i in 0..checks.len() {
+        let check = checks.at(i)?
+        if check.get("name")?.as_str() == .Some(name.clone()) {
+            return check.get("status")?.as_str() ?? ""
+        }
+    }
+    ""
 }
 
 fn d1_local(p: Project) needs { std.sys.Process }

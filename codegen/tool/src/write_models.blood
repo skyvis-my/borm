@@ -1,0 +1,59 @@
+namespace bf_gen
+
+priv fn mutation_kind(col: Column) -> str {
+    match col.logical.variant {
+        "SmallInt" | "Integer" | "BigInt" => "Int",
+        "Boolean" => "Bool",
+        "Real" | "DoublePrecision" => "Float",
+        "Decimal" => "Decimal",
+        "Blob" => "Blob",
+        "Json" => "Json",
+        _ => "Text"
+    }
+}
+
+/// Outer Option means omitted. Inner Option belongs to nullable columns only.
+priv fn emit_write_models(group: str, tables: [Table], inputs: str) -> str {
+    let out = header(group, Header { title: "Typed inserts and partial updates.", inputs: inputs.clone() })
+    for table in tables {
+        let model = model_type(table.name)
+        let target = "${blood_ident(table.name)}_target"
+        let schema = if table.schema.is_empty() { ".None" } else { ".Some(${blood_string(table.schema)})" }
+        let columns = ""
+        let insert = ""
+        let patch = ""
+        let values = ""
+        let sets = ""
+        for col in table.columns {
+            if col.read_only { continue }
+            let kind = mutation_kind(col)
+            let field = blood_ident(col.name)
+            let name = blood_string(col.name)
+            let nullable = col.nullable ?? false
+            let defaulted = col.automatic || col.default_sql.is_some()
+            let ty = col.logical.type_name(nullable)
+            columns.push("        bf_mutations.Column { name: $name, kind: .$kind, nullable: $nullable, has_default: $defaulted },\n")
+            let optional = nullable || defaulted
+            let declaration = "    pub $field: Option<$ty> = .None\n"
+            patch.push(declaration)
+            if optional { insert.push(declaration) } else { insert.push("    pub $field: $ty\n") }
+            let copy = if kind == "Int" || kind == "Float" || kind == "Bool" { "" } else { ".clone()" }
+            let value = if nullable {
+                "match item { .Some(v) => bf_mutations.Value.$kind(v$copy), .None => bf_mutations.Value.Null }"
+            } else { "bf_mutations.Value.$kind(item$copy)" }
+            sets.push("    if data.$field is .Some(item) { changes.push(bf_mutations.Assignment.set($name, $value)) }\n")
+            if optional {
+                values.push("    if data.$field is .Some(item) {\n        names.push($name)\n        cells.push($value)\n    }\n")
+            } else {
+                values.push("    names.push($name)\n    cells.push(bf_mutations.Value.$kind(data.$field$copy))\n")
+            }
+        }
+        if columns.is_empty() { continue }
+        out.push("priv fn $target() -> bf_mutations.Table {\n    bf_mutations.Table { name: ${blood_string(table.name)}, schema: $schema, columns: [\n$columns    ] }\n}\n\n")
+        out.push("pub struct ${model}Insert {\n$insert}\n\npub struct ${model}Patch {\n$patch}\n\n")
+        out.push("pub fn ${model}Insert.statement(data: ${model}Insert) -> bf_mutations.Insert {\n    let names: Vec<str> = []\n    let cells: Vec<bf_mutations.Value> = []\n$values")
+        out.push("    let rows: Vec<Vec<bf_mutations.Value>> = []\n    if !cells.is_empty() { rows.push(move cells) }\n    bf_mutations.Insert { table: $target(), cols: move names, rows: move rows }\n}\n\n")
+        out.push("pub fn ${model}Patch.statement(data: ${model}Patch, move filters: Vec<bf_mutations.Predicate>) -> bf_mutations.Update {\n    let changes: Vec<bf_mutations.Assignment> = []\n$sets    bf_mutations.Update { table: $target(), sets: move changes, filters }\n}\n\n")
+    }
+    "${out.trim()}\n"
+}

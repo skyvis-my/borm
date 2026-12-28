@@ -1,0 +1,50 @@
+namespace bf_mutations
+
+/// Render an update that has to name the rows it may touch.
+///
+/// `build` accepts an update with no filter because that is a real statement; the strict entry points
+/// do not. A statement with neither a predicate nor an explicit `all_rows` opt-in fails with
+/// `BuildError.NoPredicate`, so a filter list that came back empty from a request handler is refused
+/// instead of rewriting the table.
+///
+/// `all_rows` grants permission to emit no `WHERE`; it never drops the filters that are present.
+pub fn Update.build_strict(u: Update, d: Dialect) -> Query fails { BuildError } {
+    u.build_strict_upto(d, d.params_limit())?
+}
+
+/// Strict build under an explicit bind ceiling.
+pub fn Update.build_strict_upto(u: Update, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    check_scope(u.filters, u.all_rows, u.table)?
+    u.build_upto(d, limit)?
+}
+
+/// Set the `all_rows` opt-in, for callers that want it spelled out at the call site.
+pub fn Update.confirm_all_rows(move u: Update) -> Update {
+    u.all_rows = true
+    u
+}
+
+/// Render a delete that has to name the rows it may remove.
+///
+/// Same rule as `Update.build_strict`: no filters and no `all_rows` opt-in is `BuildError.NoPredicate`
+/// rather than `DELETE FROM t`.
+pub fn Delete.build_strict(dl: Delete, d: Dialect) -> Query fails { BuildError } {
+    dl.build_strict_upto(d, d.params_limit())?
+}
+
+/// Strict build under an explicit bind ceiling.
+pub fn Delete.build_strict_upto(dl: Delete, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    check_scope(dl.filters, dl.all_rows, dl.table)?
+    dl.build_upto(d, limit)?
+}
+
+/// Set the `all_rows` opt-in, for callers that want it spelled out at the call site.
+pub fn Delete.confirm_all_rows(move dl: Delete) -> Delete {
+    dl.all_rows = true
+    dl
+}
+
+/// Fail when a statement would address every row without saying so.
+priv fn check_scope(filters: [Predicate], all_rows: bool, t: Table) fails { BuildError } {
+    if filters.len() == 0 && !all_rows { fail .NoPredicate { table: t.qualified_name() } }
+}

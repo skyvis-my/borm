@@ -24,9 +24,10 @@ pub fn message(error: Error) -> str {
 priv linear struct Connection {
     child: std.sys.IoChild
     postgres: bool
+    mysql: bool
 }
 
-priv fn open(url: str, postgres: bool, read_only: bool) -> Connection needs { std.sys.Process } fails { Error } {
+priv fn open(url: str, postgres: bool, read_only: bool, mysql: bool = false) -> Connection needs { std.sys.Process } fails { Error } {
     let command = std.sys.command("/bin/sh")
     // An exec'd client can be killed directly on timeout. Its watcher also stops the
     // session when the Blood process is killed before it can close its pipes.
@@ -45,10 +46,15 @@ priv fn open(url: str, postgres: bool, read_only: bool) -> Connection needs { st
         ) </dev/null >/dev/null 2>&1 &
         exec "$$@"
         """
-    for arg in ["-c", watcher, "borm-db", "${std.sys.Process.pid()}", if postgres { "psql" } else { "sqlite3" }] {
+    for arg in ["-c", watcher, "borm-db", "${std.sys.Process.pid()}", if postgres { "psql" } else if mysql { "mysql" } else { "sqlite3" }] {
         std.sys.arg(mut command, arg)
     }
-    if postgres {
+    if mysql {
+        let args = bf_mysql_client.args(url) catch { _ => fail Error.Usage("invalid MySQL target, use mysql://[user@]host[:port]/database without an inline password") }
+        for arg in args { std.sys.arg(mut command, arg) }
+        // Stay connected on SQL errors so the lock is held until failure history is durable.
+        std.sys.arg(mut command, "--force")
+    } else if postgres {
         for arg in ["-X", "-q", "-A", "-t", "-w", "-P", "pager=off", "-d", url.clone()] {
             std.sys.arg(mut command, arg)
         }
@@ -61,11 +67,11 @@ priv fn open(url: str, postgres: bool, read_only: bool) -> Connection needs { st
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .MergeStdout
     let child = std.sys.spawn_io(command, options) catch { e => fail Error.Database("could not start database client: ${std.text.show(e)}") }
-    Connection { child: child, postgres: postgres }
+    Connection { child, postgres, mysql }
 }
 
 priv fn close(move conn: Connection) needs { std.sys.Process } {
-    let Connection { child, postgres } = move conn
+    let Connection { child, postgres, mysql: _ } = move conn
     let _ = postgres
     std.sys.IoChild.abort(move child)
 }
@@ -82,7 +88,7 @@ priv fn db_error(output: str) -> Error {
 priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let mark = "__borm_result_${conn.child.pid()}_${std.sys.Clock.now()}__"
     let tag = "$mark "
-    let tail = if conn.postgres { "\\echo $mark :SQLSTATE\n" } else { ".print $mark 00000\n" }
+    let tail = if conn.mysql { "SELECT '$mark 00000';\n" } else if conn.postgres { "\\echo $mark :SQLSTATE\n" } else { ".print $mark 00000\n" }
     let request = "$sql\n$tail"
     conn.child.write_all(request) catch { e => fail Error.Database("database session write failed: ${std.text.show(e)}") }
     let output = std.bytes.Bytes.new()
@@ -95,7 +101,7 @@ priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str ne
             conn.child.read_stdout_within(mut output, remaining) catch { e => {
                 if e.kind is .TimedOut {
                     let _ = try std.sys.Process.kill(conn.child.pid().to_u64(), 9)
-                    fail Error.StatementTimeout("SQLite migration unit exceeded its statement timeout")
+                    fail Error.StatementTimeout("migration unit exceeded its statement timeout")
                 }
                 fail Error.Database("database session read failed: ${std.text.show(e)}")
             } }
@@ -113,6 +119,9 @@ priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str ne
                 let state = response[pos + tag.len()..response.len() - 1]
                 let result = response[0..pos].trim()
                 if state != "00000" { fail db_error(result) }
+                if conn.mysql && (result.starts_with("ERROR ") || result.contains("\nERROR ")) {
+                    fail db_error(result)
+                }
                 return result
             }
         }
@@ -128,7 +137,7 @@ priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str ne
 
 priv fn execute_statement(mut conn: Connection, sql: str, timeout: Option<u64>, capture: bool) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let statement = "$sql\n;"
-    if capture { return exchange(mut conn, statement, timeout)? }
+    if capture || conn.mysql { return exchange(mut conn, statement, timeout)? }
     let command = if conn.postgres { "\\o" } else { ".output" }
     let reset = if conn.postgres { command.clone() } else { "$command stdout" }
     exchange(mut conn, "$command /dev/null\n$statement\n$reset", timeout)?
@@ -145,10 +154,15 @@ priv fn exec(mut conn: Connection, sql: str) needs { std.sys.Process, std.sys.Cl
 priv fn literal(text: str) -> str { "'${text.replace("'", "''")}'" }
 
 priv fn begin(mut conn: Connection) needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    exec(mut conn, if conn.postgres { "BEGIN" } else { "BEGIN IMMEDIATE" })?
+    exec(mut conn, if conn.postgres || conn.mysql { "BEGIN" } else { "BEGIN IMMEDIATE" })?
 }
 
 priv fn advisory_lock(mut conn: Connection, timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.mysql {
+        let acquired = query(mut conn, "SELECT GET_LOCK(CONCAT('borm:', LEFT(SHA2(DATABASE(), 256), 54)), $timeout / 1000.0)")?
+        if acquired != "1" { fail Error.LockTimeout("could not acquire MySQL migration lock") }
+        return
+    }
     // First 64 bits of SHA-256("borm:migrate"), interpreted as a signed bigint.
     exec(mut conn, "SET lock_timeout = $timeout")?
     exec(mut conn, "SELECT pg_advisory_lock(6619810462113878974)")?
@@ -156,7 +170,10 @@ priv fn advisory_lock(mut conn: Connection, timeout: u64) needs { std.sys.Proces
 }
 
 priv fn configure(mut conn: Connection, lock_timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    if conn.postgres {
+    if conn.mysql {
+        exec(mut conn, "SET SESSION sql_mode=CONCAT_WS(',', @@sql_mode,'NO_BACKSLASH_ESCAPES'), autocommit=1")?
+        unit_settings(mut conn, false, .None, lock_timeout)?
+    } else if conn.postgres {
         exec(mut conn, "SET standard_conforming_strings = on")?
         exec(mut conn, "SET client_min_messages = warning")?
     } else {
@@ -165,7 +182,10 @@ priv fn configure(mut conn: Connection, lock_timeout: u64) needs { std.sys.Proce
 }
 
 priv fn unit_settings(mut conn: Connection, local: bool, timeout: Option<u64>, lock_timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    if conn.postgres {
+    if conn.mysql {
+        let seconds = std.num.max(1u64, (lock_timeout + 999) / 1000)
+        exec(mut conn, "SET SESSION lock_wait_timeout=$seconds, innodb_lock_wait_timeout=$seconds")?
+    } else if conn.postgres {
         let scope = if local { "LOCAL" } else { "SESSION" }
         exec(mut conn, "SET $scope lock_timeout = $lock_timeout")?
         exec(mut conn, "SET $scope statement_timeout = ${timeout ?? 0}")?

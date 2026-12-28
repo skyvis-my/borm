@@ -88,7 +88,8 @@ priv fn find_file(files: [Migration], id: str) -> Option<u64> {
     .None
 }
 
-priv fn transactional(file: Migration, opts: Options) -> bool {
+priv fn transactional(file: Migration, opts: Options, mysql: bool) -> bool {
+    if mysql { return false }
     opts.transactional ?? file.directives.transactional
 }
 
@@ -96,11 +97,17 @@ priv fn require_recovery(row: HistoryRow) -> Error {
     .RecoveryRequired("${row.migration_id} is recorded as '${row.status}'. Inspect the database and recover with retry or mark_applied before applying again.")
 }
 
-priv fn require_consistent(files: [Migration], rows: [HistoryRow], plan: Plan, opts: Options) fails { Error } {
+priv fn require_consistent(files: [Migration], rows: [HistoryRow], plan: Plan, opts: Options, mysql: bool) fails { Error } {
     for row in rows {
         if row.status == "applied" { continue }
         let .Some(i) = find_file(files, row.migration_id) else { fail require_recovery(row) }
-        if !transactional(files[i], opts) && !files[i].directives.resumable && row.kind != "resumable" {
+        if mysql && row.kind == "resumable" && files[i].directives.resumable {
+            if files[i].checksum != row.checksum {
+                fail Error.Drift("checksum drift in unfinished backfill ${row.migration_id}")
+            }
+            continue
+        }
+        if mysql || (!transactional(files[i], opts, mysql) && !files[i].directives.resumable && row.kind != "resumable") {
             fail require_recovery(row)
         }
     }
@@ -131,10 +138,13 @@ priv fn report_status(mut conn: Connection, files: [Migration], database: str) -
             _ => failed.push(row.clone()),
         }
     }
-    let needs_recovery = !failed.is_empty() || !interrupted.is_empty()
+    let needs_recovery = false
+    for row in rows {
+        if row.status != "applied" && !(conn.mysql && row.kind == "resumable") { needs_recovery = true }
+    }
     let up_to_date = !needs_recovery && plan.pending.is_empty() && plan.drift.is_empty()
     Status {
-        dialect: if conn.postgres { "postgres" } else { "sqlite" },
+        dialect: if conn.postgres { "postgres" } else if conn.mysql { "mysql" } else { "sqlite" },
         database: if database.is_empty() { identity(mut conn)? } else { database.clone() },
         initialized: initialized,
         history_table: HISTORY_TABLE.clone(),

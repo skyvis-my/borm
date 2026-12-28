@@ -121,9 +121,11 @@ Run `make schema-diff` for disposable PostgreSQL and SQLite tests.
 
 ## Apply migrations
 
-Use [the migration engine](migrate/README.md) with a SQLite path or
-PostgreSQL URL. Run `make migrations` to exercise adoption of an existing
+Use [the migration engine](migrate/README.md) with a SQLite path, PostgreSQL URL
+or [MySQL URL](mysql/README.md#migrations-and-introspection). Run `make migrations` to exercise adoption of an existing
 catalog, upgrades, replay, checksum drift and recovery from a failed migration.
+Run `make mysql-migrations` for the MySQL CLI workflow, including catalog
+introspection and SQL replay on a disposable MySQL 8 server.
 
 ## Try the fixtures
 
@@ -187,6 +189,12 @@ borm verify
 borm studio --query 'SELECT 1 AS probe'
 ```
 
+Use `borm verify --live` to require a comparison with the configured database.
+It exits with code 3 if the connection URL is missing or the comparison fails.
+After an interrupted migration publication, rerun `borm generate` with the
+same project and directory. Keep the SQL, snapshot, checksums and journal
+together when moving or merging generated migrations.
+
 Use `borm studio` to serve the local inspector on loopback. The inspector
 handles one request at a time and defaults to read-only queries.
 For PostgreSQL, use `init --dialect postgresql`, provide a disposable database
@@ -198,9 +206,14 @@ requires no such privilege. Run `make cli-check` in the checkout to test both wo
 ## Transactions
 
 [The transaction examples](transactions/tx_tests.blood) show how to provide
-`sql.Db` and `InteractiveTx`, bind values and recover from a failed savepoint.
+`sql.Db`, `TxState.Live` and `InteractiveTx`, bind values and recover from a failed savepoint.
+Provide one `TxState.Live` per database wiring and include `TxState` in helpers
+that execute scoped statements or batches. Copies of a scope and queued batches
+then reject writes after savepoint cleanup fails.
 Use the scope from the transaction handle for every statement in the unit of
 work. Returning commits the outer transaction and failure triggers rollback.
+If savepoint cleanup fails, the transaction must roll back even when the
+callback catches the original error. Start a fresh transaction to retry.
 D1 uses [batch submission](transactions/d1.blood) and has no interactive scope.
 
 ## PostgreSQL value decoding

@@ -1,0 +1,70 @@
+namespace bf_migrate
+
+/// Words that move the transaction away from the runner. SQLite and PostgreSQL both close one with
+/// `end` and open one with `begin`; PostgreSQL additionally opens with `start`, reads `abort` as
+/// `rollback`, and nests units with `savepoint` and `release`.
+priv fn transaction_word(word: str) -> bool {
+    match word {
+        "begin" | "start" | "commit" | "end" | "abort" | "rollback" | "savepoint" | "release" => true,
+        _ => false,
+    }
+}
+
+/// Read one statement's words outside quotes and comments, refuse a top-level transaction control
+/// word, and return the trigger-body depth the next statement starts at.
+///
+/// Only the statement's first word is a candidate, so `insert or rollback` and a quoted `"commit"`
+/// name stay themselves. The depth carries across statements because SQLite spells a trigger body as
+/// plain SQL, which leaves the body's closing `end` in a statement of its own; a PostgreSQL body is
+/// dollar-quoted, so `code_mask` already reads its keywords as one value. Inside a body, `case` keeps
+/// a `case ... end` expression from closing it.
+priv fn managed_guard(text: str, mask: [u8], id: str, line: u64, depth: u64) -> u64 fails { Error } {
+    let body = depth
+    let cases: u64 = 0
+    let trigger = false
+    let create = false
+    let prepare = false
+    let head = true
+    let i: u64 = 0
+    while i < text.len() {
+        if mask[i] != 1 || !name_start(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < text.len() && mask[end] == 1 && name_continue(text.byte(end)) { end += 1 }
+        let word = std.text.lower(text[i..end])
+        if head { create = word == "create" }
+        if word == "trigger" && create { trigger = true }
+        if body == 0 && ((head && transaction_word(word)) || (prepare && word == "transaction")) {
+            fail Error.Source("$id: '${word}' at line $line is not allowed; the runner owns the transaction around each migration unit")
+        }
+        if body > 0 || (!head && trigger) {
+            if word == "begin" { body += 1 }
+            if word == "case" { cases += 1 }
+            if word == "end" {
+                let closes_case = cases > 0
+                if closes_case { cases -= 1 }
+                if !closes_case && body > 0 { body -= 1 }
+            }
+        }
+        prepare = head && word == "prepare"
+        head = false
+        i = end
+    }
+    body
+}
+
+/// Validate every pending managed unit before executing the first one.
+priv fn require_managed_supported(files: [Migration], pending: Vec<str>, opts: Options) fails { Error } {
+    for file in files {
+        if !pending.contains(file.id) { continue }
+        if !file.directives.resumable && !transactional(file, opts, false) { continue }
+        let depth: u64 = 0
+        for statement in file.statements {
+            let mask = code_mask(statement.text, file.id)?
+            depth = managed_guard(statement.text, mask, file.id, statement.line, depth)?
+        }
+        if depth > 0 { fail Error.Source("${file.id}: a trigger body is missing its end") }
+    }
+}

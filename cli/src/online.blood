@@ -30,6 +30,13 @@ priv fn included(name: str, includes: [str], excludes: [str]) -> bool {
     false
 }
 
+priv fn unsupported_push(dialect: str) -> Error {
+    Error {
+        code: 3, message: "borm cannot push ${dialect} changes",
+        hint: "Review `borm plan`, write a migration with `borm generate`, then apply it with `borm migrate`.",
+    }
+}
+
 pub fn pull(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
     let url = database_url(p, args)?
     let (source, excluded) = live_schema(p, url, args.has("with-history-table"))?
@@ -83,6 +90,7 @@ pub fn pull(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
             let steps = plan_steps(model, target.model, "")?
             payload = with_fields(payload, [("comparison", object([
                 ("matchesProject", boolean(steps.is_empty() && changes.is_empty())), ("changes", strings(changes)),
+                ("planned", boolean(true)),
             ]))])
         }
     }
@@ -98,7 +106,7 @@ priv fn push_sql(p: Project, url: str, sql: str) needs { std.sys.Process } fails
     if p.dialect == "postgresql" {
         let _ = run("psql", ["-X", "--no-password", "--set=ON_ERROR_STOP=1", "--dbname", url.clone(),
             "--command", "BEGIN;\n$sql\nCOMMIT;"])?
-    } else {
+    } else if p.dialect == "sqlite" || p.dialect == "d1" {
         // Use stdin so -bail stops before COMMIT when a SQLite statement fails.
         let script = """
             .bail on
@@ -120,10 +128,31 @@ priv fn push_sql(p: Project, url: str, sql: str) needs { std.sys.Process } fails
             fail failure(if result.stderr.is_empty() { "SQLite transaction did not complete" } else { result.stderr.trim().clone() })
         }
         if !sent { fail failure("could not send the complete SQLite transaction") }
+    } else {
+        fail unsupported_push(p.dialect)
+    }
+}
+
+priv fn check_rebuild_triggers(url: str, steps: [std.json.Value]) needs { std.sys.Process } fails { Error } {
+    let tables: Vec<str> = []
+    for step in steps {
+        if txt(step, "operation") == "rebuild_swap" {
+            let name = txt(step, "table").replace("'", "''")
+            tables.push("'$name'")
+        }
+    }
+    if tables.is_empty() { return }
+    let names = std.text.join(tables, ", ")
+    let query = "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name COLLATE NOCASE IN ($names) ORDER BY name"
+    let triggers = run("sqlite3", ["-batch", "-readonly", "-init", "/dev/null", url.clone(), query])?
+    if !triggers.trim().is_empty() {
+        fail confirm("SQLite rebuild would drop triggers: ${triggers.trim()}",
+            "Write a migration that explicitly drops and recreates the affected triggers.", .Null)
     }
 }
 
 pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let mysql = p.dialect == "mysql"
     let url = database_url(p, args)?
     let dry = args.has("dry-run")
     let target = project_schema(p, args)?
@@ -134,6 +163,12 @@ pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
     }
     let declared = renames(p, args)?
     let steps = plan_steps(actual, target.model, declared)?
+    if mysql {
+        for step in steps {
+            bf_migrate.check_mysql_push(txt(step, "sql")) catch { e => fail invalid(bf_migrate.message(e)) }
+        }
+    }
+    let impact = review_impact(steps, p.dialect, args)?
     let dangerous = blocked(steps)
     let allowed = args.has("allow-destructive") || bool_or(p.doc, "allowDestructive", false)
     let refuse: Vec<std.json.Value> = []
@@ -147,7 +182,7 @@ pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
     let data = object([
         ("connection", connection(p, url, dry)), ("target", string(target.source)), ("excluded", strings(excluded)),
         ("actualTables", unsigned(items(get(actual, "tables")).len())), ("changed", boolean(!steps.is_empty())),
-        ("summary", plan_summary(steps)), ("steps", array(steps)), ("blocked", array(refuse)),
+        ("impact", impact), ("summary", plan_summary(steps)), ("steps", array(steps)), ("blocked", array(refuse)),
         ("dryRun", boolean(dry)), ("executed", .Null),
     ])
     if args.has("fail-on-destructive") && !dangerous.is_empty() {
@@ -159,13 +194,34 @@ pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
             "Review borm diff, then re-run with --allow-destructive.", data)
     }
     let human = "push ${txt(connection(p, url, dry), "target")} -> ${target.source}\n${describe_plan(steps)}"
+    if mysql && !steps.is_empty() {
+        human.push("  MySQL commits each DDL statement separately. Earlier changes remain if a later step fails.\n")
+    }
     if dry || steps.is_empty() { return report(data, human) }
+    if p.dialect == "sqlite" || p.dialect == "d1" { check_rebuild_triggers(url, steps)? }
     let started = std.sys.Clock.now()
-    let sql = render_sql(steps, false, [])
-    push_sql(p, url, sql)?
+    if mysql {
+        let session = bf_migrate.open_mysql_push(url) catch { e => fail failure(bf_migrate.message(e)) }
+        defer { bf_migrate.close_mysql_push(move session) }
+        // Another migration or push may have finished while we were waiting for the lock.
+        let (current, _) = live_schema(p, url, false)?
+        if current != actual { fail failure("MySQL catalog changed during planning. Run borm push --dry-run again.") }
+        for i in 0..steps.len() {
+            bf_migrate.execute_mysql_push(mut session, txt(steps[i], "sql")) catch { e => {
+                let partial = object([("statements", unsigned(i)), ("transactional", boolean(false))])
+                fail Error {
+                    code: 3, message: "MySQL push failed at statement ${i+1}: ${bf_migrate.message(e)}",
+                    hint: "$i earlier statement(s) committed. Inspect the database and run borm push --dry-run before retrying.",
+                    data: with_fields(data, [("executed", partial), ("snapshotSkipped", boolean(args.has("snapshot-out")))]),
+                }
+            } }
+        }
+    } else {
+        push_sql(p, url, render_sql(steps, false, []))?
+    }
     let out = with_fields(data, [("executed", object([
-        ("statements", unsigned(statements(steps).len())), ("elapsedMs", unsigned((std.sys.Clock.now() - started) / 1_000_000)),
-        ("transactional", boolean(true)),
+        ("statements", unsigned(if mysql { steps.len() } else { statements(steps).len() })), ("elapsedMs", unsigned((std.sys.Clock.now() - started) / 1_000_000)),
+        ("transactional", boolean(!mysql)),
     ]))])
     if !args.has("no-verify") {
         let (after, _) = live_schema(p, url, false) catch { error => {
@@ -194,7 +250,7 @@ pub fn push(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Proces
 
 priv fn push_mismatch(out: std.json.Value, verification: std.json.Value, args: Args, human: str) -> Report {
     let committed = uint(get(out, "executed"), "statements")
-    let notice = "${human}  Post-push verification failed. $committed statement(s) were applied and committed.\n  Inspect the remaining changes with borm drift.\n"
+    let notice = "${human}  Post-push verification failed. $committed statement(s) were applied and committed.\n  Inspect the remaining changes with borm push --dry-run.\n"
     if args.has("snapshot-out") { notice.push("  Skipped --snapshot-out because the database still differs from the target.\n") }
     Report {
         code: 4,

@@ -37,22 +37,36 @@ priv fn name_start(ch: u8) -> bool {
 
 priv fn name_continue(ch: u8) -> bool { name_start(ch) || digit(ch) }
 
-/// Each byte is either SQL code (1), part of a quote (2), or comment (0).
-priv fn code_mask(sql: str, origin: str) -> Vec<u8> fails { Error } {
+/// MySQL opens a `--` comment only on whitespace or end of input, so `a--b` stays code.
+priv fn dash_comment(sql: str, at: u64, mysql: bool) -> bool {
+    if !mysql { return true }
+    let after = at + 2
+    after >= sql.len() || whitespace(sql.byte(after))
+}
+
+/// Each byte is either SQL code (1), part of a quote (2), or comment (0). MySQL adds backtick
+/// identifiers and `#` comments, drops dollar quoting, and splits the way the session runs: with
+/// NO_BACKSLASH_ESCAPES, so a backslash never escapes inside a quote.
+priv fn code_mask(sql: str, origin: str, mysql: bool = false) -> Vec<u8> fails { Error } {
     let mask: Vec<u8> = Vec.filled(sql.len(), 0)
     let i: u64 = 0
     while i < sql.len() {
         let ch = sql.byte(i)
         let next = if i + 1 < sql.len() { sql.byte(i + 1) } else { 0 }
-        if ch == 45 && next == 45 {
+        if mysql && ch == 35 {
+            i = sql.find_from("\n", i + 1) ?? sql.len()
+        } else if ch == 45 && next == 45 && dash_comment(sql, i, mysql) {
             i = sql.find_from("\n", i + 2) ?? sql.len()
         } else if ch == 47 && next == 42 {
+            if mysql && i + 2 < sql.len() && sql.byte(i + 2) == 33 {
+                fail Error.Source("$origin: executable MySQL comments are unsupported")
+            }
             i = block_end(sql, i, origin)?
-        } else if ch == 39 || ch == 34 {
-            let end = quote_end(sql, i, ch, origin)?
+        } else if ch == 39 || ch == 34 || (mysql && ch == 96) {
+            let end = quote_end(sql, i, ch, origin, mysql)?
             for j in i..end { mask[j] = 2 }
             i = end
-        } else if ch == 36 {
+        } else if !mysql && ch == 36 {
             let tag = dollar_end(sql, i)
             if tag > i {
                 let close = sql.find_from(sql[i..tag], tag) catch { _ =>
@@ -101,8 +115,8 @@ priv fn block_end(sql: str, start: u64, origin: str) -> u64 fails { Error } {
     fail Error.Source("$origin: unterminated block comment near line ${line_at(sql, start)}")
 }
 
-priv fn quote_end(sql: str, start: u64, quote: u8, origin: str) -> u64 fails { Error } {
-    let escaped = quote == 39 && start > 0 && (sql.byte(start - 1) == 69 || sql.byte(start - 1) == 101)
+priv fn quote_end(sql: str, start: u64, quote: u8, origin: str, mysql: bool = false) -> u64 fails { Error } {
+    let escaped = !mysql && quote == 39 && start > 0 && (sql.byte(start - 1) == 69 || sql.byte(start - 1) == 101)
     let i = start + 1
     while i < sql.len() {
         let ch = sql.byte(i)
@@ -226,7 +240,7 @@ priv fn directive_duration(value: str, origin: str) -> Option<u64> fails { Error
     .Some(seconds(number * scale, "$origin: duration")?)
 }
 
-priv fn read_directives(sql: str, mask: [u8], origin: str) -> Directives fails { Error } {
+priv fn read_directives(sql: str, mask: [u8], origin: str, mysql: bool = false) -> Directives fails { Error } {
     let out = Directives {}
     let explicit = false
     let offset: u64 = 0
@@ -269,6 +283,9 @@ priv fn read_directives(sql: str, mask: [u8], origin: str) -> Directives fails {
             _ => fail Error.Source("$origin: unknown directive $key")
         }
     }
+    if mysql && ((explicit && out.transactional && !out.non_transactional) || out.concurrent_index) {
+        fail Error.Source("$origin: MySQL does not support transactional or concurrent_index migrations")
+    }
     if out.non_transactional { out.transactional = false }
     if out.concurrent_index {
         if explicit && out.transactional {
@@ -279,7 +296,7 @@ priv fn read_directives(sql: str, mask: [u8], origin: str) -> Directives fails {
     out
 }
 
-priv fn load(directory: str, name: str) -> Migration needs { std.sys.Fs } fails { Error } {
+priv fn load(directory: str, name: str, mysql: bool = false) -> Migration needs { std.sys.Fs } fails { Error } {
     let id = name[0..name.len() - 4].clone()
     let end: u64 = 0
     while end < id.len() && digit(id.byte(end)) { end += 1 }
@@ -292,18 +309,18 @@ priv fn load(directory: str, name: str) -> Migration needs { std.sys.Fs } fails 
         std.sys.IoError { .. } => fail Error.Source("$name: could not read migration"),
     }
     let sql = raw.replace("\r\n", "\n").replace("\r", "\n")
-    let mask = code_mask(sql, name)?
+    let mask = code_mask(sql, name, mysql)?
     let split = statements(sql, mask)
     if split.is_empty() { fail Error.Source("$name: contains no executable statements") }
-    Migration { id: id, sequence: sequence, checksum: checksum(sql, mask), statements: split, directives: read_directives(sql, mask, name)? }
+    Migration { id: id, sequence: sequence, checksum: checksum(sql, mask), statements: split, directives: read_directives(sql, mask, name, mysql)? }
 }
 
-priv fn discover(directory: str) -> Vec<Migration> needs { std.sys.Fs } fails { Error } {
+priv fn discover(directory: str, mysql: bool = false) -> Vec<Migration> needs { std.sys.Fs } fails { Error } {
     let entries = std.sys.Fs.list(directory) catch { _ => fail Error.Source("migration directory not found: $directory") }
     let files: Vec<Migration> = []
     for entry in entries {
         if entry.name.ends_with(".sql") && !entry.name.starts_with(".") {
-            files.push(load(directory, entry.name)?)
+            files.push(load(directory, entry.name, mysql)?)
         }
     }
     files.sort_by { a, b => a.sequence.cmp(b.sequence) }
@@ -313,4 +330,14 @@ priv fn discover(directory: str) -> Vec<Migration> needs { std.sys.Fs } fails { 
         }
     }
     files
+}
+
+/// Return the same statements the MySQL runner sees, without leading comments.
+pub fn mysql_statements(sql: str, origin: str) -> Vec<str> fails { Error } {
+    let source = sql.replace("\r\n", "\n").replace("\r", "\n")
+    let parts: Vec<str> = []
+    for statement in statements(source, code_mask(source, origin, true)?) {
+        parts.push(statement_code(statement).to_owned())
+    }
+    parts
 }

@@ -1,0 +1,157 @@
+namespace bf_mutations
+
+/// Many rows updated by one statement, each to its own values.
+///
+/// A single `Update` writes one value to a column, so an N-row patch is N round trips. Here each written
+/// column becomes `CASE WHEN <key of row 1> = <its value> … END`, and the `WHERE` restricts the
+/// statement to exactly the batch's keys, so rows outside it keep their stored value. `keys` name the
+/// columns identifying a row — a primary key, or a unique pair — and every row supplies `keys.len() +
+/// cols.len()` values, keys first, which is the same positional shape `Insert.rows` uses.
+///
+/// On PostgreSQL and SQLite each key is bound once and its placeholder is repeated by number in every
+/// `CASE` and in the `WHERE`. MySQL 8 has only a bare positional `?`, so there the key is re-bound per
+/// reference: the same `cols` and `rows` yield a longer `binds` there, which is why the bind ceiling is
+/// computed per dialect rather than from one count.
+///
+/// A column listed in both `keys` and `cols` is refused (`DuplicateColumn`) rather than dialect-specific:
+/// PostgreSQL evaluates every `CASE` against the row as stored, MySQL and SQLite apply `SET` left to
+/// right, so a key rewritten by the same statement means different rows depending on the server.
+pub struct BulkUpdate {
+    pub table: Table
+    pub keys: Vec<str> = []
+    pub cols: Vec<str> = []
+    /// Row-major: `keys` values, then one value per entry of `cols`.
+    pub rows: Vec<Vec<Value>> = []
+    pub returning: Returning = .Omit
+}
+
+/// Render one statement for the whole batch. Fails `BindLimit` when it needs more binds than `d` allows.
+pub fn BulkUpdate.build(b: BulkUpdate, d: Dialect) -> Query fails { BuildError } {
+    BulkUpdate.build_upto(b, d, d.params_limit())?
+}
+
+pub fn BulkUpdate.build_upto(b: BulkUpdate, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    check_bulk(b, d)?
+    let binds = b.row_binds(d) * b.rows.len()
+    if binds > limit { fail .BindLimit { binds, limit } }
+    bulk_statement(b, d, 0, b.rows.len())?
+}
+
+/// One statement per chunk, in row order. Unlike an insert chunk, a bulk update chunk is independent:
+/// each statement's `WHERE` names only its own keys, so a later chunk neither sees nor depends on an
+/// earlier one.
+pub fn BulkUpdate.chunks(b: BulkUpdate, d: Dialect) -> Vec<Query> fails { BuildError } {
+    BulkUpdate.chunks_upto(b, d, d.params_limit())?
+}
+
+pub fn BulkUpdate.chunks_upto(b: BulkUpdate, d: Dialect, limit: u64) -> Vec<Query> fails { BuildError } {
+    check_bulk(b, d)?
+    let per_row = b.row_binds(d)
+    if per_row > limit { fail .ChunkTooSmall { row_binds: per_row, limit } }
+    let fit: u64 = limit / per_row
+    let out: Vec<Query> = []
+    let at: u64 = 0
+    while at < b.rows.len() {
+        let end = std.num.min(at + fit, b.rows.len())
+        out.push(bulk_statement(b, d, at, end)?)
+        at = end
+    }
+    out
+}
+
+/// Binds one row contributes, which is dialect-dependent because only a numbered placeholder can be
+/// repeated: its keys once plus one value per column, versus its keys again per column plus the `WHERE`'s
+/// copy.
+priv fn BulkUpdate.row_binds(b: BulkUpdate, d: Dialect) -> u64 {
+    let keys = b.keys.len()
+    if d.numbered_marker().is_some() { keys + b.cols.len() }
+    else { b.cols.len() * (keys + 1) + keys }
+}
+
+/// Render rows `from..to`. `numbered` is decided once per statement, so a chunk never mixes the two
+/// binding schemes, and `binds` order always matches the order the placeholders are written.
+priv fn bulk_statement(b: BulkUpdate, d: Dialect, from: u64, to: u64) -> Query fails { BuildError } {
+    let sql: str = "UPDATE "
+    sql.push(b.table.qualified(d)?)
+    sql.push(" SET ")
+    let keys = b.keys.len()
+    let numbered = d.numbered_marker().is_some()
+    let binds: Vec<Value> = []
+    if numbered {
+        for r in from..to {
+            for j in 0..keys {
+                reserve_bind(mut binds, b.rows[r][j].clone())
+            }
+        }
+    }
+    for c in 0..b.cols.len() {
+        if c > 0 { sql.push(", ") }
+        let col = b.cols[c]
+        sql.push(d.quote(col)?)
+        sql.push(" = CASE")
+        for r in from..to {
+            sql.push(" WHEN ")
+            write_key_match(mut sql, mut binds, d, b, r, from, numbered)?
+            sql.push(" THEN ")
+            push_bind_cloned(mut sql, mut binds, d, b.rows[r][keys + c])
+        }
+        sql.push(" ELSE ")
+        sql.push(d.quote(col)?)
+        sql.push(" END")
+    }
+    sql.push(" WHERE ")
+    for r in from..to {
+        if r > from { sql.push(" OR ") }
+        write_key_match(mut sql, mut binds, d, b, r, from, numbered)?
+    }
+    push_returning(mut sql, d, b.returning, b.table)?
+    Query { sql, binds }
+}
+
+/// `"k" = $n`, parenthesised and AND-joined when the row is identified by more than one column.
+priv fn write_key_match(mut sql: str, mut binds: Vec<Value>, d: Dialect, b: BulkUpdate, r: u64, from: u64, numbered: bool) fails { BuildError } {
+    let keys = b.keys.len()
+    if keys > 1 { sql.push("(") }
+    for j in 0..keys {
+        if j > 0 { sql.push(" AND ") }
+        sql.push(d.quote(b.keys[j])?)
+        sql.push(" = ")
+        if numbered {
+            sql.push(d.placeholder((r - from) * keys + j + 1))
+        } else {
+            push_bind_cloned(mut sql, mut binds, d, b.rows[r][j])
+        }
+    }
+    if keys > 1 { sql.push(")") }
+}
+
+priv fn check_bulk(b: BulkUpdate, d: Dialect) fails { BuildError } {
+    if b.keys.len() == 0 { fail .NoColumns }
+    if b.cols.len() == 0 { fail .NoAssignments }
+    if b.rows.len() == 0 { fail .NoRows }
+    check_unique(b.keys)?
+    check_unique(b.cols)?
+    for k in b.keys {
+        check_column(b.table, k)?
+        if b.cols.contains(k) { fail .DuplicateColumn { column: k.clone() } }
+    }
+    for c in b.cols {
+        check_column(b.table, c)?
+    }
+    let width = b.keys.len() + b.cols.len()
+    for r in 0..b.rows.len() {
+        if b.rows[r].len() != width {
+            fail .RowShape { row: r, expected: width, found: b.rows[r].len() }
+        }
+        for j in 0..b.keys.len() {
+            let v = b.rows[r][j]
+            if v is .Null {
+                fail .NullCompare { column: b.keys[j].clone(), op: .Eq, instead: "is_not_null, or a non-null key" }
+            }
+            check_value(b.table, b.keys[j], v)?
+        }
+        for c in 0..b.cols.len() {
+            check_value(b.table, b.cols[c], b.rows[r][b.keys.len() + c])?
+        }
+    }
+}

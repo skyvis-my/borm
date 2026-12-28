@@ -47,10 +47,12 @@ pub struct Query {
 | `predicate.blood` | `Op`, `ListOp`, `Predicate`, `cmp`/`list`/`is_null`/`is_not_null`/`and`/`or`/`not`/`raw`, `bind_count` |
 | `assign.blood` | `Assigned`, `Assignment.set`/`excluded`/`raw`, `Change`, `Change.keep`/`clear`/`to` |
 | `insert.blood` | `InsertMode`, `ConflictTarget`, `Conflict`, `Insert`, `with_rows`, `build`, `build_upto`, `chunks`, `chunks_upto` |
-| `update.blood` | `Update`, `set`, `patch`, `filter`, `build`, `build_upto` |
-| `delete.blood` | `Delete`, `filter`, `build`, `build_upto` |
+| `update.blood` | `Update`, `set`, `patch`, `filter`, `build`, `build_upto`, `all_rows` |
+| `delete.blood` | `Delete`, `filter`, `build`, `build_upto`, `all_rows` |
+| `strict.blood` | `Update.build_strict`/`build_strict_upto`/`confirm_all_rows`, same on `Delete` |
+| `concurrency.blood` | `Versioned`, `ApplyError`, `Update.bump_version`/`bump_version_upto`, `Versioned.verify` |
 | `query.blood` | `Query`, `Prepared`, `Returning` |
-| `error.blood` | `BuildError` (19 variants) |
+| `error.blood` | `BuildError` (20 variants) |
 
 ## Feature matrix
 
@@ -78,6 +80,8 @@ with no declared columns, which exercises the unchecked path.
 | Patch: absent keeps, null clears, value sets | yes | yes | `update_tests.blood` |
 | Patch with nothing to change | refused (`NoAssignments`) | refused | `update_tests.blood` |
 | Delete with and without a `WHERE` | yes | yes | `delete_tests.blood` |
+| Strict update/delete: a predicate is required, `all_rows` opts out | yes | yes | `strict_tests.blood` |
+| Version guard matches, increments in SQL, and verifies the row count | yes | yes | `concurrency_tests.blood` |
 | `= <> < <= > >=`, `IN`/`NOT IN`, `IS [NOT] NULL` | yes | yes | `predicate_tests.blood` |
 | A comparison against `NULL`, refused with an operator-specific suggestion | refused (`NullCompare`) | refused | `predicate_tests.blood` |
 | `AND`/`OR`/`NOT` groups, parenthesised | yes | yes | `predicate_tests.blood` |
@@ -102,6 +106,35 @@ ceiling, a row that cannot fit any chunk, and a placeholder smuggled into raw SQ
 Type checking is *not* the compiler's here: `Value` is a closed sum, so the shape of a bind is known
 before rendering, and `Kind.accepts` is what rejects a `Text` into an `Int` column. Widening is
 deliberately narrow — `Int` to `Float`/`Decimal`, `Text` to `Json`, nothing else.
+
+## Scoped writes
+
+`build` renders what it is given, so `Delete { table }` with no filters is `DELETE FROM "app"."users"`.
+`build_strict` is the entry point for statements whose filter list arrives from elsewhere: with no
+predicate and no opt-in it fails `BuildError.NoPredicate { table }`, naming the table it would have
+cleared. `all_rows` — a field on both statements, or `confirm_all_rows()` at the end of a chain — grants
+permission to emit no `WHERE`. It is permission only: filters that are present are still rendered, so an
+opted statement is never broader than its own predicates. The scope check runs first, before the bind
+ceiling, the empty SET list and the dialect capability checks.
+
+A predicate list is not the same as a narrow predicate: `Predicate.raw("1 = 1")` satisfies the strict
+rule, because the builder cannot decide what a raw fragment matches. Scoped writes guard against a
+filter list that came back empty, not against a caller who writes a tautology.
+
+`Update.bump_version(dialect, column, expected)` composes the two halves of an optimistic-concurrency
+write in one statement: `WHERE "rev" = $n` with the version that was read and `SET "rev" = "rev" + 1`.
+The increment is arithmetic the server does, so no host-side `expected + 1` can overflow or drift from
+what was stored, and the bump is a raw fragment built from the dialect's own quoting, never from caller
+text. That quoting goes through the same raw-placeholder rule as any other fragment, so a column whose
+name contains `$` or `?` is refused rather than emitted unnumbered. The guard is not a row scope — an update whose only predicate is the version is refused exactly as
+`build_strict` refuses it — and a column the table declares is checked like any other.
+
+`Versioned.verify(affected)` closes the loop on the count the driver reports: zero rows is
+`ApplyError.Stale`, and more than one is `ApplyError.Ambiguous` for a predicate-scoped bump. A write
+scoped to the whole table by opt-in may land any positive count, which `verify` returns. This package
+does not run statements, so the count comes from the caller's driver: `pg` reports `rows_affected`,
+MySQL reports `changes`. Versions are `i64` only, and a guarded write expects one statement — a retry
+loop re-reads and rebuilds.
 
 ## Execution and limits
 

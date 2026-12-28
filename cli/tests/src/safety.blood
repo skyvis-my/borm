@@ -155,6 +155,18 @@ fn sqlite_shim(p: Project, script: str) -> Project needs { std.sys.Process, std.
     Project { binary: p.binary.clone(), root: p.root.clone(), sqlite_shim: "PATH=$bin:/usr/bin:/bin" }
 }
 
+const PARENT_CHILD_AUDIT: str = """
+    {"dialect":"sqlite","tables":[
+        {"name":"parent","columns":[{"name":"id","type":"integer","nullable":false},
+            {"name":"name","type":"text","nullable":false}],"primaryKey":["id"]},
+        {"name":"child","columns":[{"name":"id","type":"integer","nullable":false},
+            {"name":"parent_id","type":"integer","nullable":false}],"primaryKey":["id"],
+            "foreignKeys":[{"name":"fk_child_parent","columns":["parent_id"],
+                "references":{"table":"parent","columns":["id"]},"onDelete":"cascade"}]},
+        {"name":"audit_log","columns":[{"name":"id","type":"integer","nullable":true}]}
+    ]}
+"""
+
 fn cascade_rebuild(p: Project) needs { std.sys.Process, std.sys.Fs }
 fails { std.sys.IoError, Mismatch, NotFound } {
     init(p)?
@@ -190,6 +202,20 @@ fails { std.sys.IoError, Mismatch, NotFound } {
     expect(sqlite(p, "dev.db", "SELECT count(*) FROM child")? == "2", "failed rebuild damaged dependent rows")?
     expect(sqlite(p, "dev.db", "SELECT name IS NULL FROM parent WHERE id=2")? == "1", "failed rebuild discarded the row that violated the new constraint")?
     let _ = sqlite(p, "dev.db", "UPDATE parent SET name='linus' WHERE id=2")?
+    // Replacing a table drops its triggers, and a trigger cannot be declared in a
+    // schema document, so post-push verification could neither restore nor notice it.
+    write(p, "schema/0001_core.json", PARENT_CHILD_AUDIT)?
+    let _ = sqlite(p, "dev.db", """
+        CREATE TABLE audit_log (id INTEGER);
+        CREATE TRIGGER audit_parent AFTER UPDATE ON parent BEGIN INSERT INTO audit_log VALUES (old.id); END;
+        """)?
+    let refused = json_run(constrained, 5, ["push", "--allow-destructive", "--no-verify"])?
+    expect(refused.encode().contains("audit_parent"), "push --no-verify planned a rebuild without reporting the trigger it drops")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='audit_parent'")? == "1", "refused push dropped the trigger anyway")?
+    expect(sqlite(p, "dev.db", "PRAGMA table_info(parent)")?.contains("name|TEXT|0"), "refused push applied the rebuilt table anyway")?
+    let _ = sqlite(p, "dev.db", "UPDATE parent SET name='ada' WHERE id=1")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM audit_log")? == "1", "the surviving trigger no longer records updates")?
+    let _ = sqlite(p, "dev.db", "DROP TRIGGER audit_parent")?
     let _ = json_run(constrained, 0, ["push", "--allow-destructive"])?
     expect(sqlite(p, "dev.db", "SELECT id, parent_id FROM child ORDER BY id")? == "10|1\n11|2", "rebuild dropped child rows through an ON DELETE CASCADE")?
     expect(sqlite(p, "dev.db", "PRAGMA foreign_key_check")? == "", "rebuild left foreign key violations")?

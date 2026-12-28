@@ -55,7 +55,7 @@ pub linear struct Savepoint {
 /// Run `body` inside a transaction with the engine's defaults. Commits on normal return, rolls back on
 /// failure, and needs `InteractiveTx` in scope: on a batch-only wiring there is no such service and
 /// this function does not resolve.
-pub fn transaction<T>(body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+pub fn transaction<T>(body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     tx_at(Scope.conn(), BeginOptions.plain(), body)?
 }
 
@@ -63,13 +63,13 @@ pub fn transaction<T>(body: |mut Tx| -> T from { body } fails E) -> T needs { sq
 ///
 /// `BeginOptions` is validated before `Db.begin`, so an isolation level the dialect cannot honour
 /// fails with `Error.Unsupported` instead of opening a transaction that quietly ignores it.
-pub fn transaction_with<T>(o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+pub fn transaction_with<T>(o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     tx_at(Scope.conn(), o, body)?
 }
 
 /// Run `body` inside a transaction that inherits `s`, which is how a scope carrying submission limits
 /// or a prepared-statement id opens a transaction.
-pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     tx_at(s, o, body)?
 }
 
@@ -80,7 +80,7 @@ pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from 
 /// including a failing `SET TRANSACTION` follow-up and a failing `Db.commit`, so a transaction cannot
 /// be left open.
 @inline
-pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     Scope.require_direct(s)?
     check_interactive(s)?
     let mode: sql.TxMode = BeginOptions.tx_mode(o, s.dialect())?
@@ -91,6 +91,7 @@ pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fai
     defer {
         let Tx { scope: _, id, stamp: _, prefix: _, done } = move handle
         if !done { let _ = (try sql.Db.rollback(id)).ok() }
+        TxState.finish(id)
     }
     if o.set_statement(s.dialect())? is .Some(stmt) {
         Scope.run(inner, Sql.literal(stmt))?
@@ -130,7 +131,7 @@ pub fn Tx.batch(t: Tx) -> bf_transactions.Batch { bf_transactions.Batch.at(t.sco
 /// Savepoints nest to any depth through
 /// `Savepoint.savepoint`.
 @inline
-pub fn Tx.savepoint<T>(mut t: Tx, body: |mut Savepoint| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, sql.Error, E } {
+pub fn Tx.savepoint<T>(mut t: Tx, body: |mut Savepoint| -> T from { body } fails E) -> T needs { TxState, sql.Db } fails { Error, sql.Error, E } {
     let s: Scope = t.scope
     Scope.require_direct(s)?
     check_savepoint(s.dialect())?
@@ -142,6 +143,7 @@ pub fn Tx.savepoint<T>(mut t: Tx, body: |mut Savepoint| -> T from { body } fails
         let Savepoint { done, scope: child, name: _, stamp: _, prefix: _ } = move handle
         if child.aborted || (!done && (try undo(s, label)).ok().is_none()) {
             t.scope.aborted = true
+            if s.tx() is .In(id) { TxState.poison(id) }
         }
     }
     let out: T = body(mut handle)?
@@ -171,7 +173,7 @@ pub fn Savepoint.batch(sp: Savepoint) -> bf_transactions.Batch { bf_transactions
 /// A nested savepoint that fails rolls back only to itself: the outer savepoint and the transaction
 /// survive, which is what makes a per-row retry inside a bigger unit of work possible.
 @inline
-pub fn Savepoint.savepoint<T>(mut sp: Savepoint, body: |mut Savepoint| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, sql.Error, E } {
+pub fn Savepoint.savepoint<T>(mut sp: Savepoint, body: |mut Savepoint| -> T from { body } fails E) -> T needs { TxState, sql.Db } fails { Error, sql.Error, E } {
     let s: Scope = sp.scope
     Scope.require_direct(s)?
     check_savepoint(s.dialect())?
@@ -183,6 +185,7 @@ pub fn Savepoint.savepoint<T>(mut sp: Savepoint, body: |mut Savepoint| -> T from
         let Savepoint { done, scope: child, name: _, stamp: _, prefix: _ } = move handle
         if child.aborted || (!done && (try undo(s, label)).ok().is_none()) {
             sp.scope.aborted = true
+            if s.tx() is .In(id) { TxState.poison(id) }
         }
     }
     let out: T = body(mut handle)?
@@ -225,14 +228,14 @@ priv fn child_name(prefix: str, stamp: u64) -> str {
 }
 
 /// One savepoint statement, with the name quoted for the dialect.
-priv fn say(s: Scope, verb: str, name: str) -> () needs { sql.Db } fails { Error, sql.Error } {
+priv fn say(s: Scope, verb: str, name: str) -> () needs { TxState, sql.Db } fails { Error, sql.Error } {
     let q: Sql = Sql.literal(verb)
     q.push(quote_ident(s.dialect(), name)?)
     Scope.run(s, move q)?
 }
 
 /// Undo a savepoint whose body failed: roll back to it, then release it.
-priv fn undo(s: Scope, name: str) -> () needs { sql.Db } fails { Error, sql.Error } {
+priv fn undo(s: Scope, name: str) -> () needs { TxState, sql.Db } fails { Error, sql.Error } {
     say(s, "ROLLBACK TO SAVEPOINT ", name)?
     say(s, "RELEASE SAVEPOINT ", name)?
 }

@@ -69,6 +69,11 @@ priv fn sql_for(statement: str, origin: str, postgres: bool, id: str, backfill: 
     text
 }
 
+priv fn statement_sql(conn: Connection, id: str, statement: Statement, backfill: Option<str>) -> str fails { Error } {
+    if conn.mysql { return mysql_sql(statement.text, id, backfill)? }
+    sql_for(statement.text, id, conn.postgres, id, backfill)?
+}
+
 priv fn statement_error(e: Error, file: Migration, statement: Statement, index: u64) -> Error {
     let detail = "${file.id}: statement ${index + 1} (line ${statement.line}) failed: ${message(e)}"
     match e {
@@ -85,7 +90,7 @@ priv fn run_statements(mut conn: Connection, file: Migration, timeout: Option<u6
     let started = std.sys.Clock.now()
     for i in 0..file.statements.len() {
         let statement = file.statements[i]
-        let sql = sql_for(statement.text, file.id, conn.postgres, file.id, backfill) catch { e =>
+        let sql = statement_sql(conn, file.id, statement, backfill) catch { e =>
             fail statement_error(e, file, statement, i)
         }
         let limit: Option<u64> = .None
@@ -93,12 +98,13 @@ priv fn run_statements(mut conn: Connection, file: Migration, timeout: Option<u6
             if timeout is .Some(ms) {
                 let passed = elapsed(started)
                 if passed >= ms {
-                    fail statement_error(Error.StatementTimeout("SQLite migration unit exceeded its statement timeout"), file, statement, i)
+                    let client = if conn.mysql { "MySQL" } else { "SQLite" }
+                    fail statement_error(Error.StatementTimeout("$client migration unit exceeded its statement timeout"), file, statement, i)
                 }
                 limit = .Some(ms - passed)
             }
         }
-        let verify_fk = !conn.postgres && pragma_matches(statement_code(statement), "foreign_key_check")
+        let verify_fk = !conn.postgres && !conn.mysql && pragma_matches(statement_code(statement), "foreign_key_check")
         let output = execute_statement(mut conn, sql, limit, verify_fk) catch { e => fail statement_error(e, file, statement, i) }
         if verify_fk && !output.is_empty() {
             let row = output.lines()[0]
@@ -116,7 +122,9 @@ priv fn pragma_matches(sql: str, target: str) -> bool {
 }
 
 priv fn rebuild_settings(mut conn: Connection, file: Migration, atomic: bool) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    if conn.postgres { return .None }
+    // The rebuild recipe is SQLite pragmas. MySQL enforces foreign keys per statement and has
+    // no session switch to save or restore.
+    if conn.postgres || conn.mysql { return .None }
     let disables_fk = false
     let verifies_fk = false
     for statement in file.statements {
@@ -202,7 +210,17 @@ priv fn attempt(file: Migration, kind: str, batch: u64) -> Attempt needs { std.s
 }
 
 priv fn save_failure(mut conn: Connection, url: str, a: Attempt, duration: u64, reason: str, increment: bool, lock: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    if conn.postgres {
+    if conn.mysql {
+        // Roll back the current pass before writing failure history outside the transaction.
+        let rolled_back = try exec(mut conn, "ROLLBACK")
+        if rolled_back.is_err() || (try record_failed(mut conn, a, duration, reason, increment)).is_err() {
+            let replacement = open(url, false, false, true)?
+            defer { close(move replacement) }
+            configure(mut replacement, lock)?
+            advisory_lock(mut replacement, lock)?
+            record_failed(mut replacement, a, duration, reason, increment)?
+        }
+    } else if conn.postgres {
         exec(mut conn, "ROLLBACK")?
         reset_timeouts(mut conn)?
         record_failed(mut conn, a, duration, reason, increment)?
@@ -235,7 +253,10 @@ priv fn migration_timeout(file: Migration, opts: Options) -> Option<u64> fails {
 }
 
 priv fn apply_versioned(mut conn: Connection, file: Migration, opts: Options, batch: u64, url: str, lock: u64) -> Option<Applied> needs { std.sys.Process, std.sys.Clock } fails { Error } {
-    let transactional = transactional(file, opts)
+    // MySQL is never transactional: it commits DDL implicitly, so no unit rolls back as a whole.
+    // The pending record below is committed before the file's SQL runs, which is what makes an
+    // interrupted or failed unit visible to `status` and `recover`.
+    let transactional = transactional(file, opts, conn.mysql)
     let timeout = migration_timeout(file, opts)?
     let local_lock = file.directives.lock_timeout ?? lock
     let started = std.sys.Clock.now()
@@ -289,7 +310,7 @@ priv fn apply_resumable(mut conn: Connection, file: Migration, opts: Options, ba
     let resumed = initial.is_some()
     if !resumed {
         exec(mut conn, """
-            INSERT INTO $PROGRESS_TABLE (migration_id, cursor, passes, updated_at)
+            INSERT INTO $PROGRESS_TABLE (migration_id, ${cursor_column(conn)}, passes, updated_at)
             VALUES (${literal(file.id)}, ${literal(file.directives.initial_cursor)}, 0, ${literal(stamp())})
             """)?
     }
@@ -335,11 +356,23 @@ priv fn backfill_batch(mut conn: Connection, file: Migration, a: Attempt, starte
     complete
 }
 
+/// Refuse implicit commits before running any part of a resumable migration.
+priv fn require_mysql_supported(files: [Migration]) fails { Error } {
+    for file in files {
+        if !file.directives.resumable { continue }
+        for statement in file.statements {
+            let _ = mysql_sql(statement.text, file.id, .Some(file.directives.initial_cursor.clone()))?
+        }
+    }
+}
+
 priv fn apply(mut conn: Connection, url: str, files: [Migration], opts: Options, lock: u64, started: u64) -> ApplyResult needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if conn.mysql { require_mysql_supported(files)? }
     tables(mut conn)?
     let rows = history(mut conn)?
     let plan = order(files, rows)
-    require_consistent(files, rows, plan, opts)?
+    require_consistent(files, rows, plan, opts, conn.mysql)?
+    if !conn.mysql { require_managed_supported(files, plan.pending, opts)? }
     let batch = next_batch(mut conn)?
     let result = ApplyResult { batch: batch, applied: [], skipped: plan.skipped.clone(), lost: [], elapsed_ms: 0 }
     for file in files {

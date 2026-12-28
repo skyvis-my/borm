@@ -39,6 +39,7 @@ pub struct Relation {
 @derive(Eq, Show)
 pub enum RelationsError {
     UnknownTable { name: str }
+    AmbiguousTable { name: str }
     UnknownColumn { table: str, column: str }
     EmptyName { what: str }
     DuplicateColumn { table: str, column: str }
@@ -53,6 +54,9 @@ pub enum RelationsError {
     UnknownStage { index: u64 }
     EmptyIn { path: Vec<str>, column: str }
     OrderRequired { path: Vec<str> }
+    TieBreakerRequired { path: Vec<str> }
+    EmptyKeySet { table: str }
+    DuplicateKeySet { table: str, columns: Vec<str> }
     BindBudgetExceeded { path: Vec<str>, limit: u64 }
     NotBatchable { path: Vec<str> }
     KeyArity { path: Vec<str>, wanted: u64, got: u64 }
@@ -68,6 +72,7 @@ pub enum RelationsError {
 pub fn RelationsError.kind_name(e: RelationsError) -> str {
     match e {
         .UnknownTable { .. } => "unknown_table",
+        .AmbiguousTable { .. } => "ambiguous_table",
         .UnknownColumn { .. } => "unknown_column",
         .EmptyName { .. } => "empty_name",
         .DuplicateColumn { .. } => "duplicate_column",
@@ -82,6 +87,9 @@ pub fn RelationsError.kind_name(e: RelationsError) -> str {
         .UnknownStage { .. } => "unknown_stage",
         .EmptyIn { .. } => "empty_in",
         .OrderRequired { .. } => "order_required",
+        .TieBreakerRequired { .. } => "tie_breaker_required",
+        .EmptyKeySet { .. } => "empty_key_set",
+        .DuplicateKeySet { .. } => "duplicate_key_set",
         .BindBudgetExceeded { .. } => "bind_budget_exceeded",
         .NotBatchable { .. } => "not_batchable",
         .KeyArity { .. } => "key_arity",
@@ -93,16 +101,58 @@ pub fn RelationsError.kind_name(e: RelationsError) -> str {
     }
 }
 
-/// A table an eager plan can read: a name and its columns, in declaration order. The full schema
-/// description belongs to the schema work area; this is what a plan needs to resolve a join and
-/// project a level.
+/// A table an eager plan can read: an optional schema qualifier, the table name, and its columns,
+/// in declaration order. The full schema description belongs to the schema work area; this is what
+/// a plan needs to resolve a join and project a level.
 @derive(Eq, Show)
 pub struct Table {
+    pub schema: Option<str>
     pub name: str
     pub columns: Vec<str>
+    pub unique_keys: Vec<Vec<str>> = []
 }
 
+/// A table in the server's default schema, so its name is the whole reference.
+pub fn Table.new(move name: str, move columns: Vec<str>) -> Table {
+    Table { schema: .None, name, columns }
+}
+
+/// A table under an explicit schema qualifier, such as `public` or `crm`.
+pub fn Table.in_schema(move schema: str, move name: str, move columns: Vec<str>) -> Table {
+    Table { schema: .Some(schema), name, columns }
+}
+
+/// How a plan and its SQL name a table: `schema.name` when qualified, the bare name otherwise. The
+/// qualifier and the name stay separate parts, so a dot inside either one never becomes a separator.
+pub fn Table.reference(t: Table) -> str {
+    let name = t.name.clone()
+    if t.schema is .Some(qualifier) {
+        return std.text.join([qualifier.clone(), ".", name], "")
+    }
+    name
+}
+
+/// True when the table carries a schema qualifier.
+pub fn Table.qualified(t: Table) -> bool { t.schema.is_some() }
+
 pub fn Table.has(t: Table, column: str) -> bool { t.columns.contains(column) }
+
+/// True when one declared unique key sits entirely inside `columns`. Unknown keys are never unique.
+pub fn Table.unique_in(t: Table, columns: [str]) -> bool {
+    for key in t.unique_keys.view_of() {
+        if key.is_empty() { continue }
+        let covered = true
+        for c in key.view_of() {
+            let found = false
+            for held in columns {
+                if held == c { found = true }
+            }
+            if !found { covered = false }
+        }
+        if covered { return true }
+    }
+    false
+}
 
 pub fn Table.column_at(t: Table, column: str) -> Option<u64> {
     for i in 0..t.columns.len() {
@@ -124,24 +174,74 @@ pub fn Schema.tables(s: Schema) -> Vec<Table> { s.tables.clone() }
 
 pub fn Schema.relations(s: Schema) -> Vec<Relation> { s.relations.clone() }
 
-/// Register a table. Fails on an empty or repeated name, or a repeated column.
+/// Register a table in the default schema. Fails on an empty or repeated reference, or a repeated
+/// column.
 pub fn Schema.with_table(move s: Schema, move name: str, move columns: Vec<str>) -> Schema fails { RelationsError } {
-    if name.is_empty() { fail RelationsError.EmptyName { what: "table" } }
-    for c in columns.view_of() {
+    s.add_table(Table.new(name, columns))?
+}
+
+/// Register a table under an explicit schema qualifier. Two tables may share a name as long as
+/// their references differ, and a plan reaches this one by its `schema.name` reference.
+pub fn Schema.with_table_in(move s: Schema, move schema: str, move name: str, move columns: Vec<str>) -> Schema fails { RelationsError } {
+    if schema.is_empty() { fail RelationsError.EmptyName { what: "schema" } }
+    s.add_table(Table.in_schema(schema, name, columns))?
+}
+
+priv fn Schema.add_table(move s: Schema, move table: Table) -> Schema fails { RelationsError } {
+    if table.name.is_empty() { fail RelationsError.EmptyName { what: "table" } }
+    let reference = table.reference()
+    for c in table.columns.view_of() {
         if c.is_empty() { fail RelationsError.EmptyName { what: "column" } }
     }
     for t in s.tables.view_of() {
-        if t.name == name { fail RelationsError.DuplicateTable { name } }
+        if t.reference() == reference { fail RelationsError.DuplicateTable { name: reference } }
     }
-    for i in 0..columns.len() {
-        for j in (i + 1)..columns.len() {
-            if columns[i] == columns[j] {
-                fail RelationsError.DuplicateColumn { table: name.clone(), column: columns[j].clone() }
+    for i in 0..table.columns.len() {
+        for j in (i + 1)..table.columns.len() {
+            if table.columns[i] == table.columns[j] {
+                fail RelationsError.DuplicateColumn { table: table.name.clone(), column: table.columns[j].clone() }
             }
         }
     }
-    s.tables.push(Table { name, columns })
+    s.tables.push(table)
     s
+}
+
+/// Declare that these columns identify at most one row of an already registered table. Repeat the
+/// call for each key the table has. A table that never gets one keeps an empty list, so a capped
+/// level is judged by the caller rather than by a key the plan only guessed at.
+pub fn Schema.with_unique_keys(move s: Schema, move table: str, move columns: Vec<str>) -> Schema fails { RelationsError } {
+    if columns.is_empty() { fail RelationsError.EmptyKeySet { table } }
+    for i in 0..columns.len() {
+        let .Some(name) = columns.get_cloned(i) else { break }
+        if name.is_empty() { fail RelationsError.EmptyName { what: "column" } }
+        for j in (i + 1)..columns.len() {
+            let .Some(other) = columns.get_cloned(j) else { break }
+            if name == other {
+                fail RelationsError.DuplicateColumn { table: table.clone(), column: other }
+            }
+        }
+    }
+    let .Some(at) = s.table_index(table) else { fail RelationsError.UnknownTable { name: table } }
+    for c in columns.view_of() {
+        if !s.tables[at].has(c) {
+            fail RelationsError.UnknownColumn { table: table.clone(), column: c.clone() }
+        }
+    }
+    for key in s.tables[at].unique_keys.view_of() {
+        if key == columns {
+            fail RelationsError.DuplicateKeySet { table: table.clone(), columns: columns.clone() }
+        }
+    }
+    s.tables[at].unique_keys.push(columns)
+    s
+}
+
+priv fn Schema.table_index(s: Schema, name: str) -> Option<u64> {
+    for i in 0..s.tables.len() {
+        if s.tables[i].reference() == name { return .Some(i) }
+    }
+    .None
 }
 
 /// Declare a relation. Both tables, both column sides and the key arity are checked here, so a
@@ -158,10 +258,12 @@ pub fn Schema.with_one(move s: Schema, move name: str, move from: str, move to: 
 priv fn Schema.with_edge(move s: Schema, move name: str, move from: str, move to: str, cardinality: Cardinality, move pairs: Vec<FieldPair>) -> Schema fails { RelationsError } {
     if name.is_empty() { fail RelationsError.EmptyName { what: "relation" } }
     if pairs.is_empty() { fail RelationsError.EmptyKey { relation: name } }
-    let .Some(src) = s.table(from) else { fail RelationsError.UnknownTable { name: from.clone() } }
-    let .Some(dst) = s.table(to) else { fail RelationsError.UnknownTable { name: to.clone() } }
+    let source = s.resolve(from.clone())?
+    let target = s.resolve(to.clone())?
+    let .Some(src) = s.table(source) else { fail RelationsError.UnknownTable { name: from.clone() } }
+    let .Some(dst) = s.table(target) else { fail RelationsError.UnknownTable { name: to.clone() } }
     for r in s.relations.view_of() {
-        if r.from == from && r.name == name {
+        if r.from == source && r.name == name {
             fail RelationsError.DuplicateRelation { table: from.clone(), name }
         }
     }
@@ -173,30 +275,60 @@ priv fn Schema.with_edge(move s: Schema, move name: str, move from: str, move to
             fail RelationsError.UnknownColumn { table: to.clone(), column: p.foreign.clone() }
         }
     }
-    s.relations.push(Relation { name, from, to, cardinality, pairs })
+    s.relations.push(Relation { name, from: source, to: target, cardinality, pairs })
     s
 }
 
 pub fn Schema.table(s: Schema, name: str) -> Option<Table> {
+    for t in s.tables.view_of() {
+        if t.reference() == name { return .Some(t.clone()) }
+    }
     for t in s.tables.view_of() {
         if t.name == name { return .Some(t.clone()) }
     }
     .None
 }
 
-/// The relation `name` declared on table `from`.
+/// Resolve the name a caller uses for a table into its reference. An exact reference wins, and a
+/// bare name resolves only when a single table carries it, so a plan can never read a table it did
+/// not mean. Relations and stages hold references, so they resolve against each other.
+pub fn Schema.resolve(s: Schema, move name: str) -> str fails { RelationsError } {
+    for t in s.tables.view_of() {
+        if t.reference() == name { return t.reference() }
+    }
+    let matches: Vec<str> = []
+    for t in s.tables.view_of() {
+        if t.name == name { matches.push(t.reference()) }
+    }
+    if matches.is_empty() { fail RelationsError.UnknownTable { name } }
+    if matches.len() > 1 { fail RelationsError.AmbiguousTable { name } }
+    matches[0].clone()
+}
+
+/// The reference a caller means by `name`, or the caller's own spelling when no table answers to it,
+/// so a lookup against an unregistered name reports nothing rather than the wrong table.
+priv fn Schema.reference_of(s: Schema, name: str) -> str {
+    match try s.resolve(name.clone()) {
+        .Ok(reference) => reference
+        .Err(_) => name.clone()
+    }
+}
+
+/// The relation `name` declared on table `from`. `from` may be the bare name or the reference.
 pub fn Schema.relation(s: Schema, from: str, name: str) -> Option<Relation> {
+    let source = s.reference_of(from)
     for r in s.relations.view_of() {
-        if r.from == from && r.name == name { return .Some(r.clone()) }
+        if r.from == source && r.name == name { return .Some(r.clone()) }
     }
     .None
 }
 
 /// Relations declared on a table, in declaration order.
 pub fn Schema.relations_of(s: Schema, from: str) -> Vec<Relation> {
+    let source = s.reference_of(from)
     let out: Vec<Relation> = []
     for r in s.relations.view_of() {
-        if r.from == from { out.push(r.clone()) }
+        if r.from == source { out.push(r.clone()) }
     }
     out
 }

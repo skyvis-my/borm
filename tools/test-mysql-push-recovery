@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$MYSQL_UNIX_PORT" == /tmp/borm-mysql.*/mysql.sock ]]
+root=$(mktemp -d /tmp/borm-push-recovery.XXXXXXXX)
+trap 'rm -rf "$root"' EXIT
+unset BORM_DB_URL
+db() { mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot -NB borm -e "$1"; }
+push_schema() { ./build/borm --config "$root/borm.json" --json push "$@"; }
+./build/borm init --dir "$root" --db-url mysql://root@localhost/borm >/dev/null
+schema="$root/schema/0001_core.json"
+# Exercise both the padded DECIMAL default and InnoDB's automatic foreign-key index.
+jq '(.tables[] | select(.name=="orders")) |= (.indexes=[] | del(.foreignKeys[0].onUpdate))' "$schema" >"$root/next"
+mv "$root/next" "$schema"
+push_schema | jq -e '.verification.matches' >/dev/null
+db "INSERT INTO users(id,email,name) VALUES ('1','a','same'),('2','b','same')"
+jq '(.tables[] | select(.name=="users")) |= (.columns += [{"name":"note","type":"varchar(40)","nullable":true,"default":"\u0027one;two\u0027"}] | .indexes += [{"name":"unique_name","columns":["name"],"unique":true}])' "$schema" >"$root/next"
+mv "$root/next" "$schema"
+echo unchanged >"$root/snapshot.json"
+if push_schema --snapshot-out snapshot.json >"$root/failed"; then exit 1; fi
+jq -e '.executed.statements==1 and .executed.transactional==false and .snapshotSkipped and (.error|contains("Duplicate entry"))' "$root/failed" >/dev/null
+[[ $(cat "$root/snapshot.json") == unchanged ]]
+[[ $(db "SELECT note FROM users WHERE id='1'") == 'one;two' ]]
+push_schema --dry-run | jq -e '.steps|length==1 and .[0].kind=="create-index"' >/dev/null
+db "UPDATE users SET name='distinct' WHERE id='2'"
+push_schema | jq -e '.verification.matches and .executed.statements==1' >/dev/null
+echo 'MySQL push partial failure, snapshot preservation and retry passed'

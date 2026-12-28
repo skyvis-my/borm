@@ -144,6 +144,79 @@ pub fn Cursor.abort(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Poll
     held
 }
 
+/// Reads `c` to the end, a row cap, or a callback stop, folding every row into the accumulator.
+///
+/// One `fetch` round trip per `c.batch` rows, so memory stays bounded by the batch however wide the
+/// result set is. `max_rows` caps the rows the callback sees; `0` means no cap. `step` is total: it
+/// owns the row's cells for the call, folds them into the accumulator and answers `Next` or `Stop`. A
+/// row it cannot decode is the caller's own business — record the reason in the accumulator and stop.
+///
+/// The connection comes back on every path — drained, stopped, capped, a failed `fetch` or a failing
+/// `step` — and always with the cursor's block closed. A fold always rolls that block back rather than
+/// committing it: it is a read, `ROLLBACK` releases the cursor and its locks in one round trip, and
+/// callers should check connection health if the transport failed. Callers that must commit take `fetch` and
+/// `finish` themselves.
+pub fn Cursor.fold<A>(
+    move c: Cursor,
+    move init: A,
+    max_rows: u64,
+    step: |mut A, move Vec<Option<Vec<u8>>>| -> Step from { step }
+) -> Fold<A> needs { std.sys.Net, std.sys.Poll } {
+    let acc: A = move init
+    let rows: u64 = 0
+    let batches: u64 = 0
+    while !c.is_drained() {
+        let made: Result<pg.QueryResult, pg.Error> = try c.fetch()
+        match move made {
+            .Err(err) => return .Failed { acc, rows, batches, conn: c.abort(), error: err },
+            .Ok(batch) => {
+                let pg.QueryResult { fields, rows: cells, rows_affected, command_tag } = move batch
+                let _ = (fields, rows_affected, command_tag)
+                if cells.len() > 0 { batches += 1 }
+                for row in move cells {
+                    rows += 1
+                    match step(mut acc, move row) {
+                        .Stop => return .Done { acc, rows, batches, end: .Early, conn: c.abort() },
+                        .Next => ()
+                    }
+                    if max_rows > 0 && rows >= max_rows {
+                        return .Done { acc, rows, batches, end: .Capped, conn: c.abort() }
+                    }
+                }
+            }
+        }
+    }
+    .Done { acc, rows, batches, end: .Exhausted, conn: c.abort() }
+}
+
+/// What the row callback of `Cursor.fold` asks for next.
+pub enum Step {
+    /// Hand me the next row.
+    Next,
+    /// Enough: end the fold here, with rows still unread.
+    Stop
+}
+
+/// Why a fold ended.
+@derive(Copy, Eq, Show)
+pub enum FoldEnd {
+    /// The cursor ran out of rows.
+    Exhausted,
+    /// The callback returned `Step.Stop`.
+    Early,
+    /// `max_rows` was reached.
+    Capped
+}
+
+/// A fold's outcome, with the connection back along with it on every path.
+pub enum Fold<A: Discard> {
+    /// Ended cleanly. `rows` counts the rows `step` saw, `batches` the fetches that returned them.
+    Done { acc: A, rows: u64, batches: u64, end: FoldEnd, conn: pg.Conn },
+    /// A `fetch` failed. `acc` and the counts stand as of the last row that was taken, and the cursor
+    /// block is already rolled back, so the connection is ready for whatever the caller decides next.
+    Failed { acc: A, rows: u64, batches: u64, conn: pg.Conn, error: pg.Error }
+}
+
 /// An empty result set, for a fetch with nothing left to return.
 priv fn empty_result() -> pg.QueryResult {
     pg.QueryResult { fields: [], rows: [], rows_affected: 0, command_tag: "" }

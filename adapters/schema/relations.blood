@@ -1,0 +1,208 @@
+namespace borm.schema
+
+/// Why a `bf_schema.Db` cannot be projected onto the relations model.
+@derive(Eq, Show)
+pub enum RelationError {
+    /// A constraint points at a table the `Db` does not hold.
+    UnknownTable { table: str, fk: str }
+    /// A constraint lists no columns, or a different count on each side.
+    KeyArity { table: str, fk: str, columns: u64, referenced: u64 }
+    /// The referenced columns are not a key, so the join would reach several parents.
+    MissingKey { table: str, columns: Vec<str> }
+    /// A derived edge name is taken, or two constraints imply the same join, so the schema cannot say
+    /// which one a caller meant. `name` is the occupied name and `candidates` the ones tried.
+    AmbiguousRelation { table: str, name: str, candidates: Vec<str> }
+    /// The relations model refused a table or an edge; `relation` is `.None` for a table.
+    Relations { owner: str, relation: Option<str>, source: bf_relations.RelationsError }
+}
+
+/// Stable tag for the shape of a refusal, so a caller can match on it without formatting a message.
+pub fn RelationError.kind_name(e: RelationError) -> str {
+    match e {
+        .UnknownTable { .. } => "unknown_table",
+        .KeyArity { .. } => "key_arity",
+        .MissingKey { .. } => "missing_key",
+        .AmbiguousRelation { .. } => "ambiguous_relation",
+        .Relations { .. } => "relations",
+    }
+}
+
+/// Project a schema onto `bf_relations`: every table with its columns, and for every foreign key
+/// both the edge the constraint owns and its reverse, with the join pairs, cardinality and names all
+/// derived from the constraint instead of declared by hand. Table references retain their schema.
+pub fn derive_relations(db: bf_schema.Db) -> bf_relations.Schema fails { RelationError } {
+    let schema = register_tables(db)?
+    for t in db.tables {
+        for fk in t.foreign_keys {
+            schema = link(schema, db, t, fk)?
+        }
+    }
+    schema
+}
+
+priv fn register_tables(db: bf_schema.Db) -> bf_relations.Schema fails { RelationError } {
+    let schema = bf_relations.Schema.new()
+    for t in db.tables {
+        let owner = t.qualified_name()
+        let outcome = if t.schema.is_empty() {
+            try schema.with_table(t.name.clone(), t.column_names())
+        } else {
+            try schema.with_table_in(t.schema.clone(), t.name.clone(), t.column_names())
+        }
+        schema = keep(outcome, owner.clone(), .None)?
+        for key in unique_keys(t) {
+            let result = try schema.with_unique_keys(owner.clone(), key.clone())
+            schema = keep(result, owner.clone(), .None)?
+        }
+    }
+    schema
+}
+
+/// Register the two edges one constraint implies. The owning side always reaches exactly one parent;
+/// the reverse side reaches one child only when the child key is itself unique, and many otherwise.
+priv fn link(
+    move schema: bf_relations.Schema, db: bf_schema.Db,
+    child: bf_schema.Table, fk: bf_schema.ForeignKey,
+) -> bf_relations.Schema fails { RelationError } {
+    let reference = fk.reference_name()
+    let .Some(parent) = bf_schema.Db.table(db, fk.ref_schema, fk.ref_table) else {
+        fail RelationError.UnknownTable { table: child.name.clone(), fk: reference }
+    }
+    if fk.columns.is_empty() || fk.columns.len() != fk.ref_columns.len() {
+        fail RelationError.KeyArity {
+            table: child.name.clone(),
+            fk: reference.clone(),
+            columns: fk.columns.len(),
+            referenced: fk.ref_columns.len(),
+        }
+    }
+    if !covers(unique_keys(parent), fk.ref_columns) {
+        fail RelationError.MissingKey { table: reference.clone(), columns: fk.ref_columns.clone() }
+    }
+    let child_name = child.qualified_name()
+    let parent_name = parent.qualified_name()
+    let stem = std.text.join(fk.columns, "_")
+    let forward = Vec.with_capacity<bf_relations.FieldPair>(fk.columns.len())
+    let backward = Vec.with_capacity<bf_relations.FieldPair>(fk.columns.len())
+    for i in 0..fk.columns.len() {
+        forward.push(bf_relations.FieldPair.new(fk.columns[i].clone(), fk.ref_columns[i].clone()))
+        backward.push(bf_relations.FieldPair.new(fk.ref_columns[i].clone(), fk.columns[i].clone()))
+    }
+    let owned_tried: Vec<str> = if fk.name is .Some(n) {
+        [n.clone(), parent.name.clone(), "${parent.name}_${stem}"]
+    } else {
+        [parent.name.clone(), "${parent.name}_${stem}"]
+    }
+    let owned = edge_name(schema, child_name, parent_name, owned_tried, forward)?
+    let owned_label = owned.clone()
+    let outcome = try schema.with_one(owned, child_name.clone(), parent_name.clone(), forward)
+    schema = keep(outcome, child_name.clone(), .Some(owned_label))?
+    let reverse_tried: Vec<str> = [child.name.clone(), "${child.name}_${stem}"]
+    let reverse = edge_name(schema, parent_name, child_name, reverse_tried, backward)?
+    let reverse_label = reverse.clone()
+    let single = covers(unique_keys(child), fk.columns)
+    if single {
+        let only = try schema.with_one(reverse, parent_name.clone(), child_name.clone(), backward)
+        schema = keep(only, parent_name.clone(), .Some(reverse_label))?
+    } else {
+        let many = try schema.with_many(reverse, parent_name.clone(), child_name.clone(), backward)
+        schema = keep(many, parent_name, .Some(reverse_label))?
+    }
+    schema
+}
+
+/// The first derived name still free on `owner`. A constraint name labels only the edge it owns, so
+/// the reverse edge keeps the table name it points at, and a taken name falls back to naming the key
+/// columns rather than guessing which of two constraints a caller meant. Two constraints that would
+/// join the same pair of tables on the same columns are refused, not renamed apart.
+priv fn edge_name(
+    s: bf_relations.Schema, owner: str, target: str, candidates: Vec<str>, pairs: Vec<bf_relations.FieldPair>,
+) -> str fails { RelationError } {
+    for r in s.relations_of(owner) {
+        if r.to == target && r.pairs == pairs {
+            fail RelationError.AmbiguousRelation {
+                table: owner.clone(), name: r.name.clone(), candidates: candidates.clone(),
+            }
+        }
+    }
+    for c in candidates {
+        if !c.is_empty() && s.relation(owner, c).is_none() {
+            return c.clone()
+        }
+    }
+    fail RelationError.AmbiguousRelation {
+        table: owner.clone(), name: target.clone(), candidates: candidates.clone(),
+    }
+}
+
+/// Column sets a foreign key may legally point at: the primary key, every unique constraint, and
+/// every unique index that covers plain columns.
+priv fn unique_keys(t: bf_schema.Table) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if t.primary_key is .Some(p) {
+        out.push(p.columns.clone())
+    }
+    for u in t.unique_constraints {
+        out.push(u.columns.clone())
+    }
+    for ix in t.indexes {
+        if !ix.unique || !ix.predicate.is_empty() || ix.columns.is_empty() {
+            continue
+        }
+        let cols: Vec<str> = []
+        let unusable = false
+        for c in ix.columns {
+            if c.is_expression() {
+                unusable = true
+            }
+            cols.push(c.column.clone())
+        }
+        if !unusable {
+            out.push(cols)
+        }
+    }
+    out
+}
+
+/// Whether any key set covers `want`, ignoring column order: a database matches a foreign key to its
+/// key by position, but a relation only needs the same columns to be unique together.
+priv fn covers(keys: Vec<Vec<str>>, want: Vec<str>) -> bool {
+    if want.is_empty() {
+        return false
+    }
+    for k in keys {
+        if same_set(k, want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn same_set(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false
+    }
+    for x in a {
+        if !b.contains(x) {
+            return false
+        }
+    }
+    for i in 0..a.len() {
+        for j in (i + 1)..a.len() {
+            if a[i] == a[j] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn keep(
+    move outcome: std.Result<bf_relations.Schema, bf_relations.RelationsError>,
+    move owner: str, move relation: Option<str>,
+) -> bf_relations.Schema fails { RelationError } {
+    match outcome {
+        .Ok(s) => s,
+        .Err(e) => fail RelationError.Relations { owner, relation, source: e },
+    }
+}

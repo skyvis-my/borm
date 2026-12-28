@@ -37,5 +37,58 @@ installation. It creates a private socket-only server, runs the
 [example](../examples/mysql/main.blood) and removes its data directory.
 The example uses synthetic data and requires no existing database account.
 
-MySQL support covers builders, creation DDL and prepared execution.
-The migration, snapshot and introspection tools retain their existing targets.
+## Migrations and introspection
+
+Use MySQL 8.0.16 or newer and put the `mysql` client on PATH. Supply
+credentials through client configuration. Passwords in URLs are rejected.
+For a project with an existing database, use this `borm.json` configuration.
+
+```json
+{
+  "dialect": "mysql",
+  "db": "mysql://user@host:3306/database",
+  "schema": "schema.json",
+  "out": "migrations"
+}
+```
+
+Put ordered SQL files such as `0001_accounts.sql` in migrations/. Run
+`borm status`, `borm migrate --dry-run`, then `borm migrate`.
+MySQL DDL implicitly commits. Inspect partial changes after a failure and
+repair the database before using
+`borm recover --migration-id 0001_accounts --action retry --yes`.
+Run `borm migrate` again after clearing the failed attempt.
+
+Use `borm diff --from old.json --to new.json` to compare two documents.
+`borm plan` compares the latest snapshot to the configured schema.
+`borm generate --name change` writes the migration and the next snapshot. `borm pull --out schema.json`
+reads the catalog and `borm export --format sql --out schema.sql` renders creation
+SQL. Use `borm migrate` to apply ordered files, or [Direct push](#direct-push) to sync a
+live database without files.
+
+A `-- borm: resumable` file backfills in batches. On MySQL it has to be DML over
+InnoDB tables, because only a transactional engine can commit a batch and its cursor
+together. The SQL refers to `:cursor` and `:migration_id`, and writes its next position to
+the backtick-quoted `cursor` column of `_bloodflow_backfill_progress`. A run that stops or
+fails resumes from that cursor on the next `borm migrate` without a recovery
+decision. See [migrations](../migrate/README.md#mysql) for the directives and limits.
+
+Run `make mysql-migrations` to exercise this workflow on a disposable server.
+
+## Direct push
+
+`borm push` syncs a live MySQL database to the configured schema with no migration files
+or history table, under the same advisory lock as `borm migrate`. It applies the diff
+directly, so MySQL's implicit per-statement commits make the push non-transactional: if a
+later statement fails, the earlier ones stay applied.
+
+Run `borm push --dry-run` to inspect the plan without writing to the database.
+If the plan includes destructive changes, the entire push is blocked unless you
+pass `--allow-destructive` or set `allowDestructive`. Use `--fail-on-destructive`
+to reject those plans even when the configuration permits them.
+
+After a partial failure, inspect the database and rerun the dry run before retrying.
+The CLI aborts if the catalog changed while waiting for the lock. After applying
+the plan, it reads the schema again to verify the result unless you pass
+`--no-verify`. A failed apply or verification leaves `--snapshot-out PATH` untouched.
+Run `make mysql-push` to exercise this workflow on disposable MySQL 8 servers.

@@ -8,7 +8,7 @@ question marks or `.Mysql` for anonymous question marks and backtick-quoted
 names. MySQL refuses `DISTINCT ON`, `FULL JOIN` and explicit NULL ordering.
 See the [MySQL example](../examples/mysql/main.blood). Run `make pg-matrix` and `make compound` at the repository root.
 
-Projection helpers infer tuple shapes for one to four expressions.
+Projection helpers infer tuple shapes for one to twelve expressions.
 Declare column types and mark nullable results with `.nulled()`, including
 the optional side of an outer join. The driver decodes a separately
 declared row type. The compiler does not check that declaration against

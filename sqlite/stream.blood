@@ -1,0 +1,69 @@
+namespace bf_sqlite
+
+@derive(Copy, Eq, Show)
+pub enum Flow { Next, Stop }
+
+@derive(Copy, Eq, Show)
+pub struct StreamInfo {
+    pub rows: u64
+    pub stopped: bool
+}
+
+/// The engine statement stays inside the scope of its owning connection. The
+/// callback borrows one owned row at a time. A stop cancels unfinished work.
+pub fn Conn.stream(mut c: Conn, sql: str, binds: Vec<Value>, on_row: |view Row| -> Flow from { on_row }) -> StreamInfo needs { std.sys.Fs } fails { Error } {
+    Conn.stream_sql(mut c, Sql.of(sql, binds)?, on_row)?
+}
+
+pub fn Conn.stream_sql(mut c: Conn, s: Sql, on_row: |view Row| -> Flow from { on_row }) -> StreamInfo needs { std.sys.Fs } fails { Error } {
+    let st = c.db.prepare(s.text) catch { e => fail Error.from_engine(e) }
+    let result = try visit_rows(mut st, mut c.db, s, on_row)
+    let complete = result is .Ok(StreamInfo { stopped: false, .. })
+    let closed = if complete { st.finish(mut c.db) } else { st.cancel(mut c.db) }
+    match move closed {
+        .Closed => (),
+        .Failed(e) => fail Error.from_engine(e),
+        .WrongOwner(other) => {
+            bsqlite.internal.release_statement(move other)
+            fail Error.from_engine(bsqlite.Error.Usage)
+        },
+    }
+    match result {
+        .Ok(info) => info,
+        .Err(e) => fail Error.from_engine(e),
+    }
+}
+
+priv fn visit_rows(mut st: bsqlite.Statement, mut db: bsqlite.Database, s: Sql, on_row: |view Row| -> Flow from { on_row }) -> StreamInfo needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = owned_binds(s)
+    if st.column_count() == 0 || st.parameter_count().to_u64() != params.len() { fail bsqlite.Error.Usage }
+    for i in 0..params.len() { st.bind((i + 1).to_u32(), params[i])? }
+    let rows: u64 = 0
+    while st.step(mut db)? is .Row {
+        let values = Vec.with_capacity<Value>(st.column_count().to_u64())
+        for j in 0..st.column_count().to_u64() {
+            values.push(Value.from_owned(st.column(j.to_u32())?.to_owned()))
+        }
+        rows += 1
+        if on_row(Row.of(move values)) is .Stop { return StreamInfo { rows, stopped: true } }
+    }
+    StreamInfo { rows, stopped: false }
+}
+
+test "streaming stops mid-query and immediately releases the connection for reuse" {
+    provide { std.sys.MemFs } {
+        let db = Conn.open_memory()?
+        defer db.close()
+        let _ = db.script("CREATE TABLE t(n integer); INSERT INTO t VALUES (1), (2), (3);")?
+        let early = db.stream("SELECT n FROM t WHERE n > ?", [Value.int(0)], |row: view Row| -> Flow {
+            if (row.int(0) ?? 0) == 2 { .Stop } else { .Next }
+        })?
+        assert early.stopped && early.rows == 2
+        let full = db.stream("SELECT n FROM t", [], |row: view Row| -> Flow {
+            assert row.values.len() == 1
+            .Next
+        })?
+        assert !full.stopped && full.rows == 3
+        let _ = db.script("DROP TABLE t")?
+    }
+}

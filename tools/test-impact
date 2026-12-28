@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Exercise migration impact and the pre-write refusal through the compiled CLI."""
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def check(binary, root):
+    table = {"name": "people", "columns": [{"name": "id", "type": "integer", "nullable": False}],
+             "primaryKey": ["id"]}
+    schema = {"dialect": "postgresql", "tables": [table]}
+    before, after = root / "before.json", root / "after.json"
+    before.write_text(json.dumps(schema))
+    table["columns"].append({"name": "email", "type": "text", "nullable": False})
+    after.write_text(json.dumps(schema))
+    command = [binary, "diff", "--from", before, "--to", after, "--json"]
+    report = json.loads(subprocess.check_output(command))
+    assert report["impact"]["backfill_blockers"][0]["column"] == "email", report
+    output = root / "pending.sql"
+    run = subprocess.run([*command, "--fail-on-backfill", "--output", output], capture_output=True)
+    assert run.returncode == 5 and not output.exists(), run
+    refused = json.loads(run.stdout or run.stderr)
+    assert refused["impact"] == report["impact"], refused
+    print("impact: required backfill refused before writing SQL")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check(sys.argv[1] if len(sys.argv) > 1 else "./build/borm", Path(directory))

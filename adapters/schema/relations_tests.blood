@@ -1,0 +1,214 @@
+namespace borm.schema
+
+priv fn keyed(move name: str, move columns: Vec<str>, move key: Vec<str>) -> bf_schema.Table {
+    let t = bf_schema.Table.new(name)
+    for c in columns {
+        t.add_column(bf_schema.Column.new(c.clone(), bf_schema.ColumnType.int()))
+    }
+    t.set_primary_key(bf_schema.PrimaryKey.of(key))
+    t
+}
+
+priv fn edge(s: bf_relations.Schema, from: str, name: str) -> bf_relations.Relation fails { bf_relations.RelationsError } {
+    let .Some(r) = s.relation(from, name) else {
+        fail bf_relations.RelationsError.UnknownRelation { table: from.clone(), name: name.clone() }
+    }
+    r
+}
+
+priv fn pair_labels(r: bf_relations.Relation) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.pairs {
+        out.push("${p.local}>${p.foreign}")
+    }
+    out
+}
+
+priv fn names(move relations: Vec<bf_relations.Relation>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in relations {
+        out.push("${r.from}.${r.name}")
+    }
+    out
+}
+
+priv fn refused(move outcome: std.Result<bf_relations.Schema, RelationError>) -> str {
+    match outcome.err() {
+        .Some(e) => RelationError.kind_name(e),
+        .None => "ok",
+    }
+}
+
+priv fn blog() -> bf_schema.Db {
+    let users = keyed("users", ["id", "name"], ["id"])
+    let posts = keyed("posts", ["id", "title", "author_id"], ["id"])
+    posts.add_foreign_key(bf_schema.ForeignKey.to(["author_id"], "users", ["id"]))
+    let comments = keyed("comments", ["id", "body", "post_id"], ["id"])
+    comments.add_foreign_key(bf_schema.ForeignKey.to(["post_id"], "posts", ["id"]))
+    let db = bf_schema.Db.new()
+    db.add_table(users)
+    db.add_table(posts)
+    db.add_table(comments)
+    db
+}
+
+test "a foreign key yields both edges with derived keys and projected fields" {
+    let schema = derive_relations(blog())?
+    assert names(schema.relations()) == ["posts.users", "users.posts", "comments.posts", "posts.comments"]
+    let owner = edge(schema, "posts", "users")?
+    assert owner.cardinality is .One
+    assert owner.to == "users"
+    assert pair_labels(owner) == ["author_id>id"]
+    let children = edge(schema, "users", "posts")?
+    assert children.cardinality is .Many
+    assert children.to == "posts"
+    assert pair_labels(children) == ["id>author_id"]
+    let .Some(table) = schema.table("posts") else {
+        fail bf_relations.RelationsError.UnknownTable { name: "posts" }
+    }
+    assert table.columns == ["id", "title", "author_id"]
+    assert schema.relations_of("users").len() == 1
+}
+
+test "a composite key keeps its column order on both edges" {
+    let orders = keyed("orders", ["shop_id", "id", "total"], ["shop_id", "id"])
+    let lines = keyed("order_lines", ["id", "order_shop_id", "order_id"], ["id"])
+    lines.add_foreign_key(bf_schema.ForeignKey.to(["order_id", "order_shop_id"], "orders", ["id", "shop_id"]))
+    let db = bf_schema.Db.new()
+    db.add_table(orders)
+    db.add_table(lines)
+    let schema = derive_relations(db)?
+    assert pair_labels(edge(schema, "order_lines", "orders")?) == ["order_id>id", "order_shop_id>shop_id"]
+    assert pair_labels(edge(schema, "orders", "order_lines")?) == ["id>order_id", "shop_id>order_shop_id"]
+}
+
+test "a unique child key makes the reverse edge one to one" {
+    let users = keyed("users", ["id", "name"], ["id"])
+    let profiles = keyed("profiles", ["id", "user_id"], ["id"])
+    profiles.add_unique(bf_schema.UniqueConstraint.of(["user_id"]))
+    profiles.add_foreign_key(bf_schema.ForeignKey.to(["user_id"], "users", ["id"]))
+    let db = bf_schema.Db.new()
+    db.add_table(users)
+    db.add_table(profiles)
+    let schema = derive_relations(db)?
+    assert edge(schema, "users", "profiles")?.cardinality is .One
+    assert edge(schema, "profiles", "users")?.cardinality is .One
+    let visits = keyed("visits", ["id", "user_id"], ["id"])
+    visits.add_foreign_key(bf_schema.ForeignKey.to(["user_id"], "users", ["id"]))
+    db.add_table(visits)
+    let grown = derive_relations(db)?
+    assert edge(grown, "users", "visits")?.cardinality is .Many
+}
+
+test "a unique index is a key a foreign key may point at" {
+    let apps = keyed("apps", ["id", "slug"], ["id"])
+    apps.add_index(bf_schema.Index.unique_index("apps_slug_key", [bf_schema.IndexColumn.of("slug")]))
+    let keys = keyed("api_keys", ["id", "app_slug"], ["id"])
+    keys.add_foreign_key(bf_schema.ForeignKey.to(["app_slug"], "apps", ["slug"]))
+    let db = bf_schema.Db.new()
+    db.add_table(apps)
+    db.add_table(keys)
+    let schema = derive_relations(db)?
+    assert pair_labels(edge(schema, "api_keys", "apps")?) == ["app_slug>slug"]
+    assert edge(schema, "apps", "api_keys")?.cardinality is .Many
+}
+
+test "two constraints to one table get distinct names" {
+    let users = keyed("users", ["id", "name"], ["id"])
+    let posts = keyed("posts", ["id", "author_id", "editor_id"], ["id"])
+    posts.add_foreign_key(bf_schema.ForeignKey.to(["author_id"], "users", ["id"]))
+    posts.add_foreign_key(bf_schema.ForeignKey.to(["editor_id"], "users", ["id"]))
+    let db = bf_schema.Db.new()
+    db.add_table(users)
+    db.add_table(posts)
+    let schema = derive_relations(db)?
+    assert names(schema.relations()) == [
+        "posts.users", "users.posts", "posts.users_editor_id", "users.posts_editor_id",
+    ]
+    assert pair_labels(edge(schema, "posts", "users_editor_id")?) == ["editor_id>id"]
+}
+
+test "a self referencing constraint yields both edges on one table" {
+    let categories = keyed("categories", ["id", "parent_id"], ["id"])
+    categories.add_foreign_key(bf_schema.ForeignKey.to(["parent_id"], "categories", ["id"]))
+    let db = bf_schema.Db.new()
+    db.add_table(categories)
+    let schema = derive_relations(db)?
+    assert names(schema.relations()) == ["categories.categories", "categories.categories_parent_id"]
+    assert edge(schema, "categories", "categories")?.cardinality is .One
+    assert edge(schema, "categories", "categories_parent_id")?.cardinality is .Many
+}
+
+test "a named constraint labels only the edge it owns" {
+    let users = keyed("users", ["id", "name"], ["id"])
+    let posts = keyed("posts", ["id", "author_id"], ["id"])
+    let fk = bf_schema.ForeignKey.to(["author_id"], "users", ["id"])
+    fk.name = .Some("writer")
+    posts.add_foreign_key(fk)
+    let db = bf_schema.Db.new()
+    db.add_table(users)
+    db.add_table(posts)
+    let schema = derive_relations(db)?
+    assert names(schema.relations()) == ["posts.writer", "users.posts"]
+    assert pair_labels(edge(schema, "posts", "writer")?) == ["author_id>id"]
+}
+
+test "an unusable constraint is refused with a stable tag" {
+    let users = keyed("users", ["id", "manager_id"], ["id"])
+    let nowhere = keyed("posts", ["id", "author_id"], ["id"])
+    nowhere.add_foreign_key(bf_schema.ForeignKey.to(["author_id"], "ghosts", ["id"]))
+    let db = bf_schema.Db.new()
+    db.add_table(users)
+    db.add_table(nowhere)
+    assert refused(try derive_relations(db)) == "unknown_table"
+
+    let unkeyed = keyed("posts", ["id", "author_id"], ["id"])
+    unkeyed.add_foreign_key(bf_schema.ForeignKey.to(["author_id"], "users", ["manager_id"]))
+    let second = bf_schema.Db.new()
+    second.add_table(users)
+    second.add_table(unkeyed)
+    assert refused(try derive_relations(second)) == "missing_key"
+
+    let lopsided = keyed("posts", ["id", "author_id"], ["id"])
+    lopsided.add_foreign_key(bf_schema.ForeignKey.to(["author_id", "id"], "users", ["id"]))
+    let third = bf_schema.Db.new()
+    third.add_table(users)
+    third.add_table(lopsided)
+    assert refused(try derive_relations(third)) == "key_arity"
+
+    let empty = keyed("posts", ["id", "author_id"], ["id"])
+    empty.add_foreign_key(bf_schema.ForeignKey.to([], "users", []))
+    let fourth = bf_schema.Db.new()
+    fourth.add_table(users)
+    fourth.add_table(empty)
+    assert refused(try derive_relations(fourth)) == "key_arity"
+}
+
+test "qualified tables stay distinct and duplicate edges are refused" {
+    let users = keyed("users", ["id", "name"], ["id"])
+    let local = keyed("posts", ["id", "author_id"], ["id"])
+    local.schema = "app"
+    let other = keyed("posts", ["id", "title"], ["id"])
+    let db = bf_schema.Db.new()
+    db.add_table(users)
+    db.add_table(local)
+    db.add_table(other)
+    let schema = derive_relations(db)?
+    assert schema.table("app.posts").is_some()
+    assert schema.table("posts").is_some()
+    assert schema.tables().len() == 3
+
+    let posts = keyed("posts", ["id", "author_id"], ["id"])
+    posts.add_foreign_key(bf_schema.ForeignKey.to(["author_id"], "users", ["id"]))
+    let once = bf_schema.Db.new()
+    once.add_table(users)
+    once.add_table(posts)
+    assert refused(try derive_relations(once)) == "ok"
+
+    let repeated = posts.clone()
+    repeated.add_foreign_key(bf_schema.ForeignKey.to(["author_id"], "users", ["id"]))
+    let twice = bf_schema.Db.new()
+    twice.add_table(users)
+    twice.add_table(repeated)
+    assert refused(try derive_relations(twice)) == "ambiguous_relation"
+}

@@ -1,0 +1,114 @@
+namespace bf_mutations
+
+priv fn batch() -> BulkUpdate {
+    BulkUpdate {
+        table: users()
+        keys: ["id"]
+        cols: ["nick", "score"]
+        rows: [
+            [Value.Int(1), Value.Text("a"), Value.Float(1.0)],
+            [Value.Int(2), Value.Text("b"), Value.Null],
+        ]
+    }
+}
+
+test "a bulk update writes each row through one CASE per column" {
+    let q = batch().build(.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"users\" SET \"nick\" = CASE WHEN \"id\" = $1 THEN $3 WHEN \"id\" = $2 THEN $4 ELSE \"nick\" END, \"score\" = CASE WHEN \"id\" = $1 THEN $5 WHEN \"id\" = $2 THEN $6 ELSE \"score\" END WHERE \"id\" = $1 OR \"id\" = $2"
+    assert q.binds == [Value.Int(1), Value.Int(2), Value.Text("a"), Value.Text("b"), Value.Float(1.0), Value.Null]
+    assert batch().build(.Sqlite)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = CASE WHEN \"id\" = ?1 THEN ?3 WHEN \"id\" = ?2 THEN ?4 ELSE \"nick\" END, \"score\" = CASE WHEN \"id\" = ?1 THEN ?5 WHEN \"id\" = ?2 THEN ?6 ELSE \"score\" END WHERE \"id\" = ?1 OR \"id\" = ?2"
+}
+
+test "a numbered placeholder is bound once and read twice, an unnumbered one is bound again" {
+    let pg = batch().build(.Postgres)?
+    let my = batch().build(.Mysql)?
+    assert my.sql == "UPDATE `app`.`users` SET `nick` = CASE WHEN `id` = ? THEN ? WHEN `id` = ? THEN ? ELSE `nick` END, `score` = CASE WHEN `id` = ? THEN ? WHEN `id` = ? THEN ? ELSE `score` END WHERE `id` = ? OR `id` = ?"
+    assert my.binds == [Value.Int(1), Value.Text("a"), Value.Int(2), Value.Text("b"), Value.Int(1), Value.Float(1.0), Value.Int(2), Value.Null, Value.Int(1), Value.Int(2)]
+    assert pg.binds.len() < my.binds.len()
+    let values: Vec<Value> = [Value.Int(1), Value.Int(2), Value.Text("a"), Value.Text("b"), Value.Float(1.0), Value.Null]
+    assert pg.binds == values
+}
+
+test "composite keys match on every column and stay parenthesised against the OR" {
+    let q = BulkUpdate {
+        table: users()
+        keys: ["id", "email"]
+        cols: ["score"]
+        rows: [
+            [Value.Int(1), Value.Text("a@b.c"), Value.Float(1.0)],
+            [Value.Int(2), Value.Text("d@e.f"), Value.Float(2.0)],
+        ]
+    }.build(.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"users\" SET \"score\" = CASE WHEN (\"id\" = $1 AND \"email\" = $2) THEN $5 WHEN (\"id\" = $3 AND \"email\" = $4) THEN $6 ELSE \"score\" END WHERE (\"id\" = $1 AND \"email\" = $2) OR (\"id\" = $3 AND \"email\" = $4)"
+    assert q.binds == [Value.Int(1), Value.Text("a@b.c"), Value.Int(2), Value.Text("d@e.f"), Value.Float(1.0), Value.Float(2.0)]
+    let pair = BulkUpdate { keys: ["id", "id"], ..q_shape_only() }
+    assert (try pair.build(.Postgres)).err() == .Some(BuildError.DuplicateColumn { column: "id" })
+}
+
+priv fn q_shape_only() -> BulkUpdate {
+    BulkUpdate { table: users(), keys: ["id", "id"], cols: ["score"], rows: [[Value.Int(1), Value.Int(2), Value.Float(1.0)]] }
+}
+
+test "one row is still a CASE, and the text is a function of shape alone" {
+    let one = BulkUpdate { rows: [[Value.Int(1), Value.Text("a"), Value.Float(1.0)]], ..batch() }
+    assert one.build(.Postgres)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = CASE WHEN \"id\" = $1 THEN $2 ELSE \"nick\" END, \"score\" = CASE WHEN \"id\" = $1 THEN $3 ELSE \"score\" END WHERE \"id\" = $1"
+    let other = BulkUpdate { rows: [[Value.Int(9), Value.Text("z"), Value.Null]], ..batch() }
+    assert one.build(.Postgres)?.sql == other.build(.Postgres)?.sql
+    assert Query.prepared(one.build(.Postgres)?) == Prepared { sql: one.build(.Postgres)?.sql, params: 3 }
+}
+
+test "a bulk update may return the rows it wrote" {
+    let q = BulkUpdate { returning: .Only(["id", "nick"]), ..batch() }
+    assert q.build(.Sqlite)?.sql.ends_with("WHERE \"id\" = ?1 OR \"id\" = ?2 RETURNING \"id\", \"nick\"")
+    assert (try BulkUpdate { returning: .All, ..batch() }.build(.Mysql)).err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })
+    assert (try BulkUpdate { returning: .Only(["nope"]), ..batch() }.build(.Postgres)).err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+}
+
+test "an empty batch has no statement to render" {
+    assert (try BulkUpdate { keys: [], ..batch() }.build(.Postgres)).err() == .Some(BuildError.NoColumns)
+    assert (try BulkUpdate { cols: [], ..batch() }.build(.Postgres)).err() == .Some(BuildError.NoAssignments)
+    assert (try BulkUpdate { rows: [], ..batch() }.build(.Postgres)).err() == .Some(BuildError.NoRows)
+}
+
+test "a bulk update checks every row against the table" {
+    let narrow = try BulkUpdate { rows: [[Value.Int(1), Value.Text("a"), Value.Float(1.0)], [Value.Int(2), Value.Text("b")]], ..batch() }.build(.Postgres)
+    assert narrow.err() == .Some(BuildError.RowShape { row: 1, expected: 3, found: 2 })
+    let wrong = try BulkUpdate { rows: [[Value.Int(1), Value.Int(5), Value.Float(1.0)]], ..batch() }.build(.Postgres)
+    assert wrong.err() == .Some(BuildError.TypeMismatch { column: "nick", expected: .Text, found: .Int })
+    let null_key = try BulkUpdate { rows: [[Value.Null, Value.Text("a"), Value.Float(1.0)]], ..batch() }.build(.Postgres)
+    assert null_key.err() == .Some(BuildError.NullCompare { column: "id", op: .Eq, instead: "is_not_null, or a non-null key" })
+    let gone = try BulkUpdate { table: users(), keys: ["nope"], cols: ["nick"], rows: [[Value.Int(1), Value.Text("a")]] }.build(.Postgres)
+    assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    let writes_key = try BulkUpdate { table: users(), keys: ["id"], cols: ["id"], rows: [[Value.Int(1), Value.Int(2)]] }.build(.Postgres)
+    assert writes_key.err() == .Some(BuildError.DuplicateColumn { column: "id" })
+}
+
+test "a batch over a table without declared columns is rendered as given" {
+    let q = BulkUpdate { table: anonymous(), keys: ["k"], cols: ["v"], rows: [[Value.Int(1), Value.Json("{}")]] }
+    assert q.build(.Postgres)?.sql == "UPDATE \"audit\" SET \"v\" = CASE WHEN \"k\" = $1 THEN $2 ELSE \"v\" END WHERE \"k\" = $1"
+    assert q.build(.Postgres)?.binds == [Value.Int(1), Value.Json("{}")]
+}
+
+test "a batch is split under a bind ceiling, each chunk standing on its own" {
+    let rows: Vec<Vec<Value>> = [
+        [Value.Int(1), Value.Text("a"), Value.Float(1.0)],
+        [Value.Int(2), Value.Text("b"), Value.Float(2.0)],
+        [Value.Int(3), Value.Text("c"), Value.Null],
+        [Value.Int(4), Value.Text("d"), Value.Float(4.0)],
+        [Value.Int(5), Value.Text("e"), Value.Float(5.0)],
+    ]
+    let b = BulkUpdate { keys: ["id"], cols: ["nick", "score"], rows, table: users() }
+    assert (try b.build_upto(.Postgres, 5)).err() == .Some(BuildError.BindLimit { binds: 15, limit: 5 })
+    let parts = b.chunks_upto(.Postgres, 6)?
+    assert parts.len() == 3
+    assert parts[0].binds == [Value.Int(1), Value.Int(2), Value.Text("a"), Value.Text("b"), Value.Float(1.0), Value.Float(2.0)]
+    assert parts[1].binds == [Value.Int(3), Value.Int(4), Value.Text("c"), Value.Text("d"), Value.Null, Value.Float(4.0)]
+    assert parts[0].sql == parts[1].sql
+    assert parts[2].sql == "UPDATE \"app\".\"users\" SET \"nick\" = CASE WHEN \"id\" = $1 THEN $2 ELSE \"nick\" END, \"score\" = CASE WHEN \"id\" = $1 THEN $3 ELSE \"score\" END WHERE \"id\" = $1"
+    assert b.chunks(.Postgres)?.len() == 1
+    let my = b.chunks_upto(.Mysql, 10)?
+    assert my.len() == 3
+    assert my[0].binds.len() == 10
+    let tight = try b.chunks_upto(.Postgres, 2)
+    assert tight.err() == .Some(BuildError.ChunkTooSmall { row_binds: 3, limit: 2 })
+}

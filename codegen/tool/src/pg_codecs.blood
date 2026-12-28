@@ -1,0 +1,47 @@
+namespace bf_gen
+
+// Native rows preserve PostgreSQL widths. Decimal text retains arbitrary precision.
+priv fn native_field(value: Logical) -> (str, str) {
+    match value.variant {
+        "SmallInt" => ("i16", "i16"),
+        "Integer" => ("i32", "i32"),
+        "Real" => ("f32", "f32"),
+        "Blob" => ("Vec<u8>", "blob"),
+        "Date" => ("std.time.Date", "date"),
+        "Timestamp" => ("bf_codecs.Naive", "naive"),
+        "TimestampWithZone" => ("bf_codecs.Instant", "instant"),
+        "Uuid" => ("bf_codecs.Uuid", "uuid"),
+        "Decimal" => ("str", "decimal_text"),
+        "Json" => ("bf_codecs.Json", "json"),
+        "IntArray" => ("bf_codecs.Array<i32>", "i32s"),
+        "TextArray" => ("bf_codecs.Array<str>", "texts"),
+        _ => (value.blood.clone(), value.method())
+    }
+}
+
+priv fn emit_pg_codecs(group: str, queries: [CompiledQuery], inputs: str, mut diags: Diagnostics) -> str {
+    let out = header(group, Header { title: "PostgreSQL native row decoders.", inputs: inputs.clone() })
+    for query in queries {
+        let fields = row_fields(query, query.source, mut diags)
+        if fields.is_empty() { continue }
+        let name = blood_ident(query.query.name)
+        let row = "Pg${row_type(query.query.name)}"
+        out.push("pub struct $row {\n")
+        let body = ""
+        for i in 0..fields.len() {
+            let p = query.projections[i]
+            let (native, method) = native_field(p.logical)
+            let field_type = if p.nullable { "Option<$native>" } else { native.clone() }
+            let prefix = if p.nullable { "opt_" } else { "" }
+            out.push("    pub ${fields[i]}: $field_type\n")
+            let read = if method == "json" {
+                "if row.oid($i) == 3802 { row.${prefix}jsonb($i)? } else { row.${prefix}json($i)? }"
+            } else { "row.$prefix${method}($i)?" }
+            body.push("        ${fields[i]}: $read,\n")
+        }
+        out.push("}\n\npub fn decode_pg_$name(row: bf_codecs.Row) -> $row fails { bf_codecs.Bad } {\n")
+        out.push("    if row.len() != ${fields.len()} { fail bf_codecs.Bad { why: .Arity, want: ${fields.len()}, got: row.len() } }\n")
+        out.push("    $row {\n$body    }\n}\n\n")
+    }
+    "${out.trim()}\n"
+}

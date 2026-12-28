@@ -71,12 +71,31 @@ pub fn Pool.discard(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys
     p.ret(move lease, false)
 }
 
-/// Returns the pool slot, closing the connection when it is unhealthy or when the pool has no room
-/// left for it.
+/// Hands a lease back after asking the connection whether it survived. See `Pool.release`, `Pool.discard`.
+///
+/// This is the entry point for a lease whose work stopped in a cancellation or a deadline: the verdict
+/// decides reuse or retirement, so the caller does not have to read driver state itself. A probe round
+/// trip runs, so the connection is not returned to the idle set while it is still half-read.
+pub fn Pool.settle(mut p: Pool, move lease: Lease) -> Health needs { std.sys.Net, std.sys.Poll } {
+    let Lease { conn, ticket } = move lease
+    let verdict: Health = probe(mut conn)
+    let usable: bool = verdict.is_reusable()
+    if !usable { p.broken += 1 }
+    p.stow(move ticket, move conn, usable)
+    verdict
+}
+
+/// Returns the pool slot, keeping the connection only while it is usable without a round trip.
 priv fn Pool.ret(mut p: Pool, move lease: Lease, healthy: bool) needs { std.sys.Net, std.sys.Poll } {
     let Lease { conn, ticket } = move lease
-    let usable: bool = healthy && !conn.is_closed() && pg.Conn.tx_status(conn) is .Idle
+    let usable: bool = healthy && health_of(conn).is_reusable()
     if !usable { p.broken += 1 }
+    p.stow(move ticket, move conn, usable)
+}
+
+/// Returns the pool slot, closing the connection when it is unhealthy or when the pool has no room
+/// left for it.
+priv fn Pool.stow(mut p: Pool, move ticket: pool.LeaseTicket, move conn: pg.Conn, usable: bool) needs { std.sys.Net, std.sys.Poll } {
     let spill: Option<pg.Conn> = p.inner.release_if_healthy(move ticket, move conn, usable, std.perf.now_ns())
     match move spill {
         .Some(spilled) => pg.Conn.close(move spilled),
@@ -152,3 +171,12 @@ pub fn Lease.cached(l: Lease) -> u64 { pg.Conn.cached_stmt_count(l.conn) }
 
 /// True while the leased connection is still worth pooling.
 pub fn Lease.is_sane(l: Lease) -> bool { is_usable(l.conn) }
+
+/// Why this lease may or may not be pooled, read without a round trip. See `health_of`.
+pub fn Lease.health(l: Lease) -> Health { health_of(l.conn) }
+
+/// Asks the server before deciding: one probe statement on the leased connection. See `Pool.settle`.
+pub fn Lease.probe(mut l: Lease) -> Health needs { std.sys.Net, std.sys.Poll } { probe(mut l.conn) }
+
+/// Rolls back a transaction the cancelled statement abandoned and probes what is left.
+pub fn Lease.recover(mut l: Lease) -> Health needs { std.sys.Net, std.sys.Poll } { recover(mut l.conn) }

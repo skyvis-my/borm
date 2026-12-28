@@ -1,0 +1,119 @@
+namespace bf_migrate
+
+// Regression cover for the transaction guard on the SQLite and PostgreSQL runners: a file the runner
+// wraps in BEGIN/COMMIT has to be refused before any of its own SQL executes, and the refusal must not
+// mistake the word for transaction control when it only appears as data.
+
+test "sqlite refuses an embedded commit in a managed migration before it runs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-commit-guard")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_txn.sql", """
+            CREATE TABLE kept (id integer);
+            INSERT INTO kept VALUES (1);
+            COMMIT;
+            INSERT INTO kept VALUES (2);
+            """)?
+        let rejected = try run("apply", "sqlite", url, path, "{}")
+        let .Err(error) = rejected else {
+            assert false
+            return
+        }
+        assert message(error).contains("1_txn")
+        assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='kept'")? == "0"
+        let refused = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert refused.applied.is_empty()
+        let repeated = try run("apply", "sqlite", url, path, "{}")
+        assert repeated.is_err()
+        assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='kept'")? == "0"
+        write_file(path, "1_txn.sql", "CREATE TABLE kept (id integer);\nINSERT INTO kept VALUES (1);\n")?
+        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert applied.applied.len() == 1
+        assert applied.applied[0].migration_id == "1_txn"
+        assert test_sql(url, "SELECT count(*) FROM kept")? == "1"
+    }
+}
+
+test "sqlite keeps commit written as a string, a comment, or part of a name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-commit-words")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_words.sql", """
+            -- commit is prose here
+            CREATE TABLE commitments (note text, phrase text);
+            /* COMMIT; would end the unit if the scanner read comments */
+            INSERT INTO commitments VALUES ('before COMMIT; after', 'commitment ''COMMIT'' kept');
+            SELECT 'COMMIT' AS word;
+            """)?
+        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert applied.applied.len() == 1
+        assert applied.applied[0].kind == "versioned"
+        assert test_sql(url, "SELECT note FROM commitments")? == "before COMMIT; after"
+        assert test_sql(url, "SELECT phrase FROM commitments")? == "commitment 'COMMIT' kept"
+        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert status.up_to_date
+    }
+}
+
+test "postgres refuses an embedded commit in a managed migration before it runs" {
+    provide { std.sys.Host } {
+        let configured = std.sys.Env.var("BF_PG_MIGRATE_TEST_URL")
+        let selected = if configured.is_some() { configured } else { std.sys.Env.var("BORM_TEST_URL") }
+        let .Some(url) = selected else {
+            fail Error.Usage("set BF_PG_MIGRATE_TEST_URL to run against a disposable PostgreSQL database")
+        }
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-pg-commit")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let conn = open(url, true, false)?
+        defer { close(move conn) }
+        let label = "bf_guard_${std.sys.Process.pid()}"
+        let scoped = if url.contains("?") { "$url&options=-csearch_path%3D$label" } else { "$url?options=-csearch_path%3D$label" }
+        exec(mut conn, "CREATE SCHEMA $label")?
+        defer {
+            exec(mut conn, "DROP SCHEMA $label CASCADE") catch { e => std.sys.Stdio.eprintln("migration test cleanup: ${message(e)}") }
+        }
+        write_file(path, "1_words.sql", """
+            CREATE TABLE commit_log (note text);
+            -- COMMIT is prose here
+            /* commit; and here */
+            INSERT INTO commit_log VALUES ('before COMMIT; after');
+            CREATE FUNCTION note_body() RETURNS text AS $$$$ BEGIN RETURN 'COMMIT;'; END $$$$ LANGUAGE plpgsql;
+            """)?
+        let result = run("apply", "postgres", scoped, path, "{}") catch { e => {
+            std.sys.Stdio.eprintln("PostgreSQL function migration failed: ${message(e)}")
+            fail e
+        } }
+        let applied = std.json.decode<ApplyResult>(result)?
+        assert applied.applied.len() == 1
+        assert query(mut conn, "SELECT note FROM $label.commit_log")? == "before COMMIT; after"
+        assert query(mut conn, "SELECT $label.note_body()")? == "COMMIT;"
+        write_file(path, "2_txn.sql", """
+            CREATE TABLE kept (id integer);
+            INSERT INTO kept VALUES (1);
+            COMMIT;
+            """)?
+        let rejected = try run("apply", "postgres", scoped, path, "{}")
+        let .Err(error) = rejected else {
+            assert false
+            return
+        }
+        assert message(error).contains("2_txn")
+        assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label' AND table_name = 'kept'")? == "0"
+        let status = std.json.decode<Status>(run("status", "postgres", scoped, path, "{}")?)?
+        assert status.applied.len() == 1
+        assert status.applied[0].migration_id == "1_words"
+    }
+}
+
+test "managed migrations distinguish two-phase commit from prepared statements" {
+    let control = "PREPARE /* two phase */ TRANSACTION 'unit'"
+    let statement = "PREPARE lookup AS SELECT 1"
+    let mask = code_mask(control, "unit")?
+    assert (try managed_guard(control, mask, "unit", 1, 0)).is_err()
+    assert managed_guard(statement, code_mask(statement, "unit")?, "unit", 1, 0)? == 0
+}

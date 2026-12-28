@@ -1,0 +1,269 @@
+namespace bf_introspect
+
+/// Render an introspected MySQL 8 model as an ordered script.
+///
+/// Identifiers take backticks and a table is never qualified: the catalog reports an empty schema for
+/// every table because one pull reads one database, so a key that names another database is refused
+/// rather than silently retargeted and a repeated name is matched without regard to case. Columns and
+/// constraints are rebuilt from the model, because `definition` on a table is a view body alone; a
+/// standalone index replays the statement the catalog rebuilt, which is the only carrier of a prefix
+/// length, a key sort order and an expression part. `autoincrement` records
+/// `AUTO_INCREMENT`, MySQL's only auto-numbering, and `hidden` carries an invisible column.
+///
+/// Engine, character set, collation, row format, column comments, an `ON UPDATE` clause, `MATCH` and a
+/// view check option are outside the model and stay in the migrations that set them.
+priv fn render_mysql(tables: Vec<std.json.Value>) -> Vec<str> fails { Error } {
+    let statements: Vec<str> = []
+    let views: Vec<str> = []
+    let created = Set.new<str>()
+    for table in tables {
+        let name = required_name(table, "name")?
+        if !created.insert(std.text.lower(name)) {
+            fail .Render { detail: "duplicate unqualified table '$name'" }
+        }
+        if text(table, "kind") == "view" {
+            views.push(mysql_view(table)?)
+        } else {
+            statements.push(mysql_create_table(table)?)
+        }
+    }
+    for table in tables {
+        if text(table, "kind") == "view" { continue }
+        let target = mysql_target(table)?
+        for index in items(table, "indexes") {
+            let origin = text(index, "origin")
+            if origin == "primary" || origin == "unique" { continue }
+            statements.push(mysql_index(target, index)?)
+        }
+    }
+    // InnoDB needs the target of a key to exist, so keys arrive after every table has been created.
+    for table in tables {
+        if text(table, "kind") == "view" { continue }
+        let target = mysql_target(table)?
+        for key in items(table, "foreignKeys") {
+            statements.push("ALTER TABLE $target ADD ${mysql_foreign_key(table, key)?}")
+        }
+    }
+    for view in views {
+        statements.push(view.clone())
+    }
+    statements
+}
+
+priv fn mysql_target(table: std.json.Value) -> str fails { Error } {
+    mysql_ident(required_name(table, "name")?)
+}
+
+priv fn mysql_ident(name: str) -> str {
+    let escaped = name.replace("`", "``")
+    "`$escaped`"
+}
+
+priv fn mysql_names(columns: Vec<std.json.Value>) -> str fails { Error } {
+    let quoted: Vec<str> = []
+    for column in columns {
+        let name = column.as_str() ?? ""
+        if name.is_empty() { fail .Render { detail: "expected a column name" } }
+        quoted.push(mysql_ident(name))
+    }
+    std.text.join(quoted, ", ")
+}
+
+priv fn mysql_create_table(table: std.json.Value) -> str fails { Error } {
+    let clauses: Vec<str> = []
+    for column in items(table, "columns") {
+        clauses.push(mysql_column(column)?)
+    }
+    let primary = false
+    for index in items(table, "indexes") {
+        let origin = text(index, "origin")
+        if origin == "primary" {
+            primary = true
+            clauses.push("PRIMARY KEY (${mysql_key_parts(index)?})")
+        } else if origin == "unique" {
+            let name = mysql_key_name(index)?
+            clauses.push("CONSTRAINT ${mysql_ident(name)} UNIQUE (${mysql_key_parts(index)?})")
+        }
+    }
+    // A catalog that reports the key only as a column list still has to produce a primary key.
+    if !primary {
+        let columns = items(table, "primaryKey")
+        if !columns.is_empty() { clauses.push("PRIMARY KEY (${mysql_names(columns)?})") }
+    }
+    for check in items(table, "checkConstraints") {
+        clauses.push(mysql_check(check)?)
+    }
+    "CREATE TABLE ${mysql_target(table)?} (\n  ${std.text.join(clauses, ",\n  ")}\n)"
+}
+
+priv fn mysql_column(column: std.json.Value) -> str fails { Error } {
+    let name = required_name(column, "name")?
+    let definition = mysql_ident(name)
+    let data_type = text(column, "type")
+    if data_type.is_empty() {
+        fail .Render { detail: "column '$name' has no declared type" }
+    }
+    definition.push(" $data_type")
+    let generated = field(column, "generated")
+    if !generated.is_null() {
+        let expression = text(generated, "expression")
+        if expression.is_empty() {
+            fail .Render { detail: "generated column '$name' has no expression" }
+        }
+        let mode = text(generated, "mode")
+        let keyword = match mode {
+            "stored" => "STORED",
+            "virtual" => "VIRTUAL",
+            _ => fail .Render { detail: "unknown generated column mode for '$name'" },
+        }
+        // MySQL takes the nullability of a generated column after the storage clause.
+        definition.push(" GENERATED ALWAYS AS ($expression) $keyword")
+        if !flag(column, "nullable") { definition.push(" NOT NULL") }
+        if flag(column, "hidden") { definition.push(" INVISIBLE") }
+        return definition
+    }
+    if !flag(column, "nullable") { definition.push(" NOT NULL") }
+    if flag(column, "autoincrement") {
+        definition.push(" AUTO_INCREMENT")
+    }
+    if field(column, "default").as_str() is .Some(default_value) {
+        definition.push(" DEFAULT ${mysql_default(default_value)}")
+    }
+    if flag(column, "hidden") { definition.push(" INVISIBLE") }
+    definition
+}
+
+priv fn mysql_default(value: str) -> str {
+    let t = value.trim()
+    if t.is_empty() { return t }
+    if mysql_literal_default(t) { return t }
+    "($t)"
+}
+
+/// Whether MySQL writes a catalog default as a literal. Anything else is an 8.0.13 expression
+/// default and has to be parenthesized, including the bare function call the catalog reports.
+priv fn mysql_literal_default(t: str) -> bool {
+    if t.starts_with("(") || t.starts_with("'") || t.starts_with("\"") || t.starts_with("_") { return true }
+    if t.starts_with("X'") || t.starts_with("x'") || t.starts_with("B'") || t.starts_with("b'") { return true }
+    let b = t.byte(0)
+    if (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' { return true }
+    let upper = std.text.upper(t)
+    for word in ["NULL", "TRUE", "FALSE"] {
+        if upper == word { return true }
+    }
+    for word in ["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", "LOCALTIMESTAMP", "LOCALTIME"] {
+        if upper == word { return true }
+        if upper.starts_with(word) && word.len() < t.len() && t.byte(word.len()) == '(' { return true }
+    }
+    false
+}
+
+priv fn mysql_check(check: std.json.Value) -> str fails { Error } {
+    let name = required_name(check, "name")?
+    let stored = text(check, "definition")
+    let definition = stored.trim()
+    if definition.is_empty() {
+        fail .Render { detail: "check constraint '$name' has no definition" }
+    }
+    let clause = "CONSTRAINT ${mysql_ident(name)} ${mysql_check_body(definition)}"
+    // Only a server that reports an unenforced check writes this, and leaving it out would start
+    // enforcing a constraint the source database does not enforce.
+    if field(check, "validated").as_bool() == .Some(false) { clause.push(" NOT ENFORCED") }
+    clause
+}
+
+/// MySQL reports a check clause on its own, so supply the keyword the constraint body needs when the
+/// model carries only the expression.
+priv fn mysql_check_body(definition: str) -> str {
+    if std.text.upper(definition).starts_with("CHECK") { return definition.clone() }
+    "CHECK ($definition)"
+}
+
+/// The name a key clause carries. A catalog that reports a backing constraint names that instead of
+/// the index, as on PostgreSQL; MySQL keeps the two equal, so the choice only matters for a hand
+/// written model.
+priv fn mysql_key_name(index: std.json.Value) -> str fails { Error } {
+    let constraint = text(index, "constraint")
+    if !constraint.is_empty() { return constraint }
+    required_name(index, "name")?
+}
+
+priv fn mysql_key_parts(index: std.json.Value) -> str fails { Error } {
+    let parts = text(index, "keyParts")
+    if !parts.is_empty() { return parts.clone() }
+    if flag(index, "expressions") {
+        let name = text(index, "name")
+        fail .Render { detail: "index '$name' has key expressions and needs its stored definition" }
+    }
+    mysql_names(items(index, "columns"))?
+}
+
+priv fn mysql_index(target: str, index: std.json.Value) -> str fails { Error } {
+    let name = required_name(index, "name")?
+    // STATISTICS is the only MySQL source for a key part, so the catalog reports a complete statement
+    // and it is the sole carrier of a prefix length, a key sort order and an expression part.
+    let definition = text(index, "definition")
+    if !definition.is_empty() { return strip_semicolon(definition) }
+    if flag(index, "partial") || !text(index, "predicate").is_empty() {
+        fail .Render { detail: "index '$name' is partial, which MySQL has no syntax for" }
+    }
+    if flag(index, "expressions") {
+        fail .Render { detail: "index '$name' has key expressions and needs its stored definition" }
+    }
+    let method = std.text.lower(text(index, "method"))
+    if !mysql_method_supported(method) {
+        fail .Render { detail: "index '$name' uses unsupported method '${text(index, "method")}'" }
+    }
+    let ddl = "CREATE ${mysql_index_words(index, method)}INDEX ${mysql_ident(name)} ON $target (${mysql_key_parts(index)?})"
+    if method == "hash" { ddl.push(" USING HASH") }
+    ddl
+}
+
+/// The keyword before `INDEX`. MySQL names a full-text or spatial key there rather than through a
+/// `USING` clause, and such a key is never unique.
+priv fn mysql_index_words(index: std.json.Value, method: str) -> str {
+    if method == "fulltext" { return "FULLTEXT " }
+    if method == "spatial" { return "SPATIAL " }
+    if flag(index, "unique") { return "UNIQUE " }
+    ""
+}
+
+priv fn mysql_method_supported(method: str) -> bool {
+    method.is_empty() || method == "btree" || method == "hash" || method == "fulltext" || method == "spatial"
+}
+
+priv fn mysql_foreign_key(table: std.json.Value, key: std.json.Value) -> str fails { Error } {
+    let name = required_name(key, "name")?
+    let schema = text(table, "schema")
+    let referenced_schema = text(key, "referencedSchema")
+    if !referenced_schema.is_empty() && referenced_schema != schema {
+        fail .Render { detail: "foreign key '$name' targets another database, which an unqualified script cannot reach" }
+    }
+    let target = required_name(key, "referencedTable")?
+    let reference = "REFERENCES ${mysql_ident(target)}"
+    let parent = items(key, "referencedColumns")
+    if !parent.is_empty() { reference.push(" (${mysql_names(parent)?})") }
+    let clause = "CONSTRAINT ${mysql_ident(name)} FOREIGN KEY (${mysql_names(items(key, "columns"))?}) $reference"
+    clause.push(mysql_action(name, "ON DELETE", text(key, "onDelete"))?)
+    clause.push(mysql_action(name, "ON UPDATE", text(key, "onUpdate"))?)
+    clause
+}
+
+/// A referential action. MySQL treats `NO ACTION` and `RESTRICT` alike and accepts neither
+/// `SET DEFAULT`, so the default is left unwritten and an unimplemented action is refused.
+priv fn mysql_action(name: str, keyword: str, action: str) -> str fails { Error } {
+    if action.is_empty() || action == "NO ACTION" { return "" }
+    if action == "SET DEFAULT" {
+        fail .Render { detail: "foreign key '$name' uses $keyword SET DEFAULT, which MySQL does not implement" }
+    }
+    " $keyword $action"
+}
+
+priv fn mysql_view(table: std.json.Value) -> str fails { Error } {
+    let name = required_name(table, "name")?
+    let definition = strip_semicolon(text(table, "definition"))
+    if definition.is_empty() {
+        fail .Render { detail: "view '$name' has no stored definition to replay" }
+    }
+    "CREATE OR REPLACE VIEW ${mysql_ident(name)} AS $definition"
+}

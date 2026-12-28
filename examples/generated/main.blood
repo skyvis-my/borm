@@ -7,17 +7,33 @@ priv fn check_row(id: i64, move email: str) fails { borm_codegen.DecodeError } {
     assert user.email == "o'brien@example.test"
 }
 
-pub fn main() fails { NotFound, pg.Error, std.Malformed, bf_sqlite.Error, borm_codegen.DecodeError } {
+pub fn main() fails { bf_codecs.Bad, NotFound, pg.Error, std.Malformed, bf_sqlite.Error, borm_codegen.DecodeError } {
     let params = borm_codegen.Params.with_capacity(1)
     borm_codegen.gen.lite.bind_by_email(mut params, "o'brien@example.test")
     let .Text { v } = params.view()[0] else { fail pg.Error.Codec("expected email") }
-    let fixture = "TABLE users(id integer, email text); INSERT INTO users VALUES (42, 'o''brien@example.test'), (43, 'other@example.test');"
+    let fixture = "TABLE users(id bigint, email text); INSERT INTO users VALUES (42, 'o''brien@example.test'), (43, 'other@example.test');"
     provide { std.sys.Host } {
         let conn = bf_postgres.connect(std.os.env("BORM_TEST_URL")?)?
         defer conn.close()
         let _ = bf_postgres.raw(mut conn, "CREATE TEMP ${fixture}")?
         let result = bf_postgres.query_sql(mut conn, borm_codegen.gen.lite.by_email_pg.sql, [pg.Param.text(v)])?
         assert result.rows.len() == 1
+        let updated = bf_postgres.query_sql(mut conn, borm_codegen.gen.blog.change_email_pg.sql, [pg.Param.text("after@example.test"), pg.Param.text("43")])?
+        assert updated.rows.len() == 1
+        let fields = bf_postgres.codec_columns(updated)
+        let changed = borm_codegen.gen.blog.decode_pg_change_email(bf_codecs.Row.described(fields, mut updated.rows[0])?)?
+        assert changed.id == 43 && changed.email == "after@example.test"
+        let _ = bf_postgres.raw(mut conn, "CREATE TEMP TABLE events AS SELECT '00000000-0000-0000-0000-000000000001'::uuid AS id, 123456789012345678901234567890.0100::numeric AS total, now() AS created_at, NULL::jsonb AS payload, ARRAY['tag',NULL] AS tags, ARRAY[1,2] AS scores, true AS active, 'test'::text AS title, 7::bigint AS owner_id, 1::smallint AS priority, current_date AS posted, NULL::timestamp AS published_at")?
+        let events = bf_postgres.query_sql(mut conn, borm_codegen.gen.blog.event_by_id_pg.sql, [pg.Param.text("00000000-0000-0000-0000-000000000001")])?
+        let columns = bf_postgres.codec_columns(events)
+        let native = bf_codecs.Row.described(columns, mut events.rows[0])?
+        let event = borm_codegen.gen.blog.decode_pg_event_by_id(native)?
+        assert event.total == "123456789012345678901234567890.0100"
+        assert event.id.text() == "00000000-0000-0000-0000-000000000001"
+        assert event.payload.is_none() && event.published_at.is_none()
+        assert event.scores.items == [.Some(1), .Some(2)]
+        let .Some(tags) = event.tags else { fail pg.Error.Codec("missing tags") }
+        assert tags.items == [.Some("tag"), .None]
         let .Some(key) = result.rows[0][0] else { fail pg.Error.Codec("null id") }
         let .Some(email) = result.rows[0][1] else { fail pg.Error.Codec("null email") }
         check_row(pg.decode_i64(std.text.from_utf8_slice(key)?)?, std.text.from_utf8_slice(email)?.clone())?

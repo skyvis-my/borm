@@ -1,0 +1,296 @@
+namespace bf_integration
+
+// OTLP/JSON export.
+//
+// The seam in `bloodline.blood` hands a host flat `Span` records; this module turns them into an
+// OTLP `ExportTraceServiceRequest` document. It stops at the bytes: nothing here opens a socket or
+// posts to a collector, because the host owns the transport and its credentials. Encoding does the
+// three things a host cannot reliably do by hand — it refuses a span whose ids were never valid,
+// refuses a time window that contradicts the recorded duration, and drops attribute values that
+// would carry statement text, bind values or actor identity into a telemetry backend.
+
+/// Attribute value substituted for anything redacted. A host can grep for it.
+pub const REDACTED: str = "[redacted]"
+/// A trace id of all zeroes is the "no trace" sentinel, not an exportable identity.
+pub const ZERO_TRACE_ID: str = "00000000000000000000000000000000"
+/// Same for a span id.
+pub const ZERO_SPAN_ID: str = "0000000000000000"
+
+/// Field names that become OTLP structure instead of attributes.
+pub const TRACE_ID_KEY: str = "trace.id"
+pub const SPAN_ID_KEY: str = "trace.span"
+pub const PARENT_ID_KEY: str = "trace.parent"
+pub const SAMPLED_KEY: str = "trace.sampled"
+pub const TRACEPARENT_KEY: str = "trace.traceparent"
+pub const DURATION_KEY: str = "bf.statement.duration_ns"
+pub const STATUS_KEY: str = "bf.statement.status"
+
+/// Longest accepted attribute key. Keys are emitted verbatim into a collector, so they get the same
+/// ceiling as a session setting.
+pub const MAX_ATTR_KEY: u64 = 128
+
+/// Reasons a span cannot be exported.
+@derive(Eq, Show)
+pub enum OtlpError {
+    /// A span reached the exporter without an id field OTLP requires.
+    MissingId { span: str, key: str }
+    AllZero { field: str }
+    DuplicateSpan { trace_id: str, span_id: str }
+    /// A zero wall clock would place the span at the Unix epoch.
+    MissingTimestamp { span: str }
+    EndBeforeStart { span: str, start_unix_ns: u64, end_unix_ns: u64 }
+    /// The recorded duration does not fit inside the supplied window.
+    DurationExceedsWindow { span: str, duration_ns: u64, window_ns: u64 }
+    TimestampOverflow { span: str }
+    NotANumber { span: str, key: str }
+    BadKey { key: str, limit: u64, got: u64 }
+}
+
+/// How a document is labelled and how much of a value survives.
+pub struct OtlpOptions {
+    pub service_name: str = "borm"
+    pub scope_name: str = "bf_integration"
+    pub scope_version: str = "0.1.0"
+    /// Attribute values longer than this are redacted rather than truncated, so no prefix of
+    /// prohibited text reaches the collector.
+    pub max_attr_len: u64 = 256
+}
+
+/// One `Span` with the wall-clock window the host observed around it.
+pub struct OtlpSpan {
+    pub span: Span
+    pub start_unix_ns: u64
+    pub end_unix_ns: u64
+}
+
+/// Value lookup on a flat span.
+pub fn span_field(span: Span, key: str) -> Option<str> {
+    for f in span.fields {
+        if f.key == key { return .Some(f.value.clone()) }
+    }
+    .None
+}
+
+priv fn need(span: Span, key: str) -> str fails { OtlpError } {
+    span_field(span, key) ?? fail .MissingId { span: span.name.clone(), key: key.clone() }
+}
+
+priv fn add_ns(span: Span, start: u64, delta: u64) -> u64 fails { OtlpError } {
+    if delta > 18446744073709551615u64 - start { fail .TimestampOverflow { span: span.name.clone() } }
+    start + delta
+}
+
+/// Explicit bounds, as a host that timed the whole span itself would supply.
+pub fn OtlpSpan.closed(span: Span, start_unix_ns: u64, end_unix_ns: u64) -> OtlpSpan {
+    OtlpSpan { span: span.clone(), start_unix_ns, end_unix_ns }
+}
+
+/// Bounds inferred from the recorded duration: the span started at `start_unix_ns` and ran for as
+/// long as the statement reported, so the window can never be shorter than the work.
+pub fn OtlpSpan.elapsed(span: Span, start_unix_ns: u64) -> OtlpSpan fails { OtlpError } {
+    let duration = duration_ns(span)?
+    OtlpSpan { span: span.clone(), start_unix_ns, end_unix_ns: add_ns(span, start_unix_ns, duration)? }
+}
+
+priv fn duration_ns(span: Span) -> u64 fails { OtlpError } {
+    let text = span_field(span, DURATION_KEY) ?? "0"
+    std.num.parse_u64(text) ?? fail .NotANumber { span: span.name.clone(), key: DURATION_KEY.clone() }
+}
+
+/// Keys whose values are never exported, matched on the parts that name them. `db.statement` is
+/// OTel's own name for SQL text and the rest name people or credentials. Arity under
+/// `bf.statement.binds` is a count, so the count keys stay out of the list.
+priv fn sensitive(key: str) -> bool {
+    key.contains("db.statement") || key.contains("sql") || key.contains("query")
+        || key.contains("actor") || key.contains("password")
+        || key.contains("secret") || key.contains("token") || key.contains("credential")
+        || key.contains("authorization") || key.contains("cookie") || key.contains("dsn")
+}
+
+/// Keys a span already carries as OTLP structure.
+priv fn structural(key: str) -> bool {
+    key == TRACE_ID_KEY || key == SPAN_ID_KEY || key == PARENT_ID_KEY
+        || key == SAMPLED_KEY || key == TRACEPARENT_KEY
+}
+
+priv fn check_key(key: str) -> () fails { OtlpError } {
+    let n = key.len()
+    if n == 0 || n > MAX_ATTR_KEY { fail .BadKey { key: key.clone(), limit: MAX_ATTR_KEY, got: n } }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let byte = key.byte(i)
+        if byte < 32 || byte == 127 { fail .BadKey { key: key.clone(), limit: MAX_ATTR_KEY, got: n } }
+        continue(i + 1)
+    }
+}
+
+priv fn attribute(key: str, value: str, limit: u64) -> WireAttribute fails { OtlpError } {
+    check_key(key)?
+    let kept = if sensitive(std.text.lower(key)) || value.len() > limit { REDACTED } else { value.clone() }
+    WireAttribute { key: key.clone(), value: WireValue { string_value: kept } }
+}
+
+/// `SpanKind`: a request is served, a statement is a call out to the server, anything else is local.
+priv fn kind_of(name: str) -> u64 {
+    if name == "bf.request" { 2 } else if name == "bf.statement" { 3 } else { 1 }
+}
+
+/// `Status.code`: only an explicit non-ok outcome is an error. No status message is emitted, since
+/// the fields carry a SQLSTATE at most and never the text the server sent.
+priv fn code_of(span: Span) -> u64 {
+    match span_field(span, STATUS_KEY) {
+        .Some(text) => if text == "ok" { 0 } else { 2 }
+        .None => 0
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireValue {
+    string_value: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireAttribute {
+    key: str
+    value: WireValue
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireStatus {
+    code: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireSpan {
+    trace_id: str
+    span_id: str
+    @std.Json(omit_empty: true)
+    parent_span_id: str
+    name: str
+    kind: u64
+    start_time_unix_nano: str
+    end_time_unix_nano: str
+    flags: u64
+    attributes: Vec<WireAttribute>
+    status: WireStatus
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireScope {
+    name: str
+    version: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireScopeSpans {
+    scope: WireScope
+    spans: Vec<WireSpan>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireResource {
+    attributes: Vec<WireAttribute>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireResourceSpans {
+    resource: WireResource
+    scope_spans: Vec<WireScopeSpans>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireRequest {
+    resource_spans: Vec<WireResourceSpans>
+}
+
+/// Ids re-enter through the validator that opened the request, so an exporter cannot be handed an id
+/// that was never checked, and an all-zero id is refused rather than silently dropped.
+priv fn wire_span(input: OtlpSpan, opts: OtlpOptions) -> WireSpan fails { OtlpError, TraceError } {
+    let span = input.span
+    let trace_id = need(span, TRACE_ID_KEY)?
+    let span_id = need(span, SPAN_ID_KEY)?
+    if trace_id == ZERO_TRACE_ID { fail .AllZero { field: TRACE_ID_KEY.clone() } }
+    if span_id == ZERO_SPAN_ID { fail .AllZero { field: SPAN_ID_KEY.clone() } }
+    let sampled = span_field(span, SAMPLED_KEY) ?? "false"
+    let ctx = TraceContext.root(trace_id, span_id, sampled == "true")?
+    let parent = span_field(span, PARENT_ID_KEY) ?? ""
+    if parent == ZERO_SPAN_ID { fail .AllZero { field: PARENT_ID_KEY.clone() } }
+    let parent_id = if parent == "" { "" } else { ctx.child(parent)?.span_id }
+    check_window(span, input.start_unix_ns, input.end_unix_ns)?
+    let attributes: Vec<WireAttribute> = []
+    for f in span.fields {
+        if !structural(f.key) { attributes.push(attribute(f.key, f.value, opts.max_attr_len)?) }
+    }
+    WireSpan {
+        trace_id: trace_id.clone()
+        span_id: span_id.clone()
+        parent_span_id: parent_id
+        name: span.name.clone()
+        kind: kind_of(span.name)
+        start_time_unix_nano: std.text.show(input.start_unix_ns)
+        end_time_unix_nano: std.text.show(input.end_unix_ns)
+        flags: if ctx.sampled { 1 } else { 0 }
+        attributes
+        status: WireStatus { code: code_of(span) }
+    }
+}
+
+/// Wall-clock bounds have to be present, ordered, and wide enough for the measured duration.
+priv fn check_window(span: Span, start_unix_ns: u64, end_unix_ns: u64) -> () fails { OtlpError } {
+    if start_unix_ns == 0 || end_unix_ns == 0 { fail .MissingTimestamp { span: span.name.clone() } }
+    if end_unix_ns < start_unix_ns {
+        fail .EndBeforeStart { span: span.name.clone(), start_unix_ns, end_unix_ns }
+    }
+    let duration = duration_ns(span)?
+    let window = end_unix_ns - start_unix_ns
+    if duration > window {
+        fail .DurationExceedsWindow { span: span.name.clone(), duration_ns: duration, window_ns: window }
+    }
+}
+
+/// Encode spans as one OTLP `ExportTraceServiceRequest` JSON document. Transport is the host's job.
+pub fn otlp_export(spans: [OtlpSpan], opts: OtlpOptions) -> str fails { OtlpError, TraceError } {
+    if spans.len == 0 { return r#"{"resourceSpans":[]}"# }
+    let wire: Vec<WireSpan> = []
+    let seen = Set.new<str>()
+    for item in spans {
+        let record = wire_span(item, opts)?
+        if !seen.insert("${record.trace_id}/${record.span_id}") {
+            fail OtlpError.DuplicateSpan { trace_id: record.trace_id, span_id: record.span_id }
+        }
+        wire.push(move record)
+    }
+    let service = attribute("service.name", opts.service_name, MAX_SCOPE_FIELD)?
+    let scope = WireScopeSpans {
+        scope: WireScope { name: opts.scope_name.clone(), version: opts.scope_version.clone() }
+        spans: move wire
+    }
+    let group = WireResourceSpans { resource: WireResource { attributes: [service] }, scope_spans: [move scope] }
+    std.json.encode(WireRequest { resource_spans: [move group] })
+}
+
+/// Assign an application-generated child span ID to a statement recorded under
+/// the request's trace context. The original span ID becomes its parent.
+pub fn Span.as_child(span: Span, id: str) -> Span fails { OtlpError, TraceError } {
+    let parent = need(span, SPAN_ID_KEY)?
+    if id == parent { fail OtlpError.DuplicateSpan { trace_id: need(span, TRACE_ID_KEY)?, span_id: id.clone() } }
+    if id == ZERO_SPAN_ID { fail OtlpError.AllZero { field: SPAN_ID_KEY.clone() } }
+    let ctx = TraceContext.root(need(span, TRACE_ID_KEY)?, parent, false)?
+    let child = ctx.child(id)?
+    let fields: Vec<SpanField> = []
+    for field in span.fields {
+        if field.key != SPAN_ID_KEY && field.key != PARENT_ID_KEY { fields.push(field.clone()) }
+    }
+    fields.push(SpanField { key: SPAN_ID_KEY.clone(), value: child.span_id })
+    fields.push(SpanField { key: PARENT_ID_KEY.clone(), value: child.parent_id })
+    Span { name: span.name.clone(), fields }
+}

@@ -1,0 +1,294 @@
+/// `Graph`: nested write graphs executed by the transaction primitives — a parent's generated key
+/// threaded into its children's binds, per-node affected-row checks, and one rollback for the unit.
+namespace bf_transactions
+
+priv fn gcount(s: Scope, table: str) -> i64 needs { TxState, sql.Db } fails { Error, sql.Error } {
+    let q: Sql = Sql.literal("SELECT count(*) FROM ")
+    q.push(table)
+    Scope.scalar<i64>(s, move q)?
+}
+
+priv fn key_of(r: Report, at: u64) -> i64 { Report.key(r, at).unwrap_or(-1i64) }
+
+@derive(sql.Row, Eq, Show)
+priv struct PetRow {
+    pub person_id: i64,
+    pub name: str,
+}
+
+priv fn ins_person(name: str) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("INSERT INTO person(name) VALUES(")
+    let _ = q.bind(name)?
+    q.push(") RETURNING id")
+    q
+}
+
+/// A child write: the reserved bind is where its parent's key lands at execution time.
+priv fn ins_pet(name: str) -> (Sql, u64) fails { sql.Error } {
+    let q: Sql = Sql.literal("INSERT INTO pet(person_id, name) VALUES(")
+    let slot: u64 = bind_parent_key(mut q)?
+    q.push(", ")
+    let _ = q.bind(name)?
+    q.push(") RETURNING id")
+    (q, slot)
+}
+
+priv fn ins_toy(label: str) -> (Sql, u64) fails { sql.Error } {
+    let q: Sql = Sql.literal("INSERT INTO toy(pet_id, label) VALUES(")
+    let slot: u64 = bind_parent_key(mut q)?
+    q.push(", ")
+    let _ = q.bind(label)?
+    q.push(")")
+    (q, slot)
+}
+
+priv fn schema() -> () needs { TxState, sql.Db } fails { Error, sql.Error } {
+    sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+    sql.exec_script("CREATE TABLE pet(id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES person(id), name TEXT NOT NULL)")?
+    sql.exec_script("CREATE TABLE toy(id INTEGER PRIMARY KEY, pet_id INTEGER NOT NULL REFERENCES pet(id), label TEXT NOT NULL)")?
+}
+
+/// person -> pet -> toy, every child taking the key its parent generated.
+priv fn three_levels() -> Graph fails { sql.Error } {
+    let g: Graph = Graph.new()
+    let root: u64 = g.add_root(ins_person("ada")?, Option.None, Affected.one(), true)
+    let (pet, pet_slot): (Sql, u64) = ins_pet("rex")?
+    let mid: u64 = g.add(root, move pet, .Some(pet_slot), Affected.one(), true)
+    let (toy, toy_slot): (Sql, u64) = ins_toy("ball")?
+    let _ = g.add(mid, move toy, .Some(toy_slot), Affected.one(), false)
+    g
+}
+
+test "a nested graph hands each parent's generated key to its children and commits" {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        schema()?
+        let s: Scope = Scope.conn()
+        let report: Report = three_levels()?.commit()?
+        assert Report.len(report) == 3u64
+        assert key_of(report, 0u64) > 0i64
+        assert key_of(report, 1u64) > 0i64
+        assert Report.key(report, 2u64).is_none()
+        assert Report.total_rows(report) == 3i64
+        assert Report.height(report) == 3u64
+        let depths: Vec<u64> = []
+        for x in Report.items(report) { depths.push(x.depth) }
+        assert depths == [0u64, 1u64, 2u64]
+        assert gcount(s, "person")? == 1i64
+        assert gcount(s, "pet")? == 1i64
+        assert gcount(s, "toy")? == 1i64
+        // Children carry the keys their parents generated, not the placeholders they were built with.
+        let pets: Vec<PetRow> = Scope.query_as<PetRow>(s, Sql.literal("SELECT person_id, name FROM pet"))?
+        assert pets[0].person_id == key_of(report, 0u64)
+        assert pets[0].name == "rex"
+        let toys: Vec<PetRow> = []
+        assert toys.len() == 0u64
+        Report.discard(move report)
+    }
+}
+
+test "a node outside its affected-row range rolls the whole graph back" {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        schema()?
+        let s: Scope = Scope.conn()
+        let g: Graph = Graph.new()
+        let root: u64 = g.add_root(ins_person("ada")?, Option.None, Affected.one(), true)
+        let (pet, slot): (Sql, u64) = ins_pet("rex")?
+        let _ = g.add(root, move pet, .Some(slot), Affected.exactly(2i64), false)
+        let outcome: i64 = committed_count(g) catch {
+            bf_transactions.Error.AffectedRows { at, got, expect } => {
+                assert at == 1u64
+                assert got == 1i64
+                assert expect == Affected.exactly(2i64)
+                -1i64
+            }
+            e => fail e,
+        }
+        assert outcome == -1i64
+        assert gcount(s, "person")? == 0i64
+        assert gcount(s, "pet")? == 0i64
+    }
+}
+
+test "a statement the database rejects discards the nodes that already ran" {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        schema()?
+        let s: Scope = Scope.conn()
+        let g: Graph = Graph.new()
+        let root: u64 = g.add_root(ins_person("ada")?, Option.None, Affected.one(), true)
+        let (first, slot): (Sql, u64) = ins_pet("rex")?
+        let mid: u64 = g.add(root, move first, .Some(slot), Affected.one(), true)
+        let (dup, _): (Sql, u64) = ins_toy("ball")?
+        let _ = g.add(mid, move dup, Option.None, Affected.one(), false)
+        // Leaving the reserved bind at zero references a pet that does not exist.
+        let outcome: i64 = committed_count(g) catch {
+            sql.Error.ForeignKeyViolation => -1i64
+            e => fail e,
+        }
+        assert outcome == -1i64
+        assert gcount(s, "person")? == 0i64
+        assert gcount(s, "toy")? == 0i64
+    }
+}
+
+test "a graph that fails inside a savepoint takes only its own branch back" {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        schema()?
+        let s: Scope = Scope.conn()
+        let doomed: Graph = Graph.new()
+        let root: u64 = doomed.add_root(ins_person("bob")?, Option.None, Affected.one(), true)
+        let (pet, slot): (Sql, u64) = ins_pet("rex")?
+        let _ = doomed.add(root, move pet, .Some(slot), Affected.at_least(2i64), false)
+        let out: i64 = transaction(|mut t| {
+            let seed: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
+            let _ = seed.bind(7i64)?
+            seed.push(", ")
+            let _ = seed.bind("ada")?
+            seed.push(")")
+            Scope.run(t.scope(), move seed)?
+            let branch: i64 = t.savepoint(|mut sp| {
+                let ran: Report = Graph.apply(doomed, sp.scope())?
+                let n: u64 = Report.len(ran)
+                Report.discard(move ran)
+                n.to_i64()
+            }) catch {
+                bf_transactions.Error.AffectedRows { at, got, expect } => {
+                    assert at == 1u64
+                    assert got == 1i64
+                    assert expect == Affected.at_least(2i64)
+                    -1i64
+                }
+                e => fail e,
+            }
+            assert branch == -1i64
+            assert t.is_open()
+            let late: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
+            let _ = late.bind(8i64)?
+            late.push(", ")
+            let _ = late.bind("cid")?
+            late.push(")")
+            Scope.run(t.scope(), move late)?
+            0i64
+        })?
+        assert out == 0i64
+        assert gcount(s, "person")? == 2i64
+        assert gcount(s, "pet")? == 0i64
+    }
+}
+
+test "a bad graph is refused before a single statement is dispatched" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        let keyed: Graph = Graph.new()
+        let (adopted, adopted_slot): (Sql, u64) = ins_pet("rex")?
+        let _ = keyed.add_root(move adopted, .Some(adopted_slot), Affected.one(), true)
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_rollback_ok()
+        let orphan: i64 = committed_count(keyed) catch {
+            bf_transactions.Error.MissingParentKey { at } => {
+                assert at == 0u64
+                -1i64
+            }
+            e => fail e,
+        }
+        assert orphan == -1i64
+        let g: Graph = Graph.new()
+        let root: u64 = g.add_root(Sql.literal("DELETE FROM person WHERE id = 1"), Option.None, Affected.any(), false)
+        let (pet, slot): (Sql, u64) = ins_pet("rex")?
+        let _ = g.add(root, move pet, .Some(slot), Affected.one(), true)
+        sql.RecorderCtrl.push_begin(2u64)
+        sql.RecorderCtrl.push_rollback_ok()
+        let unkeyed: i64 = committed_count(g) catch {
+            bf_transactions.Error.ParentNotKeyed { at, parent } => {
+                assert at == 1u64
+                assert parent == 0u64
+                -1i64
+            }
+            e => fail e,
+        }
+        assert unkeyed == -1i64
+        let loose: Graph = Graph.new()
+        let parent: u64 = loose.add_root(ins_person("ada")?, Option.None, Affected.one(), true)
+        let (toy, _): (Sql, u64) = ins_toy("ball")?
+        let _ = loose.add(parent, move toy, .Some(9u64), Affected.one(), false)
+        sql.RecorderCtrl.push_begin(3u64)
+        sql.RecorderCtrl.push_rollback_ok()
+        let slots: i64 = committed_count(loose) catch {
+            bf_transactions.Error.BindSlot { at, len } => {
+                assert at == 9u64
+                assert len == 2u64
+                -1i64
+            }
+            e => fail e,
+        }
+        assert slots == -1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == 9u64
+        assert calls[1] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[2] == sql.RecordedCall.Rollback { tx_id: 1u64 }
+        assert calls[5] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+        assert calls[8] == sql.RecordedCall.Rollback { tx_id: 3u64 }
+        sql.RecorderCtrl.clear_calls()
+    }
+}
+
+test "an empty graph is a transaction with no statements in it" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_commit_ok()
+        let report: Report = Graph.new().commit()?
+        assert Report.is_empty(report)
+        assert Report.total_rows(report) == 0i64
+        assert Report.height(report) == 0u64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == 3u64
+        assert calls[1] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[2] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        Report.discard(move report)
+    }
+}
+
+test "splicing composes a reusable subtree under another graph's parent" {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        schema()?
+        let s: Scope = Scope.conn()
+        // A subtree written elsewhere: its root adopts whatever key splices it in.
+        let branch: Graph = Graph.new()
+        let (pet, pet_slot): (Sql, u64) = ins_pet("rex")?
+        let pet_node: u64 = branch.add_root(move pet, .Some(pet_slot), Affected.one(), true)
+        let (toy, toy_slot): (Sql, u64) = ins_toy("ball")?
+        let _ = branch.add(pet_node, move toy, .Some(toy_slot), Affected.one(), false)
+        let host: Graph = Graph.new()
+        let root: u64 = host.add_root(ins_person("ada")?, Option.None, Affected.one(), true)
+        let first: u64 = host.splice(.Some(root), move branch)?
+        assert first == 1u64
+        assert Graph.len(host) == 3u64
+        let report: Report = host.commit()?
+        assert Report.len(report) == 3u64
+        assert Report.total_rows(report) == 3i64
+        let pets: Vec<PetRow> = Scope.query_as<PetRow>(s, Sql.literal("SELECT person_id, name FROM pet"))?
+        assert pets[0].person_id == key_of(report, 0u64)
+        Report.discard(move report)
+    }
+}
+
+test "the same graph applies twice, and each run reports its own keys" {
+    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        schema()?
+        let s: Scope = Scope.conn()
+        let g: Graph = three_levels()?
+        let first: Report = g.apply(Scope.conn())?
+        let second: Report = g.commit()?
+        assert Report.len(first) == 3u64
+        assert Report.len(second) == 3u64
+        assert key_of(first, 0u64) != key_of(second, 0u64)
+        assert gcount(s, "person")? == 2i64
+        assert gcount(s, "pet")? == 2i64
+        assert gcount(s, "toy")? == 2i64
+        Report.discard(move first)
+        Report.discard(move second)
+    }
+}
+
+priv fn committed_count(g: Graph) -> i64 needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error } {
+    let report = g.commit()?
+    report.len().to_i64()
+}
