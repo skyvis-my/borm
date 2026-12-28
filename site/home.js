@@ -1,62 +1,106 @@
-// Project a trefoil as a bundle of fine, illuminated strands. Render once at
-// high resolution so the illustration needs no animation loop or GPU context.
-function drawKnot(canvas) {
+// Draw short sections back to front so the illuminated threads weave through
+// the knot. Each section shares its end points with the next one.
+function animateKnot(canvas) {
   const ctx = canvas.getContext('2d');
-  const {sin, cos, PI, hypot} = Math;
-  const steps = 520, strands = 80;
-  function point(t) {
-    const x = sin(t) + 2*sin(2*t), y = cos(t) - 2*cos(2*t), z = -1.28*sin(3*t);
-    const a = -.34, b = .27, v = y*cos(b) - z*sin(b);
-    return [x*cos(a)-v*sin(a), x*sin(a)+v*cos(a), z*cos(b)+y*sin(b)];
+  const button = document.querySelector('#motion');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  const {sin,cos,hypot,PI} = Math;
+  const tau = 2*PI;
+  let paused=reduce.matches, visible=true, frame, previous=0, time=0;
+  let aimX=0, aimY=0, tiltX=0, tiltY=0;
+  let count, threads, rings, order;
+
+  function resize() {
+    const width = canvas.clientWidth;
+    const pixels = Math.round(Math.min(1440,width*Math.min(devicePixelRatio,2)));
+    canvas.width=pixels;
+    canvas.height=Math.round(pixels/1.2);
+    ctx.setTransform(pixels/720,0,0,pixels/720,0,0);
+    ctx.lineCap='round';
+    count=width<440?132:192;
+    threads=width<440?15:23;
+    rings=Array.from({length:count},(_,i)=>({i,points:new Float32Array(2*threads)}));
+    order=rings.slice();
+    draw();
   }
-  const rings = Array.from({length:steps}, (_,i)=>{
-    const t = 2*PI*i/steps, c = point(t);
-    const tangent = point(t+.0001).map((n,j)=>n-c[j]);
-    const [x,y,z] = tangent.map(n=>n/hypot(...tangent)), r=hypot(x,y);
-    const u = [y/r,-x/r,0], v = [z*x/r,z*y/r,-r];
-    return Array.from({length:strands},(_,k)=>{
-      const a = 2*PI*k/strands+t*2;
-      const normal = u.map((n,j)=>n*cos(a)+v[j]*sin(a));
-      const [X,Y,Z] = c.map((n,j)=>n+.69*normal[j]);
-      const light = Math.max(0,normal[0]*-.35-normal[1]*.68+normal[2]*.64);
-      return {X,Y,Z,light,front:normal[2]};
-    });
-  });
-  const vertices=rings.flat(), bounds=key=>{
-    const values=vertices.map(p=>p[key]);
-    return [Math.min(...values),Math.max(...values)];
-  };
-  const [l,r]=bounds('X'),[top,bottom]=bounds('Y');
-  const scale=Math.min(1320/(r-l),1090/(bottom-top));
-  for(const p of vertices) {
-    p.x=720+(p.X-(l+r)/2)*scale;
-    p.y=600+(p.Y-(top+bottom)/2)*scale;
-  }
-  const faces=[];
-  rings.forEach((ring,i)=>ring.forEach((a,j)=>{
-    const next=rings[(i+1)%steps], k=(j+1)%strands;
-    const b=next[j],c=next[k],d=ring[k];
-    if(a.front+d.front<-.12)return;
-    faces.push({a,b,c,d,i,j,z:(a.Z+b.Z+c.Z+d.Z)/4});
-  }));
-  faces.sort((a,b)=>a.z-b.z);
-  ctx.lineJoin='round';
-  ctx.lineCap='round';
-  for(const {a,b,c,d,z,i,j} of faces) {
-    const f=.68+z*.16, edge=(1-Math.abs(a.front))**4;
-    const h=(.23+.94*a.light**2)*f;
-    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.lineTo(c.x,c.y);ctx.lineTo(d.x,d.y);ctx.closePath();
-    ctx.fillStyle=ctx.strokeStyle='rgb('+(22+h*134)+','+(3+h*10)+','+(6+h*12)+')';
-    ctx.lineWidth=1.3;ctx.fill();ctx.stroke();
-    const glow=(h*1.46+edge*.67+.16)*(.78+.22*cos(j*13));
-    ctx.strokeStyle='rgb('+Math.min(255,glow*385)+','+(10+glow**2*76)+','+(17+glow**2*55)+')';
-    ctx.lineWidth=j%5===0?3:2.15;
-    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
-    if(i%5===0) {
-      ctx.lineWidth=1.45;ctx.strokeStyle='rgba(255,117,85,'+(.16+h*.52)+')';
-      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(d.x,d.y);ctx.stroke();
+
+  function draw() {
+    ctx.clearRect(0,0,720,600);
+    const yaw=.18*sin(time*.51)+tiltX, pitch=.09+.14*sin(time*.73)+tiltY;
+    const roll=-.34+.48*sin(time*.39);
+    const ca=cos(yaw),sa=sin(yaw),cb=cos(pitch),sb=sin(pitch),cr=cos(roll),sr=sin(roll);
+    let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+    for(const ring of rings){
+      const t=tau*ring.i/count;
+      const x=sin(t)+2*sin(2*t), y=cos(t)-2*cos(2*t), z=-1.28*sin(3*t);
+      const u=x*ca+z*sa, w=z*ca-x*sa, v=y*cb-w*sb;
+      ring.x=u*cr-v*sr; ring.y=u*sr+v*cr; ring.z=w*cb+y*sb;
+      left=Math.min(left,ring.x); right=Math.max(right,ring.x);
+      top=Math.min(top,ring.y); bottom=Math.max(bottom,ring.y);
+    }
+    const scale=Math.min(640/(right-left+1.4),540/(bottom-top+1.4));
+    for(const r of rings){
+      const prev=rings[(r.i+count-1)%count], next=rings[(r.i+1)%count];
+      const dx=next.x-prev.x, dy=next.y-prev.y, dz=next.z-prev.z;
+      const len=hypot(dx,dy)||1, nx=dy/len, ny=-dx/len;
+      const depth=dz/hypot(dx,dy,dz), t=tau*r.i/count;
+      const radius=scale*(.62+.05*sin(4*t-time*1.5));
+      const x=360+(r.x-(left+right)/2)*scale, y=300+(r.y-(top+bottom)/2)*scale;
+      r.depth=(r.z+next.z)/2;
+      r.light=(1+cos(3*t-time*2.1))**8/256;
+      for(let j=0;j<threads;j++){
+        const a=PI*j/(threads-1);
+        const side=cos(a)*radius, forward=sin(a)*radius*depth;
+        r.points[2*j]=x+side*nx-forward*ny;
+        r.points[2*j+1]=y+side*ny+forward*nx;
+      }
+    }
+    order.sort((a,b)=>a.depth-b.depth);
+    for(const r of order){
+      const a=r.points,b=rings[(r.i+1)%count].points;
+      const light=.68+.17*r.depth;
+      ctx.beginPath();
+      for(let j=0;j<a.length;j+=2)ctx.lineTo(a[j],a[j+1]);
+      for(let j=b.length-2;j>=0;j-=2)ctx.lineTo(b[j],b[j+1]);
+      ctx.closePath();
+      ctx.fillStyle=ctx.strokeStyle='rgb('+Math.round(116*light+48*r.light)+',7,15)';
+      ctx.lineWidth=1.6;ctx.fill();ctx.stroke();
+      for(let j=0;j<threads;j++){
+        const f=j/(threads-1);
+        const sheen=.5+.5*cos(6*f+time*.9-r.i*tau*2/count);
+        const power=light*(.48+.8*sheen+.45*(2*f-1)**6)+r.light*(.36+.5*sheen);
+        ctx.strokeStyle='rgb('+Math.round(310*power)+','+Math.round(14+68*power**2)+','+Math.round(22+46*power**2)+')';
+        ctx.lineWidth=j%4===0?2.35:1.45;
+        ctx.beginPath();ctx.moveTo(a[2*j],a[2*j+1]);ctx.lineTo(b[2*j],b[2*j+1]);ctx.stroke();
+      }
     }
   }
+  function tick(now){
+    frame=requestAnimationFrame(tick);
+    if(now-previous<32)return;
+    time+=Math.min(.05,(now-previous)/1000);previous=now;
+    tiltX+=(aimX-tiltX)*.09;tiltY+=(aimY-tiltY)*.09;
+    draw();
+  }
+  function update(){
+    cancelAnimationFrame(frame);
+    button.setAttribute('aria-label',paused?'Play animation':'Pause animation');
+    button.textContent=paused?'▶':'Ⅱ';
+    canvas.closest('.hero').classList.toggle('paused',paused);
+    if(!paused && visible && !document.hidden)frame=requestAnimationFrame(tick);
+  }
+  button.onclick=()=>{paused=!paused;update()};
+  reduce.addEventListener('change',()=>{paused=reduce.matches;update()});
+  document.addEventListener('visibilitychange',update);
+  canvas.onpointermove=e=>{
+    if(e.pointerType!=='mouse')return;
+    aimX=(e.offsetX/canvas.clientWidth-.5)*.24;
+    aimY=(e.offsetY/canvas.clientHeight-.5)*.22;
+  };
+  canvas.onpointerleave=()=>{aimX=aimY=0};
+  resize();update();
+  new ResizeObserver(resize).observe(canvas);
+  new IntersectionObserver(([entry])=>{visible=entry.isIntersecting;update()}).observe(canvas);
 }
 const editor=document.querySelector('textarea'), mirror=document.querySelector('pre');
 const numbers=document.querySelector('#numbers'), rows=document.querySelector('#rows');
@@ -116,4 +160,4 @@ run.onclick=execute;
 document.querySelector('#reset').onclick=()=>{editor.value=editor.defaultValue;paint();run.click()};
 paint();
 execute();
-drawKnot(document.querySelector('canvas'));
+animateKnot(document.querySelector('canvas'));
