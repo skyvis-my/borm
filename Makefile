@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native oracle catalog compound introspection
+check: native oracle catalog compound introspection d1-admin
 	tools/negative
 
 native: toolchain
@@ -51,3 +51,8 @@ ddl: toolchain
 .PHONY: introspection
 introspection:
 	tools/with-postgres python3 -m unittest discover -t . -s introspect/tests
+
+.PHONY: d1-admin
+d1-admin: ddl
+	python3 -m unittest discover -s d1kit/tests -t .
+	python3 -m unittest acceptance.test_d1

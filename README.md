@@ -46,3 +46,9 @@ for the native API, fallback behavior and concurrency limits.
 Use [introspect.pull](introspect/README.md) with a SQLite or psycopg 3
 connection. Run `make introspection` to test catalog reads, validation
 and schema reconstruction against disposable databases.
+
+## D1 administration
+
+Run `make d1-admin` for [D1 migration and catalog checks](d1kit/README.md).
+The suite uses disposable SQLite files and a simulated HTTP endpoint.
+It does not require Cloudflare credentials.
