@@ -207,7 +207,7 @@ Check the filter before executing an update or delete. The builder permits state
 ## Run the example
 Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.
 # select||Select and bind
-Keep the predicate value separate from the SQL text and the projected columns in the same order as the row decoder.
+Build a typed query with a separate list of bound values. The driver matches the projected column names to the fields in your result type.
 ## Define a row
 The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.
 ~~~Blood
@@ -219,20 +219,34 @@ pub struct Notice {
 }
 ~~~
 ## Select by key
-Inside a function with sql.Db available, render the typed expression for PostgreSQL. The adapter converts the bind list to driver parameters. The query expects exactly one notice.
+Render the typed projection inside a function with sql.Db available. The adapter converts the bind list to driver parameters and the query expects exactly one notice.
 ~~~Blood
-let key = bf_select.column<i64>("id")
-let stmt = bf_select.Select.new(bf_select.row3(
-    key.clone(), bf_select.column<str>("title"),
-    bf_select.column<str>("detail").nulled()
-)).from_table("notices")
-    .r#where(bf_select.compare(key, .Eq, .I64(id)))
-    .render(.Postgres)?
-let params = bloodflow.sql_driver.select_params(stmt)?
-let notice = sql.query_one<Notice>(stmt.sql, params.view_of())?
+pub fn find(id: i64) -> Notice needs { sql.Db } fails { sql.Error, bf_select.Error, std.Overflow } {
+    let key = bf_select.column<i64>("id")
+    let stmt = bf_select.Select.new(bf_select.row3(
+        key.clone(), bf_select.column<str>("title"), bf_select.column<str>("detail").nulled()
+    )).from_table("notices")
+        .r#where(bf_select.compare(key, .Eq, .I64(id)))
+        .render(.Postgres)?
+    let params = bloodflow.sql_driver.select_params(stmt)?
+    sql.query_one<Notice>(stmt.sql, params.view_of())?
+}
 ~~~
-## Check the generated statement
-Run make catalog for this example. Run make compound for expression and compound-query checks. Inspect examples/catalog/expressions.blood for a parameterized range lookup.
+## Emitted SQL and binds
+Position i in the bind list fills placeholder i + 1, and the dialect picks the placeholder spelling along with the clauses it accepts.
+~~~Text
+Postgres  SELECT "id", "title", "detail" FROM "notices" WHERE "id" = $1
+SQLite    SELECT "id", "title", "detail" FROM "notices" WHERE "id" = ?1
+binds     [Bind.I64(42)]
+~~~
+Values become parameters through compare, in_values and keyset cursors. Limit and offset are written as literals, so a page size adds no bind. A lone filter is emitted bare, and a second one is combined with AND, parenthesized on both sides.
+An empty value list renders as 1 = 0, which matches nothing, rather than a filter that silently disappears, and a filter switched off with only_if leaves the statement untouched.
+Names are validated and then quoted, so a name that is not a plain identifier or a dotted path of them fails with BadIdentifier before any SQL is emitted. The driver conversion refuses an unsigned bind above the signed 64-bit maximum instead of wrapping it into a negative integer.
+## Decode a result
+The projection must return id, title and detail. If you alias a column, match the new name in the struct or set the sql.Row column attribute. A missing or duplicate requested name fails with sql.Error.Decode.
+SQL NULL decodes into Option. Mark a nullable expression with nulled, including columns on the unmatched side of an outer join. The query_one call returns NotFound for zero rows and Decode for more than one.
+## Run the example
+Run make catalog to execute the read against a temporary PostgreSQL cluster. Run make compound to see how to combine query fragments.
 # expressions||Filter expressions
 bf_expressions keeps values out of the SQL text. Rendering returns a Built: the statement and an ordered bind vector.
 ## Write a range predicate
