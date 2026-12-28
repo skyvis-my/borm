@@ -52,7 +52,7 @@ pub struct Query {
 | `strict.blood` | `Update.build_strict`/`build_strict_upto`/`confirm_all_rows`, same on `Delete` |
 | `concurrency.blood` | `Versioned`, `ApplyError`, `Update.bump_version`/`bump_version_upto`, `Versioned.verify` |
 | `query.blood` | `Query`, `Prepared`, `Returning` |
-| `error.blood` | `BuildError` (20 variants) |
+| `error.blood` | `BuildError` (26 variants) |
 
 ## Feature matrix
 
@@ -98,7 +98,7 @@ all-defaults row there is an empty column list with an empty value tuple, since 
 the name to the server, so counting marks over finished text is not a bind check.
 
 Negative fixtures cover, per file: unknown column, empty column name, duplicate column, column list
-vs row shape, wrong value kind (both kinds named in the error), null into a required column, a
+vs row shape, two rows naming the same key tuple (`DuplicateKeys`, across a chunk boundary too), wrong value kind (both kinds named in the error), null into a required column, a
 required column left uncovered, empty membership list, empty group, a comparison against null
 (`NullCompare` suggests `is_null`, `is_not_null` or a non-null bound, while an assignment may still bind null), bind
 ceiling, a row that cannot fit any chunk, and a placeholder smuggled into raw SQL.

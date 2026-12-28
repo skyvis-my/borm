@@ -95,7 +95,7 @@ host-check: host-build
 .PHONY: d1-wasm d1-worker
 d1-wasm: toolchain
 	mkdir -p build
-	blood build bf_d1 --emit cdylib --target wasm32-unknown-unknown -o build/bf_d1.wasm
+	blood build bf_d1 $(D1_BUILD_FLAGS) --emit cdylib --target wasm32-unknown-unknown -o build/bf_d1.wasm
 
 d1-worker: d1-wasm
 	node d1/js/harness.mjs
@@ -207,9 +207,12 @@ bench-matrix: bench-build
 	./build/reports summary >build/workloads.md
 	blood build bf_analysis.main --release -o build/analysis
 	./build/analysis selftest --dir build/bench-19
+	tools/bench-reports
 
+bench-d1: D1_BUILD_FLAGS = --release
 bench-d1: d1-wasm
 	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node d1/js/harness.mjs
+	python3 -B testing/scripts/d1_timings.py build/d1-samples.json >build/d1-summary.json
 
 bench-resources: toolchain
 	mkdir -p build
@@ -241,3 +244,46 @@ matrix-tests:
 
 dialect-matrix:
 	python3 -B testing/scripts/dialect_matrix.py $(MATRIX_FLAGS)
+
+.PHONY: cert-d1 cert-sqlite cert-mysql
+cert-d1: cli-build d1-wasm generated-check
+	workerd --version
+	tools/cert-d1
+
+cert-sqlite: toolchain
+	python3 -B testing/scripts/cert_sqlite.py
+
+cert-mysql: generator-build
+	build/generator generate --group lite --tables codegen/fixtures/blog.tables.json --queries codegen/fixtures/lite.queries.json --out build/cert-mysql --mysql
+	tools/with-mysql tools/cert-mysql
+
+# Serialize the benchmarks so compilation and certification do not compete with timing.
+.PHONY: certify-local
+certify-local:
+	$(MAKE) matrix-tests
+	$(MAKE) dialect-matrix
+	$(MAKE) bench-matrix
+	$(MAKE) bench-d1
+	tools/local-evidence
+
+.PHONY: chaos chaos-pg chaos-sqlite
+chaos: chaos-pg
+	$(MAKE) chaos-sqlite
+	$(MAKE) mysql-native
+	$(MAKE) d1-worker
+
+chaos-pg: bench-build
+	benchmarks/matrix --chaos
+
+chaos-sqlite: toolchain
+	BLOOD_NO_VERDICT_CACHE=1 blood test -k bf_sqlite
+
+.PHONY: pool-sweep
+pool-sweep: bench-build
+	mkdir -p build/pools
+	blood build mysql_example.load.main --release -o build/mysql-load
+	blood build catalog.load.main --release -o build/sqlite-load
+	benchmarks/matrix --load
+	tools/with-mysql tools/load-mysql
+	tools/load-sqlite
+	BF_D1_LOAD=1 $(MAKE) d1-worker

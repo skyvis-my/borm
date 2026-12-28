@@ -157,8 +157,9 @@ priv fn renamed_into(words: [str]) -> str {
     ""
 }
 
-/// [name, host] for a trigger statement. The host is empty for DROP TRIGGER, which names
-/// no table, and for a CREATE whose ON clause this scan cannot follow.
+/// [verb, name, host] for a trigger statement, where verb is `create` or `drop`. The host is
+/// empty for DROP TRIGGER, which names no table, and for a CREATE whose ON clause this scan
+/// cannot follow.
 priv fn trigger_ref(sql: str) -> Vec<str> {
     let words = words_of(sql)
     if words.len() < 3 || !same_name(words[1], "trigger") ||
@@ -171,16 +172,16 @@ priv fn trigger_ref(sql: str) -> Vec<str> {
     }
     let name = plain_name(words[at])
     if same_name(words[0], "drop") {
-        return [name, ""]
+        return ["drop", name, ""]
     }
     let i: u64 = at + 1
     while i < words.len() && !same_name(words[i], "begin") {
         if same_name(words[i], "on") && i + 1 < words.len() {
-            return [name.clone(), plain_name(words[i + 1])]
+            return ["create", name.clone(), plain_name(words[i + 1])]
         }
         i += 1
     }
-    [name, ""]
+    ["create", name, ""]
 }
 
 priv fn is_trigger_ddl(sql: str) -> bool {
@@ -234,25 +235,99 @@ priv fn existing_triggers(mut conn: bf_sqlite.Conn, table: str) -> Vec<str> need
     names
 }
 
+/// Last step that can carry a table's triggers away: a `DROP TABLE` naming it, or a labelled
+/// rebuild swap. A trigger created at or before that point dies with the old table. The plan
+/// is unlabelled when nothing matches, so callers keep the rest of the guard without an
+/// ordering rule rather than trusting a swap this scan could not see.
+priv fn swap_slot(steps: [InputStep], table: str) -> Option<u64> {
+    let last = .None
+    for at in 0..steps.len() {
+        let step = steps[at]
+        let dropped = same_name(object_after(words_of(step.sql), "drop", "table"), table)
+        let labelled = (step.kind == "rebuild_swap" || step.kind == "rebuild_rename") &&
+                       same_name(step.table, table)
+        if dropped || labelled {
+            last = .Some(at)
+        }
+    }
+    last
+}
+
+/// Lowercased name of the trigger this step hands back to `table`, or "" when it hands back
+/// none. Only a `CREATE TRIGGER` written against the rebuilt table after the swap counts: a
+/// DROP TRIGGER removes logic instead of restoring it, a CREATE whose host is another table or
+/// unreadable says nothing about this one, and a CREATE before the swap is dropped with the
+/// old table.
+priv fn carried_trigger(step: InputStep, table: str, at: u64, swap: Option<u64>) -> str {
+    let bits = trigger_ref(step.sql)
+    if bits.len() != 3 || !same_name(bits[0], "create") || bits[1].is_empty() {
+        return ""
+    }
+    if bits[2].is_empty() || !same_name(bits[2], table) {
+        return ""
+    }
+    if swap is .Some(last) && at <= last {
+        return ""
+    }
+    std.text.lower(bits[1])
+}
+
+/// A live trigger the swap has to hand to the rebuilt table, recorded before any step runs.
+priv struct Carry {
+    table: str = "",
+    trigger: str = "",
+}
+
 /// DROP TABLE takes the table's triggers with it, so a rebuild may only proceed when the
-/// plan recreates each trigger the live database actually holds.
-priv fn guard_rebuild(mut conn: bf_sqlite.Conn, steps: [InputStep]) needs { std.sys.Fs } fails { Error } {
+/// plan recreates each trigger the live database actually holds. The accepted recreations are
+/// returned so `verify_carried` can confirm them against the catalog before the swap commits.
+priv fn guard_rebuild(mut conn: bf_sqlite.Conn, steps: [InputStep]) -> Vec<Carry> needs { std.sys.Fs } fails { Error } {
+    let carried: Vec<Carry> = []
     for table in rebuild_targets(steps) {
+        let swap = swap_slot(steps, table)
         let managed: Set<str> = Set.new()
-        for step in steps {
-            let bits = trigger_ref(step.sql)
-            if bits.len() == 2 && !bits[0].is_empty() && (bits[1].is_empty() || same_name(bits[1], table)) {
-                managed.insert(std.text.lower(bits[0]))
+        for at in 0..steps.len() {
+            let name = carried_trigger(steps[at], table, at, swap)
+            if !name.is_empty() {
+                managed.insert(name)
             }
         }
         let lost: Vec<str> = []
         for name in existing_triggers(mut conn, table)? {
-            if !managed.contains(std.text.lower(name)) {
+            if managed.contains(std.text.lower(name)) {
+                carried.push(Carry { table: table.clone(), trigger: name.clone() })
+            } else {
                 lost.push(name.clone())
             }
         }
         if !lost.is_empty() {
-            fail invalid("rebuilding '$table' would drop the trigger(s) ${std.text.join(lost, ", ")}: SQLite removes a table's triggers with DROP TABLE and this plan never recreates them. Recreate them after the swap or move the rebuild to custom SQL.")
+            fail invalid("rebuilding '$table' would drop the trigger(s) ${std.text.join(lost, ", ")}: SQLite removes a table's triggers with DROP TABLE and this plan never recreates them on '$table' after the swap. Recreate them after the swap or move the rebuild to custom SQL.")
+        }
+    }
+    carried
+}
+
+/// SQLite records the table each trigger sits on, so the catalog settles whether the plan kept
+/// its promise. A trigger the plan dropped again, or parked on the staging table, is caught
+/// here while the swap can still roll back instead of committing a schema that lost logic.
+priv fn verify_carried(mut conn: bf_sqlite.Conn, carried: [Carry]) needs { std.sys.Fs } fails { Error } {
+    if carried.is_empty() {
+        return
+    }
+    let rows = sqlite_query(mut conn, "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'")?
+    for want in carried {
+        let host = ""
+        for row in rows.rows {
+            if same_name(row.values[0].as_text() ?? "", want.trigger) {
+                host = row.values[1].as_text() ?? "?"
+                break
+            }
+        }
+        if host.is_empty() {
+            fail invalid("rebuilding '${want.table}' left no trigger named '${want.trigger}': the plan removed it after the swap. Recreate it against the rebuilt table and leave it in place, or move the rebuild to custom SQL.")
+        }
+        if !same_name(host, want.table) {
+            fail invalid("rebuilding '${want.table}' left the trigger '${want.trigger}' on '$host': SQLite has it outside the rebuilt table, so the swap would move the logic elsewhere. Recreate it against the rebuilt table or move the rebuild to custom SQL.")
         }
     }
 }
@@ -270,6 +345,38 @@ priv fn exec_step(mut conn: bf_sqlite.Conn, sql: str) needs { std.sys.Fs } fails
     }
 }
 
+/// The embedded driver rejects RENAME while any trigger is installed. Only
+/// retry that refusal, inside the rebuild transaction, with the remaining
+/// triggers suspended for the single rename. No DML runs in this interval.
+priv fn rename_staging(mut conn: bf_sqlite.Conn, sql: str) needs { std.sys.Fs } fails { Error } {
+    match try conn.run(sql, []) {
+        .Ok(_) => return,
+        .Err(bf_sqlite.Error.Unsupported) => {},
+        .Err(err) => fail invalid(bf_sqlite.Error.message(err)),
+    }
+    let rows = sqlite_query(mut conn, "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'")?
+    if rows.is_empty() { fail invalid("SQLite cannot rename the staging table") }
+    let definitions: Vec<str> = []
+    let expected: Vec<Carry> = []
+    for row in rows.rows {
+        let name = row.values[0].as_text() ?? ""
+        let host = row.values[1].as_text() ?? ""
+        let ddl = row.values[2].as_text() ?? ""
+        if name.is_empty() || host.is_empty() || ddl.is_empty() {
+            fail invalid("cannot preserve a trigger without its catalog definition")
+        }
+        expected.push(Carry { table: host.clone(), trigger: name.clone() })
+        definitions.push(ddl.clone())
+    }
+    for entry in expected {
+        let quoted = entry.trigger.replace("\"", "\"\"")
+        sqlite_exec(mut conn, "DROP TRIGGER \"$quoted\"")?
+    }
+    sqlite_exec(mut conn, sql)?
+    for ddl in definitions { exec_step(mut conn, ddl)? }
+    verify_carried(mut conn, expected)?
+}
+
 priv fn is_session_pragma(name: str) -> bool {
     name == "foreign_keys" || name == "legacy_alter_table"
 }
@@ -277,7 +384,8 @@ priv fn is_session_pragma(name: str) -> bool {
 priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool, rebuild: bool) needs { std.sys.Fs } fails { Error } {
     sqlite_exec(mut conn, if nested { "SAVEPOINT borm_apply" } else { "BEGIN IMMEDIATE" })?
     errdefer rollback_apply(mut conn, nested)
-    if rebuild { guard_rebuild(mut conn, steps)? }
+    let carried: Vec<Carry> = []
+    if rebuild { carried = guard_rebuild(mut conn, steps)? }
     let checked = false
     for change in steps {
         let pragma = pragma_parts(change.sql)
@@ -287,6 +395,8 @@ priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool, reb
             verify_keys(mut conn)?
         } else if !setting.is_empty() {
             sqlite_query(mut conn, change.sql)?
+        } else if rebuild && !renamed_into(words_of(change.sql)).is_empty() {
+            rename_staging(mut conn, change.sql)?
         } else {
             exec_step(mut conn, change.sql)?
         }
@@ -294,13 +404,16 @@ priv fn run_work(mut conn: bf_sqlite.Conn, steps: [InputStep], nested: bool, reb
     if !checked {
         verify_keys(mut conn)?
     }
+    verify_carried(mut conn, carried)?
     sqlite_exec(mut conn, if nested { "RELEASE borm_apply" } else { "COMMIT" })?
 }
 
 /// Apply a SQLite plan atomically and preserve the connection's session settings.
 /// Ordinary work joins an existing transaction through a savepoint. A rebuild
 /// needs connection-level PRAGMAs and must start outside an existing transaction.
-/// A rebuild also refuses while the live table carries triggers this plan never recreates.
+/// A rebuild requires every live trigger to be recreated on the
+/// rebuilt table after the swap, and re-reads the catalog before committing to confirm
+/// each one came back on that table.
 pub fn apply_plan(mut conn: bf_sqlite.Conn, changes: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     let steps = decode_steps(changes)?
     let executed: Vec<str> = []

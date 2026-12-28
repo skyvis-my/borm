@@ -32,7 +32,7 @@ A module that graded its own homework would pass by agreeing with itself, so:
 - Rollback is asserted against the **database** (`SELECT count(*) … WHERE id IN (800, 801)` → 0),
   not against the module's account of it.
 
-## What the 86 checks cover
+## What the 95 checks cover
 
 | Group | Checks |
 |---|---|
@@ -44,6 +44,7 @@ A module that graded its own homework would pass by agreeing with itself, so:
 | Atomicity | a failing batch writes nothing, confirmed by a fresh read |
 | Independence | case 15 costs one await per statement, and the statements that succeeded survive |
 | Sessions | case 12 ran inside a real session; the request carried the position it was given; the answer came back with a *different* one |
+| Recovery | after a rolled-back atomic batch the **same session object** keeps serving batches, keeps the position the last commit gave it, and hands the driver a position that still continues a `bf_d1` session |
 | Envelope | request consumed with no leftover bytes; binds arrive ordered by `?N` index with their types; a request with no session position encodes none |
 
 Run it: the driver prints `PASS`/`FAIL` per check and exits non-zero on any failure.
@@ -72,6 +73,7 @@ buried there.
 | Bind ceiling per statement | **verified, differs from docs** | workerd answers `?1..?100` and rejects `?101` with "variable number must be between ?1 and ?100". Hosted docs say 99. `Limits.max_binds` is 100 because that is what this engine enforces — callers targeting a hosted database should **narrow** it, not rely on the engine |
 | Bookmarks | **verified** | a fresh `withSession()` has **no** bookmark; `getBookmark()` only exists after the first statement, so the driver primes the session before asking |
 | Bookmarks advance on reads | **verified** | a read-only batch moved the position; the new value differs from the one sent |
+| Reusing a session after a failed atomic batch | **verified** (also on `workerd 2026-12-17`) | the chaos probe commits, then fails a batch whose first statement had already applied, then keeps the **same** session object: two further batches succeed, the rolled-back row stays absent and the new write lands, both read inside the session and confirmed outside it. `getBookmark()` does not throw across the failure and reports the position the last commit established — a rollback neither loses nor moves it. That position is accepted by `withSession()` on a later `bf_d1` request |
 | Rows-read limit | **documented, not enforceable** | this build exposes neither `getRowsReadLimit()` nor a setter, and no `stmt.setMaxScanRows`. So `bf_d1` reads `meta.rows_read` back and fails in `run` with `RowLimitExceeded`. The guarantee is "the caller is told", **not** "the engine stopped scanning" |
 | Independent (non-atomic) batches in one round trip | **not expressible** | `batch()` takes one argument and has no `noTransaction` mode. Independence costs one await per statement. Case 15 asserts that cost instead of hiding it |
 | Compound SQL (`a; b`) | **verified, silently lossy** | D1 runs the tail and **discards the head's rows** without an error. Rejected in preflight via `sql.statement_count`, which is literal- and comment-aware so `';'` inside a string does not split |

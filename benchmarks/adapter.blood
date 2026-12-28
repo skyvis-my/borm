@@ -157,15 +157,14 @@ priv fn run_raw(
     let out: Vec<StmtOut> = Vec.with_capacity<StmtOut>(p.specs.len())
     let trips: u64 = 0u64
     if w == Workload.D1Batch {
-        let shapes = p.shape_list()
         let res = try {
             if flow {
                 let batch = bf_postgres.Batch.new()
                 for s in p.specs {
                     if s.shape == Shape.Affected {
-                        batch.add_exec(s.stmt, s.binds.to_pg())
+                        batch.add_exec(s.stmt, s.binds.params(true))
                     } else {
-                        batch.add_query(s.stmt, s.binds.to_pg())
+                        batch.add_query(s.stmt, s.binds.params(true))
                     }
                 }
                 bf_postgres.Batch.run(move batch, mut lease.conn)?
@@ -181,9 +180,10 @@ priv fn run_raw(
                 lease.conn.run_pipeline(pl)?
             }
         } catch { e => fail BenchError.Driver(e) }
+        if res.len() != p.specs.len() { fail BenchError.UnequalWork("pipeline result count") }
         let i: u64 = 0u64
         for r in move res {
-            out.push(pipeline_out(move r, shapes[i], typed)?)
+            out.push(pipeline_out(move r, p.specs[i].shape, typed, flow)?)
             i += 1u64
         }
         trips = 1u64
@@ -207,24 +207,47 @@ priv fn raw_tx(mut c: pg.Conn, stmt: str) -> i64 needs { std.sys.Net, std.sys.Po
 priv fn raw_spec(
     mut c: pg.Conn, s: Spec, typed: bool, flow: bool,
 ) -> StmtOut needs { std.sys.Net, std.sys.Poll } fails { BenchError } {
-    let ps = s.binds.to_pg()
+    // Short fixed projections borrow an inline array just as a statically
+    // generated call does. Pipelines still take ownership of a full vector.
+    if flow {
+        let xs = s.binds.items.view_of()
+        match xs.len() {
+            0 => return bound_spec(mut c, s, typed, flow, [])?,
+            1 => return bound_spec(mut c, s, typed, flow, [xs[0].param(true)])?,
+            2 => return bound_spec(mut c, s, typed, flow, [xs[0].param(true), xs[1].param(true)])?,
+            3 => return bound_spec(mut c, s, typed, flow, [xs[0].param(true), xs[1].param(true), xs[2].param(true)])?,
+            4 => return bound_spec(mut c, s, typed, flow, [xs[0].param(true), xs[1].param(true), xs[2].param(true), xs[3].param(true)])?,
+            6 => return bound_spec(mut c, s, typed, flow, [
+                xs[0].param(true), xs[1].param(true), xs[2].param(true),
+                xs[3].param(true), xs[4].param(true), xs[5].param(true),
+            ])?,
+            _ => (),
+        }
+    }
+    let params = s.binds.params(flow)
+    bound_spec(mut c, s, typed, flow, params.view_of())?
+}
+
+priv fn bound_spec(
+    mut c: pg.Conn, s: Spec, typed: bool, flow: bool, ps: [pg.Param],
+) -> StmtOut needs { std.sys.Net, std.sys.Poll } fails { BenchError } {
     if s.shape == Shape.Affected {
-        let n = try { if flow { bf_postgres.exec(mut c, s.stmt, ps.view_of())?.to_i64() } else { c.exec(s.text, ps.view_of(), s.stmt.id.hash, .Auto)? } } catch {
+        let n = try { if flow { bf_postgres.exec(mut c, s.stmt, ps)?.to_i64() } else { c.exec(s.text, ps, s.stmt.id.hash, .Auto)? } } catch {
             e => fail BenchError.Driver(e)
         }
         return StmtOut { rows: 0u64, changes: n, checksum: 0i64, bytes: 0u64, decoded: typed }
     }
-    let res = try { if flow { bf_postgres.query(mut c, s.stmt, ps.view_of())? } else { c.query(s.text, ps.view_of(), s.stmt.id.hash, .Auto)? } } catch {
+    let res = try { if flow { bf_postgres.query(mut c, s.stmt, ps)? } else { c.query(s.text, ps, s.stmt.id.hash, .Auto)? } } catch {
         e => fail BenchError.Driver(e)
     }
     if !typed { return wire_out(res) }
     let changes: i64 = res.rows_affected
-    let set = decode_raw(s.shape, move res)?
+    let set = decode_result(s.shape, move res, flow)?
     out_of(move set, changes, true)
 }
 
 priv fn pipeline_out(
-    move r: pg.PipelineResult, shape: Shape, typed: bool,
+    move r: pg.PipelineResult, shape: Shape, typed: bool, flow: bool,
 ) -> StmtOut fails { BenchError } {
     match move r {
         .Exec { rows_affected } => {
@@ -233,7 +256,7 @@ priv fn pipeline_out(
         .Query(res) => {
             if !typed { return wire_out(res) }
             let changes: i64 = res.rows_affected
-            let set = decode_raw(shape, move res)?
+            let set = decode_result(shape, move res, flow)?
             out_of(move set, changes, true)
         }
         .Error(e) => fail BenchError.Driver(pg.Error.Server(e)),

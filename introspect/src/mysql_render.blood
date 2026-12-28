@@ -5,7 +5,9 @@ namespace bf_introspect
 /// Identifiers take backticks and a table is never qualified: the catalog reports an empty schema for
 /// every table because one pull reads one database, so a key that names another database is refused
 /// rather than silently retargeted and a repeated name is matched without regard to case. Columns and
-/// constraints are rebuilt from the model, because `definition` on a table is a view body alone; a
+/// constraints are rebuilt from the model, because `definition` on a table is a view body alone, and a
+/// view body loses the source database qualification so it reads the database it lands in; a reference
+/// to another database stays as written and the target server has to provide it. A
 /// standalone index replays the statement the catalog rebuilt, which is the only carrier of a prefix
 /// length, a key sort order and an expression part. `autoincrement` records
 /// `AUTO_INCREMENT`, MySQL's only auto-numbering, and `hidden` carries an invisible column.
@@ -14,7 +16,7 @@ namespace bf_introspect
 /// view check option are outside the model and stay in the migrations that set them.
 priv fn render_mysql(tables: Vec<std.json.Value>) -> Vec<str> fails { Error } {
     let statements: Vec<str> = []
-    let views: Vec<str> = []
+    let views: Vec<std.json.Value> = []
     let created = Set.new<str>()
     for table in tables {
         let name = required_name(table, "name")?
@@ -22,7 +24,7 @@ priv fn render_mysql(tables: Vec<std.json.Value>) -> Vec<str> fails { Error } {
             fail .Render { detail: "duplicate unqualified table '$name'" }
         }
         if text(table, "kind") == "view" {
-            views.push(mysql_view(table)?)
+            views.push(table.clone())
         } else {
             statements.push(mysql_create_table(table)?)
         }
@@ -45,7 +47,7 @@ priv fn render_mysql(tables: Vec<std.json.Value>) -> Vec<str> fails { Error } {
         }
     }
     for view in views {
-        statements.push(view.clone())
+        statements.push(mysql_view(view, created)?)
     }
     statements
 }
@@ -259,11 +261,164 @@ priv fn mysql_action(name: str, keyword: str, action: str) -> str fails { Error 
     " $keyword $action"
 }
 
-priv fn mysql_view(table: std.json.Value) -> str fails { Error } {
+priv fn mysql_view(table: std.json.Value, pulled: Set<str>) -> str fails { Error } {
     let name = required_name(table, "name")?
     let definition = strip_semicolon(text(table, "definition"))
     if definition.is_empty() {
         fail .Render { detail: "view '$name' has no stored definition to replay" }
     }
-    "CREATE OR REPLACE VIEW ${mysql_ident(name)} AS $definition"
+    let body = mysql_unqualify(definition, text(table, "definitionSchema"), pulled)?
+    "CREATE OR REPLACE VIEW ${mysql_ident(name)} AS $body"
+}
+
+/// One identifier, with the offset just past it and the name it spells with any doubled delimiter
+/// folded back to one.
+priv struct MysqlName {
+    end: u64,
+    value: str,
+}
+
+/// A dotted name. `end` is the offset just past the chain, and the body takes the text from `keep` so a
+/// qualification the target database cannot resolve drops out.
+@derive(Copy)
+priv struct MysqlChain {
+    end: u64,
+    keep: u64,
+}
+
+priv fn mysql_name_start(c: u8) -> bool {
+    c >= 128 || c == '`' || c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn mysql_name_byte(c: u8) -> bool {
+    mysql_name_start(c) || (c >= '0' && c <= '9')
+}
+
+/// The identifier at `at`. A stored body quotes every name with backticks and escapes the delimiter by
+/// doubling it; a bare name is read too, for a model that was written rather than pulled.
+priv fn mysql_name_at(body: str, at: u64) -> MysqlName fails { Error } {
+    if body.byte(at) != '`' {
+        let stop = at
+        while stop < body.len() && mysql_name_byte(body.byte(stop)) {
+            stop += 1
+        }
+        return MysqlName { end: stop, value: body[at..stop].clone() }
+    }
+    let value = ""
+    let mark = at + 1
+    let stop = at + 1
+    let closed = false
+    while stop < body.len() {
+        if body.byte(stop) != '`' {
+            stop += 1
+            continue
+        }
+        if stop + 1 < body.len() && body.byte(stop + 1) == '`' {
+            value.push(body[mark..stop])
+            value.push("`")
+            stop += 2
+            mark = stop
+            continue
+        }
+        value.push(body[mark..stop])
+        closed = true
+        break
+    }
+    if !closed { fail .Render { detail: "view definition ends inside a backtick name" } }
+    MysqlName { end: stop + 1, value }
+}
+
+/// A doubled quote belongs to the literal. A backslash before a quote is
+/// ambiguous across SQL modes, so refuse it instead of rewriting literal text.
+priv fn mysql_literal_end(body: str, quote: u8, at: u64) -> u64 fails { Error } {
+    let stop = at + 1
+    while stop < body.len() {
+        let c = body.byte(stop)
+        if c == '\\' {
+            if stop + 1 < body.len() && body.byte(stop + 1) == quote {
+                fail .Render { detail: "view contains a backslash-escaped quote whose meaning depends on sql_mode" }
+            }
+            stop += 2
+            continue
+        }
+        if c == quote {
+            if stop + 1 < body.len() && body.byte(stop + 1) == quote {
+                stop += 2
+                continue
+            }
+            return stop + 1
+        }
+        stop += 1
+    }
+    fail .Render { detail: "view definition ends inside a string literal" }
+}
+
+/// Offset of the next part of a qualified name, allowing whitespace around dots.
+priv fn mysql_next_part(body: str, at: u64) -> Option<u64> {
+    let i = at
+    while i < body.len() && body.byte(i) <= 32 { i += 1 }
+    if i == body.len() || body.byte(i) != '.' { return .None }
+    i += 1
+    while i < body.len() && body.byte(i) <= 32 { i += 1 }
+    if i < body.len() && mysql_name_start(body.byte(i)) { return .Some(i) }
+    .None
+}
+
+/// A dotted name starting at `at`, read in whole because a chain part can itself spell the source
+/// database: another database holds a table named like this one, and a name by name scan would strip a
+/// qualification the writer meant to keep.
+priv fn mysql_chain(body: str, at: u64, source: str, pulled: Set<str>) -> MysqlChain fails { Error } {
+    let head = mysql_name_at(body, at)?
+    let .Some(keep) = mysql_next_part(body, head.end) else {
+        return MysqlChain { end: head.end, keep: at }
+    }
+    if source.is_empty() {
+        fail .Render { detail: "view definition qualifies a name with a database the model does not report" }
+    }
+    let second = mysql_name_at(body, keep)?
+    let end = second.end
+    let deep = mysql_next_part(body, end)
+    if deep is .Some(offset) {
+        let third = mysql_name_at(body, offset)?
+        end = third.end
+        if mysql_next_part(body, end).is_some() {
+            fail .Render { detail: "view definition writes '$source' with more than three name parts" }
+        }
+    }
+    if head.value != source {
+        if std.text.lower(head.value) == std.text.lower(source) {
+            fail .Render { detail: "view definition writes '${head.value}' where the source database is '$source', so which database it reads is undecided" }
+        }
+        return MysqlChain { end: end, keep: at }
+    }
+    // An omitted table and an alias named like the database are ambiguous.
+    // Keeping the qualification could silently bind the view to the old database.
+    if deep.is_none() && !pulled.contains(std.text.lower(second.value)) {
+        fail .Render { detail: "source model has no table for '${head.value}.${second.value}'. Include the table or rename an alias equal to the database name." }
+    }
+    MysqlChain { end: end, keep: keep }
+}
+
+/// Strip local database prefixes while preserving external references and literals.
+priv fn mysql_unqualify(body: str, source: str, pulled: Set<str>) -> str fails { Error } {
+    let out = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let c = body.byte(at)
+        if c == '\'' || c == '"' {
+            let end = mysql_literal_end(body, c, at)?
+            out.push(body[at..end])
+            at = end
+            continue
+        }
+        if !mysql_name_start(c) {
+            out.push(body[at..at + 1])
+            at += 1
+            continue
+        }
+        let chain = mysql_chain(body, at, source, pulled)?
+        out.push(body[chain.keep..chain.end])
+        at = chain.end
+    }
+    out
 }

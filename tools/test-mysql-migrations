@@ -44,6 +44,15 @@ db "INSERT INTO replay.accounts(email) VALUES ('Buyer')"
 [[ $(db "SELECT CONCAT_WS(':', id,label,normalized) FROM replay.accounts") == "1:buyer's note:buyer" ]]
 [[ $(db "SELECT COLLATION FROM information_schema.statistics WHERE table_schema='replay' AND index_name='by_amount' AND seq_in_index=1") == D ]]
 [[ $(db "SELECT NON_UNIQUE FROM information_schema.statistics WHERE table_schema='replay' AND index_name='email'") == 0 ]]
+# Distinct values make accidental references to the source database observable.
+db 'CREATE VIEW account_names AS SELECT accounts.email FROM accounts'
+cli pull --include accounts --include account_names --out schema.json --force >/dev/null
+cli export --format sql --out view.sql >/dev/null
+db 'CREATE DATABASE view_replay'
+mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot view_replay <"$root/view.sql"
+db "INSERT INTO view_replay.accounts(email) VALUES ('Buyer')"
+[[ $(db 'SELECT email FROM view_replay.account_names') == Buyer ]]
+db 'DROP VIEW account_names'
 echo 'CREATE TABLE partial_work (id INT); INSERT INTO missing_table VALUES (1);' >"$root/migrations/0002_partial.sql"
 if cli migrate >"$root/error"; then exit 1; fi
 [[ $(db "SELECT status FROM _bloodflow_migrations WHERE migration_id='0002_partial'") == failed ]]

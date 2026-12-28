@@ -4,6 +4,7 @@
 // The harness bundles the freshly compiled Wasm beside this module in a temporary directory.
 
 import { BfD1, CodeName, decodeRequest, execute } from "./bf_d1.mjs"
+import { certify } from "./cert.mjs"
 import wasmModule from "./bf_d1.wasm"
 
 let bf = null
@@ -156,6 +157,88 @@ async function opBookmark(env) {
   return { bookmark: session.getBookmark() ?? null }
 }
 
+/// Reads a session position without letting a refusal look like a null position.
+function bookmarkOf(session) {
+  try {
+    return { bookmark: session.getBookmark() ?? null }
+  } catch (error) {
+    return { bookmark: null, threw: String(error?.message ?? error) }
+  }
+}
+
+/// Chaos probe: commit, break an atomic batch in mid-flight, then keep using the same session.
+///
+/// Deliberately plain JS, like opSetup. `execute()` opens a fresh session per request, so the
+/// module's own path never asks the question this does: whether a binding hands back a session that
+/// still works after the batch it was given rolled back. The driver asserts the outcome against the
+/// database rather than against this reply.
+async function opChaos(body, env) {
+  const { db, tally } = counted(env.DB)
+  const session = db.withSession()
+  const id = body.id | 0
+  const seed = (row, name) =>
+    session
+      .prepare("INSERT INTO users (id, name, score, tags, payload) VALUES (?1, ?2, ?3, ?4, ?5)")
+      .bind(row, name, row / 4, "a,b", new Uint8Array([1, 2, 3]))
+  const count = (row) =>
+    session.prepare("SELECT count(*) AS c FROM users WHERE id = ?1").bind(row)
+
+  const first = bookmarkOf(session)
+  // A committed batch comes first: a position only exists once something has run, and the thing
+  // worth knowing is what a rollback does to a position the caller is already holding.
+  await session.batch([seed(id - 1, "chaos-committed")])
+  const committed = bookmarkOf(session)
+
+  // The collision is the second statement, so the first write is already applied when the batch
+  // fails: only an actual rollback makes `id` absent again.
+  let broke = null
+  try {
+    await session.batch([seed(id, "chaos-first"), seed(id, "chaos-again")])
+  } catch (error) {
+    broke = String(error?.message ?? error)
+  }
+  const afterBreak = bookmarkOf(session)
+
+  // Same session object, no second withSession(). If reuse is refused, this throws and `reused`
+  // stays null.
+  let reused = null
+  let reuseError = null
+  try {
+    const out = await session.batch([seed(id + 1, "chaos-after"), count(id), count(id + 1)])
+    reused = {
+      changes: out[0]?.meta?.changes ?? null,
+      rolledBack: Number(out[1]?.results?.[0]?.c ?? -1),
+      written: Number(out[2]?.results?.[0]?.c ?? -1)
+    }
+  } catch (error) {
+    reuseError = String(error?.message ?? error)
+  }
+  const afterReuse = bookmarkOf(session)
+
+  // And once more: recovery that lasts a single batch is not recovery.
+  let again = null
+  let againError = null
+  try {
+    const out = await session.batch([count(id + 1)])
+    again = Number(out[0]?.results?.[0]?.c ?? -1)
+  } catch (error) {
+    againError = String(error?.message ?? error)
+  }
+  return {
+    hostCalls: tally,
+    first,
+    committed,
+    broke,
+    afterBreak,
+    reused,
+    reuseError,
+    afterReuse,
+    again,
+    againError,
+    last: bookmarkOf(session)
+  }
+}
+
 /// Reads back a scalar without involving bf_d1, so the driver can assert on database state
 /// rather than on what the module claims about it.
 async function opProbe(body, env) {
@@ -168,6 +251,9 @@ export default {
     const body = await req.json()
     let result
     switch (body.op) {
+      case "certify":
+        try { result = await certify(env.DB) } catch (error) { return new Response(String(error), { status: 500 }) }
+        break
       case "load":
         result = await opLoad()
         break
@@ -185,6 +271,9 @@ export default {
         break
       case "bookmark":
         result = await opBookmark(env)
+        break
+      case "chaos":
+        result = await opChaos(body, env)
         break
       case "lastBookmark":
         result = { bookmark: lastBookmark }

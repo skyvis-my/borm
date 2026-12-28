@@ -2,9 +2,39 @@ namespace bf_postgres
 
 /// Map the server description once per result. Row.described moves each row's payloads.
 pub fn codec_columns(result: pg.QueryResult) -> Vec<bf_codecs.Column> {
-    let columns: Vec<bf_codecs.Column> = []
+    let columns = Vec.with_capacity<bf_codecs.Column>(result.fields.len())
     for field in result.fields {
         columns.push(bf_codecs.Column { label: field.name.clone(), oid: field.type_oid, format_code: field.format })
     }
     columns
+}
+
+/// Borrow one required field from a text-format pg row without building an intermediate record.
+@inline
+priv fn required_bytes(row: Vec<Option<Vec<u8>>>, at: u64) -> [u8] fails { pg.Error } {
+    match row.get_view(at) {
+        .Some(cell) => match cell {
+            .Some(data) => data.view_of(),
+            .None => fail pg.Error.Codec("null in required column $at"),
+        },
+        .None => fail pg.Error.Codec("missing column $at"),
+    }
+}
+
+@inline
+pub fn text_i64(row: Vec<Option<Vec<u8>>>, at: u64) -> i64 fails { pg.Error } {
+    let src = required_bytes(row, at)?
+    bf_codecs.read_i64(src, .Text) catch { e => fail pg.Error.Codec("invalid integer at column $at") }
+}
+
+@inline
+pub fn text_bool(row: Vec<Option<Vec<u8>>>, at: u64) -> bool fails { pg.Error } {
+    let src = required_bytes(row, at)?
+    bf_codecs.read_bool(src, .Text) catch { e => fail pg.Error.Codec("invalid boolean at column $at") }
+}
+
+@inline
+pub fn text_str(row: Vec<Option<Vec<u8>>>, at: u64) -> str fails { pg.Error } {
+    let src = required_bytes(row, at)?
+    bf_codecs.read_text(src, .Text) catch { e => fail pg.Error.Codec("invalid UTF-8 at column $at") }
 }

@@ -78,14 +78,17 @@ pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from 
 /// Inlined rather than assembled from smaller closure-taking functions, because a block-taking
 /// `@inline` callee cannot forward its closure parameter. `defer` covers every exit after `Db.begin`,
 /// including a failing `SET TRANSACTION` follow-up and a failing `Db.commit`, so a transaction cannot
-/// be left open.
+/// be left open. The scope the body receives carries a generation token that the same `defer` retires,
+/// so a copy which outlives the transaction is refused instead of being aimed at whatever transaction
+/// reuses its id.
 @inline
 pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     Scope.require_direct(s)?
     check_interactive(s)?
     let mode: sql.TxMode = BeginOptions.tx_mode(o, s.dialect())?
     let tx_id: u64 = sql.Db.begin(mode)?
-    let inner: Scope = Scope.in_tx(s, sql.TxScope.In(tx_id))
+    let gen: u64 = TxState.open(tx_id)
+    let inner: Scope = track(Scope.in_tx(s, sql.TxScope.In(tx_id)), gen)
     let prefix: str = tx_prefix(tx_id)
     let handle: Tx = Tx { scope: inner, id: tx_id, stamp: 1u64, prefix: prefix, done: false }
     defer {
@@ -104,6 +107,10 @@ pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fai
 }
 
 /// The scope whose statements run inside this transaction.
+///
+/// Copies of it carry the generation token `tx_at` claimed for this transaction, so a scope that
+/// escaped the body is refused with `Error.TxEnded` once the transaction has committed or rolled back
+/// — including when the driver hands the same transaction id to the next one.
 pub fn Tx.scope(t: Tx) -> Scope { t.scope }
 
 /// The driver's transaction id, for diagnostics.

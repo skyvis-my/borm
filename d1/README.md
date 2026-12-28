@@ -61,7 +61,7 @@ make native
 make d1-worker
 ```
 
-The second command compiles `build/bf_d1.wasm` and runs 86 checks.
+The second command compiles `build/bf_d1.wasm` and runs 95 checks.
 The driver bundles the Worker and Wasm in a temporary directory with
 a disposable D1 database, binds to loopback and cleans up on exit.
 This verifies local workerd behavior only. Hosted limits may differ.

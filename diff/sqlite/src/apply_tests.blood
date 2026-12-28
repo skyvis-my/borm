@@ -73,3 +73,149 @@ test "SQLite declines a rebuild before altering an existing caller transaction" 
         sqlite_exec(mut conn, "COMMIT")?
     }
 }
+
+/// A copy-first rebuild of `t`, which the fixtures above give a live `audit` trigger. `pre`
+/// runs between the staging create and the copy, `post` after the swap; each is a JSON step
+/// or "" to add nothing there.
+priv fn rebuild_plan(pre: str, post: str) -> str {
+    let create = "{\"kind\":\"rebuild_create\",\"sql\":\"CREATE TABLE new_t (id INTEGER PRIMARY KEY, n TEXT)\"}"
+    let copy = "{\"sql\":\"INSERT INTO new_t SELECT id, n FROM t\"}"
+    let swap = "{\"kind\":\"rebuild_swap\",\"sql\":\"DROP TABLE t\"}"
+    let rename = "{\"kind\":\"rebuild_rename\",\"sql\":\"ALTER TABLE new_t RENAME TO t\"}"
+    let head = if pre.is_empty() { "$create,$copy" } else { "${create},${pre},${copy}" }
+    let tail = if post.is_empty() { "" } else { ",$post" }
+    "[$head,$swap,$rename$tail]"
+}
+
+priv fn setup_audit(mut conn: bf_sqlite.Conn) needs { std.sys.Fs } fails { Error } {
+    sqlite_exec(mut conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT)")?
+    sqlite_exec(mut conn, "CREATE TABLE log (m TEXT)")?
+    sqlite_exec(mut conn, "CREATE TABLE side (id INTEGER PRIMARY KEY)")?
+    sqlite_exec(mut conn, "INSERT INTO t VALUES (1, 'Ada')")?
+    sqlite_exec(mut conn, "CREATE TRIGGER audit AFTER UPDATE ON t BEGIN INSERT INTO log VALUES ('hit'); END")?
+}
+
+priv fn held(mut conn: bf_sqlite.Conn, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    !(sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = '$name'")?).is_empty()
+}
+
+priv fn host_of(mut conn: bf_sqlite.Conn, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rows = sqlite_query(mut conn, "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = '$name'")?
+    if rows.rows.get_view(0) is .Some(row) {
+        return row.values[0].as_text() ?? "?"
+    }
+    ""
+}
+
+priv fn recreate_audit() -> str {
+    "{\"sql\":\"CREATE TRIGGER audit AFTER UPDATE ON t BEGIN INSERT INTO log VALUES ('hit'); END\"}"
+}
+
+test "SQLite rebuild accepts a CREATE TRIGGER on the rebuilt table after the swap" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        let executed = apply_plan(mut conn, rebuild_plan("", recreate_audit()))?
+        assert executed.len() == 5
+        assert !conn.is_in_transaction()
+        assert host_of(mut conn, "audit")? == "t"
+        assert (sqlite_query(mut conn, "SELECT id FROM t WHERE n='Ada'")?).len() == 1
+        sqlite_exec(mut conn, "UPDATE t SET n='Grace' WHERE id=1")?
+        assert (sqlite_query(mut conn, "SELECT m FROM log")?).len() == 1
+    }
+}
+
+test "SQLite rebuild refuses a plan that only drops the live trigger" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        let plan = rebuild_plan("", "{\"sql\":\"DROP TRIGGER audit\"}")
+        let .Err(error) = try apply_plan(mut conn, plan) else { fail invalid("a DROP TRIGGER satisfied the rebuild guard") }
+        assert message(error).contains("would drop the trigger(s) audit")
+        assert !conn.is_in_transaction()
+        assert held(mut conn, "audit")?
+        assert (sqlite_query(mut conn, "SELECT id FROM t WHERE n='Ada'")?).len() == 1
+        assert (sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE name='new_t'")?).is_empty()
+    }
+}
+
+test "SQLite rebuild refuses a trigger recreated on another table" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        let wrong = "{\"sql\":\"CREATE TRIGGER audit AFTER UPDATE ON side BEGIN INSERT INTO log VALUES ('hit'); END\"}"
+        let .Err(error) = try apply_plan(mut conn, rebuild_plan("", wrong)) else { fail invalid("a trigger on another table satisfied the guard") }
+        assert message(error).contains("would drop the trigger(s) audit")
+        assert held(mut conn, "audit")?
+    }
+}
+
+test "SQLite rebuild refuses a trigger created before the swap because the old table takes it" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        let .Err(error) = try apply_plan(mut conn, rebuild_plan(recreate_audit(), "")) else { fail invalid("a pre-swap trigger satisfied the guard") }
+        assert message(error).contains("would drop the trigger(s) audit")
+        assert held(mut conn, "audit")?
+        assert (sqlite_query(mut conn, "SELECT id FROM t WHERE n='Ada'")?).len() == 1
+    }
+}
+
+test "SQLite rebuild checks the catalog before committing and rolls back a trigger the plan removed" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        sqlite_exec(mut conn, "PRAGMA foreign_keys = ON")?
+        let plan = rebuild_plan("", "${recreate_audit()},{\"sql\":\"DROP TRIGGER audit\"}")
+        let .Err(error) = try apply_plan(mut conn, plan) else { fail invalid("the swap committed with no trigger in the catalog") }
+        assert message(error).contains("left no trigger named 'audit'")
+        assert !conn.is_in_transaction()
+        assert held(mut conn, "audit")?
+        assert host_of(mut conn, "audit")? == "t"
+        assert (sqlite_query(mut conn, "SELECT id FROM t WHERE n='Ada'")?).len() == 1
+        assert (sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE name='new_t'")?).is_empty()
+        sqlite_exec(mut conn, "UPDATE t SET n='Grace' WHERE id=1")?
+        assert (sqlite_query(mut conn, "SELECT m FROM log")?).len() == 1
+        assert pragma_read(mut conn, "foreign_keys")? == 1
+    }
+}
+
+test "a staging rename preserves the behavior of triggers on both tables" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        sqlite_exec(mut conn, "CREATE TRIGGER watch AFTER INSERT ON side BEGIN INSERT INTO log VALUES ('watched'); END")?
+        let _ = apply_plan(mut conn, rebuild_plan("", recreate_audit()))?
+        sqlite_exec(mut conn, "INSERT INTO side VALUES (2)")?
+        sqlite_exec(mut conn, "UPDATE t SET n='Grace' WHERE id=1")?
+        assert sqlite_query(mut conn, "SELECT m FROM log WHERE m='watched'")?.len() == 1
+        assert sqlite_query(mut conn, "SELECT m FROM log WHERE m='hit'")?.len() == 1
+        assert !conn.is_in_transaction()
+        assert host_of(mut conn, "audit")? == "t"
+        assert host_of(mut conn, "watch")? == "side"
+        assert (sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE name='new_t'")?).is_empty()
+    }
+}
+
+test "a failed staging rename rolls back suspended triggers and the table swap" {
+    provide { std.sys.MemFs } {
+        let conn = connect(":memory:")?
+        defer bf_sqlite.Conn.close(move conn)
+        setup_audit(mut conn)?
+        sqlite_exec(mut conn, "CREATE TRIGGER watch AFTER INSERT ON side BEGIN INSERT INTO log VALUES ('watched'); END")?
+        let plan = rebuild_plan("", recreate_audit()).replace("ALTER TABLE new_t RENAME TO t", "ALTER TABLE missing_t RENAME TO t")
+        assert (try apply_plan(mut conn, plan)).is_err()
+        assert !conn.is_in_transaction()
+        assert host_of(mut conn, "audit")? == "t"
+        assert sqlite_query(mut conn, "SELECT id FROM t WHERE n='Ada'")?.len() == 1
+        assert sqlite_query(mut conn, "SELECT name FROM sqlite_master WHERE name='new_t'")?.is_empty()
+        sqlite_exec(mut conn, "INSERT INTO side VALUES (2)")?
+        assert sqlite_query(mut conn, "SELECT m FROM log WHERE m='watched'")?.len() == 1
+    }
+}

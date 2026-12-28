@@ -20,6 +20,7 @@ transitively `tls`/`tls.io`). The manifest grants the driver only `.Clock .Fs .N
 | `deadline.blood` | `Deadline`, `set_timeout`, `with_timeout`, `with_deadline` |
 | `cancel.blood` | `cancel`, `cancel_on`, `terminate`, `terminate_on` |
 | `sqlstate.blood` | `sqlstate_of`, `query_cancelled`, `unique_violation`, `deadlock`, ... and the code constants |
+| `codec.blood` | `text_i64`, `text_bool` and `text_str` read required fields by zero-based position from text-format pg rows |
 | `stream.blood` | `Cursor.open`/`fetch`/`finish`/`abort`, `CursorOpen`, batch reads off a server-side cursor |
 | `copy.blood` | `copy_in`, `copy_out`, `copy_rows`, `copy_table` |
 | `batch.blood` | `Batch` (linear) with `add_exec`/`add_query`/`add_*_sql`/`add_raw`, `run`, `affected`, `failed` |
@@ -78,3 +79,30 @@ throughput or total bytes copied.
 - **TLS.** The disposable clusters use `sslmode=disable`. The TLS path is untested
   and Blood TLS remains pre-alpha.
 - **Performance.** The p50, p95, p99 and throughput gates require separate benchmarks.
+
+## Reading required text-format fields
+
+For a fixed projection, pass each row of a `pg.QueryResult` directly to the
+field readers. For example, `text_i64(row, 0)?` parses the first column.
+Missing columns, SQL NULL and malformed values raise `pg.Error.Codec`.
+Use the described codec path for nullable columns or binary formats.
+These readers depend on the caller's knowledge of projection order and
+wire format. They skip the intermediate vector of strings. Short signed
+integers and PostgreSQL booleans can be read without a heap allocation.
+
+Cursor declarations use the unnamed statement because each cursor name
+is unique. Opening a stream leaves the prepared cache available for
+reusable statements.
+
+## Pool session isolation
+
+`Pool.open` runs `DISCARD ALL` on each healthy return, including after
+`Pool.settle`. This adds one round trip. The next borrower gets default
+session settings and prepares statements again on demand. A failed reset
+retires the connection and increments `reset_failures`.
+
+Use `Pool.open_reset` to opt into a different policy. `Reset.Params` runs
+`RESET ALL` and retains prepared statements, temporary objects and role
+changes. `Reset.None` leaves session cleanup to the caller. With
+`Reset.Custom(sql)`, the caller supplies cleanup SQL and the pool clears
+the local prepared cache. Cleanup must leave the connection idle.

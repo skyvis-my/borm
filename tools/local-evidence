@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Bundle exactly the local matrix and release measurements, excluding DB files and logs."""
+from collections import Counter, defaultdict
+from statistics import median
+import json
+from pathlib import Path
+import tarfile
+
+root = Path("build")
+files = ["dialect-matrix/dialect-matrix.json", "dialect-matrix/dialect-matrix.md",
+         "workloads.md", "d1-samples.json", "d1-summary.json"]
+
+
+def read(name):
+    return json.loads((root / name).read_text())
+
+
+matrix = read(files[0])
+if (matrix["mode"] != "run" or matrix["self_check"] != "ok" or not matrix["toolchain"]["matches"]
+        or matrix["counts"] != {"pass": 65, "not-applicable": 7, "fail": 0, "unverified": 0}
+        or len({(r["dialect"], r["capability"]) for r in matrix["cells"]}) != 72):
+    raise SystemExit("A complete local matrix is required. Run make dialect-matrix.")
+bases = matrix["passed_by_basis"]
+lines = ["# Local certification", "",
+         f"All 65 applicable checks passed. {bases['live-target']} used project targets and "
+         f"{bases['engine-only']} tested engine behavior only. Seven runtime combinations do not apply.",
+         "See the [matrix](dialect-matrix/dialect-matrix.md) for scope and commands.", "",
+         "## PostgreSQL release workloads", "",
+         "Workload counts below use the individual request performance gates against typed raw pg.",
+         "The [paired round measurements](workloads.md) use a different estimator.", "",
+         "| PostgreSQL | Samples | Gate | Passed | Failed | Inconclusive |",
+         "|---|---:|---|---:|---:|---:|"]
+failures = []
+memory = ["## PostgreSQL execution memory", "",
+          "Medians per call exclude shared planning. Heap delta measures the change in heap bytes during execution.", "",
+          "| PG | Workload | Raw typed allocations | Borm allocations | Raw typed heap Δ (B) | Borm heap Δ (B) |",
+          "|---|---|---:|---:|---:|---:|"]
+for major in (17, 18, 19):
+    directory = f"bench-{major}"
+    files.extend(f"{directory}/{name}" for name in
+                 ("manifest.json", "samples.jsonl", "cold.txt", "report.json", "report.txt"))
+    report = read(f"{directory}/report.json")
+    totals, identity = report["totals"], report["identity"]
+    rows = [r for r in report["by_workload"] if r["gated"]]
+    counts = Counter(row["verdict"] for row in rows)
+    expected = identity["rounds"] * identity["iterations"] * totals["workloads"] * totals["arms_measured"]
+    with (root / directory / "samples.jsonl").open() as samples:
+        counters = defaultdict(list)
+        n = 0
+        for n, line in enumerate(samples, 1):
+            sample = json.loads(line)
+            if sample["arm"] in ("pg_raw_typed", "bf_postgres"):
+                for key in ("allocs", "heap_delta"):
+                    counters[sample["workload"], key, sample["arm"]].append(sample[key])
+    for row in rows:
+        workload = row["workload"]
+        groups = [counters[workload, key, arm] for key in ("allocs", "heap_delta")
+                  for arm in ("pg_raw_typed", "bf_postgres")]
+        if any(len(group) != identity["rounds"] * identity["iterations"] for group in groups):
+            raise SystemExit(f"Incomplete memory samples in {directory} for {workload}")
+        values = " | ".join(f"{median(group):,}" for group in groups)
+        memory.append(f"| {major} | `{workload}` | {values} |")
+    if (n != expected or totals["samples"] != n or report["integrity"]["verdict"] != "PASS"
+            or len(rows) != totals["workloads"] or not identity["postgres"].startswith(str(major) + ".")):
+        raise SystemExit(f"Incomplete or inconsistent samples in {directory}")
+    lines.append(f"| [{identity['postgres']}]({directory}/report.txt) | {n:,} | {report['verdict']} "
+                 f"| {counts['PASS']} | {counts['FAIL']} | {counts['INCONCLUSIVE']} |")
+    failures.append({r["workload"] for r in rows if r["verdict"] == "FAIL"})
+common = sorted(set.intersection(*failures))
+if common:
+    lines += ["", "Workloads over budget on all three versions include " + ", ".join(f"`{w}`" for w in common) + "."]
+lines += ["", *memory]
+d1 = read("d1-summary.json")["operations"][0]
+if d1["samples"] != len(read("d1-samples.json")["samples"]) or d1["samples"] != 200:
+    raise SystemExit("Expected 200 local Worker timings")
+lines += ["", "## Local D1 binding", "",
+          f"Across 200 three-insert batches, median latency was {d1['p50']} ms and p95 was {d1['p95']} ms.",
+          "This includes HTTP over loopback and Worker verification. No hosted service or production workload was measured.", ""]
+(root / "local-certification.md").write_text("\n".join(lines))
+with tarfile.open(root / "local-evidence.tar.gz", "w:gz") as archive:
+    for name in ["local-certification.md", *files]:
+        archive.add(root / name, arcname=name, recursive=False)
+    archive.add("benchmarks/README.md", arcname="README.md")
+    archive.add("benchmarks/analysis/gates.json", arcname="gates.json")
+print("Evidence written to build/local-certification.md and build/local-evidence.tar.gz")

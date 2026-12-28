@@ -586,3 +586,111 @@ test "a savepoint batch joins the transaction and its rows undo with the savepoi
         assert names[2].name == "cid"
     }
 }
+
+/// Statements the recorder saw routed into transaction `want`, so a refusal can be told apart from a
+/// statement that actually reached the driver.
+priv fn routed_into(calls: [sql.RecordedCall], want: u64) -> u64 {
+    let out: u64 = 0u64
+    for c in calls {
+        let hit: bool = match c {
+            .TxExec { tx_id: got, sql: _, params: _ } => got == want,
+            _ => false,
+        }
+        if hit { out += 1u64 }
+    }
+    out
+}
+
+/// A driver is free to hand a finished transaction id to the next one, so the id alone cannot say
+/// whether a scope is still aimed at its own transaction. `tx_at` therefore stamps every scope it hands
+/// out with a generation token, and the copy that escapes the body is refused on the token.
+test "a scope that outlived its transaction is refused when the driver reuses the id" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let stale: Scope = transaction(|mut t| -> Scope {
+            let q: Sql = tins(1i64, "ada")?
+            Scope.exec(t.scope(), move q)?
+            t.scope()
+        })?
+        assert stale.in_transaction()
+        assert stale.tx() == sql.TxScope.In(1u64)
+        // A second transaction opened on the very same id. Every read through the dead scope fails
+        // before a statement is sent, including copies made from it and a batch queued from it, while
+        // the live transaction and a hand-bound scope naming its id are left alone.
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let inside: i64 = transaction(|mut t| -> i64 {
+            assert t.id() == 1u64
+            let quiet: u64 = sql.RecorderCtrl.call_count()
+            let ended: i64 = Scope.exec(stale, tins(2i64, "bob")?) catch {
+                bf_transactions.Error.TxEnded { tx_id: id } => {
+                    assert id == 1u64
+                    -1i64
+                }
+                e => fail e,
+            }
+            assert ended == -1i64
+            let read: i64 = tcount(stale) catch {
+                bf_transactions.Error.TxEnded { tx_id: _ } => -2i64
+                e => fail e,
+            }
+            assert read == -2i64
+            let copy: i64 = Scope.exec(stale.prepared(9u64), tins(3i64, "cid")?) catch {
+                bf_transactions.Error.TxEnded { tx_id: _ } => -3i64
+                e => fail e,
+            }
+            assert copy == -3i64
+            let late: Sql = tins(4i64, "dee")?
+            let queued: Batch = stale.batch()
+            let _ = queued.exec(move late) ?? no_slot()
+            let refused: bool = false
+            Batch.consume(move queued) catch {
+                bf_transactions.Error.TxEnded { tx_id: id } => { refused = id == 1u64 }
+                e => fail e,
+            }
+            assert refused
+            assert sql.RecorderCtrl.call_count() == quiet
+            // A scope aimed at an id by the caller carries no token: it names the caller's own
+            // transaction, which here is the one `tx_at` holds open.
+            let hand: Scope = Scope.conn().in_tx(sql.TxScope.In(t.id()))
+            let kept: Sql = tins(5i64, "eve")?
+            Scope.exec(hand, move kept)?
+        })?
+        assert inside == 1i64
+        // A plain connection scope is untouched by any of this.
+        sql.RecorderCtrl.push_exec(1i64)
+        let plain: Sql = tins(6i64, "fay")?
+        assert Scope.exec(Scope.conn(), move plain)? == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        // Two statements were routed into transaction 1: `ada`, from the first transaction, and `eve`,
+        // from the hand-bound scope naming the second. The dead scope and the batch queued from it sent
+        // nothing at all.
+        assert routed_into(calls.view_of(), 1u64) == 2u64
+    }
+}
+
+priv struct RolledBack { scope: Scope }
+
+test "a scope carried out by an error cannot dispatch after rollback" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(7u64)
+        sql.RecorderCtrl.push_rollback_ok()
+        let stale: Scope = transaction(|mut t| -> Scope {
+            fail RolledBack { scope: t.scope() }
+        }) catch {
+            RolledBack { scope } => scope,
+            e => fail e,
+        }
+        let quiet = sql.RecorderCtrl.call_count()
+        let n = Scope.exec(stale, tins(1i64, "ada")?) catch {
+            bf_transactions.Error.TxEnded { tx_id: id } => { assert id == 7u64; -1i64 }
+            e => fail e,
+        }
+        assert n == -1i64
+        assert sql.RecorderCtrl.call_count() == quiet
+    }
+}

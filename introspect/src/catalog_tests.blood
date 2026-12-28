@@ -33,7 +33,7 @@ test "SQLite catalog preserves SQL, ordered keys, generated columns and index me
         assert text(named(items(posts, "columns"), "meta")?, "default") == "json_object('k', 1)"
         let generated = field(named(items(posts, "columns"), "searches")?, "generated")
         assert text(generated, "mode") == "virtual"
-        assert field(generated, "expression").is_null()
+        assert text(generated, "expression") == "slug || '!'"
         assert flag(named(items(posts, "indexes"), "pe")?, "expressions")
         assert flag(named(items(posts, "indexes"), "px")?, "partial")
         let explicit = named(tables, "explicit_unique")?
@@ -186,4 +186,16 @@ CREATE TABLE explicit_child (parent_id integer REFERENCES explicit_parent (id));
         assert pull("postgres", target, "")? == first
         assert pg_exec(target, "INSERT INTO generated_test(n) VALUES (21) RETURNING twice")? == "42"
     }
+}
+
+test "generated expressions ignore quoted separators, nested casts and commented parentheses" {
+    let sql = """
+        CREATE TABLE t ("x,)" TEXT, score NUMERIC(8,2),
+          a TEXT AS /* ) */ (printf('it''s ),%s', "x,)")) STORED,
+          b INT GENERATED ALWAYS AS (CAST(score AS INTEGER) + 1) VIRTUAL)
+    """
+    let expressions = generated_expressions(sql)
+    assert expressions.len() == 2
+    assert expressions.lookup(2) == .Some("printf('it''s ),%s', \"x,)\")")
+    assert expressions.lookup(3) == .Some("CAST(score AS INTEGER) + 1")
 }

@@ -91,3 +91,6 @@ Provide trace context and wall-clock timestamps. Call `Span.as_child` with a fre
 span ID for each statement recorded under the request context. The exporter rejects
 duplicate span IDs within a trace in the same batch. It filters sensitive
 attributes and does not contact a collector.
+
+See [local certification](local-certification.md) for matrix scope, required binaries,
+release measurements and performance verdicts.

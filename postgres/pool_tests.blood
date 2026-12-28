@@ -4,7 +4,7 @@ test "a pool reuses one connection across leases" {
     provide { std.sys.Host } {
         if !configured() { return }
         let url: str = url_or_fail()?
-        let pool: Pool = Pool.open(url, pool.Config { max_size: 2 })?
+        let pool: Pool = Pool.open_reset(url, pool.Config { max_size: 1 }, move Reset.Params)?
         defer move pool.close()
         let seeded: u64 = pool.with<u64, pg.Error>(|mut c: pg.Conn| -> u64 {
             setup(mut c, "poola")?
@@ -163,7 +163,56 @@ test "an existing connection is used exactly as a pooled one is" {
     }
 }
 
-/// Runs the fixture setup on a leased connection, so a pool test prepares without a second socket.
+test "pool settlement and release reset search_path, temp tables and prepared queries" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let p = Pool.open(url_or_fail()?, pool.Config { max_size: 1 })?
+        defer move p.close()
+        let stmt = Stmt.of(r"SELECT $1::int")?
+        let first = p.acquire()?
+        let pid = first.pid()
+        let original = try first.raw("SHOW search_path")
+        let changed = try first.raw("SET search_path = bf_unused_schema; CREATE TEMP TABLE pool_marker (id int)")
+        let cached = try first.query(stmt, [bind.text("1")])
+        let before = first.cached()
+        assert p.settle(move first) == Health.Reusable
+        assert changed?.len() == 2
+        assert i64_cell(cached?, 0, 0)? == 1
+        assert before == 1
+        let next = p.acquire()?
+        assert next.pid() == pid
+        assert next.cached() == 0
+        let clean = try next.raw("SELECT current_setting('search_path'), to_regclass('pg_temp.pool_marker') IS NULL")
+        let prepared = try next.query(stmt, [bind.text("2")])
+        p.release(move next)
+        let result = clean?
+        let prior = original?
+        assert cell(result[0], 0, 0)? == cell(prior[0], 0, 0)?
+        assert cell(result[0], 0, 1)? == "t"
+        assert i64_cell(prepared?, 0, 0)? == 2
+        let last = p.acquire()?
+        assert last.cached() == 0
+        p.release(move last)
+        assert p.created == 1
+        assert p.reset_failures == 0
+    }
+}
+
+test "pool retires connections when custom cleanup fails or leaves a transaction open" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        for sql in ["DISCARD NOPE", "BEGIN"] {
+            let p = Pool.open_reset(url_or_fail()?, pool.Config { max_size: 1 }, Reset.Custom(sql.clone()))?
+            defer move p.close()
+            let lease = p.acquire()?
+            p.release(move lease)
+            assert p.reset_failures == 1
+            assert p.broken == 1
+            assert p.stats().idle == 0
+        }
+    }
+}
+
 priv fn setup_via(mut p: Pool, who: str) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
     p.with<u64, pg.Error>(|mut c: pg.Conn| -> u64 {
         setup(mut c, who)?

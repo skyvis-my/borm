@@ -163,3 +163,46 @@ test "a batch-only scope cannot open a transaction or an envelope" {
         assert sql.RecorderCtrl.call_count() == before
     }
 }
+
+/// A batch built inside a transaction carries `TxScope.In(id)`, which means nothing to a backend that
+/// receives one submission at a time. Exporting it would quietly drop the routing and hand back work
+/// that no longer commits or rolls back with anything, so `to_d1` refuses it even though none of its
+/// statements is transaction control.
+test "a batch bound to a transaction cannot be exported to D1" {
+    provide { TxState.Live, sql.Recorder(.Sqlite), InteractiveTx.ForDialect(.Sqlite) } {
+        let d: D1 = binding()
+        let a: Sql = dins(1i64, "ada")?
+        let hand: bf_transactions.Batch = d.scope().in_tx(sql.TxScope.In(3u64)).batch()
+        let _ = hand.exec(move a) ?? no_slot()
+        assert (try Batch.to_d1(move hand)).err() == .Some(bf_transactions.Error.ExportInTx { tx_id: 3u64 })
+        // The same refusal covers a batch read from a live transaction, which is where the routing comes
+        // from rather than from the statement text: `to_d1` would export it without a `BEGIN` in sight.
+        sql.RecorderCtrl.push_begin(2u64)
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = transaction(|mut t| -> i64 {
+            let q: Sql = dins(2i64, "bob")?
+            let b: bf_transactions.Batch = t.batch()
+            let _ = b.exec(move q) ?? no_slot()
+            assert b.scope().tx() == sql.TxScope.In(2u64)
+            let quiet: u64 = sql.RecorderCtrl.call_count()
+            let statements: Vec<D1Statement> = Batch.to_d1(move b) catch {
+                bf_transactions.Error.ExportInTx { tx_id: id } => {
+                    assert id == t.id()
+                    assert sql.RecorderCtrl.call_count() == quiet
+                    []
+                }
+                e => fail e,
+            }
+            assert statements.len() == 0u64
+            1i64
+        })?
+        assert out == 1i64
+        // A batch-only scope never carries a transaction, so it exports as before.
+        let c: Sql = dins(3i64, "cid")?
+        let plain: bf_transactions.Batch = d.batch()
+        let _ = plain.exec(move c) ?? no_slot()
+        let got: Vec<D1Statement> = Batch.to_d1(move plain)?
+        assert got.len() == 1u64
+        assert got[0].sql == "INSERT INTO person(id, name) VALUES(?1, ?2)"
+    }
+}

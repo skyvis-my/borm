@@ -158,6 +158,91 @@ test "sqlite backfill commits cursor and changes together" {
     }
 }
 
+// Regression cover for unfinished backfills on SQLite: a resumed pass continues from a cursor its own
+// SQL committed, so editing the file, or dropping its resumable directive, has to be refused instead of
+// resuming over a goal post that no longer exists. An unchanged retry still resumes.
+test "sqlite refuses an edited unfinished backfill and keeps resuming the untouched one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-backfill-edit")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
+        let fill = """
+            -- borm: resumable
+            -- borm: cursor=0
+            UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
+            UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
+            WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
+            """
+        write_file(path, "2_fill.sql", fill)?
+        let partial = try run("apply", "sqlite", url, path, "{\"max_passes\":1}")
+        assert partial is .Err(Error.BackfillNotConverged(_))
+        let mid = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert mid.backfills[0].cursor == "1"
+        assert mid.backfills[0].passes == 1
+        assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
+        write_file(path, "2_fill.sql", fill.replace("visits + 1", "visits + 5"))?
+        let revision = try run("apply", "sqlite", url, path, "{}")
+        let .Err(Error.Drift(reason)) = revision else {
+            assert false
+            return
+        }
+        assert reason.contains("unfinished backfill 2_fill")
+        // An explicit retry must not detach the committed cursor from its checksum.
+        let _ = run("recover", "sqlite", url, path, "{\"action\":\"retry\",\"migration_id\":\"2_fill\"}")?
+        assert (try run("apply", "sqlite", url, path, "{}")) is .Err(Error.Drift(_))
+        write_file(path, "2_fill.sql", fill.replace("-- borm: resumable\n", ""))?
+        let downgraded = try run("apply", "sqlite", url, path, "{}")
+        assert downgraded is .Err(Error.Drift(_))
+        assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
+        let held = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        assert held.backfills[0].cursor == "1"
+        assert held.backfills[0].passes == 1
+        write_file(path, "2_fill.sql", fill)?
+        let resume = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        assert resume.applied[0].resumed
+        assert resume.applied[0].passes == .Some(3)
+        assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
+        assert test_sql(url, "SELECT kind FROM _bloodflow_migrations WHERE migration_id='2_fill'")? == "resumable"
+    }
+}
+
+test "sqlite recovers a rechecksummed backfill that lost its resumable directive" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bf-migration-backfill-directive")?
+        defer { cleanup_dir(move dir) }
+        let path = dir.path()
+        let url = dir.join("test.db")?
+        write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0);")?
+        let fill = """
+            -- borm: resumable
+            -- borm: cursor=0
+            UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
+            UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
+            WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 2;
+            """
+        write_file(path, "2_fill.sql", fill)?
+        let partial = try run("apply", "sqlite", url, path, "{\"max_passes\":1}")
+        assert partial is .Err(Error.BackfillNotConverged(_))
+        write_file(path, "2_fill.sql", fill.replace("-- borm: resumable\n", ""))?
+        let drifted = try run("apply", "sqlite", url, path, "{}")
+        assert drifted is .Err(Error.Drift(_))
+        let accepted = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"rechecksum\"}")?)?
+        assert accepted == ["2_fill"]
+        let replay = try run("apply", "sqlite", url, path, "{}")
+        let .Err(Error.RecoveryRequired(reason)) = replay else {
+            assert false
+            return
+        }
+        assert reason.contains("2_fill")
+        assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
+        let resolved = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"mark_applied\",\"migration_id\":\"2_fill\"}")?)?
+        assert resolved == ["2_fill"]
+        assert test_sql(url, "SELECT count(*) FROM _bloodflow_backfill_progress")? == "0"
+    }
+}
+
 test "sqlite timeout rolls back the unit and records the error" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bf-migration-timeout")?

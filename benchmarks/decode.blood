@@ -115,3 +115,71 @@ priv fn t_i64(row: Vec<Option<str>>, i: u64) -> i64 fails { BenchError } {
 priv fn t_bool(row: Vec<Option<str>>, i: u64) -> bool fails { BenchError } {
     t_str(row, i)? == "t"
 }
+
+/// Materialize the same records directly from the driver's text-format cells.
+priv fn decode_direct(move shape: Shape, move res: pg.QueryResult) -> RowSet fails { pg.Error } {
+    if shape == Shape.Affected {
+        return RowSet.Empty
+    }
+    let pg.QueryResult { rows, .. } = move res
+    match shape {
+        Shape.Count => {
+            let out: Vec<Single> = Vec.with_capacity<Single>(rows.len())
+            for row in move rows {
+                out.push(Single { v: bf_postgres.text_i64(row, 0u64)? })
+            }
+            RowSet.Count(out)
+        }
+        Shape.User => {
+            let out: Vec<UserRow> = Vec.with_capacity<UserRow>(rows.len())
+            for row in move rows {
+                out.push(UserRow {
+                    id: bf_postgres.text_i64(row, 0u64)?,
+                    name: bf_postgres.text_str(row, 1u64)?,
+                    score: bf_postgres.text_i64(row, 2u64)?,
+                    active: bf_postgres.text_bool(row, 3u64)?,
+                })
+            }
+            RowSet.User(out)
+        }
+        Shape.Order => {
+            let out: Vec<OrderRow> = Vec.with_capacity<OrderRow>(rows.len())
+            for row in move rows {
+                out.push(OrderRow {
+                    id: bf_postgres.text_i64(row, 0u64)?,
+                    user_id: bf_postgres.text_i64(row, 1u64)?,
+                    amount: bf_postgres.text_i64(row, 2u64)?,
+                    status: bf_postgres.text_str(row, 3u64)?,
+                })
+            }
+            RowSet.Order(out)
+        }
+        Shape.Join => {
+            let out: Vec<JoinRow> = Vec.with_capacity<JoinRow>(rows.len())
+            for row in move rows {
+                out.push(JoinRow {
+                    id: bf_postgres.text_i64(row, 0u64)?,
+                    name: bf_postgres.text_str(row, 1u64)?,
+                    orders: bf_postgres.text_i64(row, 2u64)?,
+                    amount: bf_postgres.text_i64(row, 3u64)?,
+                })
+            }
+            RowSet.Join(out)
+        }
+        Shape.Json => {
+            let out: Vec<JsonRow> = Vec.with_capacity<JsonRow>(rows.len())
+            for row in move rows {
+                out.push(JsonRow { id: bf_postgres.text_i64(row, 0u64)?, meta: bf_postgres.text_str(row, 1u64)? })
+            }
+            RowSet.Json(out)
+        }
+        Shape.Affected => RowSet.Empty,
+    }
+}
+
+pub fn decode_result(shape: Shape, move res: pg.QueryResult, flow: bool) -> RowSet fails { BenchError } {
+    if flow {
+        return try { decode_direct(shape, move res)? } catch { e => fail BenchError.Driver(e) }
+    }
+    decode_raw(shape, move res)?
+}

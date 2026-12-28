@@ -71,7 +71,13 @@ priv fn recover(mut conn: Connection, files: [Migration], opts: Options) -> Vec<
                 if has_progress && !keeps_cursor {
                     exec(mut conn, "DELETE FROM $PROGRESS_TABLE WHERE migration_id = ${literal(id)}")?
                 }
-                exec(mut conn, "DELETE FROM $HISTORY_TABLE WHERE migration_id = ${literal(id)}")?
+                // A retained cursor must keep its checksum, even if the file changes
+                // between the recovery command and the next apply.
+                if keeps_cursor && row.kind == "resumable" {
+                    exec(mut conn, "UPDATE $HISTORY_TABLE SET status = 'pending', error = NULL WHERE migration_id = ${literal(id)}")?
+                } else {
+                    exec(mut conn, "DELETE FROM $HISTORY_TABLE WHERE migration_id = ${literal(id)}")?
+                }
             } else {
                 let checksum = if selected is .Some(i) { files[i].checksum.clone() } else { row.checksum.clone() }
                 let a = Attempt { id: id.clone(), checksum: checksum, kind: row.kind.clone(), started_at: stamp(), batch: batch }

@@ -1,0 +1,38 @@
+namespace bf_bench
+
+/// A single persistent connection slot. The load driver owns admission and queue timing.
+pub fn load_worker() -> () needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let cfg = Config.from_env()?
+    let name = env_str("BF_LOAD_ARM", "")
+    for a in Adapter.measured() {
+        if Adapter.name(a) != name { continue }
+        let p = open_pool(cfg)?
+        defer p.close()
+        let lookup = plan(Workload.KeyLookup, 1u64, cfg)?
+        let insert = load_insert()?
+        let warm = arm_record(a, p, lookup, Workload.KeyLookup)
+        if !warm.ok || warm.rows != 1 { fail BenchError.UnequalWork("warmup $name") }
+        let token = std.bytes.Bytes.zeroed(1)
+        out("R")?
+        loop {
+            let n = try { std.sys.Stdio.read_in(mut token)? } catch { e => fail BenchError.Io(e) }
+            if n == 0 { break }
+            if token.view_of()[0] == 87u8 {
+                let write = arm_record(a, p, insert, Workload.InsertOne)
+                if !write.ok || write.changes != 1 { fail BenchError.UnequalWork("insert $name ${write.why}") }
+                out("W")?
+                continue
+            }
+            let r = arm_record(a, p, lookup, Workload.KeyLookup)
+            if !r.ok || r.rows != 1 || r.checksum != warm.checksum || r.bytes != warm.bytes {
+                fail BenchError.UnequalWork("lookup $name ${r.why}")
+            }
+            out("K")?
+        }
+        return
+    }
+    fail BenchError.Config("unknown load arm")
+}

@@ -80,9 +80,9 @@ per unit. Keep the lock file in place while any runner may be active. Status tak
   requires an explicit recovery decision. `retry` clears its attempt so a later apply can
   execute it again. For a concurrent index migration it also removes invalid indexes left by
   interrupted PostgreSQL builds. `mark_applied` records the current state as accepted.
-- A backfill resumes from its last committed cursor on any dialect, so an interrupted apply
-  needs no recovery decision. Increasing `max_passes` allows a stopped backfill to make more
-  progress on the next call.
+- An unchanged backfill resumes from its last committed cursor on all three dialects.
+  If its checksum changes, restore the original file before retrying. Increase the
+  runtime `max_passes` option to allow more work without changing the migration file.
 - `rechecksum` accepts an edited file's new checksum in history. Use it after confirming
   the edit does not change the intended database state.
 

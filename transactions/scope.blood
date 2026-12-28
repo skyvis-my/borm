@@ -65,6 +65,11 @@ pub struct Scope {
     priv stmt: u64,
     priv transport: Transport,
     priv aborted: bool = false,
+    /// Generation token for the transaction `tx` names: `0` when nothing here was bound by `tx_at`,
+    /// otherwise the token `TxState.open` claimed for the transaction this scope was copied from. Every
+    /// copy carries it, so a scope that outlives its transaction is refused even when the driver hands
+    /// that id to the next one.
+    priv gen: u64 = 0u64,
 }
 
 /// Build a scope with an explicit transport and limit set. A connection wiring uses this to declare
@@ -85,13 +90,13 @@ pub fn Scope.limited(s: Scope, limits: Limits) -> Scope {
         .Some(current) => Limits.narrow(current, limits),
         .None => limits,
     }
-    Scope { dialect: s.dialect, tx: s.tx, limits: .Some(next), stmt: s.stmt, transport: s.transport, aborted: s.aborted }
+    Scope { dialect: s.dialect, tx: s.tx, limits: .Some(next), stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: s.gen }
 }
 
 /// Opt into the connection's prepared-statement cache for this scope's statements. `stmt_id == 0`,
 /// the default, always asks for uncached execution.
 pub fn Scope.prepared(s: Scope, stmt_id: u64) -> Scope {
-    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: stmt_id, transport: s.transport, aborted: s.aborted }
+    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: stmt_id, transport: s.transport, aborted: s.aborted, gen: s.gen }
 }
 
 /// The dialect statements are rendered for.
@@ -133,10 +138,19 @@ pub fn Scope.in_transaction(s: Scope) -> bool { s.tx is .In(_) }
 /// How the connection behind this scope accepts work.
 pub fn Scope.transport(s: Scope) -> Transport { s.transport }
 
-/// Re-point a scope at a transaction handle. `Tx.scope` is the only way to get one of these, so an
-/// `In(id)` routing cannot be aimed at a transaction that has already ended.
+/// Re-point a scope at a transaction handle. `Tx.scope` is the only way to get one carrying a
+/// generation token, so a scope read from a `Tx` cannot outlive the transaction it was taken from.
+/// A scope aimed at an id here has no token: the caller opened that transaction itself and is
+/// responsible for it.
 pub fn Scope.in_tx(s: Scope, tx: sql.TxScope) -> Scope {
-    Scope { dialect: s.dialect, tx, limits: s.limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted }
+    Scope { dialect: s.dialect, tx, limits: s.limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: s.gen }
+}
+
+/// Bind a scope to the generation token claimed for its transaction, which is what lets
+/// `ensure_active` tell that transaction from a later one sharing its id. Only `tx_at` claims tokens,
+/// so a scope aimed at a transaction the caller opened itself keeps token `0` and is not checked.
+priv fn track(s: Scope, token: u64) -> Scope {
+    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: token }
 }
 
 /// Refuse an operation that needs a live connection, which is what makes D1 batch-only rather than
@@ -206,15 +220,14 @@ pub fn Scope.query_as<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { TxSta
 /// Run a query and decode exactly one row. `sql.Error.NotFound` when there is none, `sql.Error.Decode`
 /// when there is more than one.
 pub fn Scope.query_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { TxState, sql.Db } fails { Error, sql.Error } {
-    let rows: Vec<T> = Scope.query_as<T>(s, move q)?
-    exactly_one(rows)?
+    let rows = query_rows(s, sql.BatchKind.Query, move q)?
+    decode_one<T>(rows)?
 }
 
 /// Run a query and decode at most one row.
 pub fn Scope.query_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { TxState, sql.Db } fails { Error, sql.Error } {
-    let rows: Vec<T> = Scope.query_as<T>(s, move q)?
-    if rows.len() == 0u64 { return Option.None }
-    Option.Some(exactly_one(rows)?)
+    let rows = query_rows(s, sql.BatchKind.Query, move q)?
+    decode_opt<T>(rows)?
 }
 
 /// Run a query expected to yield one row of one column, decoded through `sql.FromVal`.
@@ -239,14 +252,16 @@ pub fn Scope.returning_all<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { 
 
 /// Run a mutation and decode exactly one returned row.
 pub fn Scope.returning_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { TxState, sql.Db } fails { Error, sql.Error } {
-    exactly_one(Scope.returning_all<T>(s, move q)?)?
+    check_returning(s.dialect)?
+    let rows = query_rows(s, sql.BatchKind.Returning, move q)?
+    decode_one<T>(rows)?
 }
 
 /// Run a mutation and decode at most one returned row.
 pub fn Scope.returning_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { TxState, sql.Db } fails { Error, sql.Error } {
-    let rows: Vec<T> = Scope.returning_all<T>(s, move q)?
-    if rows.len() == 0u64 { return Option.None }
-    Option.Some(exactly_one(rows)?)
+    check_returning(s.dialect)?
+    let rows = query_rows(s, sql.BatchKind.Returning, move q)?
+    decode_opt<T>(rows)?
 }
 
 priv fn dispatch(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.BatchOut needs { TxState, sql.Db } fails { Error, sql.Error } {
@@ -271,7 +286,7 @@ priv fn check_returning(d: sql.Dialect) -> () fails { Error } {
     if !d.caps().has_returning { fail Error.Unsupported { what: Unsupported.Returning, dialect: d } }
 }
 
-priv fn decode_rows<T: sql.Row>(move rows: sql.Rows) -> Vec<T> fails { sql.Error } {
+priv fn decode_rows<T: sql.Row>(rows: sql.Rows) -> Vec<T> fails { sql.Error } {
     let cols: Vec<str> = T.columns()
     let map: Vec<u32> = sql.resolve_columns(cols.view_of(), rows.columns.view_of())?
     let out: Vec<T> = Vec.with_capacity<T>(rows.items.len())
@@ -281,17 +296,21 @@ priv fn decode_rows<T: sql.Row>(move rows: sql.Rows) -> Vec<T> fails { sql.Error
     out
 }
 
-priv fn exactly_one<T>(move rows: Vec<T>) -> T fails { sql.Error } {
-    if rows.len() == 0u64 { fail sql.Error.NotFound }
-    if rows.len() > 1u64 { fail sql.Error.Decode }
-    let head: Option<T> = try rows.pop()
-    match head {
-        .Some(v) => v,
-        .None => fail sql.Error.NotFound,
-    }
+/// Resolve the projection even on empty results, as the multi-row path does.
+/// A single result needs neither a temporary Vec<T> nor a second traversal.
+priv fn decode_opt<T: sql.Row>(rows: sql.Rows) -> Option<T> fails { sql.Error } {
+    let cols = T.columns()
+    let map = sql.resolve_columns(cols.view_of(), rows.columns.view_of())?
+    if rows.items.is_empty() { return .None }
+    if rows.items.len() > 1 { fail sql.Error.Decode }
+    .Some(T.from_indexed(rows.items[0], map.view_of())?)
 }
 
-priv fn one_cell<T: sql.FromVal>(move rows: sql.Rows) -> T fails { sql.Error } {
+priv fn decode_one<T: sql.Row>(rows: sql.Rows) -> T fails { sql.Error } {
+    decode_opt<T>(rows)? ?? fail sql.Error.NotFound
+}
+
+priv fn one_cell<T: sql.FromVal>(rows: sql.Rows) -> T fails { sql.Error } {
     if rows.len() == 0u64 { fail sql.Error.NotFound }
     if rows.len() > 1u64 { fail sql.Error.Decode }
     if rows.columns.len() != 1u64 { fail sql.Error.Decode }

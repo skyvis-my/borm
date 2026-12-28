@@ -92,7 +92,7 @@ test "draft pairs every placeholder with exactly one bind in order" {
     d.bind_text("%a%")
     d.lit(" AND bio IS NOT ")
     d.bind_null()
-    let (sql_text, binds) = d.finish()?
+    let (sql_text, binds) = Draft.finish(move d)?
     assert sql_text == "SELECT id, name FROM t WHERE score >= $1 AND name LIKE $2 AND bio IS NOT $3"
     assert binds.len() == 3u64
     assert binds.get(0u64)? == Bind.Int(10)
@@ -115,7 +115,7 @@ test "draft ordinals stay monotonic across a bulk VALUES list" {
         }
         d.lit(")")
     }
-    let (sql_text, binds) = d.finish()?
+    let (sql_text, binds) = Draft.finish(move d)?
     assert binds.len() == rows * cols
     assert placeholders(sql_text)?.len() == rows * cols
     assert sql_text.ends_with("$28)")
@@ -124,7 +124,7 @@ test "draft ordinals stay monotonic across a bulk VALUES list" {
 test "draft of zero binds renders no placeholders" {
     let d = Draft.new()
     d.lit("SELECT 1")
-    let (sql_text, binds) = d.finish()?
+    let (sql_text, binds) = Draft.finish(move d)?
     assert sql_text == "SELECT 1"
     assert binds.len() == 0u64
 }
@@ -138,6 +138,13 @@ test "bind projection to pg params keeps order, length and text encoding" {
     b.null()
     b.json("{\"k\":1}")
     let params = b.to_pg()
+    let direct = b.params(true)
+    assert direct.len() == params.len()
+    for i in 0u64..params.len() {
+        assert direct[i].oid == params[i].oid
+        assert direct[i].binary == params[i].binary
+        assert direct[i].bytes == params[i].bytes
+    }
     assert params.len() == 6u64
     assert param_text(params[0]) == "1"
     assert param_text(params[1]) == "two"
@@ -165,14 +172,11 @@ test "bind projection to sql vals keeps order and payload" {
     assert vals[3].is_null()
 }
 
-test "copied binds are independent of the original" {
-    let b = Binds.new()
-    b.text("a")
-    let c = Binds.copied(b)
-    b.text("b")
-    assert b.len() == 2u64
-    assert c.len() == 1u64
-    assert c.get(0u64)? == Bind.Text("a")
+test "finishing an owned draft still rejects an unpaired placeholder" {
+    let d = Draft.new()
+    d.lit("SELECT $1")
+    let result: Result<(str, Binds), BenchError> = try d.finish()
+    assert result is .Err(BenchError.Bind(_))
 }
 
 test "bind index out of range is a typed failure" {

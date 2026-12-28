@@ -1,0 +1,21 @@
+namespace bf_sqlite
+
+test "a blocked writer can retry on the same handle after rollback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${std.r#test.TempDir.path(tmp)}/lock.db"
+        let owner = Conn.open(file)?
+        defer Conn.close(move owner)
+        Conn.script(mut owner, "CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+        let writer = Conn.open(file)?
+        defer Conn.close(move writer)
+        Conn.set_busy_timeout(mut writer, std.time.millis(0))
+        Conn.script(mut owner, "BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")?
+        let blocked: Result<Exec, Error> = try Conn.run(mut writer, "INSERT INTO t VALUES (2)", [])
+        Conn.script(mut owner, "ROLLBACK")?
+        assert blocked is .Err(.Busy)
+        assert Conn.run(mut writer, "INSERT INTO t VALUES (2)", [])?.changes == 1
+        assert Conn.scalar(mut owner, "SELECT sum(id) FROM t", [])? == .Some(Value.int(2))
+    }
+}

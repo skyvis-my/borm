@@ -1,0 +1,56 @@
+namespace bf_bench
+
+pub fn chaos_main() -> () needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let cfg = Config.from_env()?
+    let good = plan(Workload.KeyLookup, 1u64, cfg)?
+    let fault = chaos_plan()?
+    let arms = Adapter.measured()
+    if arms.len() != 5u64 { fail BenchError.Config("expected five chaos adapters") }
+    for a in arms {
+        let pool = open_pool(cfg)?
+        defer pool.close()
+        let name = Adapter.name(a)
+        let warm = arm_record(a, pool, good, Workload.KeyLookup)
+        if !warm.ok || warm.rows != 1u64 {
+            fail BenchError.UnequalWork("$name warmup: ${warm.why}")
+        }
+        let pid = chaos_pid(pool, a)?
+        for i in 0u64..8u64 {
+            let expected = try {
+                let _ = run(a, pool, fault, Workload.KeyLookup)?
+                false
+            } catch {
+                BenchError.Driver(pg.Error.Server(server)) => server.code == "22012",
+                BenchError.Sql(sql.Error.Decode) => match pool.last_server_error() {
+                    .Some(server) => server.code == "22012",
+                    .None => false,
+                },
+                e => fail e,
+            }
+            if !expected {
+                fail BenchError.UnequalWork("$name cycle $i expected division by zero")
+            }
+            let after = arm_record(a, pool, good, Workload.KeyLookup)
+            if chaos_pid(pool, a)? != pid || !after.ok || after.rows != warm.rows || after.checksum != warm.checksum || after.bytes != warm.bytes {
+                fail BenchError.UnequalWork("$name cycle $i recovery: ${after.why}")
+            }
+        }
+        out("chaos $name cycles=8 max_size=1 pid=$pid rows=${warm.rows} checksum=${warm.checksum} ok\n")?
+    }
+}
+
+priv fn chaos_pid(pool: sql.pg.Pool, a: Adapter) -> u32 needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let lease = try { pool.acquire()? } catch { e => fail BenchError.Sql(e) }
+    let pid = pg.Conn.backend_pid(lease.conn)
+    let cached = pg.Conn.cached_stmt_count(lease.conn)
+    pool.release(move lease)
+    if pid == 0 || (a == Adapter.SqlPgText && cached != 0) || (a != Adapter.SqlPgText && cached == 0) {
+        fail BenchError.UnequalWork("${Adapter.name(a)} pid=$pid cached=$cached")
+    }
+    pid
+}

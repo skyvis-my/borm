@@ -1,34 +1,67 @@
 /// Per-connection abort registry shared by every copy of a transaction scope.
 /// Provide TxState.Live alongside the database, including for batch-only connections.
-/// Only failed transactions occupy a slot, until the owner's deferred rollback.
+/// Only transactions that are open, or that failed, occupy a slot.
 namespace bf_transactions
 
 pub service TxState {
     fn aborted(id: u64) -> bool
     fn poison(id: u64) -> ()
     fn finish(id: u64) -> ()
+    /// Claim a fresh generation token for the transaction the driver just opened under `id`. The token
+    /// is what distinguishes this transaction from every transaction that later reuses the id.
+    fn open(id: u64) -> u64
+    /// The token of the transaction currently holding `id`, or `0` when none does.
+    fn token(id: u64) -> u64
 }
 
-priv fn registry() -> std.sync.Mutex<Map<u64, bool>> {
-    std.sync.Mutex.new(Map.new())
+/// One entry per driver transaction id, plus the counter the tokens come from.
+priv struct Slots {
+    gen: Map<u64, u64>,
+    abort: Map<u64, bool>,
+    next: u64,
+}
+
+priv fn registry() -> std.sync.Mutex<Slots> {
+    std.sync.Mutex.new(Slots { gen: Map.new(), abort: Map.new(), next: 0u64 })
 }
 
 pub layer TxState.Live: TxState {
-    let state: std.sync.Mutex<Map<u64, bool>> = registry()
+    let state: std.sync.Mutex<Slots> = registry()
 
     fn aborted(id: u64) -> bool {
-        state.with(|mut ids: Map<u64, bool>| -> bool { ids.lookup(id) ?? false })
+        state.with(|mut s: Slots| -> bool { s.abort.lookup(id) ?? false })
     }
 
     fn poison(id: u64) -> () {
-        state.with(|mut ids: Map<u64, bool>| -> () { ids.insert(id, true) })
+        state.with(|mut s: Slots| -> () { s.abort.insert(id, true) })
     }
 
     fn finish(id: u64) -> () {
-        state.with(|mut ids: Map<u64, bool>| -> () { let _ = ids.remove(id) })
+        state.with(|mut s: Slots| -> () {
+            let _ = s.gen.remove(id)
+            let _ = s.abort.remove(id)
+        })
+    }
+
+    fn open(id: u64) -> u64 {
+        state.with(|mut s: Slots| -> u64 {
+            s.next += 1u64
+            s.gen.insert(id, s.next)
+            s.next
+        })
+    }
+
+    fn token(id: u64) -> u64 {
+        state.with(|mut s: Slots| -> u64 { s.gen.lookup(id) ?? 0u64 })
     }
 }
 
+/// Refuse a scope whose transaction is no longer the one it was copied from: poisoned inside its own
+/// lifetime, or already ended, which a reused driver id would otherwise hide. A scope with token `0`
+/// was bound to a transaction by hand rather than by `tx_at`, so there is no token to compare.
 priv fn ensure_active(s: Scope) -> () needs { TxState } fails { Error } {
-    if s.tx() is .In(id) && TxState.aborted(id) { fail Error.TxAborted { tx_id: id } }
+    if s.tx() is .In(id) {
+        if TxState.aborted(id) { fail Error.TxAborted { tx_id: id } }
+        if s.gen != 0u64 && TxState.token(id) != s.gen { fail Error.TxEnded { tx_id: id } }
+    }
 }

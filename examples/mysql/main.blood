@@ -25,7 +25,8 @@ pub fn main() fails { bf_mysql.Error, bf_schema.Error, bf_mutations.BuildError, 
         let again = db.run("SELECT 1", [])?
         assert again.rows.len() == 1
         round_trip(mut db)?
-        std.sys.Stdio.write_out("MySQL prepared statements passed\n")?
+        chaos(mut db)?
+        std.sys.Stdio.write_out("MySQL prepared statements and chaos recovery passed\n")?
     }
 }
 
@@ -70,4 +71,114 @@ priv fn round_trip(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
     let delete = bf_mutations.Delete { table: writable }.filter(first).build(.Mysql)?
     assert db.run(delete.sql, borm.sql_driver.params(delete))?.changes == 1
     db.commit()?
+}
+
+/// Runs a statement that has to fail, handing back the driver error so each case can name the
+/// exact server code. A statement the server accepted returns `.None` and trips the assert.
+priv fn attempt(mut db: bf_mysql.Conn, statement: str, params: [sql.Val]) -> Option<bf_mysql.Error>
+    needs { bf_mysql.Client } {
+    match try db.run(statement, params) {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error)
+    }
+}
+
+/// Global prepared statement count on the isolated server, as raw rows so the
+/// caller can compare them without parsing. The reading statement counts itself both times.
+priv fn open_statements(mut db: bf_mysql.Conn) -> Vec<Vec<Option<Vec<u8>>>> needs { bf_mysql.Client }
+    fails { bf_mysql.Error, NotFound } {
+    let status = db.run("SHOW SESSION STATUS LIKE 'Prepared_stmt_count'", [])?
+    assert status.rows.len() == 1
+    assert status.rows[0].len() == 2
+    status.rows
+}
+
+priv fn expect_rows(mut db: bf_mysql.Conn, want: u64) needs { bf_mysql.Client } fails { bf_mysql.Error, std.Overflow, NotFound } {
+    let counted = db.run("SELECT COUNT(*) FROM bf_chaos", [])?
+    let row: Vec<Option<Vec<u8>>> = [.Some(std.bytes.of_str(std.text.show(want)))]
+    assert counted.rows == [row]
+}
+
+/// Reject statements at preparation, binding and execution on the same connection.
+priv fn reject(mut db: bf_mysql.Conn) needs { bf_mysql.Client } {
+    assert attempt(mut db, "SELECT * FROM bf_chaos_missing", []) is .Some(.Database(1146))
+    assert attempt(mut db, "SELECT `id`, `code` FROM bf_chaos GROUP BY `code`", []) is .Some(.Database(1055))
+    assert attempt(mut db, "SELCT 1", []) is .Some(.Database(1064))
+    assert attempt(mut db, "SELECT `nope` FROM bf_chaos", []) is .Some(.Database(1054))
+    assert attempt(mut db, "INSERT INTO bf_chaos VALUES (1, 'seed', 1.50)", []) is .Some(.Database(1062))
+    assert attempt(mut db, "INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(7), .Text("toolong"), .Real(1.5)]) is .Some(.Database(1406))
+    assert attempt(mut db, "INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(7), .Text("ok"), .Real(999.0)]) is .Some(.Database(1264))
+    assert attempt(mut db, "INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(7), .Null, .Real(1.5)]) is .Some(.Database(1048))
+    assert attempt(mut db, "SELECT ?", []) is .Some(.Arity)
+}
+
+/// Good traffic on the same connection, immediately after a rejection: a projection wider and a
+/// parameter list longer than the failure before it, a write, a write that changes nothing, and
+/// the exact bytes of the row that write stored.
+priv fn reuse(mut db: bf_mysql.Conn, round: u64) needs { bf_mysql.Client } fails { bf_mysql.Error, std.Overflow, NotFound } {
+    let id = 100 + round.to_i64()
+    let tag = "chaos? O'Brien 漢字"
+    let read = db.run("SELECT ?, ?, ?, ?", [.Int(id), .Text(tag.clone()), .Null, .Real(-0.5)])?
+    let cells: Vec<Option<Vec<u8>>> = [
+        .Some(std.bytes.of_str(std.text.show(id))), .Some(std.bytes.of_str(tag)), .None, .Some(b"-0.5")
+    ]
+    assert read.rows == [cells]
+
+    let wrote = db.run("INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(id), .Text("ok"), .Real(2.25)])?
+    assert wrote.changes == 1 && wrote.insert_id == 0
+
+    // A rejection between the insert and the update must not carry over either counter.
+    assert attempt(mut db, "INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(id), .Text("x"), .Real(1.0)]) is .Some(.Database(1062))
+    let stale = db.run("UPDATE bf_chaos SET `code` = 'ok' WHERE `id` = 99999", [])?
+    assert stale.changes == 0 && stale.insert_id == 0
+
+    let back = db.run("SELECT `id`, `code`, `amount` FROM bf_chaos WHERE `id` = ?", [.Int(id)])?
+    let stored: Vec<Option<Vec<u8>>> = [
+        .Some(std.bytes.of_str(std.text.show(id))), .Some(b"ok"), .Some(b"2.25")
+    ]
+    assert back.rows == [stored]
+}
+
+/// A rejection inside a transaction ends that statement only: the transaction stays open, keeps
+/// the writes it accepted and still honours the control statement that follows.
+priv fn transactions(mut db: bf_mysql.Conn, rows: u64) needs { bf_mysql.Client }
+    fails { bf_mysql.Error, std.Overflow, NotFound } {
+    db.begin()?
+    assert attempt(mut db, "SELECT * FROM bf_chaos_missing", []) is .Some(.Database(1146))
+    assert attempt(mut db, "INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(200), .Text("toolong"), .Real(1.0)]) is .Some(.Database(1406))
+    assert db.run("INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(200), .Text("tx"), .Real(2.0)])?.changes == 1
+    assert attempt(mut db, "SELECT `nope` FROM bf_chaos", []) is .Some(.Database(1054))
+    db.rollback()?
+    expect_rows(mut db, rows)?
+
+    db.begin()?
+    assert attempt(mut db, "INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(201), .Null, .Real(1.0)]) is .Some(.Database(1048))
+    assert db.run("INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(201), .Text("tx"), .Real(4.5)])?.changes == 1
+    db.commit()?
+    expect_rows(mut db, rows + 1)?
+    let kept = db.run("SELECT `code`, `amount` FROM bf_chaos WHERE `id` = 201", [])?
+    assert kept.rows == [[.Some(b"tx"), .Some(b"4.50")]]
+}
+
+/// Chaos pass over one live connection: repeated server rejections, good traffic after every
+/// batch, and a final check that the server still holds the same prepared statements it held
+/// before the failures, so nothing from a rejected statement was left behind.
+priv fn chaos(mut db: bf_mysql.Conn) needs { bf_mysql.Client } fails { bf_mysql.Error, std.Overflow, NotFound } {
+    let _ = db.run("DROP TABLE IF EXISTS bf_chaos", [])?
+    let _ = db.run("CREATE TABLE bf_chaos (`id` INT PRIMARY KEY, `code` VARCHAR(4) NOT NULL, `amount` DECIMAL(4,2) NOT NULL) ENGINE=InnoDB", [])?
+    let _ = db.run("INSERT INTO bf_chaos VALUES (1, 'seed', 1.50)", [])?
+    let idle = open_statements(mut db)?
+
+    let rows: u64 = 1
+    for round in 0..8 {
+        reject(mut db)
+        reuse(mut db, round)?
+        rows += 1
+        expect_rows(mut db, rows)?
+    }
+    reject(mut db)
+    transactions(mut db, rows)?
+
+    assert open_statements(mut db)? == idle
+    let _ = db.run("DROP TABLE bf_chaos", [])?
 }

@@ -362,7 +362,7 @@ priv fn filters_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
         // measurement — an untyped `$1 IS NULL` would be a plan-time question, not a code-path cost.
         let threshold = score_of(lo) - 5000i64
         d.lit(" (")
-        if iter % 2u64 == 0u64 { d.bind_null() } else { d.bind_int(threshold) }
+        optional_score(mut d, iter, threshold)
         d.lit("::bigint IS NULL OR score > ")
         d.bind_int(threshold)
         d.lit(") AND id >= ")
@@ -437,8 +437,8 @@ priv fn user_select() -> Draft {
 }
 
 priv fn spec_of(shape: Shape, move d: Draft) -> Spec fails { BenchError } {
-    let (text, binds) = d.finish()?
     let parts = d.split()?
+    let (text, binds) = Draft.finish(move d)?
     let stmt = bf_postgres.plan(text, binds.len()) catch {
         _ => fail BenchError.Bind("invalid benchmark statement")
     }
@@ -551,4 +551,25 @@ priv fn like_prefix(id: i64) -> str {
     let s = user_name(id)
     s.push("%")
     s
+}
+
+/// Force a server error with the same row shape and bind type as a key lookup.
+pub fn chaos_plan() -> Plan fails { BenchError } {
+    let d = user_select()
+    d.lit(" WHERE id = 1 / ")
+    d.bind_int(0i64)
+    single(move d, Shape.User)?
+}
+
+/// This form only runs at indices 1, 5, 9, ... . Alternate by occurrence.
+priv fn optional_score(mut d: Draft, iter: u64, threshold: i64) {
+    if (iter / 4u64) % 2u64 == 0u64 { d.bind_null() } else { d.bind_int(threshold) }
+}
+
+pub fn load_insert() -> Plan fails { BenchError } {
+    let d = Draft.new()
+    d.lit("INSERT INTO bf_load_log(v) VALUES (")
+    d.bind_int(42)
+    d.lit(")")
+    single(move d, Shape.Affected)?
 }

@@ -70,22 +70,25 @@ pub fn Bind.to_sql(b: Bind) -> sql.Val {
     }
 }
 
-/// Deep copy: `Bind` owns strings, so `Vec.clone` is required rather than a buffer copy.
-pub fn Binds.copied(b: Binds) -> Binds { Binds { items: b.items.clone() } }
-
 /// Project to `pkg/pg` wire parameters, preserving order.
-pub fn Binds.to_pg(b: Binds) -> Vec<pg.Param> {
+pub fn Binds.to_pg(b: Binds) -> Vec<pg.Param> { b.params(false) }
+
+pub fn Binds.params(b: Binds, flow: bool) -> Vec<pg.Param> {
     let out: Vec<pg.Param> = Vec.with_capacity<pg.Param>(b.items.len())
     for x in b.items {
-        match x {
-            Bind.Int(v) => out.push(pg.Param.text(std.text.show(v))),
-            Bind.Text(s) => out.push(pg.Param.text(s)),
-            Bind.Json(s) => out.push(pg.Param.text(s)),
-            Bind.Bool(v) => out.push(pg.Param.text(if v { "t" } else { "f" })),
-            Bind.Null => out.push(pg.Param.null()),
-        }
+        out.push(x.param(flow))
     }
     out
+}
+
+@inline
+pub fn Bind.param(x: Bind, flow: bool) -> pg.Param {
+    match x {
+        Bind.Int(v) => if flow { bf_postgres.bind.i64(v) } else { pg.Param.text(std.text.show(v)) },
+        Bind.Text(s) | Bind.Json(s) => pg.Param.text(s),
+        Bind.Bool(v) => pg.Param.text(if v { "t" } else { "f" }),
+        Bind.Null => pg.Param.null(),
+    }
 }
 
 /// Type names, in bind order, for the manifest.
@@ -380,7 +383,8 @@ pub fn Draft.check_sql_render(d: Draft) -> (str, u64) fails { BenchError } {
 }
 
 /// Freeze the draft: verify the `$1..$n` invariant, then hand back the rendered text and binds.
-pub fn Draft.finish(d: Draft) -> (str, Binds) fails { BenchError } {
+pub fn Draft.finish(move d: Draft) -> (str, Binds) fails { BenchError } {
     check_ordered(d.text, d.binds.len())?
-    (d.text.clone(), Binds.copied(d.binds))
+    let Draft { text, binds, .. } = move d
+    (move text, move binds)
 }

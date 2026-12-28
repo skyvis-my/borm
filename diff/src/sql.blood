@@ -75,6 +75,7 @@ priv fn column_sql(dialect: Dialect, table: Table, column: Column, inline_primar
             definition.push(" AUTOINCREMENT")
         }
     }
+    if !column.generated_sql.is_empty() { definition.push(" ${column.generated_sql}") }
     if !column.default_sql.is_empty() {
         definition.push(" DEFAULT ${column.default_sql}")
     }
@@ -185,10 +186,10 @@ priv fn drop_foreign(mut changes: Vec<Change>, physical: Table, target: Table, f
 
 priv fn create_identity_sql(table: Table, column: Column) -> Vec<str> {
     let sequence = truncate_name("${table.name}_${std.text.lower(column.name)}_seq")
-    let quoted = quote(.Postgres, sequence)
+    let quoted = qualify(.Postgres, table, sequence)
     let table_name = qualify(.Postgres, table, table.name)
     let column_name = quote(.Postgres, column.name)
-    let regclass = "${sql_string(sequence)}::regclass"
+    let regclass = "${sql_string(quoted)}::regclass"
     [
         "CREATE SEQUENCE $quoted",
         "${alter_column(.Postgres, table, column.name)} SET DEFAULT nextval($regclass)",
@@ -198,7 +199,7 @@ priv fn create_identity_sql(table: Table, column: Column) -> Vec<str> {
 }
 
 priv fn drop_identity_sql(table: Table, column: Column) -> Vec<str> {
-    let plain = if table.schema_name.is_empty() { table.name.clone() } else { "${table.schema_name}.${table.name}" }
+    let plain = qualify(.Postgres, table, table.name)
     [
         "${alter_column(.Postgres, table, column.name)} DROP DEFAULT",
         "DO $$$$ BEGIN EXECUTE format('DROP SEQUENCE IF EXISTS %s', pg_get_serial_sequence(${sql_string(plain)}, ${sql_string(column.name)})); END $$$$",
@@ -258,6 +259,11 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
     if !names.is_empty() {
         loss.push("Values in ${quoted_names(.SQLite, names)} cannot be carried over and are lost.")
     }
+    for pair in pairs {
+        if source.columns[pair.source].generated_sql.is_empty() && !target.columns[pair.target].generated_sql.is_empty() {
+            loss.push("Stored values of '${target.columns[pair.target].name}' will be replaced by computed values.")
+        }
+    }
     if !keys.is_empty() {
         loss.push("${std.text.join(keys, "; ")} stop being enforced by the rebuilt table.")
     }
@@ -269,6 +275,15 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
     let reason = "rebuild table '${target.name}' to change its structure: ${std.text.join(reasons, "; ")}"
     step(mut changes, "contract", "rebuild_create", target.name, create_table_sql(.SQLite, target, staging, target.foreign), destructive,
         "$reason: staging table '$staging' holds the new definition.$warning")
+    // CREATE leaves the staging sequence absent. Seed it before copying so SQLite
+    // keeps the larger of the old high-water mark and any newly inserted rowid.
+    for pair in pairs {
+        if is_auto(.SQLite, target.columns[pair.target]) {
+            step(mut changes, "contract", "rebuild_sequence", target.name,
+                "INSERT INTO main.sqlite_sequence (name, seq) SELECT ${sql_string(staging)}, seq FROM main.sqlite_sequence WHERE name = ${sql_string(target.name)} COLLATE NOCASE",
+                false, "preserve the largest allocated AUTOINCREMENT id on '${target.name}', including deleted rows")
+        }
+    }
     if !pairs.is_empty() {
         let destinations: Vec<str> = []
         let origins: Vec<str> = []
@@ -277,10 +292,14 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
             lookup.insert(pair.target, pair.source)
         }
         for i in 0..target.columns.len() {
+            if !target.columns[i].generated_sql.is_empty() { continue }
             if lookup.lookup(i) is .Some(j) {
                 destinations.push(target.columns[i].name.clone())
                 origins.push(source.columns[j].name.clone())
             }
+        }
+        if destinations.is_empty() {
+            fail invalid("cannot rebuild '${target.name}' without a writable source column to copy")
         }
         step(mut changes, "contract", "rebuild_copy", target.name,
             "INSERT INTO ${quote(.SQLite, staging)} (${quoted_names(.SQLite, destinations)})\nSELECT ${quoted_names(.SQLite, origins)} FROM ${quote(.SQLite, target.name)}",

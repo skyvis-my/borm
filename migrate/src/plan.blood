@@ -101,13 +101,21 @@ priv fn require_consistent(files: [Migration], rows: [HistoryRow], plan: Plan, o
     for row in rows {
         if row.status == "applied" { continue }
         let .Some(i) = find_file(files, row.migration_id) else { fail require_recovery(row) }
-        if mysql && row.kind == "resumable" && files[i].directives.resumable {
+        if row.kind == "resumable" {
+            // A committed cursor only describes the SQL that wrote it, on every dialect: the pass
+            // that recorded it is already gone, so nothing else can tell a resumed batch from a
+            // duplicated one. Editing the file, or dropping its resumable directive, moves the goal
+            // post out from under the cursor.
             if files[i].checksum != row.checksum {
-                fail Error.Drift("checksum drift in unfinished backfill ${row.migration_id}")
+                let detail = "history ${prefix(row.checksum)}... file ${prefix(files[i].checksum)}..."
+                fail Error.Drift("checksum drift in unfinished backfill ${row.migration_id}: ${detail}. Restore the file, or accept the edit with recover --action rechecksum.")
+            }
+            if !files[i].directives.resumable {
+                fail Error.RecoveryRequired("${row.migration_id} is a backfill with a committed cursor that no longer carries the resumable directive. Restore the directive or recover with retry or mark_applied.")
             }
             continue
         }
-        if mysql || (!transactional(files[i], opts, mysql) && !files[i].directives.resumable && row.kind != "resumable") {
+        if mysql || (!transactional(files[i], opts, mysql) && !files[i].directives.resumable) {
             fail require_recovery(row)
         }
     }

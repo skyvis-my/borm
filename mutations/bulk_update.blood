@@ -15,7 +15,9 @@ namespace bf_mutations
 ///
 /// A column listed in both `keys` and `cols` is refused (`DuplicateColumn`) rather than dialect-specific:
 /// PostgreSQL evaluates every `CASE` against the row as stored, MySQL and SQLite apply `SET` left to
-/// right, so a key rewritten by the same statement means different rows depending on the server.
+/// right, so a key rewritten by the same statement means different rows depending on the server. Two rows
+/// bound to the same `keys` tuple are refused for the same reason (`DuplicateKeys`): both `CASE` branches
+/// match that stored row, and the server decides which one it takes.
 pub struct BulkUpdate {
     pub table: Table
     pub keys: Vec<str> = []
@@ -139,6 +141,7 @@ priv fn check_bulk(b: BulkUpdate, d: Dialect) fails { BuildError } {
         check_column(b.table, c)?
     }
     let width = b.keys.len() + b.cols.len()
+    let seen: Map<Vec<Value>, u64> = Map.new()
     for r in 0..b.rows.len() {
         if b.rows[r].len() != width {
             fail .RowShape { row: r, expected: width, found: b.rows[r].len() }
@@ -150,8 +153,27 @@ priv fn check_bulk(b: BulkUpdate, d: Dialect) fails { BuildError } {
             }
             check_value(b.table, b.keys[j], v)?
         }
+        check_keys(b, mut seen, r)?
         for c in 0..b.cols.len() {
             check_value(b.table, b.cols[c], b.rows[r][b.keys.len() + c])?
         }
+    }
+}
+
+/// Refuse a row whose key tuple an earlier row already claimed.
+///
+/// The tuple is compared as values, hashed once per row, so a batch stays linear rather than pairwise.
+/// A joined rendering would hash just as fast but cannot be collision-safe: whatever separator is picked,
+/// a key may contain it, so `("a|b", "c")` and `("a", "b|c")` read as one tuple, as do `.Int(1)` and
+/// `.Text("1")` once both are text. Each pair is two rows the statement may legitimately write. Rows
+/// arrive here only after their shape and null keys are checked, so a tuple is always `keys.len()` wide.
+priv fn check_keys(b: BulkUpdate, mut seen: Map<Vec<Value>, u64>, r: u64) fails { BuildError } {
+    let tuple: Vec<Value> = []
+    for j in 0..b.keys.len() {
+        tuple.push(b.rows[r][j].clone())
+    }
+    match seen.lookup(tuple) {
+        .Some(other) => fail .DuplicateKeys { row: r, other, keys: tuple },
+        .None => seen.insert(tuple, r),
     }
 }

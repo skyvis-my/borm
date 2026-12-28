@@ -119,6 +119,7 @@ pub fn Plan.of(sql: str) -> Plan fails { PlanError } {
 
 /// First placeholder in `1..=params` that the statement never references.
 pub fn Plan.missing(p: Plan) -> Option<u64> {
+    if p.dense { return .None }
     let index: u64 = 1
     while index <= p.params {
         if !p.uses(index) { return .Some(index) }
@@ -322,14 +323,14 @@ priv fn mark(mut seen: [u64; 16], index: u64) {
 }
 
 priv fn is_dense(seen: [u64; 16], top: u64) -> bool {
-    let index: u64 = 1
-    while index <= top {
-        let word: u64 = (index - 1) / 64
-        let bit: u64 = (index - 1) % 64
-        if (seen[word] >> bit) & 1 == 0 {
-            return false
-        }
-        index += 1
+    // A full word represents 64 consecutive placeholders. Only the last
+    // partial word needs a mask, and a multiple of 64 needs no extra read.
+    let full = top / 64
+    for word in 0..full {
+        if seen[word] != std.u64.MAX { return false }
     }
-    true
+    let tail = top % 64
+    if tail == 0 { return true }
+    let mask = (1u64 << tail) - 1u64
+    (seen[full] & mask) == mask
 }

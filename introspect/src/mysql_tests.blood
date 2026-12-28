@@ -6,6 +6,8 @@ test "mysql catalog defaults hide migration metadata and explicit exclusions sur
     assert query.contains("_bloodflow_migrations")
     assert query.contains("_bloodflow_backfill_progress")
     assert query.contains("owner''s")
+    assert query.contains("'definitionSchema'")
+    assert query.contains("v.TABLE_SCHEMA")
     assert !mysql_query("", [], true)?.contains("_bloodflow_migrations")
 }
 
@@ -20,4 +22,96 @@ test "mysql model renders backtick names and auto increment" {
     assert ddl.contains("`order`")
     assert ddl.contains("`id` int unsigned")
     assert ddl.contains("AUTO_INCREMENT")
+}
+
+priv fn mysql_pulled(names: [str]) -> Set<str> {
+    let pulled = Set.new<str>()
+    for name in names {
+        pulled.insert(std.text.lower(name))
+    }
+    pulled
+}
+
+priv fn mysql_view_refusal(body: str, source: str, pulled: Set<str>) -> str {
+    let attempt = try mysql_unqualify(body, source, pulled)
+    let .Err(error) = attempt else {
+        return "unexpected success"
+    }
+    message(error)
+}
+
+test "mysql view bodies lose the source database on two and three part names" {
+    let pulled = mysql_pulled(["orders", "rich"])
+    let body = r"select `shopdb`.`o`.`id` AS `id`, `shopdb`.`o`.`total` AS `total`, `shopdb`.`orders`.`status` AS `status` from `shopdb`.`orders` `o` where (`shopdb`.`o`.`total` > 100)"
+    assert mysql_unqualify(body, "shopdb", pulled)? == r"select `o`.`id` AS `id`, `o`.`total` AS `total`, `orders`.`status` AS `status` from `orders` `o` where (`o`.`total` > 100)"
+    // MySQL reads a table name without regard to case, and a hand written model may leave the names bare.
+    assert mysql_unqualify(r"from `shopdb`.`ORDERS`", "shopdb", pulled)? == r"from `ORDERS`"
+    assert mysql_unqualify(r"select shopdb.o.id, shopdb.orders.status from shopdb.orders as o", "shopdb", pulled)? == r"select o.id, orders.status from orders as o"
+    // Nothing else about the body moves: a stored body is otherwise replayed as the server wrote it.
+    assert mysql_unqualify(r"from `shopdb` . `orders`", "shopdb", pulled)? == r"from `orders`"
+    assert mysql_unqualify(r"select id from orders where flag = 'shopdb'", "shopdb", pulled)? == r"select id from orders where flag = 'shopdb'"
+}
+
+test "mysql view normalization keeps literals, aliases and other databases" {
+    let pulled = mysql_pulled(["orders", "shopdb"])
+    let body = r"select 'from `shopdb`.`orders` it''s `x`' AS `note`, `authdb`.`users`.`name` AS `who`, `shopdb`.`o`.`id` AS `id` from `shopdb`.`orders` `o` join `authdb`.`users` on (`authdb`.`users`.`id` = `shopdb`.`o`.`uid`) where `note` = 'a\b'"
+    assert mysql_unqualify(body, "shopdb", pulled)? == r"select 'from `shopdb`.`orders` it''s `x`' AS `note`, `authdb`.`users`.`name` AS `who`, `o`.`id` AS `id` from `orders` `o` join `authdb`.`users` on (`authdb`.`users`.`id` = `o`.`uid`) where `note` = 'a\b'"
+    // A table in another database can carry this database's name, so the chain stays whole.
+    let nested = r"select `authdb`.`shopdb`.`id` AS `id` from `authdb`.`shopdb`"
+    assert mysql_unqualify(nested, "shopdb", pulled)? == nested
+    // An alias that spells another database keeps qualifying its own column.
+    assert mysql_unqualify(r"from `other`.`t` `other` where `other`.`c` = 1", "shopdb", pulled)? == r"from `other`.`t` `other` where `other`.`c` = 1"
+}
+
+test "mysql view definitions that cannot be retargeted are refused" {
+    let pulled = mysql_pulled(["orders"])
+    // An alias equal to the database name makes a two part name read as a qualified table or a column.
+    assert mysql_view_refusal(r"select `shopdb`.`total` from `shopdb`.`orders` `shopdb`", "shopdb", pulled).contains("alias equal to the database name")
+    // A table the pull excluded leaves the same question open.
+    assert mysql_view_refusal(r"from `shopdb`.`_bloodflow_migrations`", "shopdb", pulled).contains("no table for")
+    // Only case separates the name from the source database, so which database it reads is undecided.
+    assert mysql_view_refusal(r"from `ShopDb`.`orders`", "shopdb", pulled).contains("undecided")
+    // Without the database the model reports, a qualification cannot be told from a cross database read.
+    assert mysql_view_refusal(r"from `shopdb`.`orders`", "", pulled).contains("does not report")
+    assert mysql_view_refusal(r"select `shopdb`.`orders`.`id`.`x` from `shopdb`.`orders`", "shopdb", pulled).contains("three name parts")
+    assert mysql_view_refusal(r"from `shopdb`.`orders", "shopdb", pulled).contains("backtick name")
+    assert mysql_view_refusal(r"select 'x from `shopdb`.`orders`", "shopdb", pulled).contains("string literal")
+    // Whether a backslash ends a literal depends on the mode that printed it, so the body is refused.
+    assert mysql_view_refusal(r"select 'a\'b' from `shopdb`.`orders`", "shopdb", pulled).contains("sql_mode")
+}
+
+test "mysql rendered script replays a view with its source database removed" {
+    let model = """
+{"dialect":"mysql","tables":[
+ {"name":"orders","schema":"","kind":"table","columns":[{"name":"id","type":"int","nullable":false,"default":null},{"name":"uid","type":"int","nullable":true,"default":null}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]},
+ {"name":"users","schema":"","kind":"table","columns":[{"name":"id","type":"int","nullable":false,"default":null},{"name":"name","type":"varchar(64)","nullable":true,"default":null}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]},
+ {"name":"rich","schema":"","kind":"view","columns":[{"name":"id","type":"int","nullable":false,"default":null}],"primaryKey":[],"indexes":[],"foreignKeys":[],
+  "definition":"select `shopdb`.`o`.`id` AS `id`, `authdb`.`users`.`name` AS `who` from `shopdb`.`orders` `o` join `authdb`.`users` on (`authdb`.`users`.`id` = `shopdb`.`o`.`uid`);","definitionSchema":"shopdb"}
+]}
+"""
+    assert_valid(model)?
+    let statements = render_statements(model)?
+    let view = statements[statements.len() - 1]
+    assert view.starts_with("CREATE OR REPLACE VIEW `rich` AS ")
+    assert view.contains("from `orders` `o`")
+    assert view.contains("`o`.`id` AS `id`")
+    assert view.contains("join `authdb`.`users`")
+    assert !view.contains("shopdb`.`")
+    assert !view.contains(";")
+}
+
+test "mysql view without a reported source database is refused at render" {
+    let model = """
+{"dialect":"mysql","tables":[
+ {"name":"orders","schema":"","kind":"table","columns":[{"name":"id","type":"int","nullable":false,"default":null}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]},
+ {"name":"rich","schema":"","kind":"view","columns":[{"name":"id","type":"int","nullable":false,"default":null}],"primaryKey":[],"indexes":[],"foreignKeys":[],
+  "definition":"select `shopdb`.`orders`.`id` AS `id` from `shopdb`.`orders`"}
+]}
+"""
+    let rejected = try render(model)
+    let .Err(error) = rejected else {
+        assert false
+        return
+    }
+    assert message(error).contains("does not report")
 }

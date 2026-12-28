@@ -50,7 +50,7 @@ priv fn match_columns(source: Table, target: Table, renames: RenameMap) -> Colum
 }
 
 priv fn needs_backfill(column: Column) -> bool {
-    !column.nullable && column.default_sql.is_empty()
+    !column.nullable && column.default_sql.is_empty() && column.generated_sql.is_empty()
 }
 
 priv fn add_column(mut changes: Vec<Change>, dialect: Dialect, table: Table, column: Column) {
@@ -484,6 +484,9 @@ priv fn sqlite_rebuild_reasons(source: Table, target: Table, cols: ColumnMatchin
         if default_key(before) != default_key(after) {
             reasons.push("$label changes its DEFAULT, which SQLite cannot alter in place")
         }
+        if before.generated_sql != after.generated_sql {
+            reasons.push("$label changes its generated expression or storage mode")
+        }
         if is_auto(.SQLite, before) != is_auto(.SQLite, after) {
             reasons.push("$label changes AUTOINCREMENT, which SQLite only accepts in CREATE TABLE")
         }
@@ -492,6 +495,9 @@ priv fn sqlite_rebuild_reasons(source: Table, target: Table, cols: ColumnMatchin
     let backfill: Vec<str> = []
     for i in cols.added {
         let column = target.columns[i].clone()
+        if !column.generated_sql.is_empty() {
+            reasons.push("${target.name}.${column.name} is computed from the rebuilt row")
+        }
         if is_auto(.SQLite, column) {
             reasons.push("${target.name}.${column.name} is a new AUTOINCREMENT column, which SQLite only accepts in CREATE TABLE")
         }

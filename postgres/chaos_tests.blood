@@ -1,0 +1,33 @@
+namespace bf_postgres
+
+test "a saturated pool replaces only the discarded backend across repeated faults" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let p = Pool.open_reset(url_or_fail()?, pool.Config { max_size: 2 }, move Reset.Params)?
+        defer move p.close()
+        // Pin one healthy backend while the other slot repeatedly fails and reopens.
+        let steady = p.acquire()?
+        defer p.release(move steady)
+        let previous: u32 = 0
+        for i in 0u64..8u64 {
+            let victim = p.acquire()?
+            let pid = victim.pid()
+            let overflow: Option<Lease> = try p.acquire()
+            match move overflow {
+                .Some(extra) => p.discard(move extra),
+                .None => {}
+            }
+            let bad: Result<pg.QueryResult, pg.Error> = try victim.query_sql("SELECT 1 / 0", [])
+            p.discard(move victim)
+            assert pid != previous && pid != steady.pid()
+            previous = pid
+            assert bad is .Err(.Server(_))
+            assert p.stats().rejected_full == i + 1
+            assert p.stats().in_use == 1 && p.stats().idle == 0
+            assert p.broken == i + 1
+            assert i64_cell(steady.query_sql("SELECT 42", [])?, 0, 0)? == 42
+        }
+        assert i64_cell(p.query(Stmt.of("SELECT 7")?, [])?, 0, 0)? == 7
+        assert p.created == 10 && p.stats().idle == 1
+    }
+}

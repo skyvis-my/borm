@@ -237,9 +237,31 @@ pub fn snapshot_text(model: std.json.Value) -> str fails { Error } {
     rendered
 }
 
+/// SQLite's table_xinfo omits AUTOINCREMENT and can label a rowid alias nullable.
+/// Only the single INTEGER primary key can own this counter. Use the DDL tokens
+/// so a default string or comment mentioning the keyword does not opt a table in.
+priv fn sqlite_counter(table: std.json.Value) -> std.json.Value {
+    let keys = texts(get(table, "primaryKey"))
+    if keys.len() != 1 { return table.clone() }
+    let (_, tokens) = sql_parts_for(txt(table, "definition"), false)
+    if !tokens.contains("autoincrement") { return table.clone() }
+    let columns: Vec<std.json.Value> = []
+    for col in items(get(table, "columns")) {
+        if txt(col, "name") == keys[0] {
+            columns.push(with_fields(col, [("autoincrement", boolean(true)), ("nullable", boolean(false))]))
+        } else { columns.push(col.clone()) }
+    }
+    with_fields(table, [("columns", array(columns))])
+}
+
 pub fn live_schema(p: Project, url: str, history: bool) -> (std.json.Value, Vec<str>) needs { std.sys.Process } fails { Error } {
     let raw = bf_introspect.pull_excluding(p.dialect, url, "", [], true) catch { error => fail failure(bf_introspect.message(error)) }
     let doc = with_fields(document(raw, "database catalog")?, [("dialect", string(p.dialect))])
+    if p.dialect == "sqlite" || p.dialect == "d1" {
+        let tables: Vec<std.json.Value> = []
+        for table in items(get(doc, "tables")) { tables.push(sqlite_counter(table)) }
+        doc = with_fields(doc, [("tables", array(tables))])
+    }
     let excluded: Vec<str> = []
     if history { return (doc, excluded) }
     let ignore = texts(get(p.doc, "ignoreTables"))

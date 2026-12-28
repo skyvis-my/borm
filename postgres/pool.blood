@@ -3,7 +3,51 @@
 /// Every execution entry point (`exec`, `query`, `raw`, and the `*_sql` pair) takes a plain
 /// `pg.Conn`, so a call site either borrows a connection it already owns or leases one from a `Pool`.
 /// A lease carries the pool slot with it, so a connection cannot escape without being returned.
+///
+/// ## Session reset
+///
+/// Reuse hands the next borrower the same backend session the last one used. A borrower that ran
+/// `SET search_path = tenant7, public` would otherwise leave that path on the connection for whoever
+/// picks it up next, and the same goes for `SET ROLE`, open cursors, `LISTEN`, advisory locks,
+/// temporary tables and prepared statements. The pool therefore discards session state on the way
+/// back to the idle set, so a connection is clean *before* it is reusable rather than re-cleaned on
+/// every acquire. `Reset` picks what gets discarded, and `Pool.reset_failures` counts the times the
+/// discard itself failed and the connection was retired instead of pooled.
 namespace bf_postgres
+
+/// What a pool discards from a session before its connection goes back to the idle set.
+///
+/// The default is `Reset.All`, the full PostgreSQL session reset: a pool that hands one connection to
+/// many borrowers has no way to know what the last one changed, so it discards the previous session state.
+/// The lighter policies trade that guarantee for a cheaper release and are opt-in.
+///
+/// The reset runs only on a connection the health check already found idle: PostgreSQL refuses
+/// `DISCARD ALL` inside a transaction block, and a connection still holding a transaction is retired
+/// rather than reset. A reset that fails retires the connection too, so a session the pool could not
+/// clean is never handed on.
+@derive(Eq, Show)
+pub enum Reset {
+    /// Discard nothing: the next borrower inherits whatever the last one set. One less round trip per
+    /// release, and safe only where every borrower is trusted to leave the session alone, or where a
+    /// single owner drives the whole pool.
+    None,
+    /// `RESET ALL`: restore the default value of every run-time parameter, `search_path` included.
+    /// Costs one round trip and keeps the prepared cache warm, because the server keeps the statements
+    /// the client is caching. Does not close cursors, drop temp tables, `UNLISTEN`, release advisory
+    /// locks or revert `SET ROLE`.
+    Params,
+    /// `DISCARD ALL`: return the session to its initial state. Closes all cursors, reverts
+    /// `SET ROLE`/`SET SESSION AUTHORIZATION`, resets every parameter, deallocates every prepared
+    /// statement, unlistens, releases session advisory locks and drops temporary tables. One round
+    /// trip, and the prepared cache is emptied along with the server's.
+    All,
+    /// One caller-supplied statement, run as a simple query, for a reset the policies above do not
+    /// cover. The prepared cache is dropped after it succeeds: the pool cannot tell which prepared
+    /// statements the statement left behind, and forgetting them is the safe direction to err in.
+    /// A reset that fails retires the connection, so a mistyped statement costs a reconnect, not a
+    /// dirty session.
+    Custom(str),
+}
 
 /// Lease over one pooled connection and the `pool` slot it must return to.
 pub linear struct Lease {
@@ -15,21 +59,34 @@ pub linear struct Lease {
 pub linear struct Pool {
     priv inner: pool.Pool<pg.Conn>,
     priv url: str,
+    /// Session state discarded before a connection is handed to the next borrower.
+    pub reset: Reset,
     /// Connections this pool opened, as opposed to reused.
     pub created: u64,
     /// Connections retired rather than returned to the idle set.
     pub broken: u64,
+    /// Of those, the connections retired because the session reset failed.
+    pub reset_failures: u64,
 }
 
-/// Builds a pool for `url`. Connections open lazily, on an acquire that finds no idle one.
+/// Builds a pool for `url`, resetting each session in full (`Reset.All`) before reuse.
+///
+/// Connections open lazily, on an acquire that finds no idle one.
 pub fn Pool.open(url: str, config: pool.Config) -> Pool fails { pool.Error } {
+    Pool.open_reset(url, config, move Reset.All)?
+}
+
+/// Builds a pool for `url` under an explicit session-reset `policy`. See `Reset`.
+pub fn Pool.open_reset(url: str, config: pool.Config, move policy: Reset) -> Pool fails { pool.Error } {
     let inner: pool.Pool<pg.Conn> = pool.Pool.new(config)?
-    Pool { inner, url: url.clone(), created: 0, broken: 0 }
+    Pool { inner, url: url.clone(), reset: policy, created: 0, broken: 0, reset_failures: 0 }
 }
 
 /// Checks out a connection, opening one when the idle set is empty.
 ///
-/// Fails with `pool.Error.Full` at capacity and `pool.Error.Closed` once the pool is closed.
+/// Fails with `pool.Error.Full` at capacity and `pool.Error.Closed` once the pool is closed. A
+/// connection taken from the idle set has already been reset for this borrower (`Reset`); one the pool
+/// opens has never been used at all.
 pub fn Pool.acquire(mut p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
     match move p.inner.acquire(std.perf.now_ns())? {
         .Reused{ value, ticket } => Lease { conn: move value, ticket: move ticket },
@@ -49,7 +106,8 @@ pub fn Pool.acquire(mut p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.
     }
 }
 
-/// Runs `body` on a leased connection and returns it, retiring the connection if `body` failed.
+/// Runs `body` on a leased connection and returns it, resetting the session for the next borrower, or
+/// retiring the connection if `body` failed.
 pub fn Pool.with<T, E>(mut p: Pool, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error, E } {
     let lease: Lease = p.acquire()?
     let healthy: bool = false
@@ -62,11 +120,15 @@ pub fn Pool.with<T, E>(mut p: Pool, body: |mut pg.Conn| -> T from { body } fails
 }
 
 /// Hands a lease back, keeping the connection for reuse while it is usable.
+///
+/// The pool applies the configured reset policy before making the connection available. A reset that fails retires the connection instead.
 pub fn Pool.release(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll } {
     p.ret(move lease, true)
 }
 
 /// Hands a lease back and retires its connection, so nothing further runs on it.
+///
+/// No reset runs: the connection is closed rather than pooled, so its session state is already gone.
 pub fn Pool.discard(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll } {
     p.ret(move lease, false)
 }
@@ -75,31 +137,77 @@ pub fn Pool.discard(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys
 ///
 /// This is the entry point for a lease whose work stopped in a cancellation or a deadline: the verdict
 /// decides reuse or retirement, so the caller does not have to read driver state itself. A probe round
-/// trip runs, so the connection is not returned to the idle set while it is still half-read.
+/// trip runs, so the connection is not returned to the idle set while it is still half-read. A
+/// connection the probe found reusable is then reset like any other release, and a reset that fails
+/// retires it: the verdict comes back `Health.Unreachable`, because the next borrower will not get it.
 pub fn Pool.settle(mut p: Pool, move lease: Lease) -> Health needs { std.sys.Net, std.sys.Poll } {
     let Lease { conn, ticket } = move lease
     let verdict: Health = probe(mut conn)
-    let usable: bool = verdict.is_reusable()
-    if !usable { p.broken += 1 }
-    p.stow(move ticket, move conn, usable)
-    verdict
+    let kept: bool = p.stow(move ticket, move conn, verdict.is_reusable())
+    if verdict is .Reusable && !kept { .Unreachable } else { verdict }
 }
 
-/// Returns the pool slot, keeping the connection only while it is usable without a round trip.
+/// Check local health before attempting a reset.
 priv fn Pool.ret(mut p: Pool, move lease: Lease, healthy: bool) needs { std.sys.Net, std.sys.Poll } {
     let Lease { conn, ticket } = move lease
     let usable: bool = healthy && health_of(conn).is_reusable()
-    if !usable { p.broken += 1 }
-    p.stow(move ticket, move conn, usable)
+    let _ = p.stow(move ticket, move conn, usable)
 }
 
-/// Returns the pool slot, closing the connection when it is unhealthy or when the pool has no room
-/// left for it.
-priv fn Pool.stow(mut p: Pool, move ticket: pool.LeaseTicket, move conn: pg.Conn, usable: bool) needs { std.sys.Net, std.sys.Poll } {
-    let spill: Option<pg.Conn> = p.inner.release_if_healthy(move ticket, move conn, usable, std.perf.now_ns())
+/// Returns the pool slot, closing the connection when the health verdict or the session reset says it
+/// is no fit to hand on, or when the pool has no room left for it.
+///
+/// Every connection that reaches the idle set passes through here, so this is where the reset policy
+/// is applied: `usable` already means no transaction is open, which is what PostgreSQL requires of
+/// `DISCARD ALL`. A connection going back to a closed pool is never handed to anyone, so it is not
+/// cleaned first. True when the connection was pooled.
+priv fn Pool.stow(mut p: Pool, move ticket: pool.LeaseTicket, move conn: pg.Conn, usable: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let kept: bool = if usable && p.is_open() { p.wipe(mut conn) } else { usable }
+    if !kept { p.broken += 1 }
+    let spill: Option<pg.Conn> = p.inner.release_if_healthy(move ticket, move conn, kept, std.perf.now_ns())
     match move spill {
         .Some(spilled) => pg.Conn.close(move spilled),
         .None => ()
+    }
+    kept
+}
+
+/// Discards the previous borrower's session state under this pool's policy. False retires `conn`, and
+/// is the only way `reset_failures` grows.
+priv fn Pool.wipe(mut p: Pool, mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let clean: bool = reset_session(mut conn, p.reset) && health_of(conn).is_reusable()
+    if !clean { p.reset_failures += 1 }
+    clean
+}
+
+/// Runs the session reset `policy` prescribes on a connection the caller owns outright, reporting
+/// whether the server accepted it. See `Reset`.
+///
+/// The statement travels over the simple query protocol, which is what keeps the client's prepared
+/// cache honest: the driver reads the command tag and drops the cache entries the server just
+/// discarded, so a subsequent `exec` re-prepares instead of binding to a statement that is gone.
+/// `Reset.Params` takes the other branch of that rule — the server keeps its statements, so the client
+/// keeps naming them. `Reset.Custom` is the case neither branch can settle by tag alone, so its cache
+/// is dropped explicitly after the statement succeeds.
+pub fn reset_session(mut conn: pg.Conn, policy: Reset) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match policy {
+        .None => true,
+        .Params => reset_stmt(mut conn, "RESET ALL"),
+        .All => reset_stmt(mut conn, "DISCARD ALL"),
+        .Custom(sql) => {
+            let done: bool = reset_stmt(mut conn, sql)
+            if done { clear_cache(mut conn) }
+            done
+        }
+    }
+}
+
+/// One reset round trip: true when the statement came back without a server or socket error.
+priv fn reset_stmt(mut conn: pg.Conn, sql: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let made: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut conn, sql)
+    match move made {
+        .Ok(_) => true,
+        .Err(_) => false
     }
 }
 
@@ -123,9 +231,7 @@ pub fn Pool.evict(mut p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll } {
 
 /// Closes the pool and every connection it still holds.
 pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
-    let Pool { inner, url, created, broken } = move p
-    let summary: str = "${url} opened=${created} retired=${broken}"
-    let _ = summary
+    let Pool { inner, url: _, reset: _, created: _, broken: _, reset_failures: _ } = move p
     close_all(move inner.close())
     close_all(move inner.into_idle())
 }

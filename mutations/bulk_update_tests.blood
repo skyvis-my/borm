@@ -83,6 +83,54 @@ test "a bulk update checks every row against the table" {
     assert writes_key.err() == .Some(BuildError.DuplicateColumn { column: "id" })
 }
 
+test "two rows naming the same key are refused rather than racing inside one CASE" {
+    let b = BulkUpdate {
+        table: users()
+        keys: ["id"]
+        cols: ["nick"]
+        rows: [
+            [Value.Int(1), Value.Text("a")],
+            [Value.Int(2), Value.Text("b")],
+            [Value.Int(1), Value.Text("c")],
+        ]
+    }
+    let dup = BuildError.DuplicateKeys { row: 2, other: 0, keys: [Value.Int(1)] }
+    assert (try b.build(.Postgres)).err() == .Some(dup.clone())
+    assert (try b.build(.Mysql)).err() == .Some(dup.clone())
+    assert (try b.build(.Sqlite)).err() == .Some(dup.clone())
+    assert (try b.build_upto(.Postgres, 3)).err() == .Some(dup.clone())
+}
+
+test "rows that only a joined key would confuse are distinct rows" {
+    let split = BulkUpdate {
+        table: users()
+        keys: ["email", "nick"]
+        cols: ["score"]
+        rows: [
+            [Value.Text("a|b"), Value.Text("c"), Value.Float(1.0)],
+            [Value.Text("a"), Value.Text("b|c"), Value.Float(2.0)],
+            [Value.Text("a|b"), Value.Text("c"), Value.Float(3.0)],
+        ]
+    }
+    assert (try split.build(.Postgres)).err() == .Some(BuildError.DuplicateKeys { row: 2, other: 0, keys: [Value.Text("a|b"), Value.Text("c")] })
+    let kept = BulkUpdate { rows: [[Value.Text("a|b"), Value.Text("c"), Value.Float(1.0)], [Value.Text("a"), Value.Text("b|c"), Value.Float(2.0)]], ..split }
+    assert kept.build(.Postgres)?.binds == [Value.Text("a|b"), Value.Text("c"), Value.Text("a"), Value.Text("b|c"), Value.Float(1.0), Value.Float(2.0)]
+    let kinds = BulkUpdate {
+        table: anonymous()
+        keys: ["k"]
+        cols: ["v"]
+        rows: [
+            [Value.Int(1), Value.Text("a")],
+            [Value.Text("1"), Value.Text("b")],
+            [Value.Float(1.0), Value.Text("c")],
+            [Value.Decimal("1"), Value.Text("d")],
+            [Value.Bool(true), Value.Text("e")],
+        ]
+    }
+    assert kinds.chunks_upto(.Postgres, 6)?.len() == 2
+    assert (try BulkUpdate { rows: [[Value.Int(1), Value.Text("f")], [Value.Text("1"), Value.Text("g")], [Value.Int(1), Value.Text("h")]], ..kinds }.build(.Postgres)).err() == .Some(BuildError.DuplicateKeys { row: 2, other: 0, keys: [Value.Int(1)] })
+}
+
 test "a batch over a table without declared columns is rendered as given" {
     let q = BulkUpdate { table: anonymous(), keys: ["k"], cols: ["v"], rows: [[Value.Int(1), Value.Json("{}")]] }
     assert q.build(.Postgres)?.sql == "UPDATE \"audit\" SET \"v\" = CASE WHEN \"k\" = $1 THEN $2 ELSE \"v\" END WHERE \"k\" = $1"
@@ -111,4 +159,32 @@ test "a batch is split under a bind ceiling, each chunk standing on its own" {
     assert my[0].binds.len() == 10
     let tight = try b.chunks_upto(.Postgres, 2)
     assert tight.err() == .Some(BuildError.ChunkTooSmall { row_binds: 3, limit: 2 })
+}
+
+test "a duplicate that only shows up across chunks is refused before any chunk is cut" {
+    let distinct = BulkUpdate {
+        table: users()
+        keys: ["id"]
+        cols: ["nick"]
+        rows: [
+            [Value.Int(1), Value.Text("a")],
+            [Value.Int(2), Value.Text("b")],
+            [Value.Int(3), Value.Text("c")],
+        ]
+    }
+    assert distinct.chunks_upto(.Postgres, 6)?.len() == 1
+    let spread = BulkUpdate {
+        rows: [
+            [Value.Int(1), Value.Text("a")],
+            [Value.Int(2), Value.Text("b")],
+            [Value.Int(3), Value.Text("c")],
+            [Value.Int(1), Value.Text("d")],
+        ],
+        ..distinct
+    }
+    let dup = BuildError.DuplicateKeys { row: 3, other: 0, keys: [Value.Int(1)] }
+    assert (try spread.chunks(.Postgres)).err() == .Some(dup.clone())
+    assert (try spread.chunks_upto(.Postgres, 6)).err() == .Some(dup.clone())
+    assert (try spread.chunks_upto(.Mysql, 6)).err() == .Some(dup.clone())
+    assert (try spread.chunks_upto(.Postgres, 1)).err() == .Some(dup.clone())
 }

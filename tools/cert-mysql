@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Invoked only by tools/with-mysql. Tables are scoped to one connection.
+set -euo pipefail
+[[ "${MYSQL_UNIX_PORT:-}" == /tmp/borm-mysql.*/mysql.sock && "$MYSQL_DATABASE" == borm ]]
+client=(mysql --no-defaults --protocol=SOCKET --socket="$MYSQL_UNIX_PORT" -uroot -NB borm)
+sql=$(sed -n 's/^pub const by_email_mysql: str = r"\([^"]*\)"$/\1/p' build/cert-mysql/mysql.blood)
+[[ "$sql" == 'SELECT id, email FROM users WHERE email = ?' ]]
+result=$("${client[@]}" <<SQL
+SELECT VERSION(), @@skip_networking;
+CREATE TEMPORARY TABLE users(id bigint primary key, email varchar(64));
+CREATE TEMPORARY TABLE orders(id bigint primary key, owner bigint, INDEX(owner));
+INSERT INTO users VALUES (42,'a@example.test'), (43,'b@example.test');
+INSERT INTO orders VALUES (1,42),(2,42);
+PREPARE borm_lookup FROM '$sql';
+SET @email = 'b@example.test';
+EXECUTE borm_lookup USING @email;
+DEALLOCATE PREPARE borm_lookup;
+SELECT u.id, COUNT(o.id), COALESCE(GROUP_CONCAT(o.id ORDER BY o.id), 'empty')
+  FROM users u LEFT JOIN orders o ON u.id=o.owner GROUP BY u.id ORDER BY u.id;
+SELECT id FROM users WHERE id=42 UNION ALL SELECT id FROM orders WHERE id < 3 ORDER BY id;
+SQL
+)
+[[ "${result%%$'\n'*}" == 8.0.*$'\t1' ]]
+expected=$'43\tb@example.test\n42\t2\t1,2\n43\t0\tempty\n1\n2\n42'
+if [[ "${result#*$'\n'}" != "$expected" ]]; then
+    printf 'Unexpected MySQL result:\n%s\n' "$result" >&2
+    exit 1
+fi
+if diagnostic=$("${client[@]}" -e 'SELECT absent_column FROM (SELECT 1 AS present) AS sample' 2>&1); then
+    echo 'Invalid projection unexpectedly succeeded' >&2
+    exit 1
+fi
+[[ "$diagnostic" == *'ERROR 1054'* ]]
+echo 'MySQL generated lookup, grouped children, UNION ALL and unknown-column diagnostic passed'

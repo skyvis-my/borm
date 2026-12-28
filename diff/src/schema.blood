@@ -359,6 +359,15 @@ priv fn named(value: std.json.Value, where: str) -> Vec<Named> fails { Error } {
     out
 }
 
+priv fn generated_clause(raw: std.json.Value) -> str fails { Error } {
+    let generated = pick(raw, ["generated"])
+    if generated.is_null() { return "" }
+    let expression = nullable_string(pick(generated, ["expression", "as"]), "generated expression")?
+    let mode = std.text.upper(nullable_string(pick(generated, ["mode", "kind"]), "generated mode")?)
+    if expression.trim().is_empty() || (mode != "STORED" && mode != "VIRTUAL") { fail invalid("invalid generated column") }
+    "GENERATED ALWAYS AS ($expression) $mode"
+}
+
 priv fn read_column(raw: std.json.Value, where: str, dialect: Dialect) -> Column fails { Error } {
     if raw.as_str() is .Some(text) {
         let parts = std.text.split_whitespace(text)
@@ -395,7 +404,7 @@ priv fn read_column(raw: std.json.Value, where: str, dialect: Dialect) -> Column
         declared: declared,
         nullable: nullable,
         default_sql: default_value(dialect, pick(raw, ["default", "defaultValue"]), "$where.\"default\"")?,
-        generated_sql: if dialect == .MySQL { mysql_generated(raw)? } else { "" },
+        generated_sql: if dialect == .Postgres { "" } else { generated_clause(raw)? },
         auto_increment: read_bool(pick(raw, ["autoIncrement", "autoincrement", "auto_increment", "identity"]), "$where.\"autoIncrement\"", false)?,
     }
 }
@@ -712,6 +721,10 @@ priv fn read_table(raw: std.json.Value, where: str, dialect: Dialect, mapped_nam
         }
     }
     for column in columns {
+        if dialect == .SQLite && !column.generated_sql.is_empty() &&
+           (column.auto_increment || !column.default_sql.is_empty() || primary.columns.contains(column.name)) {
+            fail invalid("generated column '$name.${column.name}' cannot have a default, AUTOINCREMENT or PRIMARY KEY")
+        }
         if !column.auto_increment {
             continue
         }

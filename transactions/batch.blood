@@ -38,7 +38,8 @@ pub fn OptSlot.index<T>(s: OptSlot<T>) -> u64 { s.at }
 /// A batch fixes the scope up front, so every statement added to it is rendered the same way:
 /// `$1, $2, ...` on PostgreSQL, `?1, ?2, ...` on SQLite and D1, binds in positional order. The scope
 /// also fixes where they run, so a batch built from a transaction scope joins that transaction and a
-/// batch built from `Scope.conn()` is submitted on its own.
+/// batch built from `Scope.conn()` is submitted on its own. A batch inherits the scope's generation
+/// token too, so one built inside a transaction is refused at `Batch.run` after that transaction ends.
 ///
 /// A batch writes no `BEGIN`, `COMMIT` or `SAVEPOINT` of its own: it is one submission, and the
 /// backend decides how a submission is bracketed. Call `Batch.envelope` when the envelope itself has
@@ -231,12 +232,17 @@ pub fn BatchResults.scope(r: BatchResults) -> Scope { r.scope }
 
 /// Rows returned by one slot, undecoded.
 pub fn BatchResults.rows_out(r: BatchResults, slot: u64) -> sql.Rows fails { Error, sql.Error } {
-    slot_rows(r, slot, sql.BatchKind.Query)?
+    check_slot(r, slot, sql.BatchKind.Query)?
+    match r.outs[slot] {
+        .Rows { rows } => rows.clone(),
+        .Exec { .. } => fail sql.Error.Decode,
+    }
 }
 
 /// Affected rows for an `exec` slot.
 pub fn BatchResults.exec(r: BatchResults, slot: ExecSlot) -> i64 fails { Error } {
-    match take_out(r, slot.index(), sql.BatchKind.Exec)? {
+    check_slot(r, slot.index(), sql.BatchKind.Exec)?
+    match r.outs[slot.index()] {
         .Exec { changes } => changes,
         .Rows { rows } => rows.len().to_i64(),
     }
@@ -244,33 +250,47 @@ pub fn BatchResults.exec(r: BatchResults, slot: ExecSlot) -> i64 fails { Error }
 
 /// Every decoded row for a `query_all` or `returning_all` slot.
 pub fn BatchResults.rows<T: sql.Row>(r: BatchResults, slot: RowsSlot<T>) -> Vec<T> fails { Error, sql.Error } {
-    let rows: sql.Rows = slot_rows(r, slot.at, sql.BatchKind.Query)?
-    decode_rows<T>(rows)?
+    check_slot(r, slot.at, sql.BatchKind.Query)?
+    match r.outs[slot.at] {
+        .Rows { rows } => decode_rows<T>(rows)?,
+        .Exec { .. } => fail sql.Error.Decode,
+    }
 }
 
 /// The one decoded row for a `query_one` or `returning_one` slot.
 pub fn BatchResults.one<T: sql.Row>(r: BatchResults, slot: OneSlot<T>) -> T fails { Error, sql.Error } {
-    exactly_one(BatchResults.rows<T>(r, RowsSlot<T> { at: slot.at })?)?
+    check_slot(r, slot.at, sql.BatchKind.Query)?
+    match r.outs[slot.at] {
+        .Rows { rows } => decode_one<T>(rows)?,
+        .Exec { .. } => fail sql.Error.Decode,
+    }
 }
 
 /// At most one decoded row for a `query_opt` or `returning_opt` slot.
 pub fn BatchResults.opt<T: sql.Row>(r: BatchResults, slot: OptSlot<T>) -> Option<T> fails { Error, sql.Error } {
-    let rows: Vec<T> = BatchResults.rows<T>(r, RowsSlot<T> { at: slot.at })?
-    if rows.len() == 0u64 { return Option.None }
-    Option.Some(exactly_one(rows)?)
+    check_slot(r, slot.at, sql.BatchKind.Query)?
+    match r.outs[slot.at] {
+        .Rows { rows } => decode_opt<T>(rows)?,
+        .Exec { .. } => fail sql.Error.Decode,
+    }
 }
 
 /// The one scalar value for a slot that must hold a single row of a single column.
 pub fn BatchResults.scalar<T: sql.FromVal>(r: BatchResults, slot: OneSlot<T>) -> T fails { Error, sql.Error } {
-    let rows: sql.Rows = slot_rows(r, slot.at, sql.BatchKind.Query)?
-    one_cell<T>(rows)?
+    check_slot(r, slot.at, sql.BatchKind.Query)?
+    match r.outs[slot.at] {
+        .Rows { rows } => one_cell<T>(rows)?,
+        .Exec { .. } => fail sql.Error.Decode,
+    }
 }
 
 /// At most one scalar value for a slot that may hold no row at all.
 pub fn BatchResults.scalar_opt<T: sql.FromVal>(r: BatchResults, slot: OptSlot<T>) -> Option<T> fails { Error, sql.Error } {
-    let rows: sql.Rows = slot_rows(r, slot.at, sql.BatchKind.Query)?
-    if rows.len() == 0u64 { return Option.None }
-    Option.Some(one_cell<T>(rows)?)
+    check_slot(r, slot.at, sql.BatchKind.Query)?
+    match r.outs[slot.at] {
+        .Rows { rows } => if rows.len() == 0 { .None } else { .Some(one_cell<T>(rows)?) },
+        .Exec { .. } => fail sql.Error.Decode,
+    }
 }
 
 /// Release the results without reading every slot.
@@ -279,19 +299,12 @@ pub fn BatchResults.discard(move r: BatchResults) {
     outs.clear()
 }
 
-priv fn slot_rows(r: BatchResults, at: u64, want: sql.BatchKind) -> sql.Rows fails { Error, sql.Error } {
-    result_rows(take_out(r, at, want)?)?
-}
-
-/// Read one slot out of the submission, refusing a slot whose shape does not match the accessor:
-/// `BatchKind.Exec` for a change count, anything else for a row-returning slot.
-priv fn take_out(r: BatchResults, at: u64, want: sql.BatchKind) -> sql.BatchOut fails { Error } {
+/// Validate without cloning the payload. Only rows_out needs an owned copy.
+priv fn check_slot(r: BatchResults, at: u64, want: sql.BatchKind) fails { Error } {
     if at >= r.outs.len() { fail Error.BadSlot { at, len: r.outs.len() } }
-    let got: sql.BatchOut = r.outs[at].clone()
-    let got_kind: sql.BatchKind = match got {
-        .Exec { changes: _ } => sql.BatchKind.Exec,
-        .Rows { rows: _ } => want,
+    let got = match r.outs[at] {
+        .Exec { .. } => sql.BatchKind.Exec,
+        .Rows { .. } => sql.BatchKind.Query,
     }
-    if got_kind != want { fail Error.KindMismatch { at, want, got: got_kind } }
-    got
+    if got != want { fail Error.KindMismatch { at, want, got } }
 }

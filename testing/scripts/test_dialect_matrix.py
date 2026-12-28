@@ -35,7 +35,7 @@ class PlanMode(unittest.TestCase):
         self.assertEqual(report["mode"], "plan")
         self.assertEqual(report["counts"][dm.PASS], 0)
         self.assertEqual(report["counts"][dm.FAIL], 0)
-        self.assertEqual(report["counts"][dm.UNVERIFIED], len(report["_results"]))
+        self.assertEqual(report["counts"][dm.UNVERIFIED] + report["counts"][dm.NA], len(report["_results"]))
 
     def test_plan_covers_every_cell(self):
         expected = sum(len(row) for row in dm.MATRIX.values())
@@ -48,25 +48,25 @@ class StandinAndUnmapped(unittest.TestCase):
         self.report = dm.build(all_pass(), dm.DIALECTS, tuple(dm.MATRIX))
         self.by = verdicts(self.report)
 
-    def test_green_runner_does_not_book_d1_standins(self):
-        standin = [r for r in self.report["_results"] if r.basis == dm.STANDIN]
-        self.assertTrue(standin, "the matrix lost its D1 stand-in cells")
-        for res in standin:
-            self.assertEqual(res.verdict, dm.UNVERIFIED, f"{res.dialect}:{res.capability}")
-            self.assertTrue(any("stand-in" in reason for reason in res.reasons))
+    def test_applicability_is_explicit_and_only_excludes_runtime_mismatches(self):
+        expected = {(d, c) for d in ("postgres", "sqlite", "mysql")
+                    for c in ("worker_binding", "wasm_build")} | {("d1", "native_example")}
+        self.assertEqual(len(self.by), 72)
+        self.assertEqual({k for k, v in self.by.items() if v == dm.NA}, expected)
+        for r in self.report["_results"]:
+            if r.basis == dm.NA:
+                self.assertFalse(r.invocations)
+                self.assertTrue(r.reasons)
+            else:
+                self.assertEqual(r.verdict, dm.PASS)
 
-    def test_unmapped_cells_are_unverified_not_unsupported(self):
-        unmapped = [r for r in self.report["_results"] if r.basis == dm.UNMAPPED]
-        self.assertTrue(unmapped)
-        for res in unmapped:
-            self.assertEqual(res.verdict, dm.UNVERIFIED)
-            self.assertEqual(res.invocations, [])
-            self.assertTrue(res.reasons)
-
-    def test_no_verdict_word_is_outside_the_vocabulary(self):
-        words = {r.verdict for r in self.report["_results"]}
-        self.assertTrue(words <= {dm.PASS, dm.FAIL, dm.UNVERIFIED}, words)
-        self.assertNotIn("unsupported", json.dumps(self.report["_results"][0].to_json()))
+    def test_unmapped_and_standin_do_not_invoke_make(self):
+        runner = all_pass()
+        for basis in (dm.STANDIN, dm.UNMAPPED):
+            cell = dm.Cell("x", "subject", ("native",), basis)
+            verdict, _, calls = dm.certify(cell, runner, {"native"}, plan=False)
+            self.assertEqual((verdict, calls), (dm.UNVERIFIED, []))
+        self.assertFalse(runner.calls)
 
 
 class LiveEvidence(unittest.TestCase):
@@ -115,7 +115,7 @@ class LiveEvidence(unittest.TestCase):
         report = dm.build(runner, dm.DIALECTS, tuple(dm.MATRIX))
         self.assertEqual([c for c in runner.calls if c[0] == "make"], [])
         self.assertEqual(report["counts"][dm.PASS], 0)
-        self.assertEqual(report["counts"][dm.UNVERIFIED], len(report["_results"]))
+        self.assertEqual(report["counts"][dm.UNVERIFIED] + report["counts"][dm.NA], len(report["_results"]))
         self.assertTrue(all("PATH" in " ".join(r.reasons) for r in report["_results"]
                             if r.basis == dm.LIVE))
 
@@ -125,7 +125,7 @@ class CertifyUnit(unittest.TestCase):
         cell = dm.live("x", "subject", ("no-such-target",))
         verdict, reasons, invocations = dm.certify(cell, all_pass(), {"native"}, plan=False)
         self.assertEqual(verdict, dm.UNVERIFIED)
-        self.assertEqual(len(invocations), 1)
+        self.assertEqual(len(invocations), 0)
         self.assertTrue(any("no-such-target" in reason for reason in reasons))
 
     def test_command_that_never_ran_is_not_a_pass(self):
@@ -150,6 +150,11 @@ class FakeOnce:
 
 
 class SelfCheck(unittest.TestCase):
+    def test_partial_evidence_is_refused(self):
+        res = dm.Result("d1", "version_probe", "subject", ("first", "second"), dm.ENGINE, "",
+                        verdict=dm.PASS, invocations=[dm.Invocation(("make", "first"), returncode=0)])
+        self.assertTrue(dm.self_check([res]))
+
     def test_fabricated_pass_is_refused(self):
         res = dm.Result("sqlite", "ordered_binds", "subject", ("native",), dm.LIVE, "",
                         verdict=dm.PASS)
@@ -215,11 +220,11 @@ class Output(unittest.TestCase):
                 payload = json.loads(raw)
                 self.assertEqual(payload["mode"], "plan" if plan else "run")
                 self.assertEqual(len(payload["cells"]), payload["counts"][dm.PASS]
-                                 + payload["counts"][dm.FAIL] + payload["counts"][dm.UNVERIFIED])
+                                 + payload["counts"][dm.FAIL] + payload["counts"][dm.UNVERIFIED] + payload["counts"][dm.NA])
                 self.assertNotIn("_results", payload)
                 for cell in payload["cells"]:
-                    self.assertIn(cell["verdict"], (dm.PASS, dm.FAIL, dm.UNVERIFIED))
-                    self.assertIn(cell["evidence_basis"], (dm.LIVE, dm.STANDIN, dm.UNMAPPED))
+                    self.assertIn(cell["verdict"], (dm.PASS, dm.FAIL, dm.UNVERIFIED, dm.NA))
+                    self.assertIn(cell["evidence_basis"], (dm.LIVE, dm.ENGINE, dm.NA, dm.STANDIN, dm.UNMAPPED))
                 self.assertIn("| capability |", md)
                 self.assertIn("## Not claimed", md)
 
@@ -229,7 +234,7 @@ class Output(unittest.TestCase):
         d1 = [c for c in payload["cells"] if c["dialect"] == "d1"]
         self.assertTrue(d1)
         for cell in d1:
-            if cell["evidence_basis"] != dm.LIVE:
+            if cell["evidence_basis"] in (dm.STANDIN, dm.UNMAPPED):
                 self.assertEqual(cell["verdict"], dm.UNVERIFIED, cell["capability"])
                 self.assertNotIn(f"d1 / `{cell['capability']}`", md.split("## Not claimed")[0])
         self.assertNotIn("sqlite-standin] pass", md.replace("-", ""))
@@ -240,6 +245,17 @@ class Output(unittest.TestCase):
         self.assertIn("### sqlite / roundtrip_snapshots - fail", md)
         self.assertIn("exit 1", md)
         self.assertIn('"snapshots"', raw)
+
+    def test_toolchain_prefix_collision_fails_even_when_all_targets_pass(self):
+        code, raw, _ = self.run_main(all_pass(toolchain="blood 0.0.250"))
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(raw)["toolchain"]["matches"])
+
+    def test_engine_only_evidence_stays_separate(self):
+        code, raw, md = self.run_main(all_pass(), ["--only", "sqlite:version_probe"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(raw)["passed_by_basis"], {dm.LIVE: 0, dm.ENGINE: 1})
+        self.assertIn("pass (engine-only)", md)
 
     def test_only_flag_narrows_the_invoked_targets(self):
         runner = all_pass()

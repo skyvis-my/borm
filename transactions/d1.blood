@@ -51,12 +51,17 @@ pub fn D1.statement(d: D1, move q: Sql) -> D1Statement fails { Error } {
 /// The batch as D1 batch elements, ready for one `batch()` call.
 ///
 /// Fails `Error.EmptyBatch` on a batch with nothing in it, `Error.TooManyStatements` or
-/// `Error.TooManyBinds` when the submission would not fit the binding, and
+/// `Error.TooManyBinds` when the submission would not fit the binding,
+/// `Error.ExportInTx { tx_id }` for a batch built inside a transaction, and
 /// `Error.TxControlInBatch { at }` for a statement that tries to open, close or nest a
 /// transaction inside the submission: D1 hands the engine one call and decides the bracketing itself,
-/// so atomicity comes from the batch and `BEGIN` is not available as a statement.
+/// so atomicity comes from the batch and `BEGIN` is not available as a statement. A batch carrying
+/// `TxScope.In(id)` is refused even though none of its statements is transaction control, because the
+/// id routes it into a transaction D1 never opened, and `Error.TxControlInBatch` would only catch the
+/// envelope it was written with.
 pub fn Batch.to_d1(move b: Batch) -> Vec<D1Statement> fails { Error } {
     let Batch { scope, ops, tail, head: _ } = move b
+    if scope.tx is .In(tx_id) { fail Error.ExportInTx { tx_id } }
     for op in tail { ops.push(op.clone()) }
     Scope.check_submission(scope, ops.view_of())?
     let out: Vec<D1Statement> = Vec.with_capacity<D1Statement>(ops.len())

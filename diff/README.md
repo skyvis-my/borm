@@ -77,6 +77,15 @@ with it. A table that declares `"triggers"` therefore only rebuilds when the new
 re-declares each one under the same name; the plan then recreates them in `post`. A trigger
 the plan does not recreate fails the plan instead of quietly disappearing.
 
+When a SQLite rebuild retains an `AUTOINCREMENT` key, the staging table inherits
+the last allocated ID before rows are copied. This preserves IDs that were allocated
+and then deleted, even if the table is empty. SQLite recomputes generated columns
+from their expressions during the copy. A missing expression stops SQL generation.
+
+PostgreSQL creates an owned sequence in the table's schema and quotes both names
+when looking up or dropping it. The planner creates primary keys and unique indexes
+before attaching foreign keys that depend on them.
+
 Drops, narrowing conversions, casts, lost keys and sequence removals carry destructive
 flags. Assigning a default or setting `NOT NULL` carries no data-loss flag. A required
 column without a default needs the caller to backfill values before enforcement.
@@ -112,7 +121,12 @@ and `--snapshot-out`.
 
 Before a rebuild starts, `bf_diff_sqlite` also reads `sqlite_master` for triggers the live
 database actually holds, so a trigger that arrived through custom SQL blocks the swap too.
-If the catalog cannot be read, the rebuild stops. CLI pushes and generated
+If the catalog cannot be read, the rebuild stops. If the embedded driver rejects
+the staging rename because other tables have triggers, the applier temporarily
+drops those triggers inside the transaction and restores their catalog definitions
+immediately after the rename. A failed rename or restoration rolls back the rebuild.
+
+CLI pushes and generated
 SQLite migrations refuse to replace a table with live triggers. Use a custom
 migration that explicitly drops and recreates them around the swap.
 

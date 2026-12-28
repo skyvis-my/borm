@@ -77,6 +77,7 @@ pub struct WorkloadSpec {
 @derive(std.Json)
 pub struct Manifest {
     pub tool: str,
+    pub arm_order: str,
     pub git_sha: str,
     pub blood: str,
     pub postgres: str,
@@ -156,12 +157,14 @@ priv fn matrix(pool: sql.pg.Pool, cfg: Config) -> Matrix needs {
     }
     let workloads = Workload.all()
     let arms = Adapter.measured()
+    if arms.len() != 5 { fail BenchError.Config("balanced schedule requires five arms") }
     let total = cfg.warmup + cfg.iterations
     for round in 0u64..cfg.rounds {
         for iter in 0u64..total {
             let timed = iter >= cfg.warmup
             let woff = rotate(workloads.len(), round, iter, cfg.seed)
-            let aoff = rotate(arms.len(), round, iter, cfg.seed ^ 0x5bf03635u64)
+            let sample = if timed { iter - cfg.warmup } else { iter }
+            let (aoff, stride) = arm_order(round, sample, cfg.seed)
             for k in 0u64..workloads.len() {
                 let w = workloads[(woff + k) % workloads.len()]
                 let b0 = std.perf.now_ns()
@@ -170,7 +173,7 @@ priv fn matrix(pool: sql.pg.Pool, cfg: Config) -> Matrix needs {
                 p.check_renders()?
                 out.checked += 1u64
                 for j in 0u64..arms.len() {
-                    let a = arms[(aoff + j) % arms.len()]
+                    let a = arms[(aoff + j * stride) % arms.len()]
                     let rec = timed_cell(pool, p, w, a, round, iter, b1 - b0)
                     if !timed { continue }
                     out.n += 1u64
@@ -279,6 +282,7 @@ priv fn manifest(
     }
     Manifest {
         tool: "bf_bench",
+        arm_order: "balanced-five-v1",
         git_sha: cfg.git_sha.clone(),
         blood: cfg.blood.clone(),
         postgres: cfg.pg.clone(),
@@ -386,4 +390,14 @@ priv fn mix64(x: u64) -> u64 {
     z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
     z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
     z ^ (z >> 31u64)
+}
+
+/// Five is prime. Each nonzero stride permutes all five arms. Run all
+/// starts for each stride so every ordered neighbor pair occurs four
+/// times in twenty samples, independently of warmup length.
+priv fn arm_order(round: u64, sample: u64, seed: u64) -> (u64, u64) {
+    let group = sample / 5
+    let start = (rotate(5, round, group, seed) + sample % 5) % 5
+    let stride = 1 + (rotate(4, round, group / 4, seed ^ 0x5bf03635u64) + group % 4) % 4
+    (start, stride)
 }
