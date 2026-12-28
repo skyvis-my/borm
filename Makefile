@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native cli-check codegen sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check
+check: native cli-check codegen sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check parity-tests
 	tools/negative
 
 native: toolchain
@@ -136,3 +136,15 @@ codegen: generated-build
 cli-check:
 	python3 -m unittest discover -s cli/tests -t .
 	tools/with-postgres --tcp tools/acceptance
+
+.PHONY: parity-pg
+parity-pg: toolchain
+	mkdir -p build
+	cd comparison && bun install --frozen-lockfile --ignore-scripts
+	blood build compare_pg.main --release -o build/compare-pg
+	PAIRED=1 comparison/run
+	python3 comparison/parity.py --gate --save
+
+.PHONY: parity-tests
+parity-tests:
+	python3 -m unittest comparison.test_parity

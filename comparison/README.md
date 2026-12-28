@@ -39,3 +39,38 @@ extract the archive into `build/comparison` and run `python3 comparison/report.p
 - Runs use a shared development machine, warm local data and no TLS.
   Rates are latency-derived estimates. This run does not qualify concurrent
   throughput, writes, large results or the full performance contract.
+
+## Isolating the prepared query wrapper
+
+Run `make parity-pg` to measure just raw Blood pg and Bloodflow. It exits
+unsuccessfully if any p95 interval fails to establish the +1% budget.
+[Paired results](parity.md) use the same SQL, binds and pgbench data as the
+three-client run. To reproduce the statistics without PostgreSQL, extract
+[paired samples](paired.tar.gz) into `build/comparison` and run
+`python3 comparison/parity.py --gate`.
+
+The original raw pg client alone varied substantially between processes.
+For example, PostgreSQL 19 branch join p95 spanned 36.792–59.791 µs over
+12 raw trials. The median absolute change between consecutive raw p95s
+was 9.18%, comparable to the apparent +9.05% Bloodflow change. Those trials
+cannot isolate the cost of the wrapper. The exact source of individual
+scheduling or server delays was not measured.
+
+In the paired run, one release binary shares one connection and statement
+cache between both arms. Every key runs twice. Order alternates AB, BA,
+reversing the initial arm on alternate blocks. Both arms pay for parameter
+construction and driver decoding. Every balance and row count is checked
+outside the timer. Each workload warms 200 pairs then collects 200 blocks
+of 1,000 pairs. The gate uses the median of the within-block percentile
+changes and a 10,000-resample paired block bootstrap with seed 271828.
+Intervals are per comparison, assuming representative blocks. Rate is
+the reciprocal of mean timed latency, excluding validation. Thresholds
+are +0.5% p50, +1% p95, +2% p99 and −1% rate. Rounding is for display only.
+
+The prepared `bf_postgres.query` passes the SQL and precomputed hash directly
+to `pg.Conn.query`. On this Apple Silicon host, compiling the original
+Blood 0.0.25 release IR shard containing `compare_pg.main` with Clang
+`-O3 -S` showed both branches calling the same `pg.run_extended` symbol
+directly. Adding an explicit inline hint produced identical assembly, so
+no hint was retained. This does not cover `query_sql`, which scans and
+hashes SQL on each call, or higher-level builders, pools and hydration.

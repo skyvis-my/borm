@@ -18,6 +18,20 @@ data = dict(postgres=version,bun=run("bun","--version"),blood=run("blood","--ver
             platform=platform.platform(),queries=queries,trials=[])
 out = pathlib.Path("build/comparison")
 out.mkdir(exist_ok=True)
+if os.environ.get("PAIRED") == "1":
+    os.environ["ARM"] = "paired"
+    lines = iter(run("./build/compare-pg").splitlines())
+    for workload in queries:
+        blocks = []
+        for _ in range(200):
+            block = {arm: json.loads(next(lines)) for arm in ("raw", "flow")}
+            assert all(len(x)==1000 and min(x)>0 for x in block.values())
+            blocks.append(block)
+        data[workload] = blocks
+    assert next(lines, None) is None
+    (out / ("paired-"+sys.argv[1]+".json")).write_text(json.dumps(data))
+    print(version, "paired run complete", flush=True)
+    sys.exit(0)
 for order in list(itertools.permutations(["raw","flow","drizzle"]))*2:
     trial = {}
     for arm in order:

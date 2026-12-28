@@ -4,30 +4,46 @@ pub fn main() fails { NotFound, std.sys.IoError, pg.Error, bf_postgres.PlanError
     provide { std.sys.Host } {
         let conn = bf_postgres.connect(std.os.env("BLOODFLOW_TEST_URL")?)?
         defer conn.close()
-        let flow = std.os.env("ARM")? == "flow"
+        let arm = std.os.env("ARM")?
+        let paired = arm == "paired"
         for workload in ["point", "range", "join"] {
             let stmt = bf_postgres.plan(std.os.env(workload)?, 1)?
             let count: u64 = if workload == "range" { 10 } else { 1 }
-            let times = Vec.with_capacity<u64>(1000)
-            for i in 0u64..1200 {
-                let key = 1u64 + (i * 7919u64) % 99990u64
-                let start = std.perf.now_ns()
-                let param = pg.Param.text("${key}")
-                let result = if flow {
-                    bf_postgres.query(mut conn, stmt, [param])?
-                } else {
-                    conn.query(stmt.sql, [param], stmt.id.hash, .Auto)?
+            let rounds: u64 = if paired { 200 } else { 1 }
+            for trial in 0u64..rounds {
+                let times = Vec.with_capacity<u64>(1000)
+                let other = Vec.with_capacity<u64>(1000)
+                let warmup: u64 = if trial == 0 { 200 } else { 0 }
+                let repeats: u64 = if paired { 2 } else { 1 }
+                for i in 0u64..(1000 + warmup) {
+                    let key = 1u64 + ((trial * 1000 + i) * 7919u64) % 99990u64
+                    for turn in 0u64..repeats {
+                        let flow = if paired { (i + trial + turn) % 2 == 1 } else { arm == "flow" }
+                        let start = std.perf.now_ns()
+                        let param = pg.Param.text("${key}")
+                        let result = if flow {
+                            bf_postgres.query(mut conn, stmt, [param])?
+                        } else {
+                            conn.query(stmt.sql, [param], stmt.id.hash, .Auto)?
+                        }
+                        let elapsed = std.perf.now_ns() - start
+                        assert result.rows.len() == count
+                        for j in 0u64..count {
+                            let value = ((key + j) * 31u64) % 100000u64
+                            assert result.rows[j][0] == .Some(std.bytes.of_str("${value}"))
+                        }
+                        if i >= warmup {
+                            if paired && flow { other.push(elapsed) } else { times.push(elapsed) }
+                        }
+                    }
                 }
-                let elapsed = std.perf.now_ns() - start
-                assert result.rows.len() == count
-                for j in 0u64..count {
-                    let value = ((key + j) * 31u64) % 100000u64
-                    assert result.rows[j][0] == .Some(std.bytes.of_str("${value}"))
+                std.sys.Stdio.write_out(std.json.encode(times))?
+                std.sys.Stdio.write_out("\n")?
+                if paired {
+                    std.sys.Stdio.write_out(std.json.encode(other))?
+                    std.sys.Stdio.write_out("\n")?
                 }
-                if i >= 200 { times.push(elapsed) }
             }
-            std.sys.Stdio.write_out(std.json.encode(times))?
-            std.sys.Stdio.write_out("\n")?
         }
     }
 }

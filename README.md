@@ -126,6 +126,7 @@ timeout recovery and query results against a handwritten SQL baseline.
 Run `make compare-pg` for Bloodflow, raw Blood pg and Drizzle on Bun against
 the same pgbench data. See the [method and samples](comparison/README.md)
 and [recorded results](comparison/results.md).
+Use `make parity-pg` for the [paired p95 gate](comparison/parity.md) on the same connection across PostgreSQL 17, 18 and 19.
 
 ## Use the checkout CLI
 
