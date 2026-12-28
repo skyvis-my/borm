@@ -1,4 +1,4 @@
-# Paired Bloodflow versus raw Blood pg
+# Paired Borm versus raw Blood pg
 
 Each change is the median of 200 within-block ratios. See [method](README.md).
 

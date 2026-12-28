@@ -1,4 +1,4 @@
-# Bloodflow schema
+# Borm schema
 
 Define tables, columns, defaults, keys, indexes, constraints, views, sequences and enums in Blood 0.0.25. Run `make ddl` from the repository root to build the [catalog example](../examples/catalog/ddl.blood). It writes PostgreSQL and SQLite creation scripts and a JSON snapshot to `build/`. The library requires no host capabilities.
 

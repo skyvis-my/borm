@@ -1,4 +1,4 @@
-# Bloodflow migrations
+# Borm migrations
 
 The `bf_migrate` package applies ordered, checksummed SQL migrations to SQLite and PostgreSQL.
 It runs the system `sqlite3` or `psql` client in a dedicated session. Use a recent SQLite
@@ -35,7 +35,7 @@ SHA-256 checksums include comments. The engine normalizes line endings and trail
 outside quoted values. Whitespace inside multiline values is significant. Applied files with
 changed checksums, missing files, or newly discovered earlier sequences block apply by default.
 
-A `-- bloodflow:` comment sets one directive. The SQL scanner ignores directives inside quoted
+A `-- borm:` comment sets one directive. The SQL scanner ignores directives inside quoted
 constructs and block comments. The scanner also respects quoted semicolons, PostgreSQL
 dollar-quoted bodies, and nested block comments.
 
@@ -61,7 +61,7 @@ The existing `_bloodflow_migrations` and `_bloodflow_backfill_progress` tables r
 schema. History stores the checksum, status, kind, attempts, batch, error, durations, and
 fixed-width UTC timestamps. Applied files are skipped on replay.
 
-PostgreSQL holds the session advisory lock for `bloodflow:migrate` across the run. SQLite
+PostgreSQL holds the session advisory lock for `borm:migrate` across the run. SQLite
 holds a reserved lock on the adjacent `<database>.bloodflow.lock` file across the run, and
 uses `BEGIN IMMEDIATE` and SQLite's busy timeout for each unit in the database itself.
 Keep the lock file in place while any runner may be active. Status takes neither run lock.

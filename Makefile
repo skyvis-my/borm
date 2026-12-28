@@ -4,7 +4,7 @@ check: native cli-check generated-check sqlite-native oracle acceptance-build ca
 	tools/negative
 
 native: ddl
-	BLOODFLOW_D1_GENERATED=build/notices.sqlite.sql tools/with-postgres --tcp tools/test-native
+	BORM_D1_GENERATED=build/notices.sqlite.sql tools/with-postgres --tcp tools/test-native
 	blood check
 	blood lint
 	mkdir -p build
@@ -14,7 +14,7 @@ native: ddl
 toolchain:
 	@version=$$(blood --version) && case "$$version" in \
 		"blood 0.0.25"|"blood 0.0.25 "*) ;; \
-		*) echo "Bloodflow requires Blood 0.0.25. Found $$version" >&2; exit 1 ;; \
+		*) echo "Borm requires Blood 0.0.25. Found $$version" >&2; exit 1 ;; \
 	esac
 
 .PHONY: checks-build acceptance-build cli-build generator-build oracle
@@ -24,7 +24,7 @@ checks-build: toolchain
 
 cli-build: toolchain
 	mkdir -p build
-	blood build bf_cli.main -o build/bloodflow
+	blood build bf_cli.main -o build/borm
 
 acceptance-build: toolchain
 	mkdir -p build
@@ -62,9 +62,9 @@ compound: toolchain ddl checks-build
 ddl: toolchain
 	mkdir -p build
 	blood build catalog.ddl.main -o build/ddl
-	BLOODFLOW_FORMAT=postgres ./build/ddl >build/notices.pg.sql
-	BLOODFLOW_FORMAT=sqlite ./build/ddl >build/notices.sqlite.sql
-	BLOODFLOW_FORMAT=json ./build/ddl >build/notices.json
+	BORM_FORMAT=postgres ./build/ddl >build/notices.pg.sql
+	BORM_FORMAT=sqlite ./build/ddl >build/notices.sqlite.sql
+	BORM_FORMAT=json ./build/ddl >build/notices.json
 
 .PHONY: introspection
 introspection: toolchain
@@ -72,7 +72,7 @@ introspection: toolchain
 
 .PHONY: d1-admin
 d1-admin: ddl
-	BLOODFLOW_D1_GENERATED=build/notices.sqlite.sql blood test -k bf_d1kit
+	BORM_D1_GENERATED=build/notices.sqlite.sql blood test -k bf_d1kit
 
 .PHONY: eager-build eager
 eager-build: toolchain

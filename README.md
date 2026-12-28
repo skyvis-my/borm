@@ -1,10 +1,22 @@
-# Bloodflow
+# Borm
 
-[Documentation](https://skyvis-my.github.io/bloodflow-site/) · [Run Blood in your browser](https://skyvis-my.github.io/bloodflow-site/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/bloodflow-site/overview.html#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
+[Documentation](https://skyvis-my.github.io/borm/) · [Run Blood in your browser](https://skyvis-my.github.io/borm/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/borm/overview.html#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
 
-Bloodflow is an experimental database toolkit for **Blood 0.0.25**. Build
+Borm is an experimental database toolkit for **Blood 0.0.25**. Build
 typed queries for PostgreSQL, [MySQL 8](mysql/README.md), SQLite and Cloudflare D1, generate binders
 and decoders, and review migrations before applying them.
+
+## Upgrading from Bloodflow
+
+Use `bin/borm` and change package references from `bloodflow` to `borm`,
+including `bloodflow_codegen` to `borm_codegen`. New projects use `borm.json`
+and `BORM_DB_URL`. Existing projects can keep `bloodflow.json` or
+`bloodflow.config.json` and their configured `dbEnv`. Borm prefers the new
+filenames when both are present in the same directory.
+
+Borm reads legacy snapshots and writes `borm.snapshot`. Upgrade readers before
+sharing new snapshots. Keep existing migration tables and SQLite lock files
+in place so migration history and locking continue to work.
 
 ## Prepared PostgreSQL performance
 
@@ -40,7 +52,7 @@ for inserts, bulk writes, JSONB, transactions and large reads. Use
 
 ## Run a typed query
 
-Bloodflow supports only Blood 0.0.25. Install it with Clang 16 or later and PostgreSQL with `initdb`, `psql`
+Borm supports only Blood 0.0.25. Install it with Clang 16 or later and PostgreSQL with `initdb`, `psql`
 and `pg_ctl` on PATH. Run as a regular user. The disposable PostgreSQL harness uses OpenSSL to generate a temporary password.
 
 ```sh
@@ -152,7 +164,7 @@ timeout recovery and query results against a handwritten SQL baseline.
 
 ## Compare PostgreSQL clients
 
-Run `make compare-pg` for Bloodflow, raw Blood pg and Drizzle on Bun against
+Run `make compare-pg` for Borm, raw Blood pg and Drizzle on Bun against
 the same pgbench data. See the [method and samples](comparison/README.md)
 and [recorded results](comparison/results.md).
 Use `make parity-pg` for the [paired p95 gate](comparison/parity.md) on the same connection across PostgreSQL 17, 18 and 19.
@@ -165,17 +177,17 @@ Start in the checkout root with `sqlite3` and `psql` on PATH. This example uses 
 make cli-build
 export PATH="$PWD/bin:$PATH"
 cd "$(mktemp -d)"
-export BLOODFLOW_DB_URL=dev.db
-bloodflow init --dialect sqlite
-bloodflow check
-bloodflow generate
-bloodflow migrate
-bloodflow drift
-bloodflow verify
-bloodflow studio --query 'SELECT 1 AS probe'
+export BORM_DB_URL=dev.db
+borm init --dialect sqlite
+borm check
+borm generate
+borm migrate
+borm drift
+borm verify
+borm studio --query 'SELECT 1 AS probe'
 ```
 
-Use `bloodflow studio` to serve the local inspector on loopback. The inspector
+Use `borm studio` to serve the local inspector on loopback. The inspector
 handles one request at a time and defaults to read-only queries.
 For PostgreSQL, use `init --dialect postgresql`, provide a disposable database
 URL through the environment and give `verify --scratch-url` a separate empty
@@ -207,7 +219,7 @@ The older `docs/` URLs redirect to the corresponding guide.
 The [browser compiler](site/blood-compiler.js) translates a subset of Blood
 0.0.25 directly to WebAssembly in a fresh worker. A public function with
 one `i64` argument receives each project's star count from the
-[Bloodflow SQLite adapter](site/play/demo.blood). A zero-argument function
+[Borm SQLite adapter](site/play/demo.blood). A zero-argument function
 runs once without a database. The SQL tab accepts a SELECT on the same sample data.
 
 The browser supports `i64`, `bool`, local bindings, arithmetic, comparisons,
@@ -220,6 +232,6 @@ The [Blood generator](site/main.blood) reads the benchmark reports and renders
 the [documentation shell](site/docs.html) and [overview](site/template.html).
 Verify the headline figures when replacing the reports.
 
-GitHub Pages serves [skyvis-my/bloodflow-site](https://github.com/skyvis-my/bloodflow-site)
-from the root of its main branch. Publish only the static output of a clean
-`make site` build and `.nojekyll`. Keep the source checkout and raw samples private.
+GitHub Pages serves [Borm](https://skyvis-my.github.io/borm/) from the root of
+the `gh-pages` branch of [skyvis-my/borm](https://github.com/skyvis-my/borm).
+Publish only the static output of a clean `make site` build and `.nojekyll`.

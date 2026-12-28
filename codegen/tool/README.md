@@ -1,12 +1,12 @@
 # codegen/tool
 
-The build-time half of Bloodflow's code generation. It reads JSON descriptions of tables and queries,
+The build-time half of Borm's code generation. It reads JSON descriptions of tables and queries,
 compiles each statement against those descriptions only — no database, no reflection — and writes
 native Blood: model types, SQL with the placeholder markers baked for each dialect, a specialized
 binder, a specialized row decoder, and offline metadata.
 
 The generator is a Blood package named `bf_gen`. The generated code uses the
-`bloodflow_codegen` runtime contract for bound parameters, row decoding and offline metadata.
+`borm_codegen` runtime contract for bound parameters, row decoding and offline metadata.
 
 ## Running it
 
@@ -75,7 +75,7 @@ a diagnostic rather than a silent default.
 
 ## Output
 
-One directory per group, one namespace per directory (`bloodflow_codegen.gen.<group>`):
+One directory per group, one namespace per directory (`borm_codegen.gen.<group>`):
 
 | File | Contents |
 | --- | --- |

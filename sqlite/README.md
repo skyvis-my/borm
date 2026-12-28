@@ -1,6 +1,6 @@
 # Native SQLite
 
-Bloodflow uses the pure Blood `bsqlite` engine for in-process queries. The workspace
+Borm uses the pure Blood `bsqlite` engine for in-process queries. The workspace
 pins Blood 0.0.25. Run `make native` from the repository root for the package tests
 and the [catalog integration test](../examples/catalog/sqlite_tests.blood).
 Run `make sqlite-native` to build and execute the [example](../examples/catalog/local.blood).

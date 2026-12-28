@@ -1,6 +1,6 @@
 # bf_expressions
 
-Typed SQL expressions for Bloodflow (PLAN.md work area 2): predicates, operators, aliases, named
+Typed SQL expressions for Borm (PLAN.md work area 2): predicates, operators, aliases, named
 parameters, functions, aggregates, casts, `CASE`, ordering, safe raw SQL interpolation, identifier
 quoting, and dialect rendering — with the SQL string and the ordered typed binds kept separate.
 

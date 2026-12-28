@@ -19,4 +19,4 @@ assert.deepEqual(query('SELECT SUM(stars) AS total FROM projects').rows, [['523'
 assert.deepEqual(query("SELECT '東京' AS city, NULL AS other FROM projects LIMIT 1").rows, [['東京', null]]);
 assert.equal(query('SELECT name FRM projects'), -2);
 assert.equal(query('SELECT * FROM projects', 5), -3);
-console.log('Standalone Bloodflow WASM query checks passed');
+console.log('Standalone Borm WASM query checks passed');

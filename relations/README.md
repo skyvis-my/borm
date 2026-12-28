@@ -15,7 +15,7 @@ direct execution. The service-based loader requires a separate `sql.Db` provider
 2. Start with `Plan.new`. Add parent paths before nested paths using
    `eager`. Use `Eager.only` for a narrower projection. The planner
    retains the join keys on both sides.
-3. Call `bloodflow.sql_driver.load(plan)?` inside a provided `sql.Db`.
+3. Call `borm.sql_driver.load(plan)?` inside a provided `sql.Db`.
    Use the existing transaction layer when reads need a consistent snapshot.
 4. Check `run.stats.by_stage` and `run.audit`. Use `level` to borrow
    children, or `one` and `many` to get owned results. Accessing an

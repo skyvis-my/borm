@@ -2,7 +2,7 @@
 
 `bf_testing` is a Blood 0.0.25 package under `testing/`. It depends on
 `sql`, `sql.pg`, `pg`, `bsqlite` and `pool`, and on nothing from the other
-Bloodflow scopes: the schema it applies is synthetic, so a fixture failure
+Borm scopes: the schema it applies is synthetic, so a fixture failure
 always points at the fixture layer rather than at a product migration.
 
 ## Ordered SQL contract
@@ -29,7 +29,7 @@ materialises on the first write and is removed by `close`, including on the
 failure path. `SqliteFixture.with` scopes a fixture to a closure so no call
 path can leak the handle.
 
-PostgreSQL is opt-in and gated. `BLOODFLOW_PG_URL` names the only database
+PostgreSQL is opt-in and gated. `BORM_PG_URL` names the only database
 this package will write to; it is never defaulted. `assert_disposable_pg`
 refuses a URL without a database name, a non-PostgreSQL scheme, and any
 database that does not begin with `bf_fixture_` — before a socket is

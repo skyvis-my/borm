@@ -3,7 +3,7 @@
 The `bf_introspect` Blood package reads SQLite and PostgreSQL catalogs and
 returns the same JSON model for both. Add it as a workspace dependency and
 provide `std.sys.Process` when reading a database. The native CLI exposes
-this reader through `bloodflow pull`.
+this reader through `borm pull`.
 
 ```blood
 let model = bf_introspect.pull("sqlite", "/path/to/database.sqlite", "")?
@@ -15,9 +15,9 @@ Use `sqlite3` 3.38 or later with JSON support for SQLite and `psql` for
 PostgreSQL. A blank schema selects SQLite's `main` database or every user
 schema in PostgreSQL. Pass a schema name to limit the read and use
 `pull_excluding` to exclude additional tables by name. Pull uses one
-read-only catalog statement and excludes the Bloodflow migration history and
+read-only catalog statement and excludes the Borm migration history and
 backfill progress tables by default. Pass `true` as the last argument to
-`pull_excluding` when the catalog should include Bloodflow bookkeeping.
+`pull_excluding` when the catalog should include Borm bookkeeping.
 
 Hosts with an existing database connection can execute the SQL from
 `sqlite_query` or `postgres_query` and read the JSON from the `model`

@@ -1,9 +1,11 @@
 # quickstart|Start here|Quickstart
-Bloodflow is a typed SQL toolkit for Blood. Run Blood code here, then connect your own project to PostgreSQL, SQLite or Cloudflare D1.
+Borm is a typed SQL toolkit for Blood. Run Blood code here, then connect your own project to PostgreSQL, SQLite or Cloudflare D1.
 ## Work from the checkout
-The toolkit is in private development. You need access to the Bloodflow source checkout, and there is no public Bloodflow package to install. The public Pages repository contains the website only.
+Clone the Borm repository and run the examples from the checkout.
 Use Blood 0.0.25, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.
 ~~~Shell
+git clone https://github.com/skyvis-my/borm.git
+cd borm
 blood --version
 clang --version
 command -v initdb pg_ctl psql createdb
@@ -33,19 +35,19 @@ Run these commands from the checkout. Install sqlite3 and psql on PATH.
 ~~~Shell
 make cli-build
 export PATH="$PWD/bin:$PATH"
-bloodflow --version
+borm --version
 ~~~
 The command prints the version and nothing else.
 ~~~Text
-bloodflow-cli 0.1.0
+borm-cli 0.1.0
 ~~~
 ## Create and inspect a project
 Work inside a fresh temporary folder so the schema files and database stay separate from your own code. init writes a config, an example schema and empty migration directories.
 ~~~Shell
 cd "$(mktemp -d)"
-export BLOODFLOW_DB_URL=dev.db
-bloodflow init --dialect sqlite
-bloodflow check
+export BORM_DB_URL=dev.db
+borm init --dialect sqlite
+borm check
 ~~~
 check reports the schema it read and warns that no migration covers it yet.
 ~~~Text
@@ -57,10 +59,10 @@ check reports the schema it read and warns that no migration covers it yet.
 ## Generate and apply a migration
 plan prints the pending statements without writing them, generate saves them as a .sql migration and migrate applies that file to dev.db.
 ~~~Shell
-bloodflow plan
-bloodflow generate
-bloodflow migrate
-bloodflow status
+borm plan
+borm generate
+borm migrate
+borm status
 ~~~
 status then lists one applied migration and nothing still waiting.
 ~~~Text
@@ -69,8 +71,8 @@ status then lists one applied migration and nothing still waiting.
 ## Read from the database
 studio --print dumps the schema and studio --query runs a single statement without starting a server. The probe returns one row holding the value 1.
 ~~~Shell
-bloodflow studio --print
-bloodflow studio --query 'SELECT 1 AS probe'
+borm studio --print
+borm studio --query 'SELECT 1 AS probe'
 ~~~
 The query prints its result and row count.
 ~~~Text
@@ -80,9 +82,9 @@ probe
 1 row(s) in 0.226ms
 ~~~
 ## Open the local inspector
-Run bloodflow studio with no flags to serve the browser view on 127.0.0.1, open the address it prints, and stop it with Ctrl+C. bloodflow --help lists every command.
+Run borm studio with no flags to serve the browser view on 127.0.0.1, open the address it prints, and stop it with Ctrl+C. borm --help lists every command.
 ## Solve common problems
-If bloodflow is not found, re-export PATH and run the commands from the folder holding bloodflow.json. init refuses a folder that already has a config; pass --force to replace that file and leave the others untouched. status --exit-code ends with code 4 while migrations are pending and 0 once the database matches, so CI can gate on it. studio --query rejects writes with a read-only notice; add --allow-write only when you mean to change data.
+If borm is not found, re-export PATH and run the commands from the folder holding borm.json. init refuses a folder that already has a config; pass --force to replace that file and leave the others untouched. status --exit-code ends with code 4 while migrations are pending and 0 once the database matches, so CI can gate on it. studio --query rejects writes with a read-only notice; add --allow-write only when you mean to change data.
 # schema|Write queries|Schema and mutations
 Define a notices table once, render it for two databases, then insert a row and read back the values the database stored.
 ## Describe a table
@@ -159,7 +161,7 @@ name.duplicate :: duplicate column name 'id'
 ## Write a row
 Convert the validated table once, then build one statement per dialect. Placeholder numbers come from the bind list as it grows, so the text and the values cannot drift apart.
 ~~~Blood
-let table = bloodflow.schema.writable(notices.clone())?
+let table = borm.schema.writable(notices.clone())?
 let insert = bf_mutations.Insert {
     table: table.clone()
     cols: ["id", "title"]
@@ -167,7 +169,7 @@ let insert = bf_mutations.Insert {
     returning: .Only(["id", "title", "detail"])
 }
 let write = insert.build(.Postgres)?
-let binds = bloodflow.sql_driver.params(write)
+let binds = borm.sql_driver.params(write)
 ~~~
 ~~~SQL
 INSERT INTO "notices" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail"
@@ -229,7 +231,7 @@ pub fn find(id: i64) -> Notice needs { sql.Db } fails { sql.Error, bf_select.Err
     )).from_table("notices")
         .r#where(bf_select.compare(key, .Eq, .I64(id)))
         .render(.Postgres)?
-    let params = bloodflow.sql_driver.select_params(stmt)?
+    let params = borm.sql_driver.select_params(stmt)?
     sql.query_one<Notice>(stmt.sql, params.view_of())?
 }
 ~~~
@@ -322,7 +324,7 @@ let plan = bf_relations.Plan.new(schema, "authors")?
 ## Avoid N+1
 Call load once inside a provided sql.Db. A level turns its deduplicated, non-null parent keys into one IN list, and a capped level over several parents becomes a single window query partitioned by the foreign key, so the limit applies independently to each parent. Reading a relation the plan never named fails without issuing SQL, so no query hides behind an accessor. Choose an ordering that ends in a unique tie breaker and index the foreign key and ordering columns.
 ~~~Blood
-let run = bloodflow.sql_driver.load(plan)?
+let run = borm.sql_driver.load(plan)?
 assert run.stats.by_stage == [1, 1, 1]
 assert run.clean()
 let posts = run.trees[0].many("posts")?
@@ -355,15 +357,15 @@ make generator-build
     --queries codegen/fixtures/lite.queries.json --out codegen/gen/lite
 ~~~
 ## Use the generated code
-Each group writes one namespace, bloodflow_codegen.gen with the group name appended. Every query yields a row struct, the statement baked for both dialects, a binder and a decoder. The binder fills a caller-owned buffer and the decoder reads by position.
+Each group writes one namespace, borm_codegen.gen with the group name appended. Every query yields a row struct, the statement baked for both dialects, a binder and a decoder. The binder fills a caller-owned buffer and the decoder reads by position.
 The email lookup in examples/generated/main.blood reads the bound value back before handing it to the driver.
 ~~~Blood
-let params = bloodflow_codegen.Params.with_capacity(1)
-bloodflow_codegen.gen.lite.bind_by_email(mut params, "o'brien@example.test")
-let result = db.all(bloodflow_codegen.gen.lite.by_email_lite.sql, [bf_sqlite.Value.text(v)])?
+let params = borm_codegen.Params.with_capacity(1)
+borm_codegen.gen.lite.bind_by_email(mut params, "o'brien@example.test")
+let result = db.all(borm_codegen.gen.lite.by_email_lite.sql, [bf_sqlite.Value.text(v)])?
 let user = result.one()?
-let row = bloodflow_codegen.Row.new([.I64 { v: user.int(0)? }, .Text { v: user.text(1)? }])
-let record = bloodflow_codegen.gen.lite.decode_by_email(mut row)?
+let row = borm_codegen.Row.new([.I64 { v: user.int(0)? }, .Text { v: user.text(1)? }])
+let record = borm_codegen.gen.lite.decode_by_email(mut row)?
 assert record.id == 42
 ~~~
 ## Verify the output
@@ -433,7 +435,7 @@ provide { std.sys.MemFs } {
 ~~~
 Choose insert for a row ID, run for a write, all for a result set, first for an optional row or scalar for the first cell. Calling one() on a result with multiple rows returns Error.Ambiguous.
 ## Bind by position
-Use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with bloodflow.sqlite.params.
+Use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with borm.sqlite.params.
 ## Check compatibility
 Run make sqlite-native to execute the in-memory catalog. The native engine and a D1 Worker have different execution models. Use the Worker harness to check D1 behavior.
 # d1||Cloudflare D1
@@ -624,74 +626,74 @@ Continue in the disposable project from CLI and Studio. Three things hold state:
 ## Review changes
 Edit the JSON schema that init wrote, then ask the CLI what it would generate. Check opens no connection and prints one summary line per input plus whether the schema is ahead of the newest snapshot. Plan runs the same comparison and prints each statement with the reason it is safe or destructive.
 ~~~Shell
-bloodflow check
-bloodflow plan
-bloodflow plan --sql-only
+borm check
+borm plan
+borm plan --sql-only
 ~~~
 A step that loses data is marked. A dropped column carries the reason that every value stored in it is deleted, and a rename you did not declare arrives as an add plus a destructive drop. The rename flag does not reach the planner in this build, so declare the intent by editing the generated file before the first apply.
 ## Generate and apply
 Generate writes the numbered SQL file, a matching snapshot under migrations/meta and a journal entry holding the file checksum. Nothing runs against a database, so read the file and its breakpoint markers before applying it.
 ~~~Shell
-bloodflow generate --name add_order_note
-bloodflow migrate --dry-run
-bloodflow migrate
+borm generate --name add_order_note
+borm migrate --dry-run
+borm migrate
 ~~~
 Migrate applies pending files in journal order and records each one in the database. One file is one unit, so a statement that fails halfway through a table rebuild leaves the original table in place and the earlier files stay applied. The error names the file, the statement index and the line.
 Files holding destructive statements are blocked and nothing is applied. Migrate then exits with code 5 and lists the file and the statement kind. Re-run with --allow-destructive only after reading the plan. A rebuild that adds a not-null column counts as a drop-table step, so a change you read as additive can still need the flag.
 ## Read the history
 Status joins the recorded history with the files on disk. Each row shows the state, the local checksum, the recorded checksum, the statement count and the applied time, and the header counts migrations that the database knows about but the directory no longer holds.
 ~~~Shell
-bloodflow status
-bloodflow status --exit-code
-bloodflow status --json
+borm status
+borm status --exit-code
+borm status --json
 ~~~
 Use --exit-code in a pipeline; it returns 4 when a migration is pending. Use --json for the same report as one machine readable document.
 ## Verify the chain
 Verify replays every migration into a temporary database, applies the directory a second time to prove idempotence, reconciles the recorded history and diffs the replayed result against the schema files. It prints one line per stage and a total.
 ~~~Shell
-bloodflow verify
-bloodflow verify --live
+borm verify
+borm verify --live
 ~~~
 Verify reports a passing total with the replay stage skipped when it cannot build a scratch database. On PostgreSQL pass --scratch-url pointing at an empty database you own. On D1 the stage is skipped because there is no local replay harness. Never point a scratch operation at application data, and read the skip count before treating a passing run as proof.
 ## Detect drift
 Drift reads the live schema and compares it with what the project expects. It prints the repair direction, the reverse direction and a name level summary, so you see what the database has that the files do not and the other way round.
 ~~~Shell
-bloodflow drift
-bloodflow drift --against schema
-bloodflow drift --against replay
+borm drift
+borm drift --against schema
+borm drift --against replay
 ~~~
 The default comparison is against the newest snapshot. Use schema to compare with the schema files, and replay to compare with a scratch SQLite database built from the migration files. Drift found is exit code 4; --zero-on-drift keeps the exit code at zero for reporting. Drift can be clean while verify fails, and verify can pass while drift reports a change, because one reads the directory and the other reads the database.
 ## Recover
 If an attempt failed, inspect both the history row and the database before retrying. Correct any partial changes first. Never edit a migration that has already been applied.
-For an existing database, compare its schema with the intended migration history. Run bloodflow baseline --dry-run to review the files. Only use bloodflow baseline --yes when the database already contains those changes. It records the files without executing their SQL.
+For an existing database, compare its schema with the intended migration history. Run borm baseline --dry-run to review the files. Only use borm baseline --yes when the database already contains those changes. It records the files without executing their SQL.
 # introspection||Inspect a database
 Read the schema a live database actually has, then compare it with what the project expects. The pull and drift commands use a read-only connection.
 ## Prepare a project
-Continue in the disposable project from CLI and Studio, with bloodflow from the checkout on PATH. Apply the migrations so the database exists.
+Continue in the disposable project from CLI and Studio, with borm from the checkout on PATH. Apply the migrations so the database exists.
 ~~~Shell
-bloodflow generate
-bloodflow migrate --db-url dev.db
+borm generate
+borm migrate --db-url dev.db
 ~~~
 ## Read the live schema
 Pull reports the tables and columns that introspect.pull() found. Migration bookkeeping tables such as _bloodflow_migrations are excluded by the reader, so they never appear as user schema. The --compare flag diffs the live schema against the project schema and ends with project match: yes or no.
 ~~~Shell
-bloodflow pull --print
-bloodflow pull --print --compare
-bloodflow pull --print --json
-bloodflow pull -o live.json
+borm pull --print
+borm pull --print --compare
+borm pull --print --json
+borm pull -o live.json
 ~~~
 The summary carries counts and a fingerprint of the pulled structure. The same schema gives the same fingerprint and an added column changes it, so a fingerprint in your logs is cheaper than a stored dump. A nonempty PostgreSQL catalog takes six catalog queries regardless of table count. Keep the pulled file out of the configured schema directory: a pull without --print or --out writes schema/introspected.sqlite.json, and the merge rejects a table declared twice until you move or delete that file.
 ## Find drift
 Drift compares the live schema with the newest snapshot, the project schema, or a replay of the migration files. Replay builds a temporary SQLite database, so it does not touch dev.db.
 ~~~Shell
-bloodflow drift
-bloodflow drift --against schema
-bloodflow drift --against replay
+borm drift
+borm drift --against schema
+borm drift --against replay
 ~~~
 Create a table that no migration declares, then check again. Drift exits with code 4.
 ~~~Shell
 sqlite3 dev.db "CREATE TABLE audit (id INTEGER PRIMARY KEY)"
-bloodflow drift --json
+borm drift --json
 echo $?
 ~~~
 ~~~JSON
@@ -727,7 +729,7 @@ make compare-pg
 make parity-pg
 make bench-matrix
 ~~~
-Use compare-pg to rank three client stacks on the scale-one pgbench dataset, parity-pg to isolate the prepared query wrapper with only the raw and Bloodflow arms, and bench-matrix for twelve mixed workloads across five arms. They write build/comparison/results.md, build/comparison/parity.md and build/workloads.md.
+Use compare-pg to rank three client stacks on the scale-one pgbench dataset, parity-pg to isolate the prepared query wrapper with only the raw and Borm arms, and bench-matrix for twelve mixed workloads across five arms. They write build/comparison/results.md, build/comparison/parity.md and build/workloads.md.
 ## Read the results
 The paired arms share one connection and one statement cache, read every key twice and alternate which client goes first. Only the p95 change decides the parity gate: the median of 200 within-block ratios needs a 95% interval whose upper end is at most +1%. An interval that crosses +1% is inconclusive and make parity-pg exits with a failure code. The p50, p99 and rate rows are reported against +0.5%, +2% and -1% but do not gate.
 The mixed suite measures a different quantity. Its p95 is a percentile of individual call ratios, not the ratio of two p95 latencies, so it is not comparable with the paired table. The mixed workload diagnostic returned FAIL on all three majors and some matched-round intervals exceed +1%, such as PostgreSQL 17 SELECT 1 at +8.72% with +3.17% to +12.78%. The last step of make bench-matrix checks the recorded samples for equal work, placeholder order and round trips, not the budget, so the target succeeds while that verdict is FAIL.

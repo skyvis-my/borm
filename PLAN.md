@@ -1,4 +1,4 @@
-# Bloodflow implementation and acceptance
+# Borm implementation and acceptance
 
 Support only Blood 0.0.25 for development, CI, generated code and integration fixtures. Reuse Blood sql, sql.pg, pg, bsqlite and pool when suitable. Keep the public API small and use idiomatic, compiler-tested Blood. Prove derive, type inference, static code generation and asynchronous Workers binding feasibility early. Document compiler limits and provide generated APIs when needed. No external runtime service. Keep any necessary D1 host glue minimal and explicit.
 
@@ -24,7 +24,7 @@ Each entry owns a separate directory and its tests. Agree on interfaces before i
 14. migrate — checksummed history, baseline, locking, concurrency, drift, recovery, PostgreSQL transactional policies, concurrent indexes, timeouts and resumable backfills.
 15. introspect — PostgreSQL and SQLite/D1 catalog reads, pull, schema round trips and offline validation.
 16. d1kit — D1 HTTP administration, local and remote migration planning, managed files versus application-owned history, atomic failure handling.
-17. cli — bloodflow init, generate, plan, migrate, status, check, pull, push, diff, drift, baseline, verify, export, explain and benchmark. Include local Studio schema and query inspection.
+17. cli — borm init, generate, plan, migrate, status, check, pull, push, diff, drift, baseline, verify, export, explain and benchmark. Include local Studio schema and query inspection.
 18. integration — optional Bloodline integration, request scopes, tenancy, tracing and cancellation. SkyConnect compatibility harness using synthetic data, its ordered SQL baseline, typed notice and CRUD examples and complex SQL parity. Leave other repositories unchanged.
 19. benchmarks — repeatable runtime and build measurements, raw driver and sql.pg baselines, static and dynamic paths and regression gates.
 20. testing — public fixture helpers, disposable databases, parity and negative compile tests, real D1 vs SQLite distinction, sample app and developer onboarding.

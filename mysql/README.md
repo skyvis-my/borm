@@ -19,12 +19,12 @@ let query = bf_select.Select.new(bf_select.row1(bf_select.column<str>("title")))
     .from_table("notices")
     .r#where(bf_select.compare(bf_select.column<i64>("id"), .Eq, .I64(42)))
     .render(.Mysql)?
-let result = db.run(query.sql, bloodflow.sql_driver.select_params(query)?)?
+let result = db.run(query.sql, borm.sql_driver.select_params(query)?)?
 ```
 
 `Conn.run` prepares one statement per call and accepts `sql.Val` nulls,
 integers, booleans, reals, text and bytes. For a mutation use
-`bloodflow.sql_driver.params(query)`. A write reports `changes` and
+`borm.sql_driver.params(query)`. A write reports `changes` and
 `insert_id`. A read buffers all rows in projection order. Each cell is
 `Option<Vec<u8>>` with SQL NULL represented by `.None`, binary data as
 bytes, and numbers as text. Use `begin()`, `commit()` and `rollback()` on the

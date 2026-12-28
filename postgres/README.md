@@ -1,6 +1,6 @@
 # bf_postgres
 
-Bloodflow’s `bf_postgres` package uses the Blood 0.0.25 `pg` wire driver and `pool`. It covers
+Borm’s `bf_postgres` package uses the Blood 0.0.25 `pg` wire driver and `pool`. It covers
 running statements on a connection the caller owns, pooling, the prepared cache, deadlines,
 cancellation, cursor streaming, `COPY` and pipelining. Query building, migrations and typed decoding
 live in other work areas; this package holds no schema knowledge and does no reflection.

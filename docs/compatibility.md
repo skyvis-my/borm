@@ -1,6 +1,6 @@
 # Compatibility evidence
 
-Bloodflow supports only Blood 0.0.25. The workspace pins this version and
+Borm supports only Blood 0.0.25. The workspace pins this version and
 the Makefile checks the active compiler before building native targets.
 Run `make check` for the library, native examples and database probes.
 

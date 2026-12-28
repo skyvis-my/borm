@@ -6,7 +6,7 @@ async function query(sql) {
   const input = new TextEncoder().encode(sql);
   if (input.length > 4096) throw Error('Keep the query under 4 KB.');
   const response = await fetch('query.wasm');
-  if (!response.ok) throw Error('Could not load the Bloodflow database. Reload to retry.');
+  if (!response.ok) throw Error('Could not load the Borm database. Reload to retry.');
   const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {});
   const ex = instance.exports;
   const ptr = ex.blood_alloc(input.length,16), out = ex.blood_alloc(65536,16);

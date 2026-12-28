@@ -36,7 +36,7 @@ The binding helpers check arity and reject embedded NULs. Use
 connection. Results preserve SQL NULL as `.None`. Server failures retain
 their SQLSTATE. A statement digest is a diagnostic label and can collide.
 
-The [native probe](../examples/host/main.blood) compares a Bloodflow
+The [native probe](../examples/host/main.blood) compares a Borm
 SELECT against the equivalent ordered SQL projection. It also exercises
 CRUD, a multivalue outbox write, a CTE with JSONB operators, guest notice
 decoding, PostgreSQL notices, LISTEN and NOTIFY, timeout recovery, a

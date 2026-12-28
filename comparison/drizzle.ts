@@ -5,7 +5,7 @@ import { eq, gte, sql } from "drizzle-orm";
 
 const a = pgTable("pgbench_accounts", {id: integer("aid"), branch: integer("bid"), balance: integer("abalance")});
 const b = pgTable("pgbench_branches", {id: integer("bid"), balance: integer("bbalance")});
-const client = new SQL(process.env.BLOODFLOW_TEST_URL!, {max: 1, prepare: true});
+const client = new SQL(process.env.BORM_TEST_URL!, {max: 1, prepare: true});
 const db = drizzle(client);
 const key = sql.placeholder("id");
 const fields = {value: sql<string>`${a.balance}::text`};

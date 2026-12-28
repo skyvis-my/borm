@@ -17,7 +17,7 @@ priv fn test_sql(url: str, sql: str) -> str needs { std.sys.Process } fails { st
 }
 
 test "lexer keeps quoted semicolons and normalizes only outside values" {
-    let sql = "CREATE FUNCTION f() RETURNS void AS $$body$$\n-- bloodflow: unexpected\nBEGIN PERFORM 'a;'; END;\n$$body$$ LANGUAGE plpgsql;\n/* a /* b */ */\nSELECT 'a  \nb';"
+    let sql = "CREATE FUNCTION f() RETURNS void AS $$body$$\n-- borm: unexpected\nBEGIN PERFORM 'a;'; END;\n$$body$$ LANGUAGE plpgsql;\n/* a /* b */ */\nSELECT 'a  \nb';"
     let mask = code_mask(sql, "test.sql")?
     let split = statements(sql, mask)
     assert split.len() == 2
@@ -34,7 +34,7 @@ test "lexer keeps quoted semicolons and normalizes only outside values" {
 test "lexical failures and directive conflicts point to source" {
     let bad = try code_mask("SELECT 'x", "test.sql")
     assert bad is .Err(Error.Source(_))
-    let sql = "-- bloodflow: concurrent_index\n-- bloodflow: transactional=true\nSELECT 1;"
+    let sql = "-- borm: concurrent_index\n-- borm: transactional=true\nSELECT 1;"
     let parsed = try read_directives(sql, code_mask(sql, "test.sql")?, "test.sql")
     assert parsed is .Err(Error.Source(_))
     assert sql_for("SELECT ':cursor', :cursor, i::text", "test.sql", true, "a", .Some("O'Neil"))? == "SELECT ':cursor', 'O''Neil', i::text"
@@ -114,7 +114,7 @@ test "sqlite nontransactional recovery preserves partial effects" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
-        write_file(path, "1_partial.sql", "-- bloodflow: non_transactional\nCREATE TABLE partial_effect (n int);\nSELECT * FROM missing;")?
+        write_file(path, "1_partial.sql", "-- borm: non_transactional\nCREATE TABLE partial_effect (n int);\nSELECT * FROM missing;")?
         let broken = try run("apply", "sqlite", url, path, "{}")
         assert broken is .Err(Error.Failure(_))
         assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='partial_effect'")? == "1"
@@ -136,8 +136,8 @@ test "sqlite backfill commits cursor and changes together" {
         let url = dir.join("test.db")?
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
         write_file(path, "2_fill.sql", """
-            -- bloodflow: resumable
-            -- bloodflow: cursor=0
+            -- borm: resumable
+            -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
             UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
@@ -165,7 +165,7 @@ test "sqlite timeout rolls back the unit and records the error" {
         let path = dir.path()
         let url = dir.join("test.db")?
         write_file(path, "1_timeout.sql", """
-            -- bloodflow: timeout=100ms
+            -- borm: timeout=100ms
             CREATE TABLE interrupted (n int);
             WITH RECURSIVE slow(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM slow WHERE x < 100000000)
             INSERT INTO interrupted SELECT x FROM slow;
@@ -185,7 +185,7 @@ test "sqlite rebuild preserves children and rolls back a failed foreign key chec
         let path = dir.path()
         let url = dir.join("test.db")?
         write_file(path, "0_setup.sql", """
-            -- bloodflow: non_transactional
+            -- borm: non_transactional
             PRAGMA foreign_keys = ON;
             PRAGMA legacy_alter_table = ON;
             CREATE TABLE parent(id INTEGER PRIMARY KEY);
@@ -240,7 +240,7 @@ test "sqlite advisory guard times out without letting a second run change histor
 test "postgres rolls back timeouts and recovers an invalid concurrent index" {
     provide { std.sys.Host } {
         let configured = std.sys.Env.var("BF_PG_MIGRATE_TEST_URL")
-        let selected = if configured.is_some() { configured } else { std.sys.Env.var("BLOODFLOW_TEST_URL") }
+        let selected = if configured.is_some() { configured } else { std.sys.Env.var("BORM_TEST_URL") }
         let .Some(url) = selected else {
             fail Error.Usage("set BF_PG_MIGRATE_TEST_URL to run against a disposable PostgreSQL database")
         }
@@ -265,7 +265,7 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
         assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label'")? == "0"
         exec(mut conn, "SELECT pg_advisory_unlock(6619810462113878974)")?
         write_file(path, "2_timeout.sql", """
-            -- bloodflow: timeout=150ms
+            -- borm: timeout=150ms
             CREATE TABLE rolled_back(id integer);
             SELECT pg_sleep(1);
             """)?
@@ -274,7 +274,7 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
         assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label' AND table_name = 'rolled_back'")? == "0"
         write_file(path, "2_timeout.sql", "CREATE TABLE rolled_back(id integer);")?
         write_file(path, "3_idx.sql", """
-            -- bloodflow: concurrent_index
+            -- borm: concurrent_index
             CREATE UNIQUE INDEX CONCURRENTLY one_mark ON marks(id);
             """)?
         let broken = try run("apply", "postgres", scoped, path, "{}")
@@ -290,8 +290,8 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
         assert applied.applied.len() == 1
         assert query(mut conn, "SELECT indisvalid FROM pg_index WHERE indexrelid = '$label.one_mark'::regclass")? == "t"
         write_file(path, "4_fill.sql", """
-            -- bloodflow: resumable
-            -- bloodflow: cursor=0
+            -- borm: resumable
+            -- borm: cursor=0
             INSERT INTO marks SELECT :cursor::integer + 1 WHERE :cursor::integer < 3;
             UPDATE _bloodflow_backfill_progress SET cursor = (:cursor::integer + 1)::text
             WHERE migration_id = :migration_id AND :cursor::integer < 3;
@@ -317,8 +317,8 @@ test "sqlite finish failure rolls back completion and cursor deletion together" 
             BEGIN SELECT RAISE(ABORT, 'finish refused'); END;
             """)?
         write_file(path, "2_fill.sql", """
-            -- bloodflow: resumable
-            -- bloodflow: cursor=0
+            -- borm: resumable
+            -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
             UPDATE _bloodflow_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id;
             """)?
@@ -370,7 +370,7 @@ test "sqlite recovery retry and missing-file drift use the recorded ledger" {
         let path = dir.path()
         let url = dir.join("test.db")?
         write_file(path, "1_setup.sql", "CREATE TABLE source (id int);")?
-        write_file(path, "2_partial.sql", "-- bloodflow: non_transactional\nCREATE TABLE partial (id int); SELECT * FROM absent;")?
+        write_file(path, "2_partial.sql", "-- borm: non_transactional\nCREATE TABLE partial (id int); SELECT * FROM absent;")?
         let failed = try run("apply", "sqlite", url, path, "{}")
         assert failed is .Err(Error.Failure(_))
         let refused = try run("baseline", "sqlite", url, path, "{}")
@@ -380,7 +380,7 @@ test "sqlite recovery retry and missing-file drift use the recorded ledger" {
         assert retried == ["2_partial"]
         let repeated = try run("recover", "sqlite", url, path, target)
         assert repeated is .Err(Error.Usage(_))
-        write_file(path, "2_partial.sql", "-- bloodflow: non_transactional\nCREATE TABLE IF NOT EXISTS partial (id int); INSERT INTO partial VALUES (1);")?
+        write_file(path, "2_partial.sql", "-- borm: non_transactional\nCREATE TABLE IF NOT EXISTS partial (id int); INSERT INTO partial VALUES (1);")?
         let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
         assert applied.applied[0].migration_id == "2_partial"
         std.sys.Fs.remove(dir.join("1_setup.sql")?)?

@@ -3,9 +3,9 @@ namespace mysql_example
 pub fn main() fails { bf_mysql.Error, bf_schema.Error, bf_mutations.BuildError, bf_select.Error, std.Overflow, NotFound, std.sys.IoError } {
     provide { std.sys.Host, bf_mysql.Client } {
         let socket = std.os.env("MYSQL_UNIX_PORT")?
-        assert socket.starts_with("/tmp/bloodflow-mysql.")
+        assert socket.starts_with("/tmp/borm-mysql.")
         let db = bf_mysql.Conn.open(bf_mysql.Config {
-            socket, user: "root", password: "", database: "bloodflow"
+            socket, user: "root", password: "", database: "borm"
         })?
         defer db.close()
         let binary: Vec<u8> = [0, 255, 128, 0]
@@ -39,12 +39,12 @@ priv fn round_trip(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
     schema.add_table(table)
     let _ = db.run(schema.ddl(.Mysql)?, [])?
 
-    let writable = bloodflow.schema.writable(table)?
+    let writable = borm.schema.writable(table)?
     let text = "Here's a long value with a ? marker, a backslash \\ and enough text to cross the initial fetch buffer."
     let insert = bf_mutations.Insert {
         table: writable.clone(), cols: ["select"], rows: [[.Text(text.clone())], [.Text("second")]]
     }.build(.Mysql)?
-    let created = db.run(insert.sql, bloodflow.sql_driver.params(insert))?
+    let created = db.run(insert.sql, borm.sql_driver.params(insert))?
     assert created.changes == 2 && created.insert_id == 1
 
     // A server-side constraint failure must release the statement too.
@@ -55,19 +55,19 @@ priv fn round_trip(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
     db.begin()?
     let update = bf_mutations.Update { table: writable.clone() }
         .set("select", .Text("changed")).filter(first.clone()).build(.Mysql)?
-    assert db.run(update.sql, bloodflow.sql_driver.params(update))?.changes == 1
+    assert db.run(update.sql, borm.sql_driver.params(update))?.changes == 1
     db.rollback()?
 
     let id = bf_select.column<i64>("id")
     let read = bf_select.Select.new(bf_select.row1(bf_select.column<str>("select")))
         .from_table("order").r#where(bf_select.compare(id.clone(), .Gt, .I64(0)))
         .order(bf_select.Order.asc(id)).render(.Mysql)?
-    let rows = db.run(read.sql, bloodflow.sql_driver.select_params(read)?)?.rows
+    let rows = db.run(read.sql, borm.sql_driver.select_params(read)?)?.rows
     assert rows.len() == 2
     assert rows[0][0] == .Some(std.bytes.of_str(text))
     assert rows[1][0] == .Some(b"second")
     db.begin()?
     let delete = bf_mutations.Delete { table: writable }.filter(first).build(.Mysql)?
-    assert db.run(delete.sql, bloodflow.sql_driver.params(delete))?.changes == 1
+    assert db.run(delete.sql, borm.sql_driver.params(delete))?.changes == 1
     db.commit()?
 }

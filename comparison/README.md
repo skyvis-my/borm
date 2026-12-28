@@ -34,9 +34,9 @@ blood build compare_pg.report.main --release -o build/compare-report
 - Timing covers bind construction through result delivery. Every row and
   balance is checked after timing. PostgreSQL returns text. Blood reads
   native driver rows and Drizzle materializes JavaScript objects. This
-  compares client stacks, not just ORM dispatch. The raw and Bloodflow
+  compares client stacks, not just ORM dispatch. The raw and Borm
   paths share the same connection setup, parameter type and cache key.
-  Bloodflow uses a planned statement. SQL generation, startup and connection
+  Borm uses a planned statement. SQL generation, startup and connection
   establishment are outside the measurement.
 - Each latency is the median of 12 nearest-rank trial percentiles. For
   the overhead gate, calculate the p95 ratio within each trial before
@@ -50,7 +50,7 @@ blood build compare_pg.report.main --release -o build/compare-report
 
 ## Isolating the prepared query wrapper
 
-Run `make parity-pg` to measure just raw Blood pg and Bloodflow. It exits
+Run `make parity-pg` to measure just raw Blood pg and Borm. It exits
 unsuccessfully if any p95 interval fails to establish the +1% budget.
 [Paired results](parity.md) use the same SQL, binds and pgbench data as the
 three-client run. Use the [paired samples](paired.tar.gz) to reproduce
@@ -66,7 +66,7 @@ blood build compare_pg.parity.main --release -o build/compare-parity
 The original raw pg client alone varied substantially between processes.
 For example, PostgreSQL 19 branch join p95 spanned 36.792–59.791 µs over
 12 raw trials. The median absolute change between consecutive raw p95s
-was 9.18%, comparable to the apparent +9.05% Bloodflow change. Those trials
+was 9.18%, comparable to the apparent +9.05% Borm change. Those trials
 cannot isolate the cost of the wrapper. The exact source of individual
 scheduling or server delays was not measured.
 

@@ -42,9 +42,9 @@ blood run bf_reports.main -- summary "$recorded"
 
 Five arms rotate on a shared single-connection pool. Each cell shares
 one rendered plan and its measured planning cost. Render validation is
-outside the timer. The raw and Bloodflow paths both use automatic prepare,
+outside the timer. The raw and Borm paths both use automatic prepare,
 the same statement hash, parameters and hand-written typed row decoder.
-The Bloodflow arm executes bf_postgres.query, exec and Batch.run. The
+The Borm arm executes bf_postgres.query, exec and Batch.run. The
 transaction case uses driver BEGIN and COMMIT on both sides. The SQL
 builder paths use sql.pg with preparation forced off or on. The fifth
 arm omits typed decoding to help assess noise. Nested results use the
@@ -54,7 +54,7 @@ relation loader. Memory counters cover execution only.
 Each major contributed 25,200 timed samples from 1,000 synthetic users,
 5,000 orders, 100-row bulk writes and a 1,000-row wide read. The manifest
 records the source base before integration. The measured harness included
-the uncommitted Bloodflow adapter integration. All arms completed and
+the uncommitted Borm adapter integration. All arms completed and
 the analyzer found zero equal-work mismatches on each major.
 
 The summary compares nearest-rank percentiles within matched rounds,

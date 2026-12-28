@@ -1,7 +1,7 @@
 # Typed SELECT
 
 See [the catalog read](../examples/catalog/main.blood) for a complete
-query using `bf_select` and `bloodflow.sql_driver.select_params`.
+query using `bf_select` and `borm.sql_driver.select_params`.
 The builder keeps the SQL and the ordered bind list separate. Pick
 `.Postgres` for numbered dollar placeholders, `.Sqlite` for numbered
 question marks or `.Mysql` for anonymous question marks and backtick-quoted

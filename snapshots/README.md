@@ -1,6 +1,6 @@
 # Snapshots
 
-`bf_snapshots` reads native Bloodflow snapshots and Drizzle Kit migration histories.
+`bf_snapshots` reads native Borm snapshots and Drizzle Kit migration histories.
 It produces canonical JSON using the Blood standard library. Its file APIs require
 `std.sys.Fs`.
 
@@ -33,7 +33,7 @@ The codes are `malformed_snapshot`, `unsupported_version`, `unsupported_dialect`
 
 ## Canonical format
 
-`format` is `"bloodflow.snapshot"`, `formatVersion` is `1`. The writer emits sections and fields in the order below.
+`format` is `"borm.snapshot"`, `formatVersion` is `1`. The writer emits sections and fields in the order below.
 Fields below `+` are optional and are omitted when unset — except `nullable` and `default`, which
 are always written for a column, `null` included, so a missing default cannot be confused with an
 unparsed document.
