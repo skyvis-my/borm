@@ -1,0 +1,54 @@
+namespace flow_site
+
+/// Read only the published tables. Keep trial samples and machine metadata private.
+priv fn records(source: str, paired: bool) -> str {
+    let rows = Vec.new<str>()
+    for line in source.lines() {
+        if line.starts_with("## ") { break }
+        if !line.starts_with("| 1") { continue }
+        let fields = line.split("|")
+        let cells = Vec.new<str>()
+        for i in 1u64..fields.len()-1 { cells.push(fields[i].trim().clone()) }
+        assert cells.len() == 7
+        rows.push(std.json.encode(cells))
+    }
+    assert rows.len() == if paired { 9 } else { 27 }
+    std.text.join(rows, ",")
+}
+
+/// Interlaced cubic curves. Every filament has its own phase and travel time.
+priv fn ribbon() -> str {
+    let out = std.bytes.Bytes.new()
+    for layer in 0i64..3 {
+        out.push_str("<g class='band b${layer}'>")
+        for i in 0i64..76 {
+            let n = i - 38
+            let w = n*n/15
+            let path = if layer == 0 {
+                "M-60 ${515+n} C220 ${490+n*3} 320 ${35+w} 540 ${224+n*3} S800 ${510+n*2} 1080 ${135-n}"
+            } else if layer == 1 {
+                "M-60 ${575+n} C260 ${580-n*3} 340 ${165+n*4} 545 ${300-n} S845 ${65+w} 1090 ${-30+n*3}"
+            } else {
+                "M-50 ${495+n} C295 ${635-n*3} 365 ${480+w} 532 ${310-n} S710 ${-15+n*4} 1090 ${186+n*2}"
+            }
+            out.push_str("<path d='${path}'/>")
+            if i % 3 == 0 {
+                let speed = 4+i%7
+                let delay = i*7%19
+                let dash = 8+i%9*4
+                out.push_str("<path class='spark' d='${path}' pathLength='1000' stroke-dasharray='${dash} 1000' style='animation-duration:${speed}s;animation-delay:-${delay}s'/>")
+            }
+        }
+        out.push_str("</g>")
+    }
+    out.into_str_lossy()
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("site/template.html")?
+        let first = records(std.sys.Fs.read_text("comparison/results.md")?, false)
+        let second = records(std.sys.Fs.read_text("comparison/parity.md")?, true)
+        std.sys.Stdio.write_out(page.replace("@RIBBON@", ribbon()).replace("@CLIENTS@", first).replace("@PAIRS@", second))?
+    }
+}

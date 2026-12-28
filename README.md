@@ -1,7 +1,32 @@
 # Bloodflow
 
-Bloodflow is an experimental toolkit for typed PostgreSQL and Cloudflare D1 queries
-in Blood. The [acceptance plan](PLAN.md) tracks the intended surface. The
+[Website](https://skyvis-my.github.io/bloodflow-site/) · [Interactive benchmarks](https://skyvis-my.github.io/bloodflow-site/#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
+
+Bloodflow is an experimental database toolkit for **Blood 0.0.25**. Build
+typed queries for PostgreSQL, SQLite and Cloudflare D1, generate binders
+and decoders, and review migrations before applying them.
+
+## Prepared PostgreSQL performance
+
+All nine prepared read cases stayed within the **1% p95 overhead budget**
+against raw Blood pg. Across 3.6 million timed reads, the largest median
+increase was **+0.36%** and the highest upper bound of the individual 95%
+intervals was **+0.67%**.
+
+| PostgreSQL | Key lookup | 10 rows | Branch join |
+|---|---:|---:|---:|
+| 17.12 | −0.12% | −0.15% | +0.26% |
+| 18.7 | +0.17% | −0.02% | +0.20% |
+| 19.0 | −0.24% | +0.36% | −0.10% |
+
+These are median paired p95 changes on warm, local pgbench data. Each
+client ran the same key on the same connection in alternating order.
+See the [paired confidence intervals](comparison/parity.md) and the
+[separate comparison with Bun and Drizzle](comparison/results.md).
+These figures exclude writes, concurrent traffic, additional codec work
+and other database engines.
+
+The [acceptance plan](PLAN.md) tracks the intended surface. The
 [compatibility notes](docs/compatibility.md) distinguish tested behavior from targets.
 Blood cryptography and TLS are pre-alpha. Use synthetic data and disposable databases.
 
@@ -163,3 +188,16 @@ D1 uses [batch submission](transactions/d1.blood) and has no interactive scope.
 
 Use [bf_codecs](codecs/README.md) for validated positional decoding, typed IDs,
 exact numeric text, UUIDs, dates, timestamps, binary values, JSON and arrays.
+
+
+## Website
+
+Run `make site` from the checkout root to generate `build/site/index.html`.
+The [Blood generator](site/main.blood) draws the animated SVG paths and
+reads both benchmark reports. The [template](site/template.html) contains
+the responsive layout and browser controls. Verify the headline figures
+when replacing the benchmark reports.
+
+GitHub Pages serves [skyvis-my/bloodflow-site](https://github.com/skyvis-my/bloodflow-site)
+from the root of its main branch. Publish only the generated index and
+`.nojekyll` there. The toolkit checkout and raw samples stay private.

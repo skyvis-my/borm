@@ -148,3 +148,10 @@ parity-pg: toolchain
 .PHONY: parity-tests
 parity-tests:
 	python3 -m unittest comparison.test_parity
+
+.PHONY: site
+site: toolchain
+	mkdir -p build/site
+	blood build flow_site.main -o build/flow-site
+	./build/flow-site >build/site/index.html.tmp
+	mv build/site/index.html.tmp build/site/index.html
