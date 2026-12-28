@@ -43,17 +43,85 @@ bloodflow studio --query 'SELECT 1 AS probe'
 -----
 1
 1 row(s) in 0.226ms
-</code></pre></div><h2>Open the local inspector</h2><p>Run bloodflow studio with no flags to serve the browser view on 127.0.0.1, open the address it prints, and stop it with Ctrl+C. bloodflow --help lists every command.</p><h2>Solve common problems</h2><p>If bloodflow is not found, re-export PATH and run the commands from the folder holding bloodflow.json. init refuses a folder that already has a config; pass --force to replace that file and leave the others untouched. status --exit-code ends with code 4 while migrations are pending and 0 once the database matches, so CI can gate on it. studio --query rejects writes with a read-only notice; add --allow-write only when you mean to change data.</p></article><article id='docs-schema'><h1>Schema and mutations</h1><p>Define the catalog once, then render the schema and write statements for the target engine. The following Blood fragments use the catalog example’s notices table.</p><h2>Render DDL</h2><p>Add tables in declaration order. Ask the schema for the dialect’s DDL to validate its definitions and generate a creation script.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let schema = bf_schema.Db.new()
-schema.add_table(catalog.ddl.notices())
-let ddl = schema.ddl(.Sqlite)?
-</code></pre></div><p>Run make ddl to inspect build/notices.pg.sql, build/notices.sqlite.sql and build/notices.json. Use Db.problems to collect validation errors before emitting a script.</p><h2>Insert a notice</h2><p>The builder keeps the statement separate from the values. PostgreSQL uses $1 and $2. SQLite uses ?1 and ?2. Let the builder handle placeholders even when the input contains quotes.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let insert = bf_mutations.Insert {
-    table: bloodflow.schema.writable(catalog.ddl.notices())?
+</code></pre></div><h2>Open the local inspector</h2><p>Run bloodflow studio with no flags to serve the browser view on 127.0.0.1, open the address it prints, and stop it with Ctrl+C. bloodflow --help lists every command.</p><h2>Solve common problems</h2><p>If bloodflow is not found, re-export PATH and run the commands from the folder holding bloodflow.json. init refuses a folder that already has a config; pass --force to replace that file and leave the others untouched. status --exit-code ends with code 4 while migrations are pending and 0 once the database matches, so CI can gate on it. studio --query rejects writes with a read-only notice; add --allow-write only when you mean to change data.</p></article><article id='docs-schema'><h1>Schema and mutations</h1><p>Define a notices table once, render it for two databases, then insert a row and read back the values the database stored.</p><h2>Describe a table</h2><p>Columns are held in declaration order. Finish a column, then attach the key and the index to the table.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let notices = bf_schema.Table.new("notices")
+notices.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.int()))
+notices.add_column(bf_schema.Column.new("title", bf_schema.ColumnType.text()))
+let detail = bf_schema.Column.new("detail", bf_schema.ColumnType.text())
+detail.nullable = true
+notices.add_column(detail)
+let priority = bf_schema.Column.new("priority", bf_schema.ColumnType.int())
+priority.default_value = .Some(bf_schema.DefaultValue.integer(0))
+notices.add_column(priority)
+let created = bf_schema.Column.new("created_at", bf_schema.ColumnType.timestamp_tz(6))
+created.default_value = .Some(bf_schema.DefaultValue.raw("current_timestamp"))
+notices.add_column(created)
+notices.set_primary_key(bf_schema.PrimaryKey.of(["id"]))
+notices.add_index(bf_schema.Index.new("notices_title", [bf_schema.IndexColumn.of("title")]))
+</code></pre></div><p>Set each column’s nullability and default before adding it to the table. Here detail can be null, priority defaults to zero and the database supplies the creation time.</p><h2>Render the creation script</h2><p>Add a copy of the table to the schema. Keep the original for building writes below.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let schema = bf_schema.Db.new()
+schema.add_table(notices.clone())
+let script = schema.ddl(.Postgres)?
+let lite = schema.ddl(.Sqlite)?
+</code></pre></div><p>PostgreSQL keeps the written types and names the key after the table and its column.</p><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>CREATE TABLE "notices" (
+  "id" integer NOT NULL,
+  "title" text NOT NULL,
+  "detail" text,
+  "priority" integer NOT NULL DEFAULT 0,
+  "created_at" timestamp(6) with time zone NOT NULL DEFAULT current_timestamp,
+  CONSTRAINT "notices_id_pk" PRIMARY KEY ("id")
+);
+
+CREATE INDEX "notices_title" ON "notices" ("title");
+</code></pre></div><p>SQLite uses an inline integer primary key and stores the timestamp as text.</p><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>CREATE TABLE "notices" (
+  "id" integer PRIMARY KEY NOT NULL,
+  "title" text NOT NULL,
+  "detail" text,
+  "priority" integer NOT NULL DEFAULT 0,
+  "created_at" text NOT NULL DEFAULT current_timestamp
+);
+
+CREATE INDEX "notices_title" ON "notices" ("title");
+</code></pre></div><p>Run make ddl to compare build/notices.pg.sql and build/notices.sqlite.sql. The same command writes a JSON snapshot to build/notices.json.</p><h2>Check before you emit</h2><p>problems returns every way a schema would be refused, in declaration order, and each error carries a stable code and a message. validate returns the first refusal, which is what Db.ddl calls before it writes anything.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let shaky = bf_schema.Table.new("shaky")
+shaky.schema = "crm"
+shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.int()))
+shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.text()))
+let audit = bf_schema.Db.new()
+audit.add_sequence(bf_schema.Sequence.new("shaky_id"))
+audit.add_table(shaky)
+let found = audit.problems(.Sqlite)
+</code></pre></div><p>Three refusals, in the order the objects were declared.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>dialect.unsupported :: standalone sequences is not supported on sqlite
+dialect.unsupported :: table schemas is not supported on sqlite
+name.duplicate :: duplicate column name 'id'
+</code></pre></div><h2>Write a row</h2><p>Convert the validated table once, then build one statement per dialect. Placeholder numbers come from the bind list as it grows, so the text and the values cannot drift apart.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let table = bloodflow.schema.writable(notices.clone())?
+let insert = bf_mutations.Insert {
+    table: table.clone()
     cols: ["id", "title"]
     rows: [[.Int(42), .Text("O'Brien")]]
+    returning: .Only(["id", "title", "detail"])
 }
-let write = insert.build(.Sqlite)?
+let write = insert.build(.Postgres)?
 let binds = bloodflow.sql_driver.params(write)
-</code></pre></div><p>Add multiple rows with the same column order for a bulk insert. Use a returning projection for callers that need database-generated values. Inspect examples/catalog/main.blood for the PostgreSQL execution path.</p></article><article id='docs-select'><h1>Select and bind</h1><p>Keep the predicate value separate from the SQL text and the projected columns in the same order as the row decoder.</p><h2>Define a row</h2><p>The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>@derive(sql.Row, std.Json)
+</code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>INSERT INTO "notices" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail"
+</code></pre></div><p>The apostrophe in the title stays in the bound value. SQLite uses ?1 and ?2 for the same two parameters. Leaving priority out lets the database apply its default. Binding an explicit null to detail clears the field.</p><h2>React to a conflict</h2><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let upsert = bf_mutations.Insert {
+    table: table.clone()
+    cols: ["id", "title"]
+    rows: [[.Int(42), .Text("Rewritten")]]
+    conflict: .Some(bf_mutations.Conflict.DoUpdate {
+        target: .Columns(["id"])
+        sets: [bf_mutations.Assignment.excluded("title"),
+               bf_mutations.Assignment.raw("created_at", "current_timestamp")]
+        check: .None
+    })
+    returning: .Only(["id", "title"])
+}
+let saved = upsert.build(.Postgres)?
+</code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>INSERT INTO "notices" ("id", "title") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "title" = excluded."title", "created_at" = current_timestamp RETURNING "id", "title"
+</code></pre></div><h2>Change and remove rows</h2><p>Update and Delete bind their values the same way and join their filters with AND.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let patch = bf_mutations.Update { table: table.clone() }
+    .set("title", .Text("Reviewed"))
+    .patch([bf_mutations.Change.clear("detail"), bf_mutations.Change.keep("priority")])
+    .filter(bf_mutations.Predicate.cmp(.Eq, "id", .Int(42)))
+let updated = patch.build(.Postgres)?
+</code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>UPDATE "notices" SET "title" = $1, "detail" = $2 WHERE "id" = $3
+</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.</p></article><article id='docs-select'><h1>Select and bind</h1><p>Keep the predicate value separate from the SQL text and the projected columns in the same order as the row decoder.</p><h2>Define a row</h2><p>The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>@derive(sql.Row, std.Json)
 pub struct Notice {
     pub id: i64
     pub title: str
@@ -309,6 +377,18 @@ make bench-matrix
 <div class="resultbar"><button id="resultTab" aria-pressed="true">Results</button><button id="schemaTab" aria-pressed="false">Schema</button><span id="count" aria-live="polite"></span></div>
 <div id="output" aria-label="Query output" role="region" tabindex="0"></div>
 </div>
+<details class="explain">
+<summary>How does Blood run this query?</summary>
+<p>Blood 0.0.25 compiled the SQLite adapter to WebAssembly. Each run opens a new database, loads the sample rows and passes the SQL you edited to <code>db.all</code>. The browser sends no query to a server.</p>
+<div class="sample"><div class="cap">Blood<button class="copy">Copy</button></div><pre><code>provide { std.sys.MemFs } {
+    let db = bf_sqlite.Conn.open_memory()?
+    defer bf_sqlite.Conn.close(move db)
+    db.script(seed)?
+    db.all(text, [])?
+}</code></pre></div>
+<p>Here <code>seed</code> creates and fills the projects table. Try changing the filter to <code>stars &lt; 80</code> to find the one project omitted from the first result.</p>
+<a href="#docs-sqlite">Read the SQLite guide →</a>
+</details>
 </section></template>
 <script src="highlight.js"></script><script src="search.js"></script><script src="docs.js"></script>
 </body></html>
