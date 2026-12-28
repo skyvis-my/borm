@@ -210,6 +210,21 @@ async function main() {
       check("the answer came back with a position to continue from", typeof bookmarkRun.bookmark === "string" && bookmarkRun.bookmark !== lastBookmark,
         JSON.stringify({ before: lastBookmark, after: bookmarkRun.bookmark }))
     }
+    if (process.env.BF_D1_TIMINGS) {
+      const samples = []
+      for (let i = 0; i < 220; i++) {
+        await call({ op: "setup", statements: ["DELETE FROM users WHERE id BETWEEN 900 AND 902"] })
+        const start = process.hrtime.bigint()
+        const batch = await call({ op: "run", case: 7, a0: 0 })
+        const elapsed = Number(process.hrtime.bigint() - start)
+        if (batch.verdict !== 0 || batch.statements !== 3 || batch.hostCalls.batch !== 1)
+          throw new Error("D1 benchmark did not execute the expected atomic batch")
+        if (i >= 20) samples.push(elapsed)
+      }
+      writeFileSync(process.env.BF_D1_TIMINGS, JSON.stringify({
+        wasmBytes: wasmBytes.length, workload: "three atomic inserts via local workerd HTTP", samples
+      }) + "\n")
+    }
     const bare = local.caseRequest(2, 4404, null)
     check("a request with no session position encodes none", decodeRequest(bare.bytes).bookmark === null, "")
 

@@ -30,6 +30,14 @@ The [acceptance plan](PLAN.md) tracks the intended surface. The
 [compatibility notes](docs/compatibility.md) distinguish tested behavior from targets.
 Blood cryptography and TLS are pre-alpha. Use synthetic data and disposable databases.
 
+## Broader workload measurements
+
+The [12-workload suite](benchmarks/README.md) ran 75,600 samples across five
+client paths. All equal-work checks passed. The broader latency and rate
+diagnostic failed on each PostgreSQL major. [Explore the measurements](benchmarks/results.md)
+for inserts, bulk writes, JSONB, transactions and large reads. Use
+`make bench-matrix` for PostgreSQL and `make bench-d1` for local D1.
+
 ## Run a typed query
 
 Bloodflow supports only Blood 0.0.25. Install it with Clang 16 or later and PostgreSQL with `initdb`, `psql`

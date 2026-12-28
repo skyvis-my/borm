@@ -155,3 +155,24 @@ site: toolchain
 	blood build flow_site.main -o build/flow-site
 	./build/flow-site >build/site/index.html.tmp
 	mv build/site/index.html.tmp build/site/index.html
+
+.PHONY: bench-build benchmark
+bench-build: toolchain
+	mkdir -p build
+	blood build bf_bench.main --release -o build/bf-bench
+
+benchmark: bench-build
+	tools/with-postgres --tcp tools/benchmark
+
+.PHONY: bench-matrix bench-d1 bench-resources
+bench-matrix: bench-build
+	benchmarks/matrix
+	python3 benchmarks/summary.py >build/workloads.md
+	python3 benchmarks/analysis/selftest.py --dir build/bench-19
+
+bench-d1: d1-wasm
+	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node d1/js/harness.mjs
+
+bench-resources: toolchain
+	mkdir -p build
+	python3 benchmarks/resources.py

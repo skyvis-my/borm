@@ -1,0 +1,181 @@
+/// Typed result shapes shared by every arm.
+///
+/// The arms differ only in how the statement reaches the server, so they must agree on what a row
+/// *is*: the same structs are produced by the `sql.pg` decode path and by hand-written decoding of
+/// the driver's text values, and the equality gate compares their checksums. Column order is fixed
+/// by the explicit column lists in `plan.blood`, never by `SELECT *`.
+namespace bf_bench
+
+/// One integer column, named so that `@derive(sql.Row)` matches it in every dialect.
+@derive(sql.Row, Eq, Show, Copy)
+pub struct Single {
+    pub v: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct UserRow {
+    pub id: i64,
+    pub name: str,
+    pub score: i64,
+    pub active: bool,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct OrderRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub amount: i64,
+    pub status: str,
+}
+
+/// Join shape: the user columns and one aggregate, in the order the join SELECT lists them.
+@derive(sql.Row, Eq, Show)
+pub struct JoinRow {
+    pub id: i64,
+    pub name: str,
+    pub orders: i64,
+    pub amount: i64,
+}
+
+/// jsonb shape: the document comes back as its server-rendered text.
+@derive(sql.Row, Eq, Show)
+pub struct JsonRow {
+    pub id: i64,
+    pub meta: str,
+}
+
+/// Which decoder a statement's result needs. `Affected` means the statement returns no rows.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Count,
+    User,
+    Order,
+    Join,
+    Json,
+    Affected,
+}
+
+pub fn Shape.name(s: Shape) -> str {
+    match s {
+        Shape.Count => "count",
+        Shape.User => "user",
+        Shape.Order => "order",
+        Shape.Join => "join",
+        Shape.Json => "json",
+        Shape.Affected => "affected",
+    }
+}
+
+/// Rows produced by one statement, in the arm's own decoded representation.
+pub enum RowSet {
+    /// Statement produced no rows (`exec`-shaped).
+    Empty,
+    Count(Vec<Single>),
+    User(Vec<UserRow>),
+    Order(Vec<OrderRow>),
+    Join(Vec<JoinRow>),
+    Json(Vec<JsonRow>),
+}
+
+pub fn RowSet.rows(r: RowSet) -> u64 {
+    match r {
+        RowSet.Empty => 0u64,
+        RowSet.Count(x) => x.len(),
+        RowSet.User(x) => x.len(),
+        RowSet.Order(x) => x.len(),
+        RowSet.Join(x) => x.len(),
+        RowSet.Json(x) => x.len(),
+    }
+}
+
+/// Order-sensitive digest over the decoded values. Two arms that read the same rows the same way
+/// must agree; a single wrong column makes every downstream sample incomparable.
+pub fn RowSet.checksum(r: RowSet) -> i64 {
+    let acc: i64 = 0i64
+    match r {
+        RowSet.Empty => acc,
+        RowSet.Count(xs) => {
+            for x in xs { acc = mix(acc, x.v) }
+            acc
+        }
+        RowSet.User(xs) => {
+            for x in xs {
+                acc = mix(acc, x.id)
+                acc = mix_str(acc, x.name)
+                acc = mix(acc, x.score)
+                acc = mix(acc, if x.active { 1i64 } else { 0i64 })
+            }
+            acc
+        }
+        RowSet.Order(xs) => {
+            for x in xs {
+                acc = mix(acc, x.id)
+                acc = mix(acc, x.user_id)
+                acc = mix(acc, x.amount)
+                acc = mix_str(acc, x.status)
+            }
+            acc
+        }
+        RowSet.Join(xs) => {
+            for x in xs {
+                acc = mix(acc, x.id)
+                acc = mix_str(acc, x.name)
+                acc = mix(acc, x.orders)
+                acc = mix(acc, x.amount)
+            }
+            acc
+        }
+        RowSet.Json(xs) => {
+            for x in xs {
+                acc = mix(acc, x.id)
+                acc = mix_str(acc, x.meta)
+            }
+            acc
+        }
+    }
+}
+
+/// Total decoded characters, so an arm that silently returned fewer bytes is caught.
+pub fn RowSet.payload_bytes(r: RowSet) -> u64 {
+    let n: u64 = 0u64
+    match r {
+        RowSet.Empty => n,
+        RowSet.Count(xs) => xs.len() * 8u64,
+        RowSet.User(xs) => {
+            for x in xs { n += x.name.len() }
+            n + xs.len() * 24u64
+        }
+        RowSet.Order(xs) => {
+            for x in xs { n += x.status.len() }
+            n + xs.len() * 32u64
+        }
+        RowSet.Join(xs) => {
+            for x in xs { n += x.name.len() }
+            n + xs.len() * 32u64
+        }
+        RowSet.Json(xs) => {
+            for x in xs { n += x.meta.len() }
+            n + xs.len() * 8u64
+        }
+    }
+}
+
+/// FNV-1a over 64 bits, folded into i64. Cheap, order-sensitive and stable across runs.
+@overflow(wrap)
+priv fn mix(acc: i64, x: i64) -> i64 {
+    let h: u64 = acc.to_u64()
+    let v: u64 = x.to_u64()
+    for k in 0u64..8u64 {
+        h = (h ^ ((v >> (k * 8u64)) & 0xffu64)) * 1099511628211u64
+    }
+    h.to_i64()
+}
+
+@overflow(wrap)
+priv fn mix_str(acc: i64, s: str) -> i64 {
+    let h: u64 = acc.to_u64()
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    (h ^ 0xffu64).to_i64() * 1099511628211i64
+}

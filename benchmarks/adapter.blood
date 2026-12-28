@@ -1,0 +1,477 @@
+/// The arms under measurement, plus the seam the scope-7 adapter plugs into.
+///
+/// Every arm runs the *same* `Plan` — same statement text, same ordered binds, same decode shape — against
+/// the same single-connection `sql.pg.Pool`, so a difference between arms is a difference between code
+/// paths:
+///
+///   * `pg_raw`          driver call, no decoding. The floor: what the socket and the server cost.
+///   * `pg_raw_typed`    driver call plus hand-written decoding into the shared row types. The
+///                       equal-work denominator every overhead ratio is measured against.
+///   * `sql_pg_text`     `pkg/sql` over `pkg/sql.pg`, statement rebuilt per call, executed as an
+///                       unnamed statement (`PrepareMode.Never`, `stmt_id == 0`).
+///   * `sql_pg_prepared` same, but `PrepareMode.Always`, so the pool hands the driver a non-zero
+///                       statement id and the connection's LRU cache turns Parse into a no-op.
+///   * `bf_postgres`     planned statements and batches on the same connection.
+///
+/// Batch and transaction workloads keep their semantics per path: the driver arms use
+/// `pg.Pipeline`/`BEGIN`-`COMMIT`, the `pkg/sql` arms use `Batch.run`/`sql.tx`. Those are the APIs a
+/// real service would call, and the round-trip counts differ on purpose (`d1_batch` is one round trip
+/// either way, `tx5` is statements + begin + commit).
+namespace bf_bench
+
+@derive(Copy, Eq, Show)
+pub enum Adapter {
+    PgRaw,
+    PgRawTyped,
+    SqlPgText,
+    SqlPgPrepared,
+    BfPostgres,
+}
+
+pub fn Adapter.name(a: Adapter) -> str {
+    match a {
+        Adapter.PgRaw => "pg_raw",
+        Adapter.PgRawTyped => "pg_raw_typed",
+        Adapter.SqlPgText => "sql_pg_text",
+        Adapter.SqlPgPrepared => "sql_pg_prepared",
+        Adapter.BfPostgres => "bf_postgres",
+    }
+}
+
+pub fn Adapter.measured() -> Vec<Adapter> { Adapter.all() }
+
+pub fn Adapter.all() -> Vec<Adapter> {
+    let out: Vec<Adapter> = Vec.with_capacity<Adapter>(5u64)
+    out.push(Adapter.PgRaw)
+    out.push(Adapter.PgRawTyped)
+    out.push(Adapter.SqlPgText)
+    out.push(Adapter.SqlPgPrepared)
+    out.push(Adapter.BfPostgres)
+    out
+}
+
+/// True when the arm decodes rows into the shared typed shapes, so its checksum is comparable.
+pub fn Adapter.typed(a: Adapter) -> bool {
+    match a {
+        Adapter.PgRaw => false,
+        _ => true,
+    }
+}
+
+/// True when the arm exists in this build. Recorded per sample so the analysis can emit a gap instead
+/// of a zero.
+pub fn Adapter.available(a: Adapter) -> bool { Adapter.all().contains(a) }
+
+/// Prepare mode an arm asks `pkg/sql` for.
+pub fn Adapter.mode(a: Adapter) -> sql.PrepareMode {
+    if a == Adapter.SqlPgPrepared { sql.PrepareMode.Always } else { sql.PrepareMode.Never }
+}
+
+/// One statement as one arm executed it.
+@derive(Copy)
+pub struct StmtOut {
+    pub rows: u64,
+    pub changes: i64,
+    pub checksum: i64,
+    pub bytes: u64,
+    /// Wire bytes for the floor arm, decoded payload bytes for the typed arms; the two are never
+    /// compared with each other, only tracked per arm.
+    pub decoded: bool,
+}
+
+/// One plan as one arm executed it.
+pub struct RunOut {
+    pub stmts: Vec<StmtOut>,
+    /// Round trips the arm's code path performs for this plan.
+    pub round_trips: u64,
+}
+
+pub fn RunOut.rows(o: RunOut) -> u64 {
+    let n: u64 = 0u64
+    for s in o.stmts { n += s.rows }
+    n
+}
+
+pub fn RunOut.changes(o: RunOut) -> i64 {
+    let n: i64 = 0i64
+    for s in o.stmts { n += s.changes }
+    n
+}
+
+pub fn RunOut.checksum(o: RunOut) -> i64 {
+    let acc: i64 = 0i64
+    for s in o.stmts { acc = mix(acc, s.checksum) }
+    acc
+}
+
+pub fn RunOut.bytes(o: RunOut) -> u64 {
+    let n: u64 = 0u64
+    for s in o.stmts { n += s.bytes }
+    n
+}
+
+/// Run one plan through one arm on the shared pool.
+pub fn run(
+    a: Adapter, pool: sql.pg.Pool, p: Plan, w: Workload,
+) -> RunOut needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    match a {
+        Adapter.PgRaw => run_raw(pool, p, w, false, false)?
+        Adapter.PgRawTyped => run_raw(pool, p, w, true, false)?
+        Adapter.SqlPgText => run_sql(pool, p, w, Adapter.mode(a))?
+        Adapter.SqlPgPrepared => run_sql(pool, p, w, Adapter.mode(a))?
+        Adapter.BfPostgres => run_raw(pool, p, w, true, true)?
+    }
+}
+
+priv fn out_of(move set: RowSet, changes: i64, decoded: bool) -> StmtOut {
+    StmtOut {
+        rows: set.rows(),
+        changes: changes,
+        checksum: set.checksum(),
+        bytes: set.payload_bytes(),
+        decoded: decoded,
+    }
+}
+
+priv fn wire_out(res: pg.QueryResult) -> StmtOut {
+    StmtOut {
+        rows: res.rows.len(),
+        changes: res.rows_affected,
+        checksum: 0i64,
+        bytes: result_bytes(res),
+        decoded: false,
+    }
+}
+
+// --------------------------------------------------------------------------- driver baseline
+
+priv fn run_raw(
+    pool: sql.pg.Pool, p: Plan, w: Workload, typed: bool, flow: bool,
+) -> RunOut needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let lease = try { pool.acquire()? } catch { e => fail BenchError.Sql(e) }
+    errdefer pool.release(move lease)
+    let out: Vec<StmtOut> = Vec.with_capacity<StmtOut>(p.specs.len())
+    let trips: u64 = 0u64
+    if w == Workload.D1Batch {
+        let shapes = p.shape_list()
+        let res = try {
+            if flow {
+                let batch = bf_postgres.Batch.new()
+                for s in p.specs {
+                    if s.shape == Shape.Affected {
+                        batch.add_exec(s.stmt, s.binds.to_pg())
+                    } else {
+                        batch.add_query(s.stmt, s.binds.to_pg())
+                    }
+                }
+                bf_postgres.Batch.run(move batch, mut lease.conn)?
+            } else {
+                let pl = pg.Pipeline.new()
+                for s in p.specs {
+                    if s.shape == Shape.Affected {
+                        pl.add_exec(s.text, s.binds.to_pg())
+                    } else {
+                        pl.add_query(s.text, s.binds.to_pg())
+                    }
+                }
+                lease.conn.run_pipeline(pl)?
+            }
+        } catch { e => fail BenchError.Driver(e) }
+        let i: u64 = 0u64
+        for r in move res {
+            out.push(pipeline_out(move r, shapes[i], typed)?)
+            i += 1u64
+        }
+        trips = 1u64
+    } else {
+        if p.tx { let _ = raw_tx(mut lease.conn, "BEGIN")? }
+        for s in p.specs {
+            out.push(raw_spec(mut lease.conn, s, typed, flow)?)
+        }
+        if p.tx { let _ = raw_tx(mut lease.conn, "COMMIT")? }
+        trips = p.statements + (if p.tx { 2u64 } else { 0u64 })
+    }
+    pool.release(move lease)
+    RunOut { stmts: move out, round_trips: trips }
+}
+
+priv fn raw_tx(mut c: pg.Conn, stmt: str) -> i64 needs { std.sys.Net, std.sys.Poll } fails { BenchError } {
+    let none: Vec<pg.Param> = Vec.new<pg.Param>()
+    try { c.exec(stmt, none.view_of(), 0u64, pg.PrepareMode.None)? } catch { e => fail BenchError.Driver(e) }
+}
+
+priv fn raw_spec(
+    mut c: pg.Conn, s: Spec, typed: bool, flow: bool,
+) -> StmtOut needs { std.sys.Net, std.sys.Poll } fails { BenchError } {
+    let ps = s.binds.to_pg()
+    if s.shape == Shape.Affected {
+        let n = try { if flow { bf_postgres.exec(mut c, s.stmt, ps.view_of())?.to_i64() } else { c.exec(s.text, ps.view_of(), s.stmt.id.hash, .Auto)? } } catch {
+            e => fail BenchError.Driver(e)
+        }
+        return StmtOut { rows: 0u64, changes: n, checksum: 0i64, bytes: 0u64, decoded: typed }
+    }
+    let res = try { if flow { bf_postgres.query(mut c, s.stmt, ps.view_of())? } else { c.query(s.text, ps.view_of(), s.stmt.id.hash, .Auto)? } } catch {
+        e => fail BenchError.Driver(e)
+    }
+    if !typed { return wire_out(res) }
+    let changes: i64 = res.rows_affected
+    let set = decode_raw(s.shape, move res)?
+    out_of(move set, changes, true)
+}
+
+priv fn pipeline_out(
+    move r: pg.PipelineResult, shape: Shape, typed: bool,
+) -> StmtOut fails { BenchError } {
+    match move r {
+        .Exec { rows_affected } => {
+            StmtOut { rows: 0u64, changes: rows_affected, checksum: 0i64, bytes: 0u64, decoded: typed }
+        }
+        .Query(res) => {
+            if !typed { return wire_out(res) }
+            let changes: i64 = res.rows_affected
+            let set = decode_raw(shape, move res)?
+            out_of(move set, changes, true)
+        }
+        .Error(e) => fail BenchError.Driver(pg.Error.Server(e)),
+        .Aborted => fail BenchError.Driver(pg.Error.Protocol("pipeline aborted")),
+    }
+}
+
+// ------------------------------------------------------------------------------ pkg/sql path
+
+priv fn run_sql(
+    pool: sql.pg.Pool, p: Plan, w: Workload, mode: sql.PrepareMode,
+) -> RunOut needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    provide { sql.pg.Pooled(pool) } {
+        if w == Workload.D1Batch {
+            sql_batch(p, mode)?
+        } else if p.tx {
+            sql_tx(p, mode)?
+        } else {
+            let acc: Vec<StmtOut> = Vec.with_capacity<StmtOut>(p.specs.len())
+            for s in p.specs { acc.push(sql_spec(s, mode)?) }
+            RunOut { stmts: move acc, round_trips: p.statements }
+        }
+    }
+}
+
+priv fn sql_spec(s: Spec, mode: sql.PrepareMode) -> StmtOut needs { sql.Db } fails { BenchError } {
+    let q = s.query(mode)?
+    match s.shape {
+        Shape.Affected => {
+            let n = try { q.exec()? } catch { e => fail BenchError.Sql(e) }
+            StmtOut { rows: 0u64, changes: n, checksum: 0i64, bytes: 0u64, decoded: true }
+        }
+        Shape.Count => {
+            let xs = try { sql_rows<Single>(q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Count(xs), 0i64, true)
+        }
+        Shape.User => {
+            let xs = try { sql_rows<UserRow>(q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.User(xs), 0i64, true)
+        }
+        Shape.Order => {
+            let xs = try { sql_rows<OrderRow>(q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Order(xs), 0i64, true)
+        }
+        Shape.Join => {
+            let xs = try { sql_rows<JoinRow>(q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Join(xs), 0i64, true)
+        }
+        Shape.Json => {
+            let xs = try { sql_rows<JsonRow>(q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Json(xs), 0i64, true)
+        }
+    }
+}
+
+priv fn sql_rows<T: sql.Row>(q: sql.Query, s: Spec) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    if s.kind() == SpecKind.Returning { q.returning_all<T>()? } else { q.query_as<T>()? }
+}
+
+priv fn sql_tx(p: Plan, mode: sql.PrepareMode) -> RunOut needs { sql.Db } fails { BenchError } {
+    let acc = try {
+        sql.tx(|mut t: sql.Tx| -> Result<Vec<StmtOut>, BenchError> {
+            try {
+                let v: Vec<StmtOut> = Vec.with_capacity<StmtOut>(p.specs.len())
+                for s in p.specs { v.push(sql_tx_spec(mut t, s, mode)?) }
+                v
+            }
+        })?
+    } catch { e => fail BenchError.Sql(e) }
+    let done = try { acc? } catch { e => fail e }
+    RunOut { stmts: move done, round_trips: p.statements + 2u64 }
+}
+
+priv fn sql_tx_spec(
+    mut t: sql.Tx, s: Spec, mode: sql.PrepareMode,
+) -> StmtOut needs { sql.Db } fails { BenchError } {
+    let q = s.query(mode)?
+    match s.shape {
+        Shape.Affected => {
+            let n = try { t.exec(q)? } catch { e => fail BenchError.Sql(e) }
+            StmtOut { rows: 0u64, changes: n, checksum: 0i64, bytes: 0u64, decoded: true }
+        }
+        Shape.Count => {
+            let xs = try { sql_tx_rows<Single>(mut t, q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Count(xs), 0i64, true)
+        }
+        Shape.User => {
+            let xs = try { sql_tx_rows<UserRow>(mut t, q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.User(xs), 0i64, true)
+        }
+        Shape.Order => {
+            let xs = try { sql_tx_rows<OrderRow>(mut t, q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Order(xs), 0i64, true)
+        }
+        Shape.Join => {
+            let xs = try { sql_tx_rows<JoinRow>(mut t, q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Join(xs), 0i64, true)
+        }
+        Shape.Json => {
+            let xs = try { sql_tx_rows<JsonRow>(mut t, q, s)? } catch { e => fail BenchError.Sql(e) }
+            out_of(RowSet.Json(xs), 0i64, true)
+        }
+    }
+}
+
+priv fn sql_tx_rows<T: sql.Row>(
+    mut t: sql.Tx, q: sql.Query, s: Spec,
+) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    if s.kind() == SpecKind.Returning { t.returning_all<T>(q)? } else { t.query_as<T>(q)? }
+}
+
+/// `d1_batch` through `sql.batch()`: five typed slots, one `Batch.run`, one server round trip.
+///
+/// `pkg/sql`'s batch slots are typed handles, so the arm is written for the plan's fixed slot layout;
+/// `expect_batch` ties that layout to the plan, and a plan that grows new shapes fails the harness
+/// instead of silently measuring fewer statements.
+priv fn sql_batch(p: Plan, mode: sql.PrepareMode) -> RunOut needs { sql.Db } fails { BenchError } {
+    expect_batch(p.shape_list())?
+    let q0 = q_of(p, 0u64, mode)?
+
+    let q1 = q_of(p, 1u64, mode)?
+
+    let q2 = q_of(p, 2u64, mode)?
+
+    let q3 = q_of(p, 3u64, mode)?
+
+    let q4 = q_of(p, 4u64, mode)?
+
+    let b = sql.batch()
+
+    let s0 = b.query_all<Single>(q0)
+    let s1 = b.query_all<UserRow>(q1)
+    let s2 = b.query_all<Single>(q2)
+    let s3 = b.query_all<UserRow>(q3)
+    let s4 = b.query_all<JsonRow>(q4)
+    let res = try { b.run()? } catch { e => fail BenchError.Sql(e) }
+    let out: Vec<StmtOut> = Vec.with_capacity<StmtOut>(5u64)
+    let r0 = try { res.rows(s0)? } catch { e => fail BenchError.Sql(e) }
+    let r1 = try { res.rows(s1)? } catch { e => fail BenchError.Sql(e) }
+    let r2 = try { res.rows(s2)? } catch { e => fail BenchError.Sql(e) }
+    let r3 = try { res.rows(s3)? } catch { e => fail BenchError.Sql(e) }
+    let r4 = try { res.rows(s4)? } catch { e => fail BenchError.Sql(e) }
+    out.push(out_of(RowSet.Count(r0), 0i64, true))
+    out.push(out_of(RowSet.User(r1), 0i64, true))
+    out.push(out_of(RowSet.Count(r2), 0i64, true))
+    out.push(out_of(RowSet.User(r3), 0i64, true))
+    out.push(out_of(RowSet.Json(r4), 0i64, true))
+    RunOut { stmts: move out, round_trips: 1u64 }
+}
+
+priv fn q_of(p: Plan, i: u64, mode: sql.PrepareMode) -> sql.Query fails { BenchError } {
+    let s = match p.specs.get_cloned(i) {
+        .Some(v) => move v,
+        .None => fail BenchError.UnequalWork("d1_batch plan is missing statement $i"),
+    }
+    s.query(mode)?
+}
+
+priv fn expect_batch(got: Vec<Shape>) -> () fails { BenchError } {
+    let want: Vec<Shape> = [Shape.Count, Shape.User, Shape.Count, Shape.User, Shape.Json]
+    if got.len() != want.len() {
+        fail BenchError.UnequalWork(
+            "d1_batch plan has ${got.len()} statements; the batch arm implements ${want.len()}",
+        )
+    }
+    for i in 0u64..want.len() {
+        if got[i] != want[i] {
+            fail BenchError.UnequalWork(
+                "d1_batch statement $i is ${Shape.name(got[i])}; the batch arm implements ${Shape.name(want[i])}",
+            )
+        }
+    }
+}
+
+/// What one arm did for one plan, reduced to the values the gates compare.
+pub struct ArmRec {
+    pub arm: Adapter,
+    pub stmts: u64,
+    pub rows: u64,
+    pub changes: i64,
+    pub checksum: i64,
+    pub bytes: u64,
+    pub trips: u64,
+    pub ok: bool,
+    /// `ok`, or the typed error discriminator when the arm could not run.
+    pub kind: str,
+    /// Human-readable reason, truncated. Recorded so a gap says what is missing.
+    pub why: str,
+}
+
+/// Run one arm. A failure stays a failure: the record carries the typed discriminator and the
+/// reason instead of a zero, so the report cannot mistake a gap for a measurement.
+pub fn arm_record(
+    a: Adapter, pool: sql.pg.Pool, p: Plan, w: Workload,
+) -> ArmRec needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    let out = try {
+        run(a, pool, p, w)?
+    } catch {
+        e => return ArmRec {
+            arm: a,
+            stmts: 0u64,
+            rows: 0u64,
+            changes: 0i64,
+            checksum: 0i64,
+            bytes: 0u64,
+            trips: 0u64,
+            ok: false,
+            kind: BenchError.kind(e),
+            why: head(BenchError.detail(e), 200u64),
+        }
+    }
+    ArmRec {
+        arm: a,
+        stmts: out.stmts.len(),
+        rows: RunOut.rows(out),
+        changes: RunOut.changes(out),
+        checksum: RunOut.checksum(out),
+        bytes: RunOut.bytes(out),
+        trips: out.round_trips,
+        ok: true,
+        kind: "ok",
+        why: "ok",
+    }
+}
+
+
+pub fn open_pool(cfg: Config) -> sql.pg.Pool fails { BenchError } {
+    let pgc = try {
+        pg.Config.from_url(cfg.url)?
+    } catch { e => fail BenchError.Driver(e) }
+    let pc = sql.pg.PoolConfig.from_pg(pgc)
+    pc.max_size = 1u64
+    pc.min_idle = 0u64
+    try {
+        sql.pg.Pool.open(pc)?
+    } catch { e => fail BenchError.Sql(e) }
+}

@@ -1,0 +1,194 @@
+namespace bf_bench
+
+priv fn param_text(p: pg.Param) -> str {
+    try {
+        match p.bytes {
+            .Some(v) => std.text.from_utf8_slice(v.view_of())?,
+            .None => "<null>",
+        }
+    } catch { e => "<bad $e>" }
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..n { out.push(s) }
+    out
+}
+
+test "placeholders are 1-based ordinals in text order" {
+    assert placeholders("SELECT $1, $2, $3")? == [1u64, 2u64, 3u64]
+}
+
+test "placeholders skip single-quoted literals" {
+    assert placeholders("SELECT '$1 $2', $3, '{}'::jsonb, $4")? == [3u64, 4u64]
+}
+
+test "placeholders skip doubled quote escapes" {
+    assert placeholders("SELECT 'it''s $1 worth', $2")? == [2u64]
+}
+
+test "placeholders skip double-quoted identifiers" {
+    assert placeholders("SELECT \"$1\" AS x, $2")? == [2u64]
+}
+
+test "placeholders skip dollar-quoted bodies" {
+    assert placeholders("SELECT $$$$ $1 $2 $$$$::text, $3, $$tag$$ $9 $$tag$$, $4")? == [3u64, 4u64]
+}
+
+test "placeholders skip line and nested block comments" {
+    assert placeholders("SELECT $1 -- $2 gone\n/* $3 gone /* $4 */ */ , $5")? == [1u64, 5u64]
+}
+
+test "placeholders leave a bare dollar sign alone" {
+    assert placeholders("SELECT 'a$$b' || $1, cost$$")? == [1u64]
+}
+
+test "check_ordered accepts a contiguous monotonic run" {
+    check_ordered("INSERT INTO t(a, b) VALUES ($1, $2) RETURNING id", 2u64)?
+}
+
+test "check_ordered accepts zero binds and zero placeholders" {
+    check_ordered("SELECT 1", 0u64)?
+}
+
+test "check_ordered rejects a gap" {
+    let msg = try {
+        check_ordered("SELECT $1, $3", 2u64)?
+        ""
+    } catch { e => e.detail() }
+    assert msg.contains("expected $2")
+}
+
+test "check_ordered rejects a repeat" {
+    let msg = try {
+        check_ordered("SELECT $1, $1", 2u64)?
+        ""
+    } catch { e => e.detail() }
+    assert msg.contains("placeholder at position 1 is $1, expected $2")
+}
+
+test "check_ordered rejects a count mismatch" {
+    let msg = try {
+        check_ordered("SELECT $1, $2", 1u64)?
+        ""
+    } catch { e => e.detail() }
+    assert msg.contains("placeholder count 2 != bind count 1")
+}
+
+test "check_ordered reports the failing prefix only" {
+    let long = repeat_str("padding ", 40u64)
+    let msg = try {
+        check_ordered("SELECT $2 ${long}", 1u64)?
+        ""
+    } catch { e => e.detail() }
+    assert msg.contains("...")
+}
+
+test "draft pairs every placeholder with exactly one bind in order" {
+    let d = Draft.new()
+    d.lit("SELECT id, name FROM t WHERE score >= ")
+    d.bind_int(10)
+    d.lit(" AND name LIKE ")
+    d.bind_text("%a%")
+    d.lit(" AND bio IS NOT ")
+    d.bind_null()
+    let (sql_text, binds) = d.finish()?
+    assert sql_text == "SELECT id, name FROM t WHERE score >= $1 AND name LIKE $2 AND bio IS NOT $3"
+    assert binds.len() == 3u64
+    assert binds.get(0u64)? == Bind.Int(10)
+    assert binds.get(1u64)? == Bind.Text("%a%")
+    assert binds.get(2u64)? == Bind.Null
+    check_ordered(sql_text, binds.len())?
+}
+
+test "draft ordinals stay monotonic across a bulk VALUES list" {
+    let rows: u64 = 7u64
+    let cols: u64 = 4u64
+    let d = Draft.new()
+    d.lit("INSERT INTO t(a, b, c, d) VALUES ")
+    for r in 0u64..rows {
+        if r > 0u64 { d.lit(",") }
+        d.lit("(")
+        for c in 0u64..cols {
+            if c > 0u64 { d.lit(",") }
+            d.bind_int(r.to_i64() * cols.to_i64() + c.to_i64())
+        }
+        d.lit(")")
+    }
+    let (sql_text, binds) = d.finish()?
+    assert binds.len() == rows * cols
+    assert placeholders(sql_text)?.len() == rows * cols
+    assert sql_text.ends_with("$28)")
+}
+
+test "draft of zero binds renders no placeholders" {
+    let d = Draft.new()
+    d.lit("SELECT 1")
+    let (sql_text, binds) = d.finish()?
+    assert sql_text == "SELECT 1"
+    assert binds.len() == 0u64
+}
+
+test "bind projection to pg params keeps order, length and text encoding" {
+    let b = Binds.new()
+    b.int(1)
+    b.text("two")
+    b.bool(true)
+    b.bool(false)
+    b.null()
+    b.json("{\"k\":1}")
+    let params = b.to_pg()
+    assert params.len() == 6u64
+    assert param_text(params[0]) == "1"
+    assert param_text(params[1]) == "two"
+    assert param_text(params[2]) == "t"
+    assert param_text(params[3]) == "f"
+    assert param_text(params[4]) == "<null>"
+    assert param_text(params[5]) == "{\"k\":1}"
+    assert params[0].oid == pg.UNSPECIFIED
+    assert params[0].binary == false
+    assert b.type_names() == ["bigint", "text", "bool", "bool", "unknown", "jsonb"]
+}
+
+test "bind projection to sql vals keeps order and payload" {
+    let b = Binds.new()
+    b.int(42)
+    b.text("x")
+    b.bool(false)
+    b.null()
+    let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+    for i in 0u64..b.len() { vals.push(b.get(i)?.to_sql()) }
+    assert vals.len() == 4u64
+    assert vals[0].as_i64() == .Some(42)
+    assert vals[1].as_str() == .Some("x")
+    assert vals[2].as_bool() == .Some(false)
+    assert vals[3].is_null()
+}
+
+test "copied binds are independent of the original" {
+    let b = Binds.new()
+    b.text("a")
+    let c = Binds.copied(b)
+    b.text("b")
+    assert b.len() == 2u64
+    assert c.len() == 1u64
+    assert c.get(0u64)? == Bind.Text("a")
+}
+
+test "bind index out of range is a typed failure" {
+    let b = Binds.new()
+    let msg = try {
+        let _ = b.get(0u64)?
+        ""
+    } catch { e => e.detail() }
+    assert msg.contains("out of range")
+    assert BenchError.Bind("x").kind() == "bind"
+}
+
+test "head keeps diagnostics bounded and on char boundaries" {
+    assert head("short", 20u64) == "short"
+    assert head("0123456789", 4u64) == "0123..."
+    let h = head("一二三 $1", 4u64)
+    assert h == "一..."
+    assert head("abc", 0u64) == "..."
+}

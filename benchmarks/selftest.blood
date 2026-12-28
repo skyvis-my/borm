@@ -1,0 +1,121 @@
+/// `bf_bench selftest`: drive every measured arm over every real plan, once, against the live
+/// disposable cluster, and print the facts the gates depend on — rendered statement text, statement
+/// and bind counts, rows, checksums, wire/payload bytes, round trips, counters.
+///
+/// This is the correctness half of the performance contract: an overhead ratio between two arms is
+/// only meaningful if both arms returned the same work. Any divergence here is reported as a
+/// `MISMATCH` line and fails the command, so a green `selftest` is a precondition for trusting
+/// `bench`. A failed arm aborts the run.
+namespace bf_bench
+
+pub fn selftest_main() -> () needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let cfg = Config.from_env()?
+    let pool = open_pool(cfg)?
+    let lines = try {
+        selftest_all(pool, cfg)?
+    } catch {
+        e => {
+            let why = "${BenchError.kind(e)}: ${BenchError.detail(e)}"
+            pool.close()
+            fail BenchError.Config("selftest failed: $why")
+        }
+    }
+    pool.close()
+    for l in lines { out("${l}\n")? }
+    let bad: u64 = count_matching(lines, "MISMATCH")
+    if bad > 0u64 {
+        fail BenchError.UnequalWork("selftest reported $bad mismatch(es); see output")
+    }
+    out("selftest: ok (${Workload.all().len()} workloads, ${Adapter.measured().len()} measured arms, ${count_matching(lines, "GAP")} recorded gap(s))\n")?
+}
+
+/// Every arm, on every plan, plus the gaps. Returns the report; a `MISMATCH` line is a divergence the
+/// harness refuses to average away.
+priv fn selftest_all(pool: sql.pg.Pool, cfg: Config) -> Vec<str> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push("selftest: pool max_size=1; every arm shares the one connection, so no arm wins on contention")
+    lines.push("selftest: counters rss=${rss_now()} heap_bytes=${std.perf.heap_bytes()} heap_allocs=${std.perf.heap_allocs()} buffer_copies=${std.perf.buffer_copies()}")
+    lines.push("selftest: seed=${cfg.seed} users=${cfg.users} orders_per_user=${cfg.orders_per_user} wide_rows=${cfg.wide_rows} bulk_rows=${cfg.bulk_rows}")
+    for w in Workload.all() {
+        check_workload(pool, cfg, w, mut lines)?
+    }
+    lines
+}
+
+priv fn check_workload(
+    pool: sql.pg.Pool, cfg: Config, w: Workload, mut lines: Vec<str>,
+) -> () needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let name = Workload.name(w)
+    let p = plan(w, 1u64, cfg)?
+    p.check_renders()?
+    let recs: Vec<ArmRec> = Vec.with_capacity<ArmRec>(Adapter.all().len())
+    for a in Adapter.measured() {
+        let r = arm_record(a, pool, p, w)
+        if r.ok {
+            recs.push(r)
+        } else {
+            fail BenchError.UnequalWork("selftest: $name ERROR ${Adapter.name(a)} ${r.kind} ${r.why}")
+        }
+    }
+    lines.push("selftest: $name statements=${p.statements} binds=${Plan.bind_total(p)} shapes=${std.text.join(Plan.shape_names(p), ",")} tx=${p.tx}")
+    let first_text = match p.specs.get_view(0u64) {
+        .Some(v) => head(v.text, 150u64),
+        .None => "(empty plan)",
+    }
+    lines.push("selftest: $name text: $first_text")
+    for r in recs {
+        lines.push("selftest: $name ${Adapter.name(r.arm)} stmts=${r.stmts} rows=${r.rows} changes=${r.changes} checksum=${r.checksum} bytes=${r.bytes} round_trips=${r.trips}")
+    }
+    report_equal_work(name, recs, mut lines)?
+}
+
+/// The equal-work gate, on live data: same statement count, same rows, same round trips; same
+/// checksum for the arms that decode.
+priv fn report_equal_work(
+    name: str, recs: Vec<ArmRec>, mut lines: Vec<str>,
+) -> () fails { BenchError } {
+    if recs.len() == 0u64 {
+        lines.push("selftest: $name MISMATCH no arm produced a result")
+        return
+    }
+    let base = match recs.get_cloned(1u64) {
+        .Some(r) => r,
+        .None => fail BenchError.UnequalWork("unreachable: empty arm list"),
+    }
+    for r in recs {
+        if r.stmts != base.stmts {
+            lines.push("selftest: $name MISMATCH statement count: ${Adapter.name(r.arm)}=${r.stmts} != ${Adapter.name(base.arm)}=${base.stmts}")
+        }
+        if r.rows != base.rows {
+            lines.push("selftest: $name MISMATCH rows: ${Adapter.name(r.arm)}=${r.rows} != ${Adapter.name(base.arm)}=${base.rows}")
+        }
+        if r.trips != base.trips {
+            lines.push("selftest: $name MISMATCH round trips: ${Adapter.name(r.arm)}=${r.trips} != ${Adapter.name(base.arm)}=${base.trips}")
+        }
+        if Adapter.typed(r.arm) && Adapter.typed(base.arm) && r.checksum != base.checksum {
+            lines.push("selftest: $name MISMATCH checksum: ${Adapter.name(r.arm)}=${r.checksum} != ${Adapter.name(base.arm)}=${base.checksum}")
+        }
+    }
+}
+
+priv fn count_matching(lines: [str], needle: str) -> u64 {
+    let n: u64 = 0u64
+    for l in lines {
+        if l.contains(needle) { n += 1u64 }
+    }
+    n
+}
+
+priv fn rss_now() -> u64 {
+    match std.perf.rss_bytes() {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}

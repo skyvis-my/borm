@@ -1,0 +1,386 @@
+/// Ordered positional binds.
+///
+/// PostgreSQL's extended query protocol binds by ordinal: the text must carry `$1`, `$2`, ... and
+/// the parameter list must be in the same order. `Draft` is the single source of that pairing here:
+/// a placeholder is only ever emitted together with the value it refers to, so a mismatch is
+/// structurally impossible, and `Draft.finish` re-reads the rendered text and asserts the invariant
+/// anyway (skipping quoted spans, dollar-quoted bodies and comments, so a literal `'$1'` inside the
+/// SQL cannot be mistaken for a bind).
+namespace bf_bench
+
+@derive(Eq, Show)
+pub enum Bind {
+    /// `int8`/`int4` column value, sent in text format with an unspecified OID.
+    Int(i64),
+    /// `text`/`varchar` value.
+    Text(str),
+    /// `jsonb`/`json` document. Sent as text with an unspecified OID so the server infers the type.
+    Json(str),
+    /// `bool` value, sent in the server's own `t`/`f` text form.
+    Bool(bool),
+    /// SQL NULL.
+    Null,
+}
+
+/// PostgreSQL type name this bind is expected to resolve to, for the run manifest.
+pub fn Bind.pg_type(b: Bind) -> str {
+    match b {
+        Bind.Int(_) => "bigint",
+        Bind.Text(_) => "text",
+        Bind.Json(_) => "jsonb",
+        Bind.Bool(_) => "bool",
+        Bind.Null => "unknown",
+    }
+}
+
+/// Bind values in placeholder order: `items[i]` is the value behind `$${i + 1}`.
+pub struct Binds {
+    pub items: Vec<Bind>,
+}
+
+pub fn Binds.new() -> Binds { Binds { items: Vec.new<Bind>() } }
+
+pub fn Binds.with_capacity(cap: u64) -> Binds {
+    Binds { items: Vec.with_capacity<Bind>(cap) }
+}
+
+pub fn Binds.len(b: Binds) -> u64 { b.items.len() }
+pub fn Binds.clear(mut b: Binds) { b.items.clear() }
+pub fn Binds.int(mut b: Binds, v: i64) { b.items.push(Bind.Int(v)) }
+pub fn Binds.text(mut b: Binds, v: str) { b.items.push(Bind.Text(v.clone())) }
+pub fn Binds.json(mut b: Binds, v: str) { b.items.push(Bind.Json(v.clone())) }
+pub fn Binds.bool(mut b: Binds, v: bool) { b.items.push(Bind.Bool(v)) }
+pub fn Binds.null(mut b: Binds) { b.items.push(Bind.Null) }
+
+pub fn Binds.get(b: Binds, i: u64) -> Bind fails { BenchError } {
+    match b.items.get_cloned(i) {
+        .Some(v) => move v,
+        .None => fail BenchError.Bind("bind index $i out of range"),
+    }
+}
+
+/// Project one bind to a `pkg/sql` value.
+pub fn Bind.to_sql(b: Bind) -> sql.Val {
+    match b {
+        Bind.Int(v) => sql.int(v),
+        Bind.Text(s) => sql.text(s),
+        Bind.Json(s) => sql.text(s),
+        Bind.Bool(v) => sql.bool(v),
+        Bind.Null => sql.null(),
+    }
+}
+
+/// Deep copy: `Bind` owns strings, so `Vec.clone` is required rather than a buffer copy.
+pub fn Binds.copied(b: Binds) -> Binds { Binds { items: b.items.clone() } }
+
+/// Project to `pkg/pg` wire parameters, preserving order.
+pub fn Binds.to_pg(b: Binds) -> Vec<pg.Param> {
+    let out: Vec<pg.Param> = Vec.with_capacity<pg.Param>(b.items.len())
+    for x in b.items {
+        match x {
+            Bind.Int(v) => out.push(pg.Param.text(std.text.show(v))),
+            Bind.Text(s) => out.push(pg.Param.text(s)),
+            Bind.Json(s) => out.push(pg.Param.text(s)),
+            Bind.Bool(v) => out.push(pg.Param.text(if v { "t" } else { "f" })),
+            Bind.Null => out.push(pg.Param.null()),
+        }
+    }
+    out
+}
+
+/// Type names, in bind order, for the manifest.
+pub fn Binds.type_names(b: Binds) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(b.items.len())
+    for x in b.items { out.push(x.pg_type()) }
+    out
+}
+
+priv const QUOTE: u8 = 0x27u8
+priv const DOUBLE: u8 = 0x22u8
+priv const DOLLAR: u8 = 0x24u8
+priv const MINUS: u8 = 0x2du8
+priv const UNDERSCORE: u8 = 0x5fu8
+priv const SLASH: u8 = 0x2fu8
+priv const STAR: u8 = 0x2au8
+priv const NEWLINE: u8 = 0x0au8
+priv const BACKSLASH: u8 = 0x5cu8
+priv const DIGIT0: u8 = 0x30u8
+priv const DIGIT9: u8 = 0x39u8
+priv const UPPER_A: u8 = 0x41u8
+priv const UPPER_Z: u8 = 0x5au8
+priv const LOWER_A: u8 = 0x61u8
+priv const LOWER_Z: u8 = 0x7au8
+
+/// Ordinals of every `$N` placeholder in `text`, in the order they appear, skipping quoted spans,
+/// dollar-quoted bodies and comments.
+pub fn placeholders(text: str) -> Vec<u64> fails { BenchError } {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = bs[i]
+        if c == QUOTE || c == DOUBLE {
+            i = skip_delimited(bs, i, c)?
+            continue
+        }
+        if c == MINUS && i + 1u64 < n && bs[i + 1u64] == MINUS {
+            while i < n && bs[i] != NEWLINE { i += 1u64 }
+            continue
+        }
+        if c == SLASH && i + 1u64 < n && bs[i + 1u64] == STAR {
+            i = skip_block_comment(bs, i)?
+            continue
+        }
+        if c == DOLLAR && i + 1u64 < n {
+            if is_digit(bs[i + 1u64]) {
+                let j: u64 = i + 1u64
+                let acc: u64 = 0u64
+                while j < n && is_digit(bs[j]) {
+                    acc = acc * 10u64 + (bs[j] - DIGIT0).to_u64()
+                    j += 1u64
+                }
+                out.push(acc)
+                i = j
+                continue
+            }
+            if is_ident_start(bs[i + 1u64]) || bs[i + 1u64] == DOLLAR {
+                i = skip_dollar_quote(bs, i)?
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Assert that `text` carries exactly `$1..$count`: monotonic, gap-free, duplicate-free, and in the
+/// same order as the bind list.
+pub fn check_ordered(text: str, count: u64) -> () fails { BenchError } {
+    let got: Vec<u64> = placeholders(text)?
+    if got.len() != count {
+        fail BenchError.Bind(
+            "placeholder count ${got.len()} != bind count $count in: ${head(text, 120u64)}",
+        )
+    }
+    for i in 0u64..count {
+        if got[i] != i + 1u64 {
+            fail BenchError.Bind(
+                "placeholder at position $i is $$${got[i]}, expected $$${i + 1u64} in: ${head(text, 120u64)}",
+            )
+        }
+    }
+}
+
+/// First `max` characters of `s`, for diagnostics that must stay bounded.
+pub fn head(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut: u64 = max
+    while cut > 0u64 && !s.is_char_boundary(cut) { cut -= 1u64 }
+    let out: str = s[0u64..cut].clone()
+    out.push("...")
+    out
+}
+
+priv fn is_digit(b: u8) -> bool { b >= DIGIT0 && b <= DIGIT9 }
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= LOWER_A && b <= LOWER_Z) || (b >= UPPER_A && b <= UPPER_Z) || b == UNDERSCORE
+}
+
+/// Skip past a quoted span opened at `start` with delimiter `q`; returns the index after the close.
+priv fn skip_delimited(bs: [u8], start: u64, q: u8) -> u64 fails { BenchError } {
+    let n: u64 = bs.len()
+    let i: u64 = start + 1u64
+    while i < n {
+        if bs[i] == q {
+            if i + 1u64 < n && bs[i + 1u64] == q {
+                i += 2u64
+                continue
+            }
+            return i + 1u64
+        }
+        if bs[i] == BACKSLASH && q == QUOTE {
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    fail BenchError.Bind("unterminated quoted span at $start")
+}
+
+/// Skip a possibly nested `/* ... */` span opened at `start`.
+priv fn skip_block_comment(bs: [u8], start: u64) -> u64 fails { BenchError } {
+    let n: u64 = bs.len()
+    let depth: u64 = 0u64
+    let i: u64 = start
+    while i + 1u64 < n {
+        if bs[i] == SLASH && bs[i + 1u64] == STAR {
+            depth += 1u64
+            i += 2u64
+            continue
+        }
+        if bs[i] == STAR && bs[i + 1u64] == SLASH {
+            if depth <= 1u64 { return i + 2u64 }
+            depth -= 1u64
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    fail BenchError.Bind("unterminated block comment at $start")
+}
+
+/// Skip a `$tag$ ... $tag$` (or `$$ ... $$`) body opened at `start`.
+priv fn skip_dollar_quote(bs: [u8], start: u64) -> u64 fails { BenchError } {
+    let n: u64 = bs.len()
+    let j: u64 = start + 1u64
+    while j < n && is_ident_start(bs[j]) { j += 1u64 }
+    if j >= n || bs[j] != DOLLAR {
+        fail BenchError.Bind("dangling dollar sign at $start")
+    }
+    let close_len: u64 = j - start + 1u64
+    let i: u64 = j + 1u64
+    while i + close_len <= n {
+        if bs[i] == DOLLAR && span_eq(bs, i, start, close_len) {
+            return i + close_len
+        }
+        i += 1u64
+    }
+    fail BenchError.Bind("unterminated dollar-quoted body at $start")
+}
+
+/// Compare `bs[at..at+len]` against `bs[from..from+len]`.
+priv fn span_eq(bs: [u8], at: u64, from: u64, len: u64) -> bool {
+    for k in 0u64..len {
+        if bs[at + k] != bs[from + k] { return false }
+    }
+    true
+}
+
+/// Where one `$N` token sits in the assembled text, so the same draft can be re-rendered by
+/// `pkg/sql`'s own builder and compared byte-for-byte against ours.
+@derive(Copy)
+pub struct Slot {
+    pub at: u64,
+    pub len: u64,
+}
+
+/// SQL text being assembled together with its binds, in placeholder order.
+pub struct Draft {
+    pub text: str,
+    pub binds: Binds,
+    pub slots: Vec<Slot>,
+}
+
+pub fn Draft.new() -> Draft { Draft { text: "", binds: Binds.new(), slots: Vec.new<Slot>() } }
+pub fn Draft.count(d: Draft) -> u64 { d.binds.len() }
+
+/// Append fixed SQL text.
+pub fn Draft.lit(mut d: Draft, s: str) { d.text.push(s) }
+
+/// Record the `$N` ordinal for the bind that was just appended, so the same draft can be re-rendered
+/// through `pkg/sql` and compared byte for byte.
+priv fn Draft.ord(mut d: Draft) {
+    let at: u64 = d.text.len()
+    d.text.push("$")
+    d.text.push(std.text.show(d.binds.len()))
+    d.slots.push(Slot { at: at, len: d.text.len() - at })
+}
+
+/// Append the next ordinal, bound to `v`. The typed binders below are the ordinary entry points; this
+/// one exists for a `Bind` built elsewhere.
+pub fn Draft.bind(mut d: Draft, move v: Bind) {
+    d.binds.items.push(move v)
+    d.ord()
+}
+
+/// Every binder pushes through `Binds`, so a `Bind` value is constructed in exactly one place and the
+/// ordinal always follows the value it names.
+pub fn Draft.bind_int(mut d: Draft, v: i64) {
+    d.binds.int(v)
+    d.ord()
+}
+
+pub fn Draft.bind_text(mut d: Draft, v: str) {
+    d.binds.text(v)
+    d.ord()
+}
+
+pub fn Draft.bind_json(mut d: Draft, v: str) {
+    d.binds.json(v)
+    d.ord()
+}
+
+pub fn Draft.bind_bool(mut d: Draft, v: bool) {
+    d.binds.bool(v)
+    d.ord()
+}
+
+pub fn Draft.bind_null(mut d: Draft) {
+    d.binds.null()
+    d.ord()
+}
+
+/// Split the assembled text into the literal chunks between placeholders:
+/// `chunks.len() == binds.len() + 1`. Fed back to `pkg/sql`'s own builder these chunks reproduce the
+/// identical statement, which is how the arms share one source of SQL truth.
+pub fn Draft.split(d: Draft) -> Vec<str> fails { BenchError } {
+    if d.slots.len() != d.binds.len() {
+        fail BenchError.Bind("draft slot count ${d.slots.len()} != bind count ${d.binds.len()}")
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(d.binds.len() + 1u64)
+    let prev: u64 = 0u64
+    for i in 0u64..d.slots.len() {
+        let sl = d.slots[i]
+        out.push(d.text[prev..sl.at].clone())
+        prev = sl.at + sl.len
+    }
+    out.push(d.text[prev..d.text.len()].clone())
+    out
+}
+
+/// Feed literal chunks and ordered binds into `pkg/sql`'s query builder. The library numbers its own
+/// parameters when it renders for PostgreSQL, so the result is `$1..$n` in the same order.
+pub fn sql_query(chunks: [str], binds: Binds, mode: sql.PrepareMode) -> sql.Query fails { BenchError } {
+    if chunks.len() != binds.len() + 1u64 {
+        fail BenchError.Bind("chunk count ${chunks.len()} != bind count + 1 (${binds.len()})")
+    }
+    let bytes: u64 = 0u64
+    for c in chunks { bytes += c.len() }
+    let b = sql.begin(binds.len(), bytes)
+    for i in 0u64..binds.len() {
+        b.lit(chunks[i])
+        let v = binds.get(i)?.to_sql()
+        b.push_val(move v)
+    }
+    b.lit(chunks[binds.len()])
+    b.finish().with_prepare(mode)
+}
+
+/// Render the draft through `pkg/sql`'s builder and assert it produces exactly our text and bind
+/// count. This is the harness-level proof that both paths send identical SQL with identical ordered
+/// binds; a divergence is a harness bug, never a measurement.
+pub fn Draft.check_sql_render(d: Draft) -> (str, u64) fails { BenchError } {
+    let parts = d.split()?
+    let q = sql_query(parts.view_of(), d.binds, sql.PrepareMode.Auto)?
+    let (text, vals) = try {
+        q.build(sql.Dialect.Postgres)?
+    } catch { e => fail BenchError.Sql(e) }
+    let want = d.text.clone()
+    if text != want {
+        fail BenchError.UnequalWork(
+            "sql render differs from draft: ${head(text, 120u64)} != ${head(want, 120u64)}",
+        )
+    }
+    if vals.len() != d.binds.len() {
+        fail BenchError.UnequalWork("sql render bound ${vals.len()} values, draft has ${d.binds.len()}")
+    }
+    (text, vals.len())
+}
+
+/// Freeze the draft: verify the `$1..$n` invariant, then hand back the rendered text and binds.
+pub fn Draft.finish(d: Draft) -> (str, Binds) fails { BenchError } {
+    check_ordered(d.text, d.binds.len())?
+    (d.text.clone(), Binds.copied(d.binds))
+}

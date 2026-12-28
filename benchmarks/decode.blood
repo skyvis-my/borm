@@ -1,0 +1,117 @@
+/// Decoding of the driver's own result shape into the shared typed shapes.
+///
+/// `pkg/pg` hands back text-format values as `Vec<Option<Vec<u8>>>`; the `sql.pg` path converts them
+/// to records before the caller sees them. This module is the hand-written equivalent of that
+/// conversion, so the driver baseline really does decode the same columns the typed arms do and the
+/// equality gate compares like with like.
+namespace bf_bench
+
+/// Decode a whole result according to `shape`. Takes ownership of the wire values.
+pub fn decode_raw(move shape: Shape, move res: pg.QueryResult) -> RowSet fails { BenchError } {
+    if shape == Shape.Affected {
+        return RowSet.Empty
+    }
+    let pg.QueryResult { rows, .. } = move res
+    match shape {
+        Shape.Count => {
+            let out: Vec<Single> = Vec.with_capacity<Single>(rows.len())
+            for row in move rows {
+                let cells = text_row(move row)?
+                out.push(Single { v: t_i64(cells, 0u64)? })
+            }
+            RowSet.Count(out)
+        }
+        Shape.User => {
+            let out: Vec<UserRow> = Vec.with_capacity<UserRow>(rows.len())
+            for row in move rows {
+                let cells = text_row(move row)?
+                out.push(UserRow {
+                    id: t_i64(cells, 0u64)?,
+                    name: t_str(cells, 1u64)?,
+                    score: t_i64(cells, 2u64)?,
+                    active: t_bool(cells, 3u64)?,
+                })
+            }
+            RowSet.User(out)
+        }
+        Shape.Order => {
+            let out: Vec<OrderRow> = Vec.with_capacity<OrderRow>(rows.len())
+            for row in move rows {
+                let cells = text_row(move row)?
+                out.push(OrderRow {
+                    id: t_i64(cells, 0u64)?,
+                    user_id: t_i64(cells, 1u64)?,
+                    amount: t_i64(cells, 2u64)?,
+                    status: t_str(cells, 3u64)?,
+                })
+            }
+            RowSet.Order(out)
+        }
+        Shape.Join => {
+            let out: Vec<JoinRow> = Vec.with_capacity<JoinRow>(rows.len())
+            for row in move rows {
+                let cells = text_row(move row)?
+                out.push(JoinRow {
+                    id: t_i64(cells, 0u64)?,
+                    name: t_str(cells, 1u64)?,
+                    orders: t_i64(cells, 2u64)?,
+                    amount: t_i64(cells, 3u64)?,
+                })
+            }
+            RowSet.Join(out)
+        }
+        Shape.Json => {
+            let out: Vec<JsonRow> = Vec.with_capacity<JsonRow>(rows.len())
+            for row in move rows {
+                let cells = text_row(move row)?
+                out.push(JsonRow { id: t_i64(cells, 0u64)?, meta: t_str(cells, 1u64)? })
+            }
+            RowSet.Json(out)
+        }
+        Shape.Affected => RowSet.Empty,
+    }
+}
+
+/// Wire width of a result: bytes the driver actually had to read for this statement.
+pub fn result_bytes(res: pg.QueryResult) -> u64 {
+    let n: u64 = 0u64
+    for row in res.rows {
+        for cell in row {
+            match cell {
+                .Some(b) => n += b.len(),
+                .None => n += 1u64,
+            }
+        }
+    }
+    n
+}
+
+priv fn text_row(move row: Vec<Option<Vec<u8>>>) -> Vec<Option<str>> fails { BenchError } {
+    let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(row.len())
+    for cell in move row {
+        out.push(match move cell {
+            .Some(b) => .Some(try {
+                std.text.from_utf8_slice(b.view_of())?
+            } catch { e => fail BenchError.UnequalWork("column is not valid utf8") }),
+            .None => .None,
+        })
+    }
+    out
+}
+
+priv fn t_str(row: Vec<Option<str>>, i: u64) -> str fails { BenchError } {
+    match row.get_cloned(i) {
+        .Some(.Some(v)) => move v,
+        .Some(.None) => fail BenchError.UnequalWork("null in non-null column $i"),
+        .None => fail BenchError.UnequalWork("missing column $i"),
+    }
+}
+
+priv fn t_i64(row: Vec<Option<str>>, i: u64) -> i64 fails { BenchError } {
+    let s = t_str(row, i)?
+    try { pg.decode_i64(s)? } catch { e => fail BenchError.Driver(e) }
+}
+
+priv fn t_bool(row: Vec<Option<str>>, i: u64) -> bool fails { BenchError } {
+    t_str(row, i)? == "t"
+}

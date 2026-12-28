@@ -1,0 +1,73 @@
+/// Harness failure type. Every arm reports through this so a skipped or failed measurement is
+/// recorded as a typed gap rather than collapsed into a number.
+namespace bf_bench
+
+@derive(Eq, Show)
+pub enum BenchError {
+    /// Missing or malformed run configuration.
+    Config(str),
+    /// `pkg/pg` driver failure.
+    Driver(pg.Error),
+    /// `pkg/sql` failure from the `sql.pg` path.
+    Sql(sql.Error),
+    /// Result-file I/O.
+    Io(std.sys.IoError),
+    /// Ordered-placeholder invariant violated (`$1..$n` must be monotonic, gap-free, 1-based).
+    Bind(str),
+    /// The arm is a seam the implementation is not linked into this build yet.
+    AdapterUnavailable(str),
+    /// Arms did not do equal work, so a ratio between them would not mean anything.
+    UnequalWork(str),
+    /// JSON encoding or decoding of a result record.
+    Json(std.json.Bad),
+}
+
+/// Short machine-readable discriminator recorded with skipped and failed entries.
+pub fn BenchError.kind(e: BenchError) -> str {
+    match e {
+        BenchError.Config(_) => "config",
+        BenchError.Driver(_) => "driver",
+        BenchError.Sql(_) => "sql",
+        BenchError.Io(_) => "io",
+        BenchError.Bind(_) => "bind",
+        BenchError.AdapterUnavailable(_) => "adapter_unavailable",
+        BenchError.UnequalWork(_) => "unequal_work",
+        BenchError.Json(_) => "json",
+    }
+}
+
+/// Human-readable detail. Never contains credentials: `pg.Config`'s `Show` redacts the password.
+pub fn BenchError.detail(e: BenchError) -> str {
+    match e {
+        BenchError.Config(s) => s.clone(),
+        BenchError.Driver(x) => "$x",
+        BenchError.Sql(x) => "$x",
+        BenchError.Io(x) => "$x",
+        BenchError.Bind(s) => s.clone(),
+        BenchError.AdapterUnavailable(s) => s.clone(),
+        BenchError.UnequalWork(s) => s.clone(),
+        BenchError.Json(x) => "$x",
+    }
+}
+
+/// Wrap a `pkg/pg` result.
+pub fn pg_result<T: ?Discard>(move r: Result<T, pg.Error>) -> T fails { BenchError } {
+    try { r? } catch { e => fail BenchError.Driver(e) }
+}
+
+/// Wrap a `pkg/sql` result.
+pub fn sql_result<T: ?Discard>(move r: Result<T, sql.Error>) -> T fails { BenchError } {
+    try { r? } catch { e => fail BenchError.Sql(e) }
+}
+
+/// stdout for the harness: a single failure type keeps `main`'s error arm honest.
+pub fn out(s: str) -> () needs { std.sys.Stdio } fails { BenchError } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch { e => fail BenchError.Io(e) }
+}
+
+/// stderr line for progress and gap reporting.
+pub fn note(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}

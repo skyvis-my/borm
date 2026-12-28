@@ -1,0 +1,90 @@
+/// Run configuration, entirely from the environment so the same binary can be driven by the
+/// smoke script, the full matrix script and CI without recompiling.
+namespace bf_bench
+
+pub struct Config {
+    /// Connection string for the disposable PostgreSQL instance.
+    pub url: str,
+    /// Directory for raw result files.
+    pub out_dir: str,
+    /// Interleaved measurement rounds.
+    pub rounds: u64,
+    /// Timed iterations per (round, workload, arm) cell.
+    pub iterations: u64,
+    /// Untimed iterations per cell, run first.
+    pub warmup: u64,
+    /// Deterministic ordering seed.
+    pub seed: u64,
+    /// Seeded `bf_user` rows.
+    pub users: u64,
+    /// Rows per user in `bf_order`.
+    pub orders_per_user: u64,
+    /// Rows in the multi-row SELECT workloads.
+    pub wide_rows: u64,
+    /// Rows in the bulk INSERT workload.
+    pub bulk_rows: u64,
+    /// Statements in the explicit transaction workload.
+    pub tx_statements: u64,
+    /// Collect `pg_stat_statements` cross-checks when the extension is present.
+    pub pss: bool,
+    /// Provenance for the manifest. Supplied by the scripts, which are the only part of the harness
+    /// allowed to look at git and the toolchain; absent means `unknown`, never guessed.
+    pub git_sha: str,
+    pub blood: str,
+    pub pg: str,
+    pub host: str,
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { BenchError } {
+    let url = match std.sys.Env.var("BF_PG_URL") {
+        .Some(v) => v.clone(),
+        .None => fail BenchError.Config(
+            "BF_PG_URL is unset. Run make bench-matrix.",
+        ),
+    }
+    if !url.starts_with("postgres://bloodflow:") || !url.contains("@127.0.0.1:") || !url.ends_with("/bf_matrix?sslmode=disable") {
+        fail BenchError.Config("use make benchmark with a disposable bf_matrix database")
+    }
+    Config {
+        url: url,
+        out_dir: env_str("BF_BENCH_OUT", "out"),
+        rounds: env_num("BF_BENCH_ROUNDS", 7u64)?,
+        iterations: env_num("BF_BENCH_ITERATIONS", 60u64)?,
+        warmup: env_num("BF_BENCH_WARMUP", 10u64)?,
+        seed: env_num("BF_BENCH_SEED", 20261228u64)?,
+        users: env_num("BF_BENCH_USERS", 1000u64)?,
+        orders_per_user: env_num("BF_BENCH_ORDERS_PER_USER", 5u64)?,
+        wide_rows: env_num("BF_BENCH_WIDE_ROWS", 1000u64)?,
+        bulk_rows: env_num("BF_BENCH_BULK_ROWS", 100u64)?,
+        tx_statements: env_num("BF_BENCH_TX_STATEMENTS", 5u64)?,
+        pss: env_num("BF_BENCH_PSS", 1u64)? == 1u64,
+        git_sha: env_str("BF_BENCH_GIT_SHA", "unknown"),
+        blood: env_str("BF_BLOOD_VERSION", "unknown"),
+        pg: env_str("BF_PG_VERSION", "unknown"),
+        host: env_str("BF_BENCH_HOST", "unknown"),
+    }
+}
+
+pub fn Config.order_rows(c: Config) -> u64 { c.users * c.orders_per_user }
+
+pub fn Config.describe(c: Config) -> str {
+    "rounds=${c.rounds} iterations=${c.iterations} warmup=${c.warmup} seed=${c.seed} users=${c.users} orders=${c.order_rows()} pg=${c.pg} blood=${c.blood} git=${c.git_sha}"
+}
+
+priv fn env_str(name: str, dflt: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.clone(),
+        .None => dflt,
+    }
+}
+
+/// A set-but-unparseable knob is a configuration mistake, not a reason to fall back quietly: silently
+/// benchmarking at the default size after a typo would make the whole run's labels wrong.
+priv fn env_num(name: str, dflt: u64) -> u64 needs { std.sys.Env } fails { BenchError } {
+    match std.sys.Env.var(name) {
+        .Some(v) => try {
+            std.num.parse_u64(v)?
+        } catch { _ => fail BenchError.Config("environment variable $name is not a u64: '$v'") },
+        .None => dflt,
+    }
+}

@@ -1,0 +1,389 @@
+/// Interleaved measurement matrix and the raw record writer.
+///
+/// The matrix is (round, iteration) outer, workload and arm inner, with the inner orders rotated by a
+/// deterministic function of the seed, round and iteration. Rotation matters: PostgreSQL caches plans,
+/// warms buffers and drifts thermally, so a fixed arm order would attribute that drift to whichever arm
+/// runs last. Every cell that is timed is preceded by the same cell untimed (`warmup` iterations), and
+/// every timed record carries what the arm actually did (statements, rows, checksum, bytes, round
+/// trips) next to its timings, so the analysis can refuse a sample whose work did not match.
+///
+/// Nothing here invents a number. An arm that cannot run is written as a record with `ok=false` and
+/// the typed reason; an arm that is not linked into a build is written once per
+/// workload as a structural gap and is never sampled, so its absence shows up as a gap in the report
+/// instead of as a zero in a percentile.
+namespace bf_bench
+
+/// One timed cell. Written as one JSON line in `samples.jsonl`.
+@derive(std.Json)
+pub struct Sample {
+    pub round: u64,
+    pub iter: u64,
+    pub workload: str,
+    pub arm: str,
+    /// Statement assembly for this cell, timed outside the arm.
+    pub build_ns: u64,
+    /// `adapter.run` for this cell.
+    pub exec_ns: u64,
+    pub total_ns: u64,
+    /// Heap operations and buffer copies attributable to the arm call.
+    pub allocs: u64,
+    pub heap_delta: i64,
+    pub copies: u64,
+    pub heap_live: u64,
+    pub stmts: u64,
+    pub rows: u64,
+    pub changes: i64,
+    pub checksum: i64,
+    pub bytes: u64,
+    pub round_trips: u64,
+    pub ok: bool,
+    /// `ok`, or the `BenchError` discriminator when the cell failed.
+    pub kind: str,
+    pub why: str,
+}
+
+/// An arm that could not be measured, with the stage that stopped it.
+@derive(std.Json)
+pub struct Gap {
+    pub arm: str,
+    pub workload: str,
+    pub stage: str,
+    pub kind: str,
+    pub why: str,
+}
+
+/// One arm, as the manifest describes it.
+@derive(std.Json)
+pub struct ArmSpec {
+    pub name: str,
+    pub measured: bool,
+    pub typed: bool,
+    pub prepare: str,
+}
+
+/// One workload, as the manifest describes it: the arms are comparable only because this text and
+/// these binds are what each of them actually sends.
+@derive(std.Json)
+pub struct WorkloadSpec {
+    pub name: str,
+    pub statements: u64,
+    pub tx: bool,
+    pub binds: u64,
+    pub shapes: Vec<str>,
+    pub sql: Vec<str>,
+    pub bind_types: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Manifest {
+    pub tool: str,
+    pub git_sha: str,
+    pub blood: str,
+    pub postgres: str,
+    pub host: str,
+    pub rounds: u64,
+    pub iterations: u64,
+    pub warmup: u64,
+    pub seed: u64,
+    pub users: u64,
+    pub orders_per_user: u64,
+    pub wide_rows: u64,
+    pub bulk_rows: u64,
+    pub tx_statements: u64,
+    pub pool_max_size: u64,
+    pub arms: Vec<ArmSpec>,
+    pub workloads: Vec<WorkloadSpec>,
+    pub gaps: Vec<Gap>,
+    pub samples: u64,
+    pub failures: u64,
+    pub equal_text_checks: u64,
+    pub rss_start: u64,
+    pub rss_end: u64,
+    pub peak_rss: u64,
+    pub wall_ns: u64,
+    pub heap_allocs_end: u64,
+    pub buffer_copies_end: u64,
+}
+
+pub fn bench_main() -> () needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let cfg = Config.from_env()?
+    let pool = open_pool(cfg)?
+    let start = std.perf.now_ns()
+    let rss0 = rss_bytes()
+    let done = try {
+        let m = matrix(pool, cfg)?
+        let wall = std.perf.now_ns() - start
+        let man = manifest(cfg, m.gaps, m.n, m.failed, m.checked, rss0, wall)?
+        let summary = "${m.n} samples, ${m.failed} failed cell(s), ${m.gaps.len()} gap(s)"
+        write_records(cfg.out_dir, m.samples, man)?
+        (summary, wall)
+    } catch {
+        e => {
+            pool.close()
+            fail e
+        }
+    }
+    pool.close()
+    let m = done.0
+    let wall = done.1
+    out(
+        "bench: ${m}, ${std.text.show(wall / 1000000u64)} ms wall, rss ${std.text.show(rss0)}->${std.text.show(rss_bytes())}\n",
+    )?
+    out("bench: wrote ${cfg.out_dir}/samples.jsonl and ${cfg.out_dir}/manifest.json\n")?
+}
+
+/// Accumulated output of one matrix run.
+priv struct Matrix {
+    pub samples: std.bytes.Bytes,
+    pub gaps: Vec<Gap>,
+    pub n: u64,
+    pub failed: u64,
+    pub checked: u64,
+}
+
+priv fn matrix(pool: sql.pg.Pool, cfg: Config) -> Matrix needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let out = Matrix {
+        samples: std.bytes.Bytes.new(),
+        gaps: structural_gaps(pool, cfg)?,
+        n: 0u64,
+        failed: 0u64,
+        checked: 0u64,
+    }
+    let workloads = Workload.all()
+    let arms = Adapter.measured()
+    let total = cfg.warmup + cfg.iterations
+    for round in 0u64..cfg.rounds {
+        for iter in 0u64..total {
+            let timed = iter >= cfg.warmup
+            let woff = rotate(workloads.len(), round, iter, cfg.seed)
+            let aoff = rotate(arms.len(), round, iter, cfg.seed ^ 0x5bf03635u64)
+            for k in 0u64..workloads.len() {
+                let w = workloads[(woff + k) % workloads.len()]
+                let b0 = std.perf.now_ns()
+                let p = plan(w, iter, cfg)?
+                let b1 = std.perf.now_ns()
+                p.check_renders()?
+                out.checked += 1u64
+                for j in 0u64..arms.len() {
+                    let a = arms[(aoff + j) % arms.len()]
+                    let rec = timed_cell(pool, p, w, a, round, iter, b1 - b0)
+                    if !timed { continue }
+                    out.n += 1u64
+                    if !rec.ok { out.failed += 1u64 }
+                    out.samples.push_str(encode_sample(rec))
+                    out.samples.push_str("\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One arm on one plan, with the counters that belong to it and nothing else.
+priv fn timed_cell(
+    pool: sql.pg.Pool, p: Plan, w: Workload, a: Adapter, round: u64, iter: u64, build_ns: u64,
+) -> Sample needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} {
+    let allocs0 = std.perf.heap_allocs()
+    let bytes0 = std.perf.heap_bytes()
+    let copies0 = std.perf.buffer_copies()
+    let e0 = std.perf.now_ns()
+    let r = arm_record(a, pool, p, w)
+    let e1 = std.perf.now_ns()
+    let bytes1 = std.perf.heap_bytes()
+    Sample {
+        round: round,
+        iter: iter,
+        workload: Workload.name(w),
+        arm: Adapter.name(a),
+        build_ns: build_ns,
+        exec_ns: e1 - e0,
+        total_ns: build_ns + (e1 - e0),
+        allocs: std.perf.heap_allocs() - allocs0,
+        heap_delta: bytes1.to_i64() - bytes0.to_i64(),
+        copies: std.perf.buffer_copies() - copies0,
+        heap_live: bytes1,
+        stmts: r.stmts,
+        rows: r.rows,
+        changes: r.changes,
+        checksum: r.checksum,
+        bytes: r.bytes,
+        round_trips: r.trips,
+        ok: r.ok,
+        kind: r.kind,
+        why: r.why,
+    }
+}
+
+/// Arms the build cannot measure, recorded once per workload instead of sampled.
+priv fn structural_gaps(pool: sql.pg.Pool, cfg: Config) -> Vec<Gap> needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let gaps: Vec<Gap> = Vec.new<Gap>()
+    for a in Adapter.all() {
+        if Adapter.available(a) { continue }
+        for w in Workload.all() {
+            let p = plan(w, 0u64, cfg)?
+            let r = arm_record(a, pool, p, w)
+            gaps.push(Gap {
+                arm: Adapter.name(a),
+                workload: Workload.name(w),
+                stage: "structural",
+                kind: r.kind,
+                why: r.why,
+            })
+        }
+    }
+    gaps
+}
+
+priv fn encode_sample(s: Sample) -> str { std.json.encode(s) }
+
+priv fn manifest(
+    cfg: Config, gaps: Vec<Gap>, n: u64, failed: u64, checked: u64, rss0: u64, wall_ns: u64,
+) -> Manifest fails { BenchError } {
+    let arms: Vec<ArmSpec> = Vec.new<ArmSpec>()
+    for a in Adapter.all() {
+        arms.push(ArmSpec {
+            name: Adapter.name(a),
+            measured: Adapter.available(a),
+            typed: Adapter.typed(a),
+            prepare: prepare_name(a),
+        })
+    }
+    let ws: Vec<WorkloadSpec> = Vec.new<WorkloadSpec>()
+    for w in Workload.all() {
+        let p = plan(w, 0u64, cfg)?
+        let sql: Vec<str> = Vec.new<str>()
+        for s in p.specs { sql.push(s.text.clone()) }
+        let bt: Vec<str> = Vec.new<str>()
+        for s in p.specs {
+            let names = s.binds.type_names()
+            for t in names { bt.push(t.clone()) }
+        }
+        ws.push(WorkloadSpec {
+            name: Workload.name(w),
+            statements: p.statements,
+            tx: p.tx,
+            binds: Plan.bind_total(p),
+            shapes: Plan.shape_names(p),
+            sql: move sql,
+            bind_types: move bt,
+        })
+    }
+    Manifest {
+        tool: "bf_bench",
+        git_sha: cfg.git_sha.clone(),
+        blood: cfg.blood.clone(),
+        postgres: cfg.pg.clone(),
+        host: cfg.host.clone(),
+        rounds: cfg.rounds,
+        iterations: cfg.iterations,
+        warmup: cfg.warmup,
+        seed: cfg.seed,
+        users: cfg.users,
+        orders_per_user: cfg.orders_per_user,
+        wide_rows: cfg.wide_rows,
+        bulk_rows: cfg.bulk_rows,
+        tx_statements: cfg.tx_statements,
+        pool_max_size: 1u64,
+        arms: move arms,
+        workloads: move ws,
+        gaps: gaps.clone(),
+        samples: n,
+        failures: failed,
+        equal_text_checks: checked,
+        rss_start: rss0,
+        rss_end: rss_bytes(),
+        peak_rss: peak_rss_bytes(),
+        wall_ns: wall_ns,
+        heap_allocs_end: std.perf.heap_allocs(),
+        buffer_copies_end: std.perf.buffer_copies(),
+    }
+}
+
+priv fn prepare_name(a: Adapter) -> str {
+    if !Adapter.available(a) { return "n/a" }
+    if a == Adapter.SqlPgPrepared { return "always" }
+    if a == Adapter.SqlPgText { return "never" }
+    "auto"
+}
+
+priv fn write_records(dir: str, move samples: std.bytes.Bytes, man: Manifest) -> () needs { std.sys.Fs } fails { BenchError } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail BenchError.Io(e) }
+    let body = move samples
+    try {
+        std.sys.Fs.write("${dir}/samples.jsonl", std.bytes.Bytes.into_vec(move body))?
+    } catch { e => fail BenchError.Io(e) }
+    let text = std.json.encode(man)
+    let pretty = try {
+        std.json.format_pretty(text)?
+    } catch { e => fail BenchError.Json(e) }
+    let pb = std.bytes.Bytes.new()
+    pb.push_str(pretty)
+    pb.push_str("\n")
+    try {
+        std.sys.Fs.write("${dir}/manifest.json", std.bytes.Bytes.into_vec(pb))?
+    } catch { e => fail BenchError.Io(e) }
+}
+
+priv fn rss_bytes() -> u64 {
+    match std.perf.rss_bytes() {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+priv fn peak_rss_bytes() -> u64 {
+    match std.perf.peak_rss_bytes() {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+/// `bf_bench coldstart`: one fresh process, one connection, one query.
+///
+/// A cold start is a property of the executable and the runtime, not of a steady-state cell, so the
+/// figure that matters is the one the shell sees (fork, exec, dynamic link, exit). What is printed here
+/// is the in-process half, so a slow cold start can be attributed rather than assumed.
+pub fn coldstart_main() -> () needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.TlsRoots,
+} fails { BenchError } {
+    let cfg = Config.from_env()?
+    let p = plan(Workload.Select1, 0u64, cfg)?
+    let t0 = std.perf.now_ns()
+    let pool = open_pool(cfg)?
+    let t1 = std.perf.now_ns()
+    let r = arm_record(Adapter.PgRawTyped, pool, p, Workload.Select1)
+    let t2 = std.perf.now_ns()
+    pool.close()
+    if !r.ok {
+        fail BenchError.Config("coldstart: first query failed: ${r.kind} ${r.why}")
+    }
+    out(
+        "coldstart pool_ns=${t1 - t0} first_query_ns=${t2 - t1} inner_ns=${t2 - t0} rss=${rss_bytes()} peak_rss=${peak_rss_bytes()}\n",
+    )?
+}
+
+/// Deterministic inner-order rotation: same seed, same order; different cell, different order.
+/// The multiply and mix are hash mixing, so wrapping is the intent, never an error to be caught.
+@overflow(wrap)
+priv fn rotate(n: u64, round: u64, iter: u64, seed: u64) -> u64 {
+    if n <= 1u64 { return 0u64 }
+    mix64(seed ^ mix64(round) ^ mix64(iter * 0x100000001B3u64)) % n
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z: u64 = x + 0x165667B19E3779F9u64
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
