@@ -13,6 +13,7 @@
 @media(max-width:850px){nav{display:none}.hero .wrap{align-items:flex-start;padding-bottom:245px}.copy{padding:60px 0 0}.art{top:auto;bottom:-12%;width:125%;left:-5%;transform:none;mask-image:linear-gradient(transparent,#000 35%)}.art svg{max-height:410px}.controls{bottom:12px}.two,.features{grid-template-columns:1fr;gap:24px}.section{padding:65px 0}.stats article{padding-left:10%}.stats p{font-size:12px}.panel{padding:17px}}
 @media(max-width:560px){header{height:66px}.brand{font-size:21px}.brand svg{width:28px}.btn.slim{padding:10px;font-size:12px}h1{font-size:clamp(47px,13vw,73px)}.actions{gap:8px}.btn{padding:15px 12px;gap:8px;font-size:13px}.hero .wrap{padding-bottom:255px}.art{bottom:-3%;width:124%;left:-10%}.eyebrow{font-size:10px}.stats .wrap{padding:24px 0;gap:9px}.stats strong{font-size:26px}.stats article{padding-left:9px}.stats p{line-height:1.4}.row{grid-template-columns:100px 1fr 63px;font-size:12px;gap:6px}.tabs button,select{padding:9px 7px;font-size:13px}.controls{font-size:9px}.lead{font-size:16px}.panel{margin-top:24px}footer{font-size:12px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{animation:none!important;transition:none!important}.controls{display:none}}
+#mixed{scroll-margin-top:90px;margin-top:56px}#mixed h3{font-size:clamp(24px,4vw,36px);letter-spacing:-.04em;margin:8px 0}#mixed table{font-variant-numeric:tabular-nums}#mixed :is(td,th):nth-child(n+3){text-align:right}#mixed td:nth-child(3),#benchmarks a[href="#mixed"]{color:var(--red)}#mixed .scroll{margin:20px 0}#mixed .note{margin-top:12px}
 </style></head>
 <body id="top">
 <header class="wrap"><a class="brand" href="./"><svg viewBox="0 0 40 42" aria-hidden="true"><path d="M21 1C19 13 2 18 3 29Q4 37 12 40C4 28 25 22 21 1"/><path d="M25 8C28 23 6 30 16 41C14 33 39 27 25 8"/><path d="M33 18C37 30 21 34 20 41C36 41 43 29 33 18"/></svg>Borm</a>
@@ -30,6 +31,7 @@
 <div class="stats"><div class="wrap"><article><strong>3.6M</strong><p>Timed PostgreSQL reads</p></article><article><strong>9/9</strong><p>Prepared read tests within budget</p></article><article><strong>+0.36%</strong><p>Largest median p95 increase</p></article></div></div>
 <section id="benchmarks" class="wrap section"><div class="eyebrow">Benchmarks</div><h2>How close to raw PG?</h2>
 <p class="lead">Across three PostgreSQL versions, Borm stayed within the 1% p95 latency budget for every prepared read tested.</p>
+<a href="#mixed">See mixed reads and writes with 128 callers ↓</a>
 <div class="panel"><div class="bar"><div class="tabs" aria-label="Workload"><button aria-pressed="true">Key lookup</button><button aria-pressed="false">10 rows</button><button aria-pressed="false">Branch join</button></div><select aria-label="PostgreSQL version"><option>PostgreSQL 19.0</option><option>PostgreSQL 18.7</option><option>PostgreSQL 17.12</option></select></div>
 <div aria-live="polite"><div class="chart"></div><p class="caption mono"></p></div></div>
 <p class="note">The chart compares p95 latency across separate client processes. Lower is faster. The paired test below isolates the Borm wrapper on one shared connection.</p>
@@ -43,7 +45,16 @@
 <p>We used Apple M4 Pro, Blood 0.0.25, Bun 1.5.0 and Drizzle ORM 0.45.4 with Bun SQL. Local, disposable PostgreSQL databases held 100,000 pgbench accounts and one branch. All clients executed the same prepared SQL with matching keys. Every balance and row count was checked outside the timer.</p>
 <p>The chart shows the median of 12 trial p95s per client, each with 200 warmups and 1,000 measured reads. We rotated client order. This measures the entire client stack on a shared development machine.</p>
 <p>For the paired test, each query ran twice on one connection with alternating order. We measured 200 blocks of 1,000 pairs per case. Each change is the median of within-block p95 ratios relative to raw Blood pg. We resampled blocks 10,000 times for each 95% interval. The largest upper bound was +0.67%.</p>
-<p>Results cover warm, local prepared reads without TLS. Writes, concurrent throughput, complex decoding, SQLite and D1 have separate performance characteristics.</p></details></section>
+<p>Results cover warm, local prepared reads without TLS. Writes, concurrent throughput, complex decoding, SQLite and D1 have separate performance characteristics.</p></details>
+<div id="mixed">
+<div class="eyebrow">128 concurrent callers</div>
+<div class="bar"><h3>Mixed reads and writes</h3><select id="engine" aria-label="Mixed workload database"><option value="all">All databases</option><option>PostgreSQL 17.12</option><option>PostgreSQL 18.7</option><option>PostgreSQL 19.0</option><option>MySQL</option><option>SQLite</option><option>Local D1</option></select></div>
+<p class="note">The workload combined indexed reads and autocommit inserts. The 80/20 mix was 80% reads and 20% writes. The 50/50 mix split them evenly. Latency includes time in the queue.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Mixed workload results"><table><thead><tr><th>Database</th><th>Adapter</th><th>Slots</th><th>80/20 req/s</th><th>80/20 p95 (ms)</th><th>50/50 req/s</th><th>50/50 p95 (ms)</th></tr></thead><tbody id="mixRows"></tbody></table></div>
+<p class="note" id="mixCount" aria-live="polite"></p>
+<p class="note">Slots count connections across workers. SQLite used one shared handle after concurrent handles produced errors. Local D1 slots limit simultaneous HTTP requests to workerd. Cloudflare manages its own connections.</p>
+<details><summary>How to reproduce the mixed workload</summary><p>Run <code>make pool-mixed</code> to sweep sizes and <code>make pool-mixed-verify</code> to replay the saved limits. Each result is the median of three trials per mix on an Apple M4 Pro with Blood 0.0.25. Each trial ran 4,000 requests, or 800 for SQLite. The replay verified 144,480 writes across 412,800 requests.</p><p>Compare the two mixes within each row. Query shapes and transports vary across engines. Treat these limits as local starting points and reserve capacity for other applications and replicas.</p></details>
+</div></section>
 <section class="wrap section" id="toolkit"><div class="eyebrow">Toolkit</div><h2>From schema to row.</h2><div class="features">
 <article><span class="mono">01 / BUILD</span><h3>Keep queries typed</h3><p>Define columns once. Carry their types and nullability through joins, projections, and parameter binding.</p></article>
 <article><span class="mono">02 / RUN</span><h3>Reuse the statement</h3><p>Plan SQL once and pass its cache key straight to the PostgreSQL driver. Use savepoints for nested work or batches on D1.</p></article>
@@ -74,6 +85,19 @@ buttons.forEach((b,i)=>b.onclick=()=>{selected=i;buttons.forEach(t=>t.setAttribu
 $('select').onchange=render;render();
 $('tbody').innerHTML=pairs.map(r=>'<tr><td>'+r[0]+'</td><td>'+labels[['point','range','join'].indexOf(r[1])]+'</td><td>'+r[4]+'</td><td>'+r[5]+'</td></tr>').join('');
 $('#broad').innerHTML=broad.map(r=>'<tr><td>'+r[0]+'</td><td>'+r[1].replace('d1_batch','PG pipeline').replaceAll('_',' ')+'</td><td>'+r[2]+' µs</td><td>'+r[3]+' µs</td><td>'+r[5]+'</td><td>'+r[6]+'</td></tr>').join('');
+const mixed=[["pg_raw","17.12","16","39,350","8.618","42,575","6.429"],["pg_raw_typed","17.12","16","69,299","2.597","83,441","1.738"],["sql_pg_text","17.12","32","110,112","1.302","96,822","1.597"],["sql_pg_prepared","17.12","48","99,843","1.49","90,178","1.836"],["bf_postgres","17.12","16","90,047","1.706","48,366","6.644"],["pg_raw","18.7","16","76,800","2.325","76,120","2.537"],["pg_raw_typed","18.7","48","92,465","1.63","81,852","2.012"],["sql_pg_text","18.7","32","71,451","1.674","76,630","2.168"],["sql_pg_prepared","18.7","48","96,930","1.614","86,154","1.86"],["bf_postgres","18.7","48","88,126","2.243","82,932","1.878"],["pg_raw","19.0","48","59,569","3.31","79,092","2.734"],["pg_raw_typed","19.0","80","103,587","1.533","91,298","1.788"],["sql_pg_text","19.0","80","91,611","1.876","76,718","2.83"],["sql_pg_prepared","19.0","64","78,126","2.63","82,795","1.972"],["bf_postgres","19.0","80","66,509","3.353","84,087","2.209"],["mysql","8.0.46","64","63,880","4.467","54,325","5.764"],["sqlite","3.55.0","1","241","631.874","101","1415.929"],["d1","2026-12-17","32","4,089","45.572","3,832","51.266"]],engine=$('#engine');
+function renderMixed(){
+ const body=$('#mixRows');
+ body.replaceChildren();
+ for(const [arm,v,...metrics] of mixed){
+   const db=({mysql:'MySQL',sqlite:'SQLite',d1:'Local D1'})[arm] || 'PostgreSQL '+v;
+   if(engine.value!=='all' && engine.value!==db)continue;
+   const row=body.insertRow();
+   for(const value of [db.startsWith('PostgreSQL')?db:db+' '+v,arm,...metrics])row.insertCell().textContent=value;
+ }
+ $('#mixCount').textContent=body.rows.length+' of '+mixed.length+' adapter and version combinations';
+}
+engine.onchange=renderMixed;renderMixed();
 $('#motion').onclick=()=>{const stop=document.body.classList.toggle('paused');$('#motion').textContent=stop?'▶':'Ⅱ';$('#motion').setAttribute('aria-label',stop?'Play animation':'Pause animation')};
 
 if(location.hash==='#workloads')$('#workloads').open=true;
