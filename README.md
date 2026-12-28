@@ -1,6 +1,6 @@
 # Bloodflow
 
-[Website](https://skyvis-my.github.io/bloodflow-site/) · [Documentation](https://skyvis-my.github.io/bloodflow-site/docs/) · [Interactive benchmarks](https://skyvis-my.github.io/bloodflow-site/#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
+[Website](https://skyvis-my.github.io/bloodflow-site/) · [Documentation](https://skyvis-my.github.io/bloodflow-site/#docs) · [Interactive benchmarks](https://skyvis-my.github.io/bloodflow-site/#benchmarks) · [Quickstart](#run-a-typed-query) · [Compatibility](docs/compatibility.md)
 
 Bloodflow is an experimental database toolkit for **Blood 0.0.25**. Build
 typed queries for PostgreSQL, SQLite and Cloudflare D1, generate binders
@@ -200,8 +200,8 @@ exact numeric text, UUIDs, dates, timestamps, binary values, JSON and arrays.
 
 ## Website
 
-Run `make site` from the checkout root to generate `build/site/index.html` and
-`build/site/docs/index.html`. Edit the [guide text](site/guide.txt) and
+Run `make site` from the checkout root to generate `build/site/index.html` with the guides embedded at `#docs`.
+The generated `build/site/docs/index.html` redirects older links to the same guides. Edit the [guide text](site/guide.txt) and
 [documentation shell](site/docs.html) to update the searchable docs.
 The [Blood generator](site/main.blood) draws the animated SVG paths and
 reads both benchmark reports. The [template](site/template.html) contains
