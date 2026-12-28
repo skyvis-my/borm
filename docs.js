@@ -6,7 +6,6 @@ $('#theme').onclick=()=>{
  try { localStorage.setItem(themeKey,themeChoice); } catch {}
  applyTheme();
 };
-systemDark.addEventListener?.('change',applyTheme);
 window.addEventListener('storage',e=>{
  if(e.key===themeKey||e.key===null){themeChoice=e.newValue;applyTheme()}
 });
