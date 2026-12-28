@@ -531,7 +531,15 @@ def _sqlite_rebuild_reasons(
                 f"(affinity {canonical_type(sqlite.DIALECT, before_col.type)} -> {canonical_type(sqlite.DIALECT, after_col.type)}), "
                 "which SQLite cannot alter in place"
             )
-        if before_col.nullable != after_col.nullable:
+        # A single SQLite INTEGER PRIMARY KEY aliases the non-null rowid.
+        # Kit 0.x and RC differ on whether they spell out NOT NULL.
+        rowid_alias = all(
+            table.primary_key is not None
+            and table.primary_key.columns == (column.name,)
+            and column.type.strip().upper() == "INTEGER"
+            for table, column in ((source, before_col), (target, after_col))
+        )
+        if before_col.nullable != after_col.nullable and not rowid_alias:
             reasons.append(
                 f"{label} changes NOT NULL, which SQLite cannot alter in place"
                 + ("" if after_col.nullable else "; any row still holding NULL makes the rebuild fail, so backfill first")

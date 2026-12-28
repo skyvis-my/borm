@@ -52,6 +52,14 @@ Use [introspect.pull](introspect/README.md) with a SQLite or psycopg 3
 connection. Run `make introspection` to test catalog reads, validation
 and schema reconstruction against disposable databases.
 
+## Import Drizzle snapshots
+
+Use [`snapshots.load`](snapshots/README.md) with a snapshot file or migration
+directory. Pass the returned schema’s `to_dict()` result to `diff.plan`.
+Run `make snapshots` to test import, canonical serialization and migration
+replay with the [upstream fixtures](fixtures/upstream). The catalog test
+covers Kit 0.31.11 and 1.0.0-rc.6 on SQLite and PostgreSQL.
+
 ## Plan schema changes
 
 Use [`diff.plan`](diff/README.md) with the result of `introspect.pull` and

@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native sqlite-native oracle catalog compound introspection schema-diff migrations fixtures d1-admin eager host-check
+check: native sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check
 	tools/negative
 
 native: toolchain
@@ -116,3 +116,8 @@ compare-pg: toolchain
 	comparison/run
 	python3 comparison/report.py
 	cat build/comparison/results.md
+
+.PHONY: snapshots
+snapshots:
+	python3 -I -m unittest discover -s snapshots/tests -t .
+	tools/with-postgres python3 -m unittest acceptance.test_roundtrip

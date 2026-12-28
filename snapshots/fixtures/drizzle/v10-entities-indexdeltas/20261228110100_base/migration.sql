@@ -1,0 +1,1 @@
+-- derived fixture: no SQL was generated for this snapshot
