@@ -1,8 +1,8 @@
-.PHONY: check native compat
+.PHONY: check native toolchain
 check: native oracle catalog compound
 	tools/negative
 
-native:
+native: toolchain
 	blood test
 	blood check
 	blood lint
@@ -10,29 +10,31 @@ native:
 	blood build native_example.main -o build/example
 	./build/example
 
-compat:
-	tools/compat
-	tools/compat-catalog
+toolchain:
+	@version=$$(blood --version) && case "$$version" in \
+		"blood 0.0.25"|"blood 0.0.25 "*) ;; \
+		*) echo "Bloodflow requires Blood 0.0.25. Found $$version" >&2; exit 1 ;; \
+	esac
 
 .PHONY: oracle
 oracle:
 	tools/with-postgres python3 tools/oracle.py
 
 .PHONY: catalog
-catalog:
+catalog: toolchain
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	tools/with-postgres --tcp tools/catalog
 
 .PHONY: pg-matrix
-pg-matrix:
+pg-matrix: toolchain
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
 	tools/pg-matrix
 
 .PHONY: compound
-compound:
+compound: toolchain
 	mkdir -p build
 	blood build catalog.compound.main -o build/compound
 	./build/compound | python3 tools/compound.py

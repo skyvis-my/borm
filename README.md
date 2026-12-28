@@ -7,7 +7,7 @@ Blood cryptography and TLS are pre-alpha. Use synthetic data and disposable data
 
 ## Run a typed query
 
-Install Blood 0.0.25, Clang 16 or later and PostgreSQL with `initdb`, `psql`
+Bloodflow supports only Blood 0.0.25. Install it with Clang 16 or later and PostgreSQL with `initdb`, `psql`
 and `pg_ctl` on PATH. Run as a regular user with Python 3 available.
 
 ```sh
@@ -28,11 +28,9 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install 'psycopg[binary]==3.3.11'
 make check
-make compat
 ```
 
-Use Python 3.13 for the reference checks. The last command also needs Blood
-0.0.23 installed. The negative compiler test prints an expected type error.
+Use Python 3.13 for the reference checks. The negative compiler test prints an expected type error.
 The PostgreSQL and SQLite reference tests execute checked-in migrations from
 both Drizzle versions. No Cloudflare credentials are required for those tests.
 

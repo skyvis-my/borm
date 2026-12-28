@@ -1,11 +1,8 @@
 # Compatibility evidence
 
-Bloodflow targets Blood 0.0.25. The development machine also has 0.0.23.
-The helper in `bloodflow/` and the synthetic consumer in `examples/native/`
-pass test, check, lint and native compilation on both versions. Run
-`make compat` with both toolchains installed. This isolates the consumer
-from the workspace pin. It does not establish compatibility of any database
-adapter or of an existing application.
+Bloodflow supports only Blood 0.0.25. The workspace pins this version and
+the Makefile checks the active compiler before building native targets.
+Run `make check` for the library, native examples and database probes.
 
 ## What the tests establish
 
@@ -50,8 +47,8 @@ and PostgreSQL index spelling. The behavior probes run both variants.
 
 ## PostgreSQL compiler probe
 
-On macOS arm64 with PostgreSQL 14.25, both Blood 0.0.23 and 0.0.25
-resolved their corresponding six first-party dependencies, checked and linted
-the same source, built the native catalog example and returned the expected row
+On macOS arm64 with PostgreSQL 14.25, Blood 0.0.25
+resolved six first-party dependencies, checked and linted
+the source, built the native catalog example and returned the expected row
 over a local SCRAM-authenticated connection. This exercises `@derive(sql.Row,
 std.Json)`, nullable decoding and the pool. It measures no latency overhead.
