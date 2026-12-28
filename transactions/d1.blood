@@ -1,0 +1,79 @@
+/// Cloudflare D1: work travels as one batch, or not at all.
+namespace bf_transactions
+
+/// A batch-only D1 binding, which is a set of submission ceilings plus the scope they produce.
+///
+/// No platform quotas are hardcoded here: `D1.binding` takes the limits the caller read from the
+/// platform, and every scope made from it carries them, so an oversized batch is refused in Blood
+/// before a request is made rather than as an opaque failure from the runtime. What is fixed is the
+/// shape: `Transport.BatchOnly`, so `transaction`, `Tx.savepoint` and `Batch.envelope` are unavailable
+/// — `transaction` and friends additionally never resolve, because a D1 wiring provides no
+/// `InteractiveTx` service to `provide`.
+@derive(Copy, Eq, Show)
+pub struct D1 {
+    priv limits: Limits,
+}
+
+/// Describe a D1 binding with the ceilings one submission must fit.
+pub fn D1.binding(limits: Limits) -> D1 {
+    D1 { limits: Limits.narrow(Limits.for_dialect(sql.Dialect.Sqlite), limits) }
+}
+
+/// The ceilings carried by this binding.
+pub fn D1.limits(d: D1) -> Limits { d.limits }
+
+/// The scope statements made through this binding run under: SQLite placeholder syntax (`?1, ?2, ...`),
+/// no transaction routing, and `Transport.BatchOnly`.
+pub fn D1.scope(d: D1) -> bf_transactions.Scope {
+    Scope.at(sql.Dialect.Sqlite, sql.TxScope.Auto, .Some(d.limits), Transport.BatchOnly)
+}
+
+/// Start a batch sized for this binding. Equivalent to `D1.scope(d).batch()`.
+pub fn D1.batch(d: D1) -> bf_transactions.Batch { bf_transactions.Batch.at(D1.scope(d)) }
+
+/// Narrow the binding's ceilings, which is how a caller budgets one feature below its platform limit.
+pub fn D1.narrow(d: D1, limits: Limits) -> D1 {
+    D1 { limits: Limits.narrow(d.limits, limits) }
+}
+
+/// One statement as a D1 batch element: SQL with numbered placeholders and its binds in order.
+pub struct D1Statement {
+    pub sql: str,
+    pub params: Vec<sql.Val>,
+}
+
+/// Render a statement for D1 under this binding's ceilings.
+pub fn D1.statement(d: D1, move q: Sql) -> D1Statement fails { Error } {
+    let out: Rendered = Sql.render_all_within(q, sql.Dialect.Sqlite, d.limits.max_binds)?
+    D1Statement { sql: out.sql, params: move out.params }
+}
+
+/// The batch as D1 batch elements, ready for one `batch()` call.
+///
+/// Fails `Error.EmptyBatch` on a batch with nothing in it, `Error.TooManyStatements` or
+/// `Error.TooManyBinds` when the submission would not fit the binding, and
+/// `Error.TxControlInBatch { at }` for a statement that tries to open, close or nest a
+/// transaction inside the submission: D1 hands the engine one call and decides the bracketing itself,
+/// so atomicity comes from the batch and `BEGIN` is not available as a statement.
+pub fn Batch.to_d1(move b: Batch) -> Vec<D1Statement> fails { Error } {
+    let Batch { scope, ops, tail, head: _ } = move b
+    for op in tail { ops.push(op.clone()) }
+    Scope.check_submission(scope, ops.view_of())?
+    let out: Vec<D1Statement> = Vec.with_capacity<D1Statement>(ops.len())
+    let at: u64 = 0u64
+    for op in ops {
+        if tx_control_statement(op.sql) { fail Error.TxControlInBatch { at } }
+        out.push(D1Statement { sql: op.sql.clone(), params: clone_binds(op.params.view_of()) })
+        at += 1u64
+    }
+    out
+}
+
+/// Whether a statement is transaction control rather than work. Comments are skipped, so a statement
+/// that merely mentions `BEGIN` inside a literal or a comment is not mistaken for one.
+pub fn tx_control_statement(text: str) -> bool {
+    let at: u64 = leading_word(text)
+    word_at(text, at, "BEGIN") || word_at(text, at, "COMMIT") || word_at(text, at, "ROLLBACK")
+        || word_at(text, at, "SAVEPOINT") || word_at(text, at, "RELEASE")
+        || word_at(text, at, "START") || word_at(text, at, "END")
+}

@@ -1,0 +1,69 @@
+/// Typed failures for transaction scopes, statement rendering and batch limits.
+namespace bf_transactions
+
+/// Operation a dialect or connection cannot perform. Reported instead of being silently dropped,
+/// so a scope written for PostgreSQL fails fast on a dialect without the feature.
+@derive(Copy, Eq, Show)
+pub enum Unsupported {
+    /// `SET TRANSACTION ISOLATION LEVEL ...`; SQLite and D1 have no per-transaction isolation level.
+    Isolation,
+    /// Read-only transaction mode; SQLite and D1 have no read-only transaction.
+    ReadOnly,
+    /// `DEFERRABLE`; PostgreSQL accepts it only for `SERIALIZABLE READ ONLY`.
+    Deferrable,
+    /// SQLite-modeled lock strength (`BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE`) on a dialect without it.
+    LockMode,
+    /// `FOR UPDATE`/`FOR SHARE` row locks; SQLite and D1 lock at write instead of per row.
+    RowLock,
+    /// `pg_advisory_*` locks; no SQLite or D1 equivalent exists.
+    AdvisoryLock,
+    /// `SAVEPOINT`; a batch-only connection such as D1 has none.
+    Savepoint,
+    /// `BEGIN`/`COMMIT` inside a submission; a batch-only connection supplies atomicity itself.
+    InteractiveTx,
+    /// `RETURNING`; the dialect does not echo rows from a mutation.
+    Returning,
+}
+
+/// Failures raised by `bf_transactions` before a statement reaches the database. Database errors
+/// keep their own type: every operation here fails `sql.Error` as well.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The dialect cannot do this.
+    Unsupported { what: Unsupported, dialect: sql.Dialect },
+    /// More bind placeholders than the target accepts.
+    TooManyBinds { count: u64, limit: u64 },
+    /// More statements than the caller's submission limit allows.
+    TooManyStatements { count: u64, limit: u64 },
+    /// A bind list was empty, which would render invalid SQL such as `IN ()`.
+    EmptyList,
+    /// Imported SQL repeats a placeholder, skips one or numbers them out of order.
+    /// `expect` is the next slot a strictly ordered statement requires.
+    BadPlaceholders { at: u64, found: u64, expect: u64 },
+    /// Imported SQL marks a placeholder the target dialect does not use, such as `?` for
+    /// PostgreSQL, where `?` is an operator and therefore never a placeholder.
+    WrongPlaceholderSyntax { at: u64, dialect: sql.Dialect },
+    /// Imported SQL has a different placeholder count than the supplied binds.
+    BindCount { placeholders: u64, binds: u64 },
+    /// An unterminated string literal, quoted identifier or block comment in imported SQL.
+    UnterminatedLiteral { at: u64 },
+    /// A batch slot was read with the wrong accessor, such as `changes` on a query slot.
+    KindMismatch { at: u64, want: sql.BatchKind, got: sql.BatchKind },
+    /// A batch slot index is outside the submitted statements.
+    BadSlot { at: u64, len: u64 },
+    /// `NOWAIT` and `SKIP LOCKED` were both requested; PostgreSQL accepts at most one.
+    ConflictingWait,
+    /// A transaction envelope was requested for a batch that already runs inside transaction
+    /// `tx_id`, where the engine refuses a nested `BEGIN`.
+    AlreadyInTx { tx_id: u64 },
+    /// A row lock was asked for on a statement the dialect cannot lock, such as one that does not
+    /// begin with `SELECT` or `WITH`.
+    LockOnNonQuery { at: u64 },
+    /// An advisory lock was asked for with a number of keys the function cannot take.
+    AdvisoryKeys { count: u64, limit: u64 },
+    /// Statement `at` of a batch is transaction control (`BEGIN`, `COMMIT`, `SAVEPOINT`, ...), which a
+    /// batch-only connection such as D1 will not accept inside one submission.
+    TxControlInBatch { at: u64 },
+    /// A batch was submitted with no statements in it, which the backend refuses.
+    EmptyBatch,
+}

@@ -1,0 +1,406 @@
+/// `Scope`: one typed statement surface that behaves identically on the connection and inside a
+/// transaction, with the dialect's own placeholder syntax and binds in positional order.
+namespace bf_transactions
+
+@derive(sql.Row, Eq, Show)
+priv struct Person {
+    pub id: i64,
+    pub name: str,
+}
+
+/// Sentinel for a read the test expects to fail, so the failure is named in an arm and any other error
+/// propagates through `e => fail e` and fails the test.
+priv fn nobody() -> Person { Person { id: -1i64, name: "<none>" } }
+
+/// A repository function. It takes a scope and knows nothing about transactions: the caller decides
+/// whether this statement commits on its own or joins an enclosing transaction.
+priv fn insert_person(s: Scope, id: i64, name: str) -> i64 needs { sql.Db } fails { Error, sql.Error } {
+    let q: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
+    let _ = q.bind(id)?
+    q.push(", ")
+    let _ = q.bind(name)?
+    q.push(")")
+    Scope.exec(s, move q)?
+}
+
+priv fn people_query(org: i64) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("SELECT id, name FROM person WHERE org = ")
+    let _ = q.bind(org)?
+    q
+}
+
+priv fn three_binds() -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("SELECT ")
+    let _ = q.bind(1i64)?
+    q.push(", ")
+    let _ = q.bind(2i64)?
+    q.push(", ")
+    let _ = q.bind(3i64)?
+    q
+}
+
+priv fn two_people() -> sql.Rows {
+    sql.Rows {
+        columns: ["id", "name"],
+        items: [
+            sql.Record { vals: [sql.int(1i64), sql.text("ada")] },
+            sql.Record { vals: [sql.int(2i64), sql.text("bob")] },
+        ],
+    }
+}
+
+priv fn one_person() -> sql.Rows {
+    sql.Rows { columns: ["id", "name"], items: [sql.Record { vals: [sql.int(1i64), sql.text("ada")] }] }
+}
+
+priv fn one_count(n: i64) -> sql.Rows {
+    sql.Rows { columns: ["n"], items: [sql.Record { vals: [sql.int(n)] }] }
+}
+
+priv fn no_rows() -> sql.Rows {
+    sql.Rows { columns: ["id", "name"], items: [] }
+}
+
+test "the connection scope sends numbered SQL with binds in order" {
+    provide { sql.Recorder(.Postgres) } {
+        let s = Scope.conn()
+        assert !s.in_transaction()
+        assert s.transport() is .Direct
+        assert s.dialect() == .Postgres
+        assert insert_person(s, 7i64, "ada")? == 0i64
+        let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert got.len() == 2u64
+        assert got[0] == sql.RecordedCall.Dialect
+        let want: sql.RecordedCall = sql.RecordedCall.Exec {
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(7i64), sql.text("ada")],
+        }
+        assert got[1] == want
+    }
+}
+
+test "the same body runs inside a transaction with identical SQL and different routing" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let tx = conn.in_tx(sql.TxScope.In(3u64))
+        assert tx.in_transaction()
+        assert tx.tx() == sql.TxScope.In(3u64)
+        assert tx.dialect() == conn.dialect()
+        assert insert_person(conn, 1i64, "a")? == 0i64
+        insert_person(tx, 2i64, "b")?
+        let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert got.len() == 3u64
+        let on_conn: sql.RecordedCall = sql.RecordedCall.Exec {
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(1i64), sql.text("a")],
+        }
+        let on_tx: sql.RecordedCall = sql.RecordedCall.TxExec {
+            tx_id: 3u64,
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(2i64), sql.text("b")],
+        }
+        assert got[1] == on_conn
+        assert got[2] == on_tx
+    }
+}
+
+test "one SQLite scope numbers the same statement with question marks" {
+    provide { sql.Recorder(.Sqlite) } {
+        let s = Scope.conn()
+        insert_person(s, 7i64, "ada")?
+        let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        let want: sql.RecordedCall = sql.RecordedCall.Exec {
+            sql: "INSERT INTO person(id, name) VALUES(?1, ?2)",
+            params: [sql.int(7i64), sql.text("ada")],
+        }
+        assert got[1] == want
+    }
+}
+
+test "typed reads decode every row, one row, an optional row and a single cell" {
+    provide { sql.Recorder(.Postgres) } {
+        let s = Scope.conn()
+        sql.RecorderCtrl.push_rows(two_people())
+        let all: Vec<Person> = s.query_as<Person>(people_query(1i64)?)?
+        assert all.len() == 2u64
+        assert all[0] == Person { id: 1i64, name: "ada" }
+        assert all[1] == Person { id: 2i64, name: "bob" }
+        sql.RecorderCtrl.push_rows(one_person())
+        assert s.query_one<Person>(people_query(2i64)?)? == Person { id: 1i64, name: "ada" }
+        sql.RecorderCtrl.push_rows(one_person())
+        assert s.query_opt<Person>(people_query(3i64)?)? == .Some(Person { id: 1i64, name: "ada" })
+        sql.RecorderCtrl.push_rows(one_count(41i64))
+        assert s.scalar<i64>(people_query(4i64)?)? == 41i64
+        sql.RecorderCtrl.push_rows(one_count(41i64))
+        assert s.scalar_opt<i64>(people_query(5i64)?)? == .Some(41i64)
+        sql.RecorderCtrl.push_rows(no_rows())
+        assert s.query_as<Person>(people_query(6i64)?)?.len() == 0u64
+        sql.RecorderCtrl.push_rows(no_rows())
+        assert s.query_opt<Person>(people_query(7i64)?)? is .None
+        sql.RecorderCtrl.push_rows(no_rows())
+        assert s.scalar_opt<i64>(people_query(8i64)?)? is .None
+        sql.RecorderCtrl.push_rows(no_rows())
+        let absent: Person = s.query_one<Person>(people_query(9i64)?) catch {
+            sql.Error.NotFound => nobody(),
+            e => fail e,
+        }
+        assert absent.id == -1i64
+    }
+}
+
+test "a read that expects one row refuses an ambiguous or missing result" {
+    provide { sql.Recorder(.Postgres) } {
+        let s = Scope.conn()
+        sql.RecorderCtrl.push_rows(two_people())
+        let dup: Person = s.query_one<Person>(people_query(1i64)?) catch {
+            sql.Error.Decode => nobody(),
+            e => fail e,
+        }
+        assert dup.id == -1i64
+        sql.RecorderCtrl.push_rows(two_people())
+        let wide: i64 = s.scalar<i64>(people_query(2i64)?) catch {
+            sql.Error.Decode => -2i64,
+            e => fail e,
+        }
+        assert wide == -2i64
+        sql.RecorderCtrl.push_rows(no_rows())
+        let none: i64 = s.scalar<i64>(people_query(3i64)?) catch {
+            sql.Error.NotFound => -3i64,
+            e => fail e,
+        }
+        assert none == -3i64
+        sql.RecorderCtrl.push_rows(one_count(4i64))
+        let extra: str = s.scalar<str>(people_query(4i64)?) catch {
+            sql.Error.Decode => "decode",
+            e => fail e,
+        }
+        assert extra == "decode"
+    }
+}
+
+test "mutations through a returning read use the returning kind" {
+    provide { sql.Recorder(.Postgres) } {
+        let s = Scope.conn()
+        sql.RecorderCtrl.push_rows(two_people())
+        let all: Vec<Person> = s.returning_all<Person>(people_query(1i64)?)?
+        assert all.len() == 2u64
+        let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        let want: sql.RecordedCall = sql.RecordedCall.Returning {
+            sql: "SELECT id, name FROM person WHERE org = $1",
+            params: [sql.int(1i64)],
+        }
+        assert got[1] == want
+        let tx = s.in_tx(sql.TxScope.In(4u64))
+        sql.RecorderCtrl.push_rows(one_person())
+        assert tx.returning_one<Person>(people_query(2i64)?)? == Person { id: 1i64, name: "ada" }
+        sql.RecorderCtrl.push_rows(one_person())
+        assert tx.returning_opt<Person>(people_query(3i64)?)? == .Some(Person { id: 1i64, name: "ada" })
+        let after: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert after.len() == 4u64
+        assert after[3] == sql.RecordedCall.TxReturning {
+            tx_id: 4u64,
+            sql: "SELECT id, name FROM person WHERE org = $1",
+            params: [sql.int(3i64)],
+        }
+    }
+}
+
+test "a dialect without RETURNING is told so before the statement is sent" {
+    provide { sql.Recorder(.Mysql) } {
+        let s = Scope.conn()
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let who: Person = s.returning_one<Person>(people_query(1i64)?) catch {
+            Error.Unsupported { what: Unsupported.Returning, dialect: sql.Dialect.Mysql } => nobody(),
+            e => fail e,
+        }
+        assert who.id == -1i64
+        assert sql.RecorderCtrl.call_count() == before
+        sql.RecorderCtrl.push_rows(one_person())
+        assert s.query_as<Person>(people_query(2i64)?)?.len() == 1u64
+    }
+}
+
+test "a tighter bind ceiling stops a statement before it reaches the driver" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let tight = conn.limited(Limits { max_statements: 2u64, max_binds: 2u64, max_request_binds: 8u64 })
+        let before: u64 = sql.RecorderCtrl.call_count()
+        assert (try tight.accepts(three_binds()?)).err() == .Some(Error.TooManyBinds { count: 3u64, limit: 2u64 })
+        assert sql.RecorderCtrl.call_count() == before
+        let changes: i64 = tight.exec(three_binds()?) catch {
+            Error.TooManyBinds { count: 3u64, limit: 2u64 } => -1i64,
+            e => fail e,
+        }
+        assert changes == -1i64
+        assert sql.RecorderCtrl.call_count() == before
+        let kept: Sql = tight.accepts(Sql.literal("SELECT 1"))?
+        assert kept.is_static()
+        assert tight.max_binds() == 2u64
+        assert tight.max_statements() == 2u64
+        assert tight.max_request_binds() == 8u64
+        assert conn.max_binds() == 32_767u64
+        assert conn.max_statements() == 0u64
+        assert conn.max_request_binds() == 0u64
+        let probe = conn.batch()
+        assert probe.max_statements() == 0u64
+        assert probe.max_binds() == 32_767u64
+        probe.discard()
+        let tp = tight.batch()
+        assert tp.max_binds() == 2u64
+        assert tp.max_statements() == 2u64
+        tp.discard()
+    }
+}
+
+test "limits narrow to the tighter ceiling and zero means uncapped" {
+    let wide = Limits { max_statements: 100u64, max_binds: 64u64, max_request_binds: 256u64 }
+    let from_dialect = Limits.for_dialect(.Sqlite)
+    assert from_dialect == Limits { max_statements: 0u64, max_binds: 32_766u64, max_request_binds: 0u64 }
+    assert Limits.narrow(wide, from_dialect) == wide
+    let tighter = Limits { max_statements: 5u64, max_binds: 99_999u64, max_request_binds: 40u64 }
+    assert Limits.narrow(wide, tighter) == Limits { max_statements: 5u64, max_binds: 64u64, max_request_binds: 40u64 }
+    let s = Scope.at(.Sqlite, sql.TxScope.Auto, .Some(wide), .Direct)
+    assert s.limited(tighter).max_statements() == 5u64
+    assert s.max_request_binds() == 256u64
+    assert s.prepared(9u64).stmt_id() == 9u64
+    assert s.stmt_id() == 0u64
+    assert s.dialect() == .Sqlite
+    assert s.transport() is .Direct
+    s.require_direct()?
+    let sb = s.batch()
+    assert (try sb.check()).err() == .Some(Error.EmptyBatch)
+    sb.discard()
+}
+
+test "an empty or oversized submission is refused before it is sent" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let capped = conn.limited(Limits { max_statements: 2u64, max_binds: 8u64, max_request_binds: 3u64 })
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let bulk: Sql = three_binds()?
+        let extra: Sql = Sql.literal(", ")
+        let _ = extra.bind(4i64)?
+        let none = capped.batch()
+        assert (try none.check()).err() == .Some(Error.EmptyBatch)
+        none.discard()
+        let three = capped.batch()
+        assert (try three.exec(Sql.literal("SELECT 1"))).is_ok()
+        assert (try three.exec(Sql.literal("SELECT 2"))).is_ok()
+        assert (try three.exec(Sql.literal("SELECT 3"))).is_ok()
+        assert three.max_binds() == 8u64
+        assert (try three.check()).err() == .Some(Error.TooManyStatements { count: 3u64, limit: 2u64 })
+        three.discard()
+        let four = capped.batch()
+        assert (try four.query_all<Person>(bulk)).is_ok()
+        assert (try four.query_all<Person>(move extra)).is_ok()
+        assert four.len() == 2u64
+        assert !four.is_empty()
+        assert (try four.check()).err() == .Some(Error.TooManyBinds { count: 4u64, limit: 3u64 })
+        four.discard()
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
+
+test "a scope renders its own dialect and caps the render by its own ceiling" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let pg: Sql = three_binds()?
+        assert conn.render(pg)? == "SELECT $1, $2, $3"
+        let lite: bf_transactions.Scope = Scope.at(.Sqlite, sql.TxScope.Auto, .None, Transport.Direct)
+        let qm: Sql = three_binds()?
+        assert lite.render(qm)? == "SELECT ?1, ?2, ?3"
+        let tight = conn.limited(Limits { max_statements: 0u64, max_binds: 2u64, max_request_binds: 0u64 })
+        let big: Sql = three_binds()?
+        assert (try tight.render(big)).err() == .Some(Error.TooManyBinds { count: 3u64, limit: 2u64 })
+        let static_q: Sql = Sql.literal("SELECT 1")
+        assert conn.render(static_q)? == "SELECT 1"
+        let reused: Sql = Sql.literal("SELECT ")
+        let slot: u64 = reused.bind(5i64)?
+        reused.push(", ")
+        reused.bind_slot(slot)?
+        assert conn.render(reused)? == "SELECT $1, $1"
+    }
+}
+
+test "a scope checks a whole submission before any of it is sent" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let none: Vec<sql.BatchOp> = []
+        assert (try conn.check_submission(none.view_of())).err() == .Some(Error.EmptyBatch)
+        let capped = conn.limited(Limits { max_statements: 2u64, max_binds: 8u64, max_request_binds: 3u64 })
+        let one = capped.batch()
+        let _ = one.exec(Sql.literal("SELECT 1")) ?? no_slot()
+        let one_ops: Vec<sql.BatchOp> = one.ops()
+        assert (try capped.check_submission(one_ops.view_of())).is_ok()
+        one.discard()
+        let too_many = capped.batch()
+        let _ = too_many.exec(Sql.literal("SELECT 1")) ?? no_slot()
+        let _ = too_many.exec(Sql.literal("SELECT 2")) ?? no_slot()
+        let _ = too_many.exec(Sql.literal("SELECT 3")) ?? no_slot()
+        let many_ops: Vec<sql.BatchOp> = too_many.ops()
+        assert (try capped.check_submission(many_ops.view_of())).err() == .Some(Error.TooManyStatements { count: 3u64, limit: 2u64 })
+        too_many.discard()
+        let four: Sql = three_binds()?
+        let single: Sql = one_bind()?
+        let wide = capped.batch()
+        let _ = wide.exec(move four) ?? no_slot()
+        let _ = wide.exec(move single) ?? no_slot()
+        let wide_ops: Vec<sql.BatchOp> = wide.ops()
+        assert (try capped.check_submission(wide_ops.view_of())).err() == .Some(Error.TooManyBinds { count: 4u64, limit: 3u64 })
+        wide.discard()
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
+
+priv fn one_bind() -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("SELECT ")
+    let _ = q.bind(1i64)?
+    q
+}
+
+test "a scope drives a real SQLite connection end to end" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let s = Scope.conn()
+        assert s.dialect() == .Sqlite
+        assert insert_person(s, 1i64, "ada")? == 1i64
+        assert insert_person(s, 2i64, "bob")? == 1i64
+        assert s.scalar<i64>(Sql.literal("SELECT count(*) FROM person"))? == 2i64
+        let by_id: Sql = Sql.literal("SELECT id, name FROM person WHERE id = ")
+        let _ = by_id.bind(2i64)?
+        let got: Vec<Person> = s.query_as<Person>(move by_id)?
+        assert got.len() == 1u64
+        assert got[0] == Person { id: 2i64, name: "bob" }
+        let absent: Sql = Sql.literal("SELECT id, name FROM person WHERE id = ")
+        let _ = absent.bind(99i64)?
+        assert s.query_opt<Person>(move absent)? is .None
+        let missing_col: Sql = Sql.literal("SELECT id, name, org FROM person")
+        let rows: Vec<Person> = s.query_as<Person>(move missing_col) catch {
+            // `org` is not in the table, so the engine refuses the statement before it returns
+            // columns or rows, and `sql` reports that as `NotFound`, not a decode failure.
+
+            sql.Error.NotFound => [],
+            e => fail e,
+        }
+        assert rows.len() == 0u64
+        let narrow: Sql = Sql.literal("SELECT id FROM person")
+        let partial: Vec<Person> = s.query_as<Person>(move narrow) catch {
+            // The statement runs, but the result has no column for `name`, so decoding is what fails.
+
+            sql.Error.Decode => [],
+            e => fail e,
+        }
+        assert partial.len() == 0u64
+        let changed: Sql = Sql.literal("UPDATE person SET name = ")
+        let _ = changed.bind("carol")?
+        changed.push(" WHERE id = ")
+        let _ = changed.bind(1i64)?
+        assert s.exec(move changed)? == 1i64
+        let ordered: Sql = Sql.literal("SELECT id, name FROM person ORDER BY id")
+        assert s.query_as<Person>(move ordered)?[1].name == "bob"
+        let counted: Sql = Sql.literal("SELECT name FROM person WHERE id = ")
+        let _ = counted.bind(1i64)?
+        assert s.scalar<str>(move counted)? == "carol"
+    }
+}

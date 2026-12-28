@@ -126,3 +126,34 @@ timeout recovery and query results against a handwritten SQL baseline.
 Run `make compare-pg` for Bloodflow, raw Blood pg and Drizzle on Bun against
 the same pgbench data. See the [method and samples](comparison/README.md)
 and [recorded results](comparison/results.md).
+
+## Use the checkout CLI
+
+With the project's Python environment active, start in the checkout root.
+PostgreSQL requires psycopg 3. This example uses a temporary SQLite project.
+
+```sh
+export PATH="$PWD/bin:$PATH"
+cd "$(mktemp -d)"
+export BLOODFLOW_DB_URL=dev.db
+bloodflow init --dialect sqlite
+bloodflow check
+bloodflow generate
+bloodflow migrate
+bloodflow drift
+bloodflow verify
+bloodflow studio --query 'SELECT 1 AS probe'
+```
+
+Use `bloodflow studio` to serve the local inspector on loopback.
+For PostgreSQL, use `init --dialect postgresql`, provide a disposable database
+URL through the environment and give `verify --scratch-url` a separate empty
+database. Run `make cli-check` in the checkout to test both workflows.
+
+## Transactions
+
+[The transaction examples](transactions/tx_tests.blood) show how to provide
+`sql.Db` and `InteractiveTx`, bind values and recover from a failed savepoint.
+Use the scope from the transaction handle for every statement in the unit of
+work. Returning commits the outer transaction and failure triggers rollback.
+D1 uses [batch submission](transactions/d1.blood) and has no interactive scope.

@@ -1,0 +1,200 @@
+/// Isolation levels and transaction modes, expressed per dialect rather than emulated.
+namespace bf_transactions
+
+/// ANSI isolation level, as `SET TRANSACTION ISOLATION LEVEL` spells it.
+@derive(Copy, Eq, Show)
+pub enum Isolation {
+    /// `READ UNCOMMITTED`.
+    ReadUncommitted,
+    /// `READ COMMITTED`.
+    ReadCommitted,
+    /// `REPEATABLE READ`.
+    RepeatableRead,
+    /// `SERIALIZABLE`.
+    Serializable,
+}
+
+/// The SQL keywords for a level, without the `ISOLATION LEVEL` prefix.
+pub fn Isolation.text(i: Isolation) -> str {
+    match i {
+        .ReadUncommitted => "READ UNCOMMITTED",
+        .ReadCommitted => "READ COMMITTED",
+        .RepeatableRead => "REPEATABLE READ",
+        .Serializable => "SERIALIZABLE",
+    }
+}
+
+/// How eagerly a transaction takes the write lock. These are SQLite's `BEGIN` modes; PostgreSQL has
+/// no equivalent statement, so asking for one there is reported rather than quietly dropped.
+@derive(Copy, Eq, Show)
+pub enum BeginLock {
+    /// `BEGIN TRANSACTION`: locks on first write.
+    Deferred,
+    /// `BEGIN IMMEDIATE`: takes the write lock up front.
+    Immediate,
+    /// `BEGIN EXCLUSIVE`: takes the write lock and blocks other readers.
+    Exclusive,
+}
+
+/// What a transaction should run under.
+///
+/// Every field is a request, not a guarantee: `BeginOptions.validate` reports `Error.Unsupported` for
+/// a combination the dialect cannot express, and `Scope.transaction_with` validates before it begins,
+/// so a transaction is never opened with an option that was silently ignored.
+@derive(Copy, Eq, Show)
+pub struct BeginOptions {
+    /// Isolation level, or `None` to keep the engine's default.
+    pub isolation: Option<Isolation>,
+    /// `READ ONLY`: refuse writes in this transaction.
+    pub read_only: bool,
+    /// `DEFERRABLE`: only meaningful with `SERIALIZABLE READ ONLY` on PostgreSQL.
+    pub deferrable: bool,
+    /// When to take the write lock. SQLite only.
+    pub lock: BeginLock,
+}
+
+/// Engine defaults: deferred, read-write, whatever isolation the connection already has.
+pub fn BeginOptions.plain() -> BeginOptions {
+    BeginOptions { isolation: Option.None, read_only: false, deferrable: false, lock: BeginLock.Deferred }
+}
+
+/// Ask for an isolation level.
+pub fn BeginOptions.with_isolation(o: BeginOptions, i: Isolation) -> BeginOptions {
+    BeginOptions { isolation: .Some(i), read_only: o.read_only, deferrable: o.deferrable, lock: o.lock }
+}
+
+/// Ask for a read-only transaction.
+pub fn BeginOptions.with_read_only(o: BeginOptions, yes: bool) -> BeginOptions {
+    BeginOptions { isolation: o.isolation, read_only: yes, deferrable: o.deferrable, lock: o.lock }
+}
+
+/// Ask for `SERIALIZABLE READ ONLY DEFERRABLE`, the only shape PostgreSQL accepts.
+pub fn BeginOptions.serializable_deferrable() -> BeginOptions {
+    BeginOptions {
+        isolation: .Some(Isolation.Serializable),
+        read_only: true,
+        deferrable: true,
+        lock: BeginLock.Deferred,
+    }
+}
+
+/// Ask for a write lock at begin time rather than at first write.
+pub fn BeginOptions.with_lock(o: BeginOptions, l: BeginLock) -> BeginOptions {
+    BeginOptions { isolation: o.isolation, read_only: o.read_only, deferrable: o.deferrable, lock: l }
+}
+
+/// Whether nothing is being requested, so the ordinary begin path can be used.
+pub fn BeginOptions.is_plain(o: BeginOptions) -> bool {
+    o.isolation is .None && !o.read_only && !o.deferrable && o.lock is .Deferred
+}
+
+/// Refuse options the dialect cannot honour instead of opening a transaction that quietly ignores
+/// them. Checked before `Db.begin`, so a bad request never reaches the engine.
+pub fn BeginOptions.validate(o: BeginOptions, d: sql.Dialect) -> () fails { Error } {
+    if o.isolation is .Some(_) && !accepts_isolation(d) {
+        fail Error.Unsupported { what: Unsupported.Isolation, dialect: d }
+    }
+    if o.read_only && !accepts_read_only(d) {
+        fail Error.Unsupported { what: Unsupported.ReadOnly, dialect: d }
+    }
+    if o.deferrable {
+        if !accepts_isolation(d) { fail Error.Unsupported { what: Unsupported.Deferrable, dialect: d } }
+        if o.isolation != .Some(Isolation.Serializable) || !o.read_only {
+            fail Error.Unsupported { what: Unsupported.Deferrable, dialect: d }
+        }
+    }
+    if !(o.lock is .Deferred) && !accepts_begin_lock(d) {
+        fail Error.Unsupported { what: Unsupported.LockMode, dialect: d }
+    }
+}
+
+/// The `sql.TxMode` to open with, for the interactive path where the connection itself can express
+/// the request.
+pub fn BeginOptions.tx_mode(o: BeginOptions, d: sql.Dialect) -> sql.TxMode fails { Error } {
+    BeginOptions.validate(o, d)?
+    if accepts_begin_lock(d) {
+        match o.lock {
+            .Immediate => return sql.TxMode.Immediate,
+            .Exclusive => return sql.TxMode.Exclusive,
+            .Deferred => {},
+        }
+    }
+    if o.read_only { return sql.TxMode.ReadOnly }
+    sql.TxMode.Deferred
+}
+
+/// The statement that must run inside an already-open transaction to apply the level, or `None` when
+/// `BeginOptions.tx_mode` carries the whole request. This is the one extra round trip the interactive
+/// path costs on PostgreSQL for an explicit isolation level; `Batch.envelope` submits the same unit of
+/// work as a single statement list instead.
+pub fn BeginOptions.set_statement(o: BeginOptions, d: sql.Dialect) -> Option<str> fails { Error } {
+    BeginOptions.validate(o, d)?
+    if o.isolation is .None && !o.deferrable { return Option.None }
+    if d != .Postgres { return Option.None }
+    let out: str = "SET TRANSACTION"
+    if o.isolation is .Some(i) {
+        out.push(" ISOLATION LEVEL ")
+        out.push(i.text())
+    }
+    if o.read_only { out.push(" READ ONLY") }
+    if o.deferrable { out.push(" DEFERRABLE") }
+    Option.Some(out)
+}
+
+/// Statements that open a batch's own transaction envelope.
+pub fn BeginOptions.head(o: BeginOptions, d: sql.Dialect) -> Vec<sql.BatchOp> fails { Error } {
+    BeginOptions.validate(o, d)?
+    let out: Vec<str> = []
+    out.push(start_text(o, d)?)
+    wrap_ops(out)
+}
+
+/// Statements that close a batch's own transaction envelope.
+pub fn BeginOptions.tail(o: BeginOptions, d: sql.Dialect) -> Vec<sql.BatchOp> fails { Error } {
+    BeginOptions.validate(o, d)?
+    let out: Vec<str> = []
+    out.push("COMMIT")
+    wrap_ops(out)
+}
+
+/// The single statement that starts a transaction with everything `o` asks for, which is why a batch
+/// needs no `SET TRANSACTION` follow-up on PostgreSQL.
+pub fn BeginOptions.start_text(o: BeginOptions, d: sql.Dialect) -> str fails { Error } {
+    BeginOptions.validate(o, d)?
+    if d == .Postgres {
+        let out: str = "START TRANSACTION"
+        if o.isolation is .Some(i) {
+            out.push(" ISOLATION LEVEL ")
+            out.push(i.text())
+        }
+        if o.read_only { out.push(" READ ONLY") } else { out.push(" READ WRITE") }
+        if o.deferrable { out.push(" DEFERRABLE") } else { out.push(" NOT DEFERRABLE") }
+        return out
+    }
+    if d == .Mysql {
+        if o.read_only { return "START TRANSACTION READ ONLY" }
+        return "START TRANSACTION"
+    }
+    if accepts_begin_lock(d) {
+        match o.lock {
+            .Deferred => return "BEGIN TRANSACTION",
+            .Immediate => return "BEGIN IMMEDIATE",
+            .Exclusive => return "BEGIN EXCLUSIVE",
+        }
+    }
+    "BEGIN TRANSACTION"
+}
+
+priv fn accepts_isolation(d: sql.Dialect) -> bool { d == .Postgres }
+
+priv fn accepts_read_only(d: sql.Dialect) -> bool { d == .Postgres || d == .Mysql }
+
+priv fn accepts_begin_lock(d: sql.Dialect) -> bool { d == .Sqlite || d == .Duckdb }
+
+priv fn wrap_ops(texts: [str]) -> Vec<sql.BatchOp> {
+    let out: Vec<sql.BatchOp> = Vec.with_capacity<sql.BatchOp>(texts.len())
+    for t in texts {
+        out.push(sql.BatchOp { kind: sql.BatchKind.Exec, sql: t.clone(), params: [], stmt_id: 0u64 })
+    }
+    out
+}

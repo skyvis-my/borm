@@ -1,0 +1,189 @@
+/// `Lock` and `Advisory`: row locks and advisory locks as the dialects that have them spell them, and a
+/// refusal where they do not exist.
+namespace bf_transactions
+
+priv fn lsel(id: i64) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("SELECT id, name FROM person WHERE id = ")
+    let _ = q.bind(id)?
+    q
+}
+
+priv fn lcount() -> Sql { Sql.literal("SELECT count(*) FROM person") }
+
+priv fn lrows() -> sql.Rows {
+    sql.Rows { columns: ["n"], items: [sql.Record { vals: [sql.bool(true)] }] }
+}
+
+test "a row lock clause is written the way the dialect says it" {
+    assert Lock.update().clause(.Postgres)? == " FOR UPDATE"
+    assert Lock.share().clause(.Postgres)? == " FOR SHARE"
+    assert Lock.no_key_update().clause(.Postgres)? == " FOR NO KEY UPDATE"
+    assert Lock.key_share().clause(.Postgres)? == " FOR KEY SHARE"
+    assert Lock.update().nowait()?.clause(.Postgres)? == " FOR UPDATE NOWAIT"
+    assert Lock.update().skip_locked()?.clause(.Postgres)? == " FOR UPDATE SKIP LOCKED"
+    assert Lock.key_share().nowait()?.clause(.Postgres)? == " FOR KEY SHARE NOWAIT"
+    assert Lock.update().clause(.Mysql)? == " FOR UPDATE"
+    assert Lock.update().skip_locked()?.clause(.Mysql)? == " FOR UPDATE SKIP LOCKED"
+    assert Lock.strength(Lock.share()) == LockStrength.Share
+    assert Lock.wait(Lock.share()) == LockWait.Wait
+}
+
+test "row locks are refused where the engine has no row locks" {
+    let l: Lock = Lock.update()
+    assert (try l.clause(.Sqlite)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.RowLock, dialect: sql.Dialect.Sqlite })
+    assert (try l.clause(.Duckdb)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.RowLock, dialect: sql.Dialect.Duckdb })
+    // MySQL locks rows for update but has no `FOR SHARE`, so the share-side strengths stay PostgreSQL's.
+    assert (try Lock.share().clause(.Mysql)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.RowLock, dialect: sql.Dialect.Mysql })
+    assert (try Lock.no_key_update().clause(.Mysql)).err() is .Some(_)
+}
+
+test "a wait policy is chosen once" {
+    let l: Lock = Lock.update().nowait()?
+    assert l.nowait()?.wait() == LockWait.Nowait
+    assert (try l.skip_locked()).err() == .Some(bf_transactions.Error.ConflictingWait)
+    let s: Lock = Lock.share().skip_locked()?
+    assert s.clause(.Postgres)? == " FOR SHARE SKIP LOCKED"
+    assert (try s.nowait()).err() == .Some(bf_transactions.Error.ConflictingWait)
+}
+
+test "a lock attaches to a query and refuses anything else" {
+    let pg: sql.Dialect = .Postgres
+    let q: Sql = lsel(1i64)?
+    let locked: Sql = Scope.locked(Scope.at(pg, sql.TxScope.Auto, .None, Transport.Direct), move q, Lock.update())?
+    assert locked.render(.Postgres)? == "SELECT id, name FROM person WHERE id = $1 FOR UPDATE"
+    let spaced: Sql = Sql.literal("  -- pick rows to work on\n  WITH busy AS (SELECT 1) SELECT id FROM busy")
+    let got: Sql = Scope.locked(Scope.at(pg, sql.TxScope.Auto, .None, Transport.Direct), move spaced, Lock.share().nowait()?)?
+    assert got.render(.Postgres)? == "  -- pick rows to work on\n  WITH busy AS (SELECT 1) SELECT id FROM busy FOR SHARE NOWAIT"
+    let upd: Sql = Sql.literal("UPDATE person SET name = 'x'")
+    assert (try Scope.locked(Scope.at(pg, sql.TxScope.Auto, .None, Transport.Direct), move upd, Lock.update())).err() == .Some(bf_transactions.Error.LockOnNonQuery { at: 0u64 })
+    let lite: Sql = lsel(2i64)?
+    assert (try Sql.locked(mut lite, Lock.update(), .Sqlite)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.RowLock, dialect: sql.Dialect.Sqlite })
+    assert lite.render(.Sqlite)? == "SELECT id, name FROM person WHERE id = ?1"
+}
+
+test "the statement head is found past whitespace and comments" {
+    assert leading_word("  \n\t/* c */ SELECT 1") == 12u64
+    // Head scanning stops at the first `*/`, which is what SQLite and MySQL do. PostgreSQL nests, so a
+    // nested comment before the head is a documented limit of this check, not a silently wrong lock.
+    assert leading_word("/* a /* b */ c */ SELECT 1") == 13u64
+    assert leading_word("/* a */ SELECT 1") == 8u64
+    assert leading_word("-- only a comment") == 17u64
+    assert word_at("SELECT 1", 0u64, "SELECT")
+    assert word_at("select 1", 0u64, "SELECT")
+    assert !word_at("SELECTOR 1", 0u64, "SELECT")
+    assert !word_at("SELECT 1", 7u64, "SELECT")
+    assert word_at("DELETE", 0u64, "DELETE")
+}
+
+test "advisory locks are PostgreSQL functions whose keys arrive as binds" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let one: Sql = Scope.advisory(conn, Advisory.Lock, [42u64])?
+        assert one.render(.Postgres)? == "SELECT pg_advisory_lock($1)"
+        assert one.binds()[0] == sql.int(42i64)
+        let two: Sql = Scope.advisory(conn, Advisory.Share, [7u64, 9u64])?
+        assert two.render(.Postgres)? == "SELECT pg_advisory_lock_shared($1, $2)"
+        assert two.bind_count() == 2u64
+        let release: Sql = Scope.advisory_unlock(conn, Advisory.Lock, [42u64])?
+        assert release.render(.Postgres)? == "SELECT pg_advisory_unlock($1)"
+        let release_shared: Sql = Scope.advisory_unlock(conn, Advisory.TryShare, [1u64])?
+        assert release_shared.render(.Postgres)? == "SELECT pg_advisory_unlock_shared($1)"
+        assert Advisory.Lock.fn_name() == "pg_advisory_lock"
+        assert Advisory.TryLock.fn_name() == "pg_try_advisory_lock"
+        assert Advisory.TryShare.fn_name() == "pg_try_advisory_lock_shared"
+        assert Advisory.TryShare.unlock_name() == "pg_advisory_unlock_shared"
+        assert Advisory.is_try(.TryLock)
+        assert !Advisory.is_try(.Lock)
+        Scope.exec(conn, move one)?
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[1] == sql.RecordedCall.Exec { sql: "SELECT pg_advisory_lock($1)", params: [sql.int(42i64)] }
+    }
+}
+
+test "advisory locks are refused off PostgreSQL and outside the key count" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let none_keys: Sql = Scope.advisory(conn, Advisory.Lock, []) catch {
+            bf_transactions.Error.AdvisoryKeys { count: c, limit: l } => {
+                assert c == 0u64
+                assert l == 2u64
+                Sql.literal("refused")
+            }
+            e => fail e,
+        }
+        assert none_keys.render(.Postgres)? == "refused"
+        let too_many: Sql = Scope.advisory(conn, Advisory.Share, [1u64, 2u64, 3u64]) catch {
+            bf_transactions.Error.AdvisoryKeys { count: c, limit: l } => {
+                assert c == 3u64
+                assert l == 2u64
+                Sql.literal("refused")
+            }
+            e => fail e,
+        }
+        assert too_many.render(.Postgres)? == "refused"
+        let lite: bf_transactions.Scope = Scope.at(.Sqlite, sql.TxScope.Auto, .None, Transport.Direct)
+        let off_dialect: Sql = Scope.advisory(lite, Advisory.Lock, [1u64]) catch {
+            bf_transactions.Error.Unsupported { what: w, dialect: d } => {
+                assert w == Unsupported.AdvisoryLock
+                assert d == sql.Dialect.Sqlite
+                Sql.literal("refused")
+            }
+            e => fail e,
+        }
+        assert off_dialect.render(.Sqlite)? == "refused"
+        let unlock_off: Sql = Scope.advisory_unlock(lite, Advisory.Lock, [1u64]) catch {
+            bf_transactions.Error.Unsupported { what: w, dialect: _ } => {
+                assert w == Unsupported.AdvisoryLock
+                Sql.literal("refused")
+            }
+            e => fail e,
+        }
+        assert unlock_off.render(.Sqlite)? == "refused"
+    }
+}
+
+test "a try lock reports whether it was taken, and the blocking form is refused there" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        sql.RecorderCtrl.push_rows(lrows())
+        assert Scope.advisory_try(conn, Advisory.TryLock, [5u64])?
+        sql.RecorderCtrl.push_rows(lrows())
+        assert Scope.advisory_try(conn, Advisory.TryShare, [5u64, 6u64])?
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[1] == sql.RecordedCall.Query {
+            sql: "SELECT pg_try_advisory_lock($1)",
+            params: [sql.int(5i64)],
+        }
+        assert calls[2] == sql.RecordedCall.Query {
+            sql: "SELECT pg_try_advisory_lock_shared($1, $2)",
+            params: [sql.int(5i64), sql.int(6i64)],
+        }
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let blocked: bool = Scope.advisory_try(conn, Advisory.Lock, [5u64]) catch {
+            bf_transactions.Error.AdvisoryKeys { count: c, limit: l } => {
+                assert c == 0u64
+                assert l == 0u64
+                false
+            }
+            e => fail e,
+        }
+        assert !blocked
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
+
+test "a locked read runs on a real SQLite connection without the clause" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let s = Scope.conn()
+        let q: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
+        let _ = q.bind(1i64)?
+        q.push(", ")
+        let _ = q.bind("ada")?
+        q.push(")")
+        assert Scope.exec(s, move q)? == 1i64
+        let read: Sql = lsel(1i64)?
+        assert Scope.query_as<Person>(s, move read)?.len() == 1u64
+        assert (try Scope.locked(s, lcount(), Lock.update())).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.RowLock, dialect: sql.Dialect.Sqlite })
+    }
+}

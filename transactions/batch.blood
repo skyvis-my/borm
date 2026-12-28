@@ -1,0 +1,296 @@
+/// Batch composition: several statements for one dialect, submitted as a single call.
+namespace bf_transactions
+
+/// Slot handed back for one `Batch.exec` statement.
+@derive(Copy, Eq, Show)
+pub struct ExecSlot {
+    priv at: u64,
+}
+
+/// Slot handed back for a batch query expected to return every row.
+@derive(Copy, Eq, Show)
+pub struct RowsSlot<T> {
+    priv at: u64,
+}
+
+/// Slot handed back for a batch query expected to return exactly one row.
+@derive(Copy, Eq, Show)
+pub struct OneSlot<T> {
+    priv at: u64,
+}
+
+/// Slot handed back for a batch query expected to return at most one row.
+@derive(Copy, Eq, Show)
+pub struct OptSlot<T> {
+    priv at: u64,
+}
+
+pub fn ExecSlot.index(s: ExecSlot) -> u64 { s.at }
+
+pub fn RowsSlot.index<T>(s: RowsSlot<T>) -> u64 { s.at }
+
+pub fn OneSlot.index<T>(s: OneSlot<T>) -> u64 { s.at }
+
+pub fn OptSlot.index<T>(s: OptSlot<T>) -> u64 { s.at }
+
+/// Statements queued for one submission.
+///
+/// A batch fixes the scope up front, so every statement added to it is rendered the same way:
+/// `$1, $2, ...` on PostgreSQL, `?1, ?2, ...` on SQLite and D1, binds in positional order. The scope
+/// also fixes where they run, so a batch built from a transaction scope joins that transaction and a
+/// batch built from `Scope.conn()` is submitted on its own.
+///
+/// A batch writes no `BEGIN`, `COMMIT` or `SAVEPOINT` of its own: it is one submission, and the
+/// backend decides how a submission is bracketed. Call `Batch.envelope` when the envelope itself has
+/// to be part of the submission, which is how a batch carries an isolation level without the extra
+/// round trip an interactive `Db.begin` followed by `SET TRANSACTION` costs.
+pub linear struct Batch {
+    priv scope: Scope,
+    priv head: u64,
+    priv ops: Vec<sql.BatchOp>,
+    priv tail: Vec<sql.BatchOp>,
+}
+
+/// Start an empty batch that inherits `s` for its dialect, transaction routing and submission limits.
+pub fn Batch.at(s: Scope) -> Batch {
+    let cap: u64 = Scope.max_statements(s)
+    Batch {
+        scope: s,
+        head: 0u64,
+        ops: Vec.with_capacity<sql.BatchOp>(if cap > 0u64 { cap } else { 4u64 }),
+        tail: [],
+    }
+}
+
+/// Start a batch that submits its own transaction envelope: `o` becomes the first statements of the
+/// submission and `COMMIT` the last, so the whole unit of work is one call.
+///
+/// Fails `Error.Unsupported` when the dialect cannot express what `o` asks for, and
+/// `Error.AlreadyInTx` when `s` already runs inside a transaction, because an envelope written inside
+/// an open transaction is an error at the engine. A batch-only connection such as D1 cannot be given
+/// an envelope at all: its atomicity is what the platform hands a batch, so use `Scope.batch`.
+pub fn Batch.envelope(s: Scope, o: BeginOptions) -> Batch fails { Error } {
+    Scope.require_direct(s)?
+    if s.tx is .In(tx_id) { fail Error.AlreadyInTx { tx_id } }
+    let pre: Vec<sql.BatchOp> = BeginOptions.head(o, s.dialect())?
+    let post: Vec<sql.BatchOp> = BeginOptions.tail(o, s.dialect())?
+    let b: Batch = Batch.at(s)
+    for op in pre { b.ops.push(op.clone()) }
+    b.head = b.ops.len()
+    for op in post { b.tail.push(op.clone()) }
+    b
+}
+
+/// The scope this batch will be submitted under.
+pub fn Batch.scope(b: Batch) -> Scope { b.scope }
+
+/// The dialect every statement in this batch is rendered for.
+pub fn Batch.dialect(b: Batch) -> sql.Dialect { b.scope.dialect() }
+
+/// Statements queued so far, counting an envelope's own statements.
+pub fn Batch.len(b: Batch) -> u64 { b.ops.len() + b.tail.len() }
+
+/// Whether no work has been queued, counting an envelope's own start and commit as none.
+pub fn Batch.is_empty(b: Batch) -> bool { b.ops.len() == b.head }
+
+/// The bind ceiling one statement in this batch must fit.
+pub fn Batch.max_binds(b: Batch) -> u64 { Scope.max_binds(b.scope) }
+
+/// The statement ceiling for this submission, or `0` for no limit.
+pub fn Batch.max_statements(b: Batch) -> u64 { Scope.max_statements(b.scope) }
+
+/// The queued statements, rendered and ready to hand to `sql.Db.run_batch` or a D1 client. An
+/// envelope's `COMMIT` is included, so this is exactly what `Batch.run` submits.
+pub fn Batch.ops(b: Batch) -> Vec<sql.BatchOp> {
+    let out: Vec<sql.BatchOp> = Vec.with_capacity<sql.BatchOp>(b.ops.len() + b.tail.len())
+    for op in b.ops { out.push(op.clone()) }
+    for op in b.tail { out.push(op.clone()) }
+    out
+}
+
+/// Queue a statement that returns no rows.
+pub fn Batch.exec(mut b: Batch, move q: Sql) -> ExecSlot fails { Error } {
+    let at: u64 = push_op(mut b, sql.BatchKind.Exec, move q)?
+    ExecSlot { at }
+}
+
+/// Queue a statement that returns rows.
+pub fn Batch.query_all<T: sql.Row>(mut b: Batch, move q: Sql) -> RowsSlot<T> fails { Error } {
+    let at: u64 = push_op(mut b, sql.BatchKind.Query, move q)?
+    RowsSlot<T> { at }
+}
+
+/// Queue a statement that must return exactly one row.
+pub fn Batch.query_one<T: sql.Row>(mut b: Batch, move q: Sql) -> OneSlot<T> fails { Error } {
+    let at: u64 = push_op(mut b, sql.BatchKind.Query, move q)?
+    OneSlot<T> { at }
+}
+
+/// Queue a statement that may return one row.
+pub fn Batch.query_opt<T: sql.Row>(mut b: Batch, move q: Sql) -> OptSlot<T> fails { Error } {
+    let at: u64 = push_op(mut b, sql.BatchKind.Query, move q)?
+    OptSlot<T> { at }
+}
+
+/// Queue a mutation that returns every row it touched.
+pub fn Batch.returning_all<T: sql.Row>(mut b: Batch, move q: Sql) -> RowsSlot<T> fails { Error } {
+    check_returning(b.dialect())?
+    let at: u64 = push_op(mut b, sql.BatchKind.Returning, move q)?
+    RowsSlot<T> { at }
+}
+
+/// Queue a mutation expected to return exactly one row.
+pub fn Batch.returning_one<T: sql.Row>(mut b: Batch, move q: Sql) -> OneSlot<T> fails { Error } {
+    check_returning(b.dialect())?
+    let at: u64 = push_op(mut b, sql.BatchKind.Returning, move q)?
+    OneSlot<T> { at }
+}
+
+/// Queue a mutation that may return one row.
+pub fn Batch.returning_opt<T: sql.Row>(mut b: Batch, move q: Sql) -> OptSlot<T> fails { Error } {
+    check_returning(b.dialect())?
+    let at: u64 = push_op(mut b, sql.BatchKind.Returning, move q)?
+    OptSlot<T> { at }
+}
+
+/// Queue a query expected to yield one row of one column, decoded through `sql.FromVal`.
+///
+/// `Batch.query_one` needs `sql.Row`, which only a derived struct has, so this is the only slot a
+/// scalar read such as a count can be handed back through. It is the batch half of `Scope.scalar`.
+pub fn Batch.scalar<T: sql.FromVal>(mut b: Batch, move q: Sql) -> OneSlot<T> fails { Error } {
+    let at: u64 = push_op(mut b, sql.BatchKind.Query, move q)?
+    OneSlot<T> { at }
+}
+
+/// Queue a query expected to yield at most one row of one column. The batch half of `Scope.scalar_opt`.
+pub fn Batch.scalar_opt<T: sql.FromVal>(mut b: Batch, move q: Sql) -> OptSlot<T> fails { Error } {
+    let at: u64 = push_op(mut b, sql.BatchKind.Query, move q)?
+    OptSlot<T> { at }
+}
+
+/// Submit the batch as one call and keep every slot's result.
+pub fn Batch.run(move b: Batch) -> BatchResults needs { sql.Db } fails { Error, sql.Error } {
+    let Batch { scope, ops, tail, head: _ } = move b
+    for op in tail { ops.push(op.clone()) }
+    Scope.check_submission(scope, ops.view_of())?
+    let outs: Vec<sql.BatchOut> = sql.Db.run_batch(Scope.tx(scope), ops.view_of())?
+    BatchResults { scope, outs }
+}
+
+/// Submit the batch and throw away the results, which is how a write-only batch is finished.
+pub fn Batch.consume(move b: Batch) -> () needs { sql.Db } fails { Error, sql.Error } {
+    let out: BatchResults = Batch.run(move b)?
+    BatchResults.discard(move out)
+}
+
+/// Drop a batch that was built but will not be submitted.
+pub fn Batch.discard(move b: Batch) {
+    let Batch { ops, tail, scope: _, head: _ } = move b
+    ops.clear()
+    tail.clear()
+}
+
+/// Whether this batch still fits its scope's submission ceilings: at least one statement, no more
+/// statements than the cap, and no more binds across the submission than the request ceiling. Statements
+/// are already individually ceiling-checked as they are queued, so this is the whole-submission half.
+pub fn Batch.check(b: Batch) -> () fails { Error } {
+    let all: Vec<sql.BatchOp> = Batch.ops(b)
+    Scope.check_submission(b.scope, all.view_of())?
+}
+
+/// Render one statement for the batch's dialect and queue it.
+priv fn push_op(mut b: Batch, kind: sql.BatchKind, move q: Sql) -> u64 fails { Error } {
+    let out: Rendered = Sql.render_all_within(q, b.dialect(), Scope.max_binds(b.scope))?
+    push(mut b, sql.BatchOp { kind, sql: out.sql, params: move out.params, stmt_id: Scope.stmt_id(b.scope) })
+}
+
+priv fn push(mut b: Batch, move op: sql.BatchOp) -> u64 {
+    let at: u64 = b.ops.len()
+    b.ops.push(move op)
+    at
+}
+
+/// Outcomes of one submitted batch, read back through the slots the batch handed out.
+pub struct BatchResults {
+    priv scope: Scope,
+    priv outs: Vec<sql.BatchOut>,
+}
+
+/// Number of statements in the submission.
+pub fn BatchResults.len(r: BatchResults) -> u64 { r.outs.len() }
+
+/// Whether the submission returned nothing.
+pub fn BatchResults.is_empty(r: BatchResults) -> bool { r.outs.len() == 0u64 }
+
+/// The dialect the statements were rendered for.
+pub fn BatchResults.dialect(r: BatchResults) -> sql.Dialect { r.scope.dialect() }
+
+/// The scope the submission ran under.
+pub fn BatchResults.scope(r: BatchResults) -> Scope { r.scope }
+
+/// Rows returned by one slot, undecoded.
+pub fn BatchResults.rows_out(r: BatchResults, slot: u64) -> sql.Rows fails { Error, sql.Error } {
+    slot_rows(r, slot, sql.BatchKind.Query)?
+}
+
+/// Affected rows for an `exec` slot.
+pub fn BatchResults.exec(r: BatchResults, slot: ExecSlot) -> i64 fails { Error } {
+    match take_out(r, slot.index(), sql.BatchKind.Exec)? {
+        .Exec { changes } => changes,
+        .Rows { rows } => rows.len().to_i64(),
+    }
+}
+
+/// Every decoded row for a `query_all` or `returning_all` slot.
+pub fn BatchResults.rows<T: sql.Row>(r: BatchResults, slot: RowsSlot<T>) -> Vec<T> fails { Error, sql.Error } {
+    let rows: sql.Rows = slot_rows(r, slot.at, sql.BatchKind.Query)?
+    decode_rows<T>(rows)?
+}
+
+/// The one decoded row for a `query_one` or `returning_one` slot.
+pub fn BatchResults.one<T: sql.Row>(r: BatchResults, slot: OneSlot<T>) -> T fails { Error, sql.Error } {
+    exactly_one(BatchResults.rows<T>(r, RowsSlot<T> { at: slot.at })?)?
+}
+
+/// At most one decoded row for a `query_opt` or `returning_opt` slot.
+pub fn BatchResults.opt<T: sql.Row>(r: BatchResults, slot: OptSlot<T>) -> Option<T> fails { Error, sql.Error } {
+    let rows: Vec<T> = BatchResults.rows<T>(r, RowsSlot<T> { at: slot.at })?
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(exactly_one(rows)?)
+}
+
+/// The one scalar value for a slot that must hold a single row of a single column.
+pub fn BatchResults.scalar<T: sql.FromVal>(r: BatchResults, slot: OneSlot<T>) -> T fails { Error, sql.Error } {
+    let rows: sql.Rows = slot_rows(r, slot.at, sql.BatchKind.Query)?
+    one_cell<T>(rows)?
+}
+
+/// At most one scalar value for a slot that may hold no row at all.
+pub fn BatchResults.scalar_opt<T: sql.FromVal>(r: BatchResults, slot: OptSlot<T>) -> Option<T> fails { Error, sql.Error } {
+    let rows: sql.Rows = slot_rows(r, slot.at, sql.BatchKind.Query)?
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(one_cell<T>(rows)?)
+}
+
+/// Release the results without reading every slot.
+pub fn BatchResults.discard(move r: BatchResults) {
+    let BatchResults { outs, scope: _ } = move r
+    outs.clear()
+}
+
+priv fn slot_rows(r: BatchResults, at: u64, want: sql.BatchKind) -> sql.Rows fails { Error, sql.Error } {
+    result_rows(take_out(r, at, want)?)?
+}
+
+/// Read one slot out of the submission, refusing a slot whose shape does not match the accessor:
+/// `BatchKind.Exec` for a change count, anything else for a row-returning slot.
+priv fn take_out(r: BatchResults, at: u64, want: sql.BatchKind) -> sql.BatchOut fails { Error } {
+    if at >= r.outs.len() { fail Error.BadSlot { at, len: r.outs.len() } }
+    let got: sql.BatchOut = r.outs[at].clone()
+    let got_kind: sql.BatchKind = match got {
+        .Exec { changes: _ } => sql.BatchKind.Exec,
+        .Rows { rows: _ } => want,
+    }
+    if got_kind != want { fail Error.KindMismatch { at, want, got: got_kind } }
+    got
+}

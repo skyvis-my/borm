@@ -1,0 +1,222 @@
+/// Interactive transactions: typed scopes that route statements into an open transaction, nested
+/// savepoints, and the compile-time capability that decides whether a wiring can transact at all.
+namespace bf_transactions
+
+/// Witness that the connection behind `sql.Db` can hold a transaction open across calls.
+///
+/// `tx_at`, `Tx.savepoint` and `Scope.transaction` require this service, so a wiring that never
+/// provides it — Cloudflare D1 and anything else that hands the engine one submission at a time —
+/// cannot reach an interactive transaction even by accident: the call fails to resolve at compile
+/// time rather than at the first `BEGIN`. The witness also names the dialect it was declared for, so
+/// a transaction opened on a connection of a different dialect is refused rather than rendering the
+/// wrong placeholder syntax.
+///
+/// This is a declaration, not a proof: `InteractiveTx.ForDialect` lets a caller state that its
+/// connection is interactive; a wiring that cannot say so truthfully should simply not provide the
+/// service, which is what `D1.binding` models. A SQLite test wiring declares it with
+/// `InteractiveTx.ForDialect(.Sqlite)`.
+pub service InteractiveTx {
+    /// The dialect this wiring holds transactions open for.
+    fn dialect() -> sql.Dialect
+}
+
+/// Declare that the connection can hold transactions open for dialect `d`.
+pub layer InteractiveTx.ForDialect(d: sql.Dialect): InteractiveTx {
+    fn dialect() -> sql.Dialect { d }
+}
+
+/// An open transaction.
+///
+/// The handle is linear and is consumed by `tx_at` when the body returns or fails, so there is no way
+/// to leave a transaction open by forgetting to commit, and no way to keep using it afterwards.
+/// Statements run through `Tx.scope`, which is a `Scope` like any other: the same repository function
+/// body works on the connection and inside a transaction, and the only difference is that its
+/// statements carry `sql.TxScope.In(id)` to the driver.
+pub linear struct Tx {
+    priv scope: Scope,
+    priv id: u64,
+    priv stamp: u64,
+    priv prefix: str,
+    priv done: bool,
+}
+
+/// A released or rolled-back savepoint inside a transaction.
+///
+/// Names are generated here (`sp_t<tx>_<n>`, grandchildren `sp_t<tx>_<n>_<m>`) and passed through
+/// `quote_ident`, so a savepoint name can never be caller text.
+pub linear struct Savepoint {
+    priv scope: Scope,
+    priv name: str,
+    priv stamp: u64,
+    priv prefix: str,
+    priv done: bool,
+}
+
+/// Run `body` inside a transaction with the engine's defaults. Commits on normal return, rolls back on
+/// failure, and needs `InteractiveTx` in scope: on a batch-only wiring there is no such service and
+/// this function does not resolve.
+pub fn transaction<T>(body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+    tx_at(Scope.conn(), BeginOptions.plain(), body)?
+}
+
+/// Run `body` inside a transaction opened with `o`.
+///
+/// `BeginOptions` is validated before `Db.begin`, so an isolation level the dialect cannot honour
+/// fails with `Error.Unsupported` instead of opening a transaction that quietly ignores it.
+pub fn transaction_with<T>(o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+    tx_at(Scope.conn(), o, body)?
+}
+
+/// Run `body` inside a transaction that inherits `s`, which is how a scope carrying submission limits
+/// or a prepared-statement id opens a transaction.
+pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+    tx_at(s, o, body)?
+}
+
+/// The transaction body with its guard.
+///
+/// Inlined rather than assembled from smaller closure-taking functions, because a block-taking
+/// `@inline` callee cannot forward its closure parameter. `defer` covers every exit after `Db.begin`,
+/// including a failing `SET TRANSACTION` follow-up and a failing `Db.commit`, so a transaction cannot
+/// be left open.
+@inline
+pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
+    Scope.require_direct(s)?
+    check_interactive(s)?
+    let mode: sql.TxMode = BeginOptions.tx_mode(o, s.dialect())?
+    let tx_id: u64 = sql.Db.begin(mode)?
+    let inner: Scope = Scope.in_tx(s, sql.TxScope.In(tx_id))
+    let prefix: str = tx_prefix(tx_id)
+    let handle: Tx = Tx { scope: inner, id: tx_id, stamp: 1u64, prefix: prefix, done: false }
+    defer {
+        let Tx { scope: _, id, stamp: _, prefix: _, done } = move handle
+        if !done { let _ = (try sql.Db.rollback(id)).ok() }
+    }
+    if o.set_statement(s.dialect())? is .Some(stmt) {
+        Scope.run(inner, Sql.literal(stmt))?
+    }
+    let out: T = body(mut handle)?
+    sql.Db.commit(handle.id)?
+    handle.done = true
+    out
+}
+
+/// The scope whose statements run inside this transaction.
+pub fn Tx.scope(t: Tx) -> Scope { t.scope }
+
+/// The driver's transaction id, for diagnostics.
+pub fn Tx.id(t: Tx) -> u64 { t.id }
+
+/// The dialect this transaction renders for.
+pub fn Tx.dialect(t: Tx) -> sql.Dialect { t.scope.dialect() }
+
+/// Whether this transaction is still open. Readable only from inside the body, where it is always
+/// true: nothing downstream needs to ask, because the handle is linear and consumed when `tx_at`
+/// finishes, and a `Batch` made by `Tx.batch` cannot be returned from the body either — `Batch` is
+/// linear and `transaction` requires `Discard` of its result, so a scope aimed at a finished
+/// transaction cannot be built at all.
+pub fn Tx.is_open(t: Tx) -> bool { !t.done }
+
+/// Start a batch that joins this transaction: its statements are submitted as one call carrying
+/// `TxScope.In(id)`, so they take part in this transaction's commit or rollback.
+pub fn Tx.batch(t: Tx) -> bf_transactions.Batch { bf_transactions.Batch.at(t.scope) }
+
+/// Run `body` inside a savepoint in this transaction.
+///
+/// Success emits `RELEASE SAVEPOINT <name>`; failure emits `ROLLBACK TO SAVEPOINT <name>` followed by
+/// `RELEASE SAVEPOINT <name>` and propagates the body's error, so the transaction stays usable and the
+/// original failure is the one the caller sees. Savepoints nest to any depth through
+/// `Savepoint.savepoint`.
+@inline
+pub fn Tx.savepoint<T>(mut t: Tx, body: |mut Savepoint| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, sql.Error, E } {
+    let s: Scope = t.scope
+    check_savepoint(s.dialect())?
+    let label: str = child_name(t.prefix, t.stamp)
+    say(s, "SAVEPOINT ", label)?
+    t.stamp += 1u64
+    let handle: Savepoint = Savepoint { scope: s, name: label.clone(), stamp: 1u64, prefix: label.clone(), done: false }
+    defer {
+        let Savepoint { done, scope: _, name: _, stamp: _, prefix: _ } = move handle
+        if !done { let _ = (try undo(s, label)).ok() }
+    }
+    let out: T = body(mut handle)?
+    say(s, "RELEASE SAVEPOINT ", handle.name)?
+    handle.done = true
+    out
+}
+
+/// The scope whose statements run after this savepoint was taken, inside the same transaction.
+pub fn Savepoint.scope(sp: Savepoint) -> Scope { sp.scope }
+
+/// The savepoint's SQL name, as it was quoted into the statement.
+pub fn Savepoint.name(sp: Savepoint) -> str { sp.name.clone() }
+
+/// The dialect this savepoint renders for.
+pub fn Savepoint.dialect(sp: Savepoint) -> sql.Dialect { sp.scope.dialect() }
+
+/// Start a batch that joins the enclosing transaction through this savepoint's scope.
+pub fn Savepoint.batch(sp: Savepoint) -> bf_transactions.Batch { bf_transactions.Batch.at(sp.scope) }
+
+/// Run `body` inside a savepoint nested in this one, named `<parent>_<n>`.
+///
+/// A nested savepoint that fails rolls back only to itself: the outer savepoint and the transaction
+/// survive, which is what makes a per-row retry inside a bigger unit of work possible.
+@inline
+pub fn Savepoint.savepoint<T>(mut sp: Savepoint, body: |mut Savepoint| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, sql.Error, E } {
+    let s: Scope = sp.scope
+    check_savepoint(s.dialect())?
+    let label: str = child_name(sp.prefix, sp.stamp)
+    say(s, "SAVEPOINT ", label)?
+    sp.stamp += 1u64
+    let handle: Savepoint = Savepoint { scope: s, name: label.clone(), stamp: 1u64, prefix: label.clone(), done: false }
+    defer {
+        let Savepoint { done, scope: _, name: _, stamp: _, prefix: _ } = move handle
+        if !done { let _ = (try undo(s, label)).ok() }
+    }
+    let out: T = body(mut handle)?
+    say(s, "RELEASE SAVEPOINT ", handle.name)?
+    handle.done = true
+    out
+}
+
+/// Whether this dialect has savepoints at all. SQLite and PostgreSQL do; DuckDB has no transaction
+/// control language to speak of, and a batch-only connection cannot reach this path in the first
+/// place.
+pub fn supports_savepoint(d: sql.Dialect) -> bool { d is .Postgres || d is .Sqlite || d is .Mysql }
+
+priv fn check_interactive(s: Scope) -> () needs { InteractiveTx } fails { Error } {
+    let witness: sql.Dialect = InteractiveTx.dialect()
+    if witness != s.dialect() { fail Error.Unsupported { what: Unsupported.InteractiveTx, dialect: s.dialect() } }
+}
+
+priv fn check_savepoint(d: sql.Dialect) -> () fails { Error } {
+    if !supports_savepoint(d) { fail Error.Unsupported { what: Unsupported.Savepoint, dialect: d } }
+}
+
+priv fn tx_prefix(tx_id: u64) -> str {
+    let out: str = ""
+    out.push("sp_t")
+    out.push_u64(tx_id)
+    out
+}
+
+priv fn child_name(prefix: str, stamp: u64) -> str {
+    let out: str = ""
+    out.push(prefix)
+    out.push("_")
+    out.push_u64(stamp)
+    out
+}
+
+/// One savepoint statement, with the name quoted for the dialect.
+priv fn say(s: Scope, verb: str, name: str) -> () needs { sql.Db } fails { Error, sql.Error } {
+    let q: Sql = Sql.literal(verb)
+    q.push(quote_ident(s.dialect(), name)?)
+    Scope.run(s, move q)?
+}
+
+/// Undo a savepoint whose body failed: roll back to it, then release it.
+priv fn undo(s: Scope, name: str) -> () needs { sql.Db } fails { Error, sql.Error } {
+    say(s, "ROLLBACK TO SAVEPOINT ", name)?
+    say(s, "RELEASE SAVEPOINT ", name)?
+}

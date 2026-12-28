@@ -1,0 +1,299 @@
+/// Connection scopes: the typed statement surface that runs the same way on a plain connection and
+/// inside a transaction, because the scope travels with the call instead of being re-resolved.
+namespace bf_transactions
+
+/// Ceiling on one submission, tighter than the dialect's own where a hosted backend imposes one.
+/// A ceiling of `0` means no limit, which is how `max_statements` and `max_request_binds` say
+/// "uncapped", so only `max_binds` is always a real number.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Statements allowed in one batch.
+    pub max_statements: u64,
+    /// Bind placeholders allowed in one statement.
+    pub max_binds: u64,
+    /// Bind placeholders allowed across one batch, which is what a hosted backend sizes its request
+    /// envelope by.
+    pub max_request_binds: u64,
+}
+
+/// Limits implied by the dialect alone: whatever `sql` records for the engine, with no statement or
+/// request cap.
+pub fn Limits.for_dialect(d: sql.Dialect) -> Limits {
+    Limits { max_statements: 0u64, max_binds: d.caps().max_bind_params, max_request_binds: 0u64 }
+}
+
+/// The tighter of two limit sets, which is how a backend override narrows a dialect. `0` is no limit,
+/// so a capped set always beats an uncapped one on that field.
+pub fn Limits.narrow(a: Limits, b: Limits) -> Limits {
+    Limits {
+        max_statements: narrower(a.max_statements, b.max_statements),
+        max_binds: narrower(a.max_binds, b.max_binds),
+        max_request_binds: narrower(a.max_request_binds, b.max_request_binds),
+    }
+}
+
+priv fn narrower(here: u64, there: u64) -> u64 {
+    if here == 0u64 { return there }
+    if there == 0u64 { return here }
+    if there < here { return there }
+    here
+}
+
+/// How a connection accepts work. `BatchOnly` is Cloudflare D1 and anything else that hands one
+/// submission to the engine and cannot hold a transaction open between calls.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    /// A live connection: `Db.begin`, `commit`, `rollback` and savepoints are available.
+    Direct,
+    /// One submission at a time. Interactive transactions and savepoints are unavailable.
+    BatchOnly,
+}
+
+/// Where statements execute, and how they must be written to get there.
+///
+/// A `Scope` is a value, so the same function body runs against the connection or against a
+/// transaction: pass `Scope.conn()` for the former and `Tx.scope()` for the latter. That is the whole
+/// point of the type — a repository function takes a `Scope`, and the caller decides whether its
+/// statements commit on their own or join an enclosing transaction. Statements are rendered with the
+/// scope's dialect (`$1` on PostgreSQL, `?1` on SQLite and D1), and the scope's transaction routing
+/// is carried by `sql.TxScope`, so no statement has to be rewritten to move inside a transaction.
+@derive(Copy, Eq, Show)
+pub struct Scope {
+    priv dialect: sql.Dialect,
+    priv tx: sql.TxScope,
+    priv limits: Option<Limits>,
+    priv stmt: u64,
+    priv transport: Transport,
+}
+
+/// Build a scope with an explicit transport and limit set. A connection wiring uses this to declare
+/// what the backend can actually do; `Scope.conn` takes the ordinary live path.
+pub fn Scope.at(d: sql.Dialect, tx: sql.TxScope, limits: Option<Limits>, transport: Transport) -> Scope {
+    Scope { dialect: d, tx, limits, stmt: 0u64, transport }
+}
+
+/// The connection scope: statements commit on their own.
+pub fn Scope.conn() -> Scope needs { sql.Db } {
+    Scope { dialect: sql.Db.dialect(), tx: sql.TxScope.Auto, limits: Option.None, stmt: 0u64, transport: Transport.Direct }
+}
+
+/// Narrow a scope's submission limits, which is how a batch-only backend such as D1 keeps one
+/// submission inside the platform's request envelope.
+pub fn Scope.limited(s: Scope, limits: Limits) -> Scope {
+    let next: Limits = match s.limits {
+        .Some(current) => Limits.narrow(current, limits),
+        .None => limits,
+    }
+    Scope { dialect: s.dialect, tx: s.tx, limits: .Some(next), stmt: s.stmt, transport: s.transport }
+}
+
+/// Opt into the connection's prepared-statement cache for this scope's statements. `stmt_id == 0`,
+/// the default, always asks for uncached execution.
+pub fn Scope.prepared(s: Scope, stmt_id: u64) -> Scope {
+    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: stmt_id, transport: s.transport }
+}
+
+/// The dialect statements are rendered for.
+pub fn Scope.dialect(s: Scope) -> sql.Dialect { s.dialect }
+
+/// The transaction routing this scope executes under.
+pub fn Scope.tx(s: Scope) -> sql.TxScope { s.tx }
+
+/// The bind ceiling a statement must fit before it leaves this scope.
+pub fn Scope.max_binds(s: Scope) -> u64 {
+    match s.limits {
+        .Some(l) => l.max_binds,
+        .None => s.dialect.caps().max_bind_params,
+    }
+}
+
+/// The bind ceiling for one submission from this scope, or `0` for no limit.
+pub fn Scope.max_request_binds(s: Scope) -> u64 {
+    match s.limits {
+        .Some(l) => l.max_request_binds,
+        .None => 0u64,
+    }
+}
+
+/// The prepared-statement id this scope submits with, `0` for uncached execution.
+pub fn Scope.stmt_id(s: Scope) -> u64 { s.stmt }
+
+/// The statement ceiling for one submission from this scope, or `0` for no limit.
+pub fn Scope.max_statements(s: Scope) -> u64 {
+    match s.limits {
+        .Some(l) => l.max_statements,
+        .None => 0u64,
+    }
+}
+
+/// Whether statements here run inside an explicit transaction already.
+pub fn Scope.in_transaction(s: Scope) -> bool { s.tx is .In(_) }
+
+/// How the connection behind this scope accepts work.
+pub fn Scope.transport(s: Scope) -> Transport { s.transport }
+
+/// Re-point a scope at a transaction handle. `Tx.scope` is the only way to get one of these, so an
+/// `In(id)` routing cannot be aimed at a transaction that has already ended.
+pub fn Scope.in_tx(s: Scope, tx: sql.TxScope) -> Scope {
+    Scope { dialect: s.dialect, tx, limits: s.limits, stmt: s.stmt, transport: s.transport }
+}
+
+/// Refuse an operation that needs a live connection, which is what makes D1 batch-only rather than
+/// merely inconvenient.
+pub fn Scope.require_direct(s: Scope) -> () fails { Error } {
+    if s.transport is .BatchOnly { fail Error.Unsupported { what: Unsupported.InteractiveTx, dialect: s.dialect } }
+}
+
+/// Refuse a submission that would not fit this scope's ceilings: too many statements, or too many
+/// binds across the whole request. Called by `Batch.run` and `Batch.to_d1`, and worth calling directly
+/// when a query is assembled somewhere else.
+pub fn Scope.check_submission(s: Scope, ops: [sql.BatchOp]) -> () fails { Error } {
+    if ops.len() == 0u64 { fail Error.EmptyBatch }
+    let limit: u64 = Scope.max_statements(s)
+    if limit > 0u64 && ops.len() > limit { fail Error.TooManyStatements { count: ops.len(), limit } }
+    let ceiling: u64 = Scope.max_request_binds(s)
+    if ceiling == 0u64 { return }
+    let total: u64 = 0u64
+    for op in ops { total += op.params.len() }
+    if total > ceiling { fail Error.TooManyBinds { count: total, limit: ceiling } }
+}
+
+/// Refuse a statement this scope cannot submit, and hand it back unchanged otherwise. Every executor
+/// here runs this first, so an oversized statement is a typed `bf_transactions.Error` rather than a
+/// driver error or a truncated bind list.
+pub fn Scope.accepts(s: Scope, move q: Sql) -> Sql fails { Error } {
+    let binds: u64 = q.bind_count()
+    let per_statement: u64 = Scope.max_binds(s)
+    if binds > per_statement { fail Error.TooManyBinds { count: binds, limit: per_statement } }
+    let ceiling: u64 = Scope.max_request_binds(s)
+    if ceiling > 0u64 && binds > ceiling { fail Error.TooManyBinds { count: binds, limit: ceiling } }
+    q
+}
+
+/// Start a batch that inherits this scope's dialect, transaction routing and submission limits.
+pub fn Scope.batch(s: Scope) -> bf_transactions.Batch { bf_transactions.Batch.at(s) }
+
+/// Render a statement for this scope, counting its binds against the scope's ceiling.
+pub fn Scope.render(s: Scope, q: Sql) -> str fails { Error } {
+    Sql.render_within(q, s.dialect, Scope.max_binds(s))?
+}
+
+/// Run a statement, discarding any rows it returns. One `Db.run` call, no round trip for the
+/// transaction preamble, because the scope already says where it runs.
+pub fn Scope.exec(s: Scope, move q: Sql) -> i64 needs { sql.Db } fails { Error, sql.Error } {
+    let out: sql.BatchOut = dispatch(s, sql.BatchKind.Exec, move q)?
+    match out {
+        .Exec { changes } => changes,
+        .Rows { rows } => rows.len().to_i64(),
+    }
+}
+
+/// Run a statement that returns no rows, failing if the backend reports a result set.
+pub fn Scope.run(s: Scope, move q: Sql) -> () needs { sql.Db } fails { Error, sql.Error } {
+    let _ = Scope.exec(s, move q)?
+}
+
+/// Run a query and decode every row.
+pub fn Scope.query_as<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { sql.Db } fails { Error, sql.Error } {
+    let rows: sql.Rows = query_rows(s, sql.BatchKind.Query, move q)?
+    decode_rows<T>(rows)?
+}
+
+/// Run a query and decode exactly one row. `sql.Error.NotFound` when there is none, `sql.Error.Decode`
+/// when there is more than one.
+pub fn Scope.query_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let rows: Vec<T> = Scope.query_as<T>(s, move q)?
+    exactly_one(rows)?
+}
+
+/// Run a query and decode at most one row.
+pub fn Scope.query_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { sql.Db } fails { Error, sql.Error } {
+    let rows: Vec<T> = Scope.query_as<T>(s, move q)?
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(exactly_one(rows)?)
+}
+
+/// Run a query expected to yield one row of one column, decoded through `sql.FromVal`.
+pub fn Scope.scalar<T: sql.FromVal>(s: Scope, move q: Sql) -> T needs { sql.Db } fails { Error, sql.Error } {
+    let rows: sql.Rows = query_rows(s, sql.BatchKind.Query, move q)?
+    one_cell<T>(rows)?
+}
+
+/// Run a query expected to yield at most one row of one column.
+pub fn Scope.scalar_opt<T: sql.FromVal>(s: Scope, move q: Sql) -> Option<T> needs { sql.Db } fails { Error, sql.Error } {
+    let rows: sql.Rows = query_rows(s, sql.BatchKind.Query, move q)?
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(one_cell<T>(rows)?)
+}
+
+/// Run a mutation and decode every row it returns.
+pub fn Scope.returning_all<T: sql.Row>(s: Scope, move q: Sql) -> Vec<T> needs { sql.Db } fails { Error, sql.Error } {
+    check_returning(s.dialect)?
+    let rows: sql.Rows = query_rows(s, sql.BatchKind.Returning, move q)?
+    decode_rows<T>(rows)?
+}
+
+/// Run a mutation and decode exactly one returned row.
+pub fn Scope.returning_one<T: sql.Row>(s: Scope, move q: Sql) -> T needs { sql.Db } fails { Error, sql.Error } {
+    exactly_one(Scope.returning_all<T>(s, move q)?)?
+}
+
+/// Run a mutation and decode at most one returned row.
+pub fn Scope.returning_opt<T: sql.Row>(s: Scope, move q: Sql) -> Option<T> needs { sql.Db } fails { Error, sql.Error } {
+    let rows: Vec<T> = Scope.returning_all<T>(s, move q)?
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(exactly_one(rows)?)
+}
+
+priv fn dispatch(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.BatchOut needs { sql.Db } fails { Error, sql.Error } {
+    let accepted: Sql = Scope.accepts(s, move q)?
+    let out: Rendered = Sql.render_all_within(accepted, s.dialect, Scope.max_binds(s))?
+    sql.Db.run(s.tx, kind, out.sql, out.params.view_of(), s.stmt)?
+}
+
+priv fn query_rows(s: Scope, kind: sql.BatchKind, move q: Sql) -> sql.Rows needs { sql.Db } fails { Error, sql.Error } {
+    result_rows(dispatch(s, kind, move q)?)?
+}
+
+priv fn result_rows(move out: sql.BatchOut) -> sql.Rows fails { sql.Error } {
+    match out {
+        .Rows { rows } => rows,
+        .Exec { changes: _ } => fail sql.Error.Decode,
+    }
+}
+
+priv fn check_returning(d: sql.Dialect) -> () fails { Error } {
+    if !d.caps().has_returning { fail Error.Unsupported { what: Unsupported.Returning, dialect: d } }
+}
+
+priv fn decode_rows<T: sql.Row>(move rows: sql.Rows) -> Vec<T> fails { sql.Error } {
+    let cols: Vec<str> = T.columns()
+    let map: Vec<u32> = sql.resolve_columns(cols.view_of(), rows.columns.view_of())?
+    let out: Vec<T> = Vec.with_capacity<T>(rows.items.len())
+    for r in rows.items {
+        out.push(T.from_indexed(r, map.view_of())?)
+    }
+    out
+}
+
+priv fn exactly_one<T>(move rows: Vec<T>) -> T fails { sql.Error } {
+    if rows.len() == 0u64 { fail sql.Error.NotFound }
+    if rows.len() > 1u64 { fail sql.Error.Decode }
+    let head: Option<T> = try rows.pop()
+    match head {
+        .Some(v) => v,
+        .None => fail sql.Error.NotFound,
+    }
+}
+
+priv fn one_cell<T: sql.FromVal>(move rows: sql.Rows) -> T fails { sql.Error } {
+    if rows.len() == 0u64 { fail sql.Error.NotFound }
+    if rows.len() > 1u64 { fail sql.Error.Decode }
+    if rows.columns.len() != 1u64 { fail sql.Error.Decode }
+    if rows.items.len() < 1u64 { fail sql.Error.NotFound }
+    let cell: Option<sql.Val> = try rows.items[0].vals.get(0u64)
+    match cell {
+        .Some(v) => T.from_val(v)?,
+        .None => fail sql.Error.Decode,
+    }
+}

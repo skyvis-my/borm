@@ -1,6 +1,6 @@
 .PHONY: check native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native codegen sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check
+check: native cli-check codegen sqlite-native oracle catalog compound introspection schema-diff snapshots migrations fixtures d1-admin eager host-check
 	tools/negative
 
 native: toolchain
@@ -131,3 +131,8 @@ codegen: generated-build
 	python3 codegen/tool/gen.py generate --config codegen/fixtures/codegen.json --check
 	python3 -m unittest discover -s codegen/tool/tests
 	tools/with-postgres --tcp ./build/generated-probe
+
+.PHONY: cli-check
+cli-check:
+	python3 -m unittest discover -s cli/tests -t .
+	tools/with-postgres --tcp tools/acceptance

@@ -1,0 +1,155 @@
+/// `Isolation`, `BeginLock` and `BeginOptions`: what each dialect can be asked to run under, and the
+/// refusals where it cannot.
+namespace bf_transactions
+
+priv fn itexts(o: BeginOptions, d: sql.Dialect) -> str fails { Error } {
+    let head: Vec<sql.BatchOp> = BeginOptions.head(o, d)?
+    let tail: Vec<sql.BatchOp> = BeginOptions.tail(o, d)?
+    let out: str = ""
+    for op in head {
+        out.push(op.sql)
+        out.push(" | ")
+    }
+    for op in tail {
+        out.push(op.sql)
+        out.push(" | ")
+    }
+    out
+}
+
+priv fn ibatch(conn: bf_transactions.Scope, o: BeginOptions) -> bf_transactions.Batch fails { Error } {
+    Batch.envelope(conn, o)?
+}
+
+test "every isolation level spells itself the way the statement does" {
+    assert Isolation.ReadUncommitted.text() == "READ UNCOMMITTED"
+    assert Isolation.ReadCommitted.text() == "READ COMMITTED"
+    assert Isolation.RepeatableRead.text() == "REPEATABLE READ"
+    assert Isolation.Serializable.text() == "SERIALIZABLE"
+    assert BeginOptions.plain().is_plain()
+    assert BeginOptions.with_isolation(BeginOptions.plain(), Isolation.Serializable).isolation == .Some(Isolation.Serializable)
+    assert BeginOptions.serializable_deferrable().deferrable
+    assert BeginOptions.serializable_deferrable().read_only
+    assert BeginOptions.serializable_deferrable().isolation == .Some(Isolation.Serializable)
+}
+
+test "a per-transaction isolation level is PostgreSQL's alone" {
+    let o: BeginOptions = BeginOptions.with_isolation(BeginOptions.plain(), Isolation.RepeatableRead)
+    assert (try o.validate(.Postgres)).err() == .None
+    assert (try o.validate(.Sqlite)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.Isolation, dialect: sql.Dialect.Sqlite })
+    assert (try o.validate(.Duckdb)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.Isolation, dialect: sql.Dialect.Duckdb })
+    assert (try o.validate(.Mysql)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.Isolation, dialect: sql.Dialect.Mysql })
+    assert (try BeginOptions.start_text(o, .Sqlite)).err() is .Some(_)
+}
+
+test "read-only transactions are a PostgreSQL and MySQL feature" {
+    let o: BeginOptions = BeginOptions.with_read_only(BeginOptions.plain(), true)
+    assert !o.is_plain()
+    assert (try o.validate(.Postgres)).err() == .None
+    assert (try o.validate(.Mysql)).err() == .None
+    assert (try o.validate(.Sqlite)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.ReadOnly, dialect: sql.Dialect.Sqlite })
+    assert (try o.validate(.Duckdb)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.ReadOnly, dialect: sql.Dialect.Duckdb })
+    assert BeginOptions.tx_mode(o, .Postgres)? == sql.TxMode.ReadOnly
+    assert BeginOptions.tx_mode(o, .Mysql)? == sql.TxMode.ReadOnly
+    assert BeginOptions.tx_mode(BeginOptions.plain(), .Postgres)? == sql.TxMode.Deferred
+}
+
+test "deferrable only rides with SERIALIZABLE READ ONLY" {
+    let good: BeginOptions = BeginOptions.serializable_deferrable()
+    assert (try good.validate(.Postgres)).err() == .None
+    assert good.set_statement(.Postgres)? == .Some("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
+    let weak: BeginOptions = BeginOptions.with_lock(good, BeginLock.Deferred)
+    assert (try weak.validate(.Postgres)).err() == .None
+    let wrong_level: BeginOptions = BeginOptions {
+        isolation: .Some(Isolation.ReadCommitted),
+        read_only: true,
+        deferrable: true,
+        lock: BeginLock.Deferred,
+    }
+    assert (try wrong_level.validate(.Postgres)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.Deferrable, dialect: sql.Dialect.Postgres })
+    let not_read_only: BeginOptions = BeginOptions {
+        isolation: .Some(Isolation.Serializable),
+        read_only: false,
+        deferrable: true,
+        lock: BeginLock.Deferred,
+    }
+    assert (try not_read_only.validate(.Postgres)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.Deferrable, dialect: sql.Dialect.Postgres })
+    // MySQL is checked in order, and it fails on the level before it ever sees DEFERRABLE.
+    assert (try good.validate(.Mysql)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.Isolation, dialect: sql.Dialect.Mysql })
+}
+
+test "write locks at begin time belong to SQLite and DuckDB" {
+    let imm: BeginOptions = BeginOptions.with_lock(BeginOptions.plain(), BeginLock.Immediate)
+    let excl: BeginOptions = BeginOptions.with_lock(BeginOptions.plain(), BeginLock.Exclusive)
+    assert BeginOptions.tx_mode(imm, .Sqlite)? == sql.TxMode.Immediate
+    assert BeginOptions.tx_mode(excl, .Sqlite)? == sql.TxMode.Exclusive
+    assert BeginOptions.tx_mode(imm, .Duckdb)? == sql.TxMode.Immediate
+    assert (try BeginOptions.tx_mode(imm, .Postgres)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.LockMode, dialect: sql.Dialect.Postgres })
+    assert (try BeginOptions.tx_mode(excl, .Mysql)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.LockMode, dialect: sql.Dialect.Mysql })
+    assert (try BeginOptions.tx_mode(imm, .Postgres)).err() == .Some(bf_transactions.Error.Unsupported { what: Unsupported.LockMode, dialect: sql.Dialect.Postgres })
+    assert BeginOptions.set_statement(imm, .Sqlite)? is .None
+    assert BeginOptions.set_statement(BeginOptions.plain(), .Postgres)? is .None
+}
+
+test "the envelope statement says everything the dialect can be asked for at once" {
+    let plain: BeginOptions = BeginOptions.plain()
+    assert BeginOptions.start_text(plain, .Postgres)? == "START TRANSACTION READ WRITE NOT DEFERRABLE"
+    assert BeginOptions.start_text(plain, .Sqlite)? == "BEGIN TRANSACTION"
+    assert BeginOptions.start_text(plain, .Mysql)? == "START TRANSACTION"
+    assert BeginOptions.start_text(plain, .Duckdb)? == "BEGIN TRANSACTION"
+    let serial: BeginOptions = BeginOptions.with_isolation(plain, Isolation.Serializable)
+    assert BeginOptions.start_text(serial, .Postgres)? == "START TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE"
+    let ro: BeginOptions = BeginOptions.with_read_only(plain, true)
+    assert BeginOptions.start_text(ro, .Postgres)? == "START TRANSACTION READ ONLY NOT DEFERRABLE"
+    assert BeginOptions.start_text(ro, .Mysql)? == "START TRANSACTION READ ONLY"
+    let both: BeginOptions = BeginOptions.with_read_only(BeginOptions.with_isolation(plain, Isolation.RepeatableRead), true)
+    assert BeginOptions.start_text(both, .Postgres)? == "START TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY NOT DEFERRABLE"
+    assert BeginOptions.start_text(BeginOptions.with_lock(plain, BeginLock.Immediate), .Sqlite)? == "BEGIN IMMEDIATE"
+    assert BeginOptions.start_text(BeginOptions.with_lock(plain, BeginLock.Exclusive), .Duckdb)? == "BEGIN EXCLUSIVE"
+    let unit: str = itexts(plain, .Sqlite)?
+    assert unit == "BEGIN TRANSACTION | COMMIT | "
+}
+
+test "an envelope batch puts isolation, work and commit in one submission" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let o: BeginOptions = BeginOptions.with_isolation(BeginOptions.plain(), Isolation.RepeatableRead)
+        let a: Sql = bins(1i64, "ada")?
+        let batch: bf_transactions.Batch = ibatch(conn, o)?
+        let _ = batch.exec(move a) ?? no_slot()
+        assert batch.len() == 3u64
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        let out: BatchResults = Batch.run(move batch)?
+        BatchResults.discard(move out)
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[1] == sql.RecordedCall.Exec {
+            sql: "START TRANSACTION ISOLATION LEVEL REPEATABLE READ READ WRITE NOT DEFERRABLE",
+            params: [],
+        }
+        assert calls[3] == sql.RecordedCall.Exec { sql: "COMMIT", params: [] }
+    }
+}
+
+test "an option set the dialect cannot honour stops the batch before it is built" {
+    provide { sql.Recorder(.Sqlite) } {
+        let conn = Scope.conn()
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let o: BeginOptions = BeginOptions.with_isolation(BeginOptions.plain(), Isolation.Serializable)
+        let made: bf_transactions.Batch = Batch.envelope(conn, o) catch {
+            bf_transactions.Error.Unsupported { what: w, dialect: d } => {
+                assert w == Unsupported.Isolation
+                assert d == sql.Dialect.Sqlite
+                Batch.at(conn)
+            }
+            e => fail e,
+        }
+        made.discard()
+        assert (try BeginOptions.head(o, .Sqlite)).err() is .Some(_)
+        let ok: BeginOptions = BeginOptions.plain()
+        assert (try BeginOptions.head(ok, .Sqlite)).err() == .None
+        assert (try BeginOptions.tail(ok, .Sqlite)).err() == .None
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}

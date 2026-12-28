@@ -1,0 +1,165 @@
+/// D1: one submission at a time, `?1` placeholders, and the ceilings that decide what fits in it.
+namespace bf_transactions
+
+/// A binding sized like a hosted D1 statement batch: the caller read these numbers from the platform.
+priv fn binding() -> D1 {
+    D1.binding(Limits { max_statements: 4u64, max_binds: 100u64, max_request_binds: 8u64 })
+}
+
+priv fn dins(id: i64, name: str) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
+    let _ = q.bind(id)?
+    q.push(", ")
+    let _ = q.bind(name)?
+    q.push(")")
+    q
+}
+
+priv fn dsel(id: i64) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("SELECT id, name FROM person WHERE id = ")
+    let _ = q.bind(id)?
+    q
+}
+
+test "a D1 binding hands out a batch-only SQLite scope" {
+    let d: D1 = binding()
+    let s: bf_transactions.Scope = d.scope()
+    assert s.dialect() == .Sqlite
+    assert s.transport() is .BatchOnly
+    assert !s.in_transaction()
+    assert s.max_statements() == 4u64
+    assert s.max_binds() == 100u64
+    assert s.max_request_binds() == 8u64
+    assert d.limits().max_statements == 4u64
+    let narrow: D1 = d.narrow(Limits { max_statements: 2u64, max_binds: 50u64, max_request_binds: 0u64 })
+    assert narrow.limits() == Limits { max_statements: 2u64, max_binds: 50u64, max_request_binds: 8u64 }
+    let wider: D1 = d.narrow(Limits { max_statements: 9u64, max_binds: 9u64, max_request_binds: 99u64 })
+    assert wider.limits() == Limits { max_statements: 4u64, max_binds: 9u64, max_request_binds: 8u64 }
+    assert Limits.for_dialect(.Sqlite) == Limits { max_statements: 0u64, max_binds: 32_766u64, max_request_binds: 0u64 }
+    assert D1.binding(Limits { max_statements: 0u64, max_binds: 0u64, max_request_binds: 0u64 }).limits().max_binds == 32_766u64
+    let probe: bf_transactions.Batch = d.batch()
+    assert probe.dialect() == .Sqlite
+    probe.discard()
+}
+
+test "a batch becomes numbered D1 statements with its binds in order" {
+    let d: D1 = binding()
+    let a: Sql = dins(1i64, "ada")?
+    let b: Sql = dsel(1i64)?
+    let batch: bf_transactions.Batch = d.batch()
+    let _ = batch.exec(move a) ?? no_slot()
+    let _ = batch.query_all<Person>(move b) ?? no_rows_slot<Person>()
+    let statements: Vec<D1Statement> = Batch.to_d1(move batch)?
+    assert statements.len() == 2u64
+    assert statements[0].sql == "INSERT INTO person(id, name) VALUES(?1, ?2)"
+    assert statements[0].params.len() == 2u64
+    assert statements[0].params[0] == sql.int(1i64)
+    assert statements[0].params[1] == sql.text("ada")
+    assert statements[1].sql == "SELECT id, name FROM person WHERE id = ?1"
+    assert statements[1].params == [sql.int(1i64)]
+    let single: D1Statement = d.statement(dins(2i64, "bob")?)?
+    assert single.sql == "INSERT INTO person(id, name) VALUES(?1, ?2)"
+    assert single.params.len() == 2u64
+}
+
+test "the submission ceilings stop a D1 batch before a request" {
+    let d: D1 = binding()
+    let a: Sql = dins(1i64, "ada")?
+    let b: Sql = dins(2i64, "bob")?
+    let c: Sql = dins(3i64, "cid")?
+    let e: Sql = dins(4i64, "dee")?
+    let batch: bf_transactions.Batch = d.batch()
+    let _ = batch.exec(move a) ?? no_slot()
+    let _ = batch.exec(move b) ?? no_slot()
+    let _ = batch.exec(move c) ?? no_slot()
+    let _ = batch.exec(move e) ?? no_slot()
+    assert batch.len() == 4u64
+    let fits: Vec<D1Statement> = Batch.to_d1(move batch)?
+    assert fits.len() == 4u64
+    let by_binds: D1 = D1.binding(Limits { max_statements: 0u64, max_binds: 100u64, max_request_binds: 8u64 })
+    let f: Sql = dins(5i64, "eve")?
+    let g: Sql = dins(6i64, "fay")?
+    let h: Sql = dins(7i64, "gil")?
+    let i: Sql = dins(8i64, "hal")?
+    let j: Sql = dins(9i64, "ivy")?
+    let wide: bf_transactions.Batch = by_binds.batch()
+    let _ = wide.exec(move f) ?? no_slot()
+    let _ = wide.exec(move g) ?? no_slot()
+    let _ = wide.exec(move h) ?? no_slot()
+    let _ = wide.exec(move i) ?? no_slot()
+    let _ = wide.exec(move j) ?? no_slot()
+    assert (try Batch.to_d1(move wide)).err() == .Some(bf_transactions.Error.TooManyBinds { count: 10u64, limit: 8u64 })
+    let by_count: D1 = D1.binding(Limits { max_statements: 2u64, max_binds: 100u64, max_request_binds: 0u64 })
+    let k: Sql = dins(10i64, "kim")?
+    let l: Sql = dins(11i64, "lee")?
+    let m: Sql = dins(12i64, "max")?
+    let many: bf_transactions.Batch = by_count.batch()
+    let _ = many.exec(move k) ?? no_slot()
+    let _ = many.exec(move l) ?? no_slot()
+    let _ = many.exec(move m) ?? no_slot()
+    assert (try Batch.to_d1(move many)).err() == .Some(bf_transactions.Error.TooManyStatements { count: 3u64, limit: 2u64 })
+    let per_bind: D1 = D1.binding(Limits { max_statements: 0u64, max_binds: 1u64, max_request_binds: 0u64 })
+    let n: Sql = dins(13i64, "ned")?
+    let small: bf_transactions.Batch = per_bind.batch()
+    let slot: ExecSlot = small.exec(move n) ?? no_slot()
+    assert slot.index() == 999u64
+    assert (try Batch.to_d1(move small)).err() == .Some(bf_transactions.Error.EmptyBatch)
+    let empty: bf_transactions.Batch = d.batch()
+    assert (try Batch.to_d1(move empty)).err() == .Some(bf_transactions.Error.EmptyBatch)
+}
+
+
+test "transaction control statements have no place inside a D1 batch" {
+    assert tx_control_statement("BEGIN")
+    assert tx_control_statement("  begin; ")
+    assert tx_control_statement("BEGIN IMMEDIATE")
+    assert tx_control_statement("START TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+    assert tx_control_statement("SAVEPOINT sp_t1_1")
+    assert tx_control_statement("COMMIT")
+    assert tx_control_statement("ROLLBACK TO SAVEPOINT x")
+    assert tx_control_statement("RELEASE SAVEPOINT x")
+    assert tx_control_statement("/* leading */ END")
+    assert !tx_control_statement("SELECT 'BEGIN' AS word")
+    assert !tx_control_statement("INSERT INTO t(word) VALUES('COMMIT')")
+    assert !tx_control_statement("-- BEGIN\nDELETE FROM t WHERE 1 = 1")
+    assert !tx_control_statement("BEGINNER_ONLY_TABLE")
+    assert !tx_control_statement("SELECT * FROM endings")
+    let d: D1 = binding()
+    let a: Sql = dins(1i64, "ada")?
+    let batch: bf_transactions.Batch = d.batch()
+    let _ = batch.exec(move a) ?? no_slot()
+    let _ = batch.exec(Sql.literal("SAVEPOINT work")) ?? no_slot()
+    assert (try Batch.to_d1(move batch)).err() == .Some(bf_transactions.Error.TxControlInBatch { at: 1u64 })
+}
+
+test "a batch-only scope cannot open a transaction or an envelope" {
+    provide { sql.Recorder(.Sqlite), InteractiveTx.ForDialect(.Sqlite) } {
+        let d: D1 = binding()
+        let s: bf_transactions.Scope = d.scope()
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let out: i64 = s.transaction(BeginOptions.plain(), |mut t| {
+            let q: Sql = dins(1i64, "ada")?
+            Scope.run(t.scope(), move q)?
+            0i64
+        }) catch {
+            bf_transactions.Error.Unsupported { what: w, dialect: dd } => {
+                assert w == Unsupported.InteractiveTx
+                assert dd == sql.Dialect.Sqlite
+                -1i64
+            }
+            e => fail e,
+        }
+        assert out == -1i64
+        assert sql.RecorderCtrl.call_count() == before
+        let made: bf_transactions.Batch = Batch.envelope(s, BeginOptions.plain()) catch {
+            bf_transactions.Error.Unsupported { what: w, dialect: dd } => {
+                assert w == Unsupported.InteractiveTx
+                assert dd == sql.Dialect.Sqlite
+                Batch.at(s)
+            }
+            e => fail e,
+        }
+        made.discard()
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}

@@ -1,0 +1,419 @@
+/// Statements written once, then rendered per dialect as `$1, $2, ...` on PostgreSQL and
+/// `?1, ?2, ...` on SQLite and D1, with the bound values kept in positional order.
+namespace bf_transactions
+
+/// One bind hole in a statement: the span of text it replaces, and the zero-based bind slot it
+/// reads. Repeating a slot renders the same placeholder twice instead of binding the value twice.
+/// A hole built by `Sql.bind` replaces nothing, so `end` equals `at`; a hole found by
+/// `Sql.import` spans the marker as written, which rendering drops in favour of its own.
+@derive(Copy, Eq, Show)
+priv struct Hole {
+    priv at: u64,
+    priv end: u64,
+    priv slot: u64,
+}
+
+/// A SQL statement that has not committed to a placeholder syntax yet.
+///
+/// Text and binds are recorded separately from the placeholders themselves, so one `Sql` renders
+/// for every dialect and a reused bind stays one bind. Holes are appended in text order, so
+/// rendering never sorts or rescans. Values written through `Sql.bind` and `Sql.bind_list` reach
+/// the database as binds, never as text.
+@derive(Eq, Show)
+pub struct Sql {
+    priv text: str,
+    priv holes: Vec<Hole>,
+    priv vals: Vec<sql.Val>,
+}
+
+/// SQL committed to one dialect, with its binds in the order the placeholders number them.
+@derive(Eq, Show)
+pub struct Rendered {
+    pub sql: str,
+    pub params: Vec<sql.Val>,
+}
+
+/// One placeholder found in already-rendered SQL.
+@derive(Copy, Eq, Show)
+pub struct Placeholder {
+    /// Byte offset of the marker.
+    pub at: u64,
+    /// Byte offset just past the marker, so `lit[at..end]` is the marker as written.
+    pub end: u64,
+    /// Placeholder number as written, one-based, or `0` for an unnumbered `?` that takes the next
+    /// slot in order.
+    pub slot: u64,
+}
+
+/// Result of scanning SQL text for bind placeholders.
+@derive(Eq, Show)
+pub struct Placeholders {
+    /// Markers in text order.
+    pub slots: Vec<Placeholder>,
+    /// Offset of the first marker belonging to the other placeholder style, such as `?` in SQL
+    /// destined for PostgreSQL, where `?` is an operator and so may legitimately appear with no
+    /// bind to fill. `None` when the text is consistent. A `$1` written for SQLite or D1 has no
+    /// reading as an operator, so it fails the scan instead.
+    pub foreign: Option<u64>,
+}
+
+/// A statement with no binds. The text is passed through untouched, so write placeholders for the
+/// dialect you will render it with, or build the statement with `Sql.bind` instead.
+pub fn Sql.literal(lit: str) -> Sql {
+    Sql { text: lit.clone(), holes: [], vals: [] }
+}
+
+/// Number of recorded holes, which is also the number of placeholders `Sql.render` writes.
+pub fn Sql.hole_count(s: Sql) -> u64 { s.holes.len() }
+
+/// Number of bound values, in the order the placeholders number them.
+pub fn Sql.bind_count(s: Sql) -> u64 { s.vals.len() }
+
+/// The bound values in positional order. A statement never reorders binds.
+pub fn Sql.binds(s: Sql) -> [sql.Val] { s.vals.view_of() }
+
+/// Whether the statement carries no binds, so its text is the whole SQL.
+pub fn Sql.is_static(s: Sql) -> bool { s.holes.len() == 0u64 }
+
+/// Append literal SQL text. Never call this with values from users; use `Sql.bind` so they arrive
+/// as parameters.
+pub fn Sql.push(mut s: Sql, lit: str) {
+    if lit.len() > 0u64 { s.text.push(lit) }
+}
+
+/// Append one bound value and the placeholder that reads it, returning its zero-based slot.
+pub fn Sql.bind<T: sql.ToVal>(mut s: Sql, x: T) -> u64 fails { sql.Error } {
+    let slot: u64 = s.vals.len()
+    s.vals.push(sql.ToVal.to_val(x)?)
+    s.holes.push(Hole { at: s.text.len(), end: s.text.len(), slot })
+    slot
+}
+
+/// Append a placeholder that re-reads an existing bind slot, so one value is sent once.
+pub fn Sql.bind_slot(mut s: Sql, slot: u64) fails { Error } {
+    if slot >= s.vals.len() { fail Error.BadPlaceholders { at: s.text.len(), found: slot + 1u64, expect: s.vals.len() + 1u64 } }
+    s.holes.push(Hole { at: s.text.len(), end: s.text.len(), slot })
+}
+
+/// Append `(?, ?, ...)` for `xs` and bind every element, returning the first slot. An empty list
+/// fails with `Error.EmptyList` instead of rendering `IN ()`.
+pub fn Sql.bind_list<T: sql.ToVal>(mut s: Sql, xs: [T]) -> u64 fails { sql.Error, Error } {
+    if xs.len() == 0u64 { fail Error.EmptyList }
+    s.text.push("(")
+    let first: u64 = Sql.bind(mut s, xs[0])?
+    for i in 1u64..xs.len() {
+        s.text.push(", ")
+        let _ = Sql.bind(mut s, xs[i])?
+    }
+    s.text.push(")")
+    first
+}
+
+/// Append another statement, renumbering its placeholders against this statement's bind order.
+/// Returns the bind offset the appended statement started at.
+pub fn Sql.append(mut s: Sql, move other: Sql) -> u64 {
+    let Sql { text, holes, vals } = move other
+    let at_base: u64 = s.text.len()
+    let slot_base: u64 = s.vals.len()
+    if text.len() > 0u64 { s.text.push(text) }
+    for h in holes {
+        s.holes.push(Hole { at: at_base + h.at, end: at_base + h.end, slot: slot_base + h.slot })
+    }
+    for v in move vals { s.vals.push(move v) }
+    slot_base
+}
+
+/// Append a substatement wrapped in parentheses, the shape a scalar subquery or `EXISTS` needs.
+pub fn Sql.append_parenthesized(mut s: Sql, move other: Sql) -> u64 {
+    s.text.push("(")
+    let at: u64 = Sql.append(mut s, move other)
+    s.text.push(")")
+    at
+}
+
+/// Wrap a statement for its dialect: `$1, $2, ...` on PostgreSQL and `?1, ?2, ...` elsewhere.
+/// Fails with `Error.TooManyBinds` when the statement needs more placeholders than the dialect
+/// accepts, so an oversized bulk write is caught before it reaches the driver.
+pub fn Sql.render(s: Sql, d: sql.Dialect) -> str fails { Error } {
+    Sql.render_within(s, d, d.caps().max_bind_params)?
+}
+
+/// Render against a tighter bind ceiling than the dialect allows, which is how a hosted backend
+/// such as D1 keeps one submission inside its own request limit.
+pub fn Sql.render_within(s: Sql, d: sql.Dialect, max_binds: u64) -> str fails { Error } {
+    check_count(s.vals.len(), max_binds)?
+    let out: str = ""
+    let mut_from: u64 = 0u64
+    for h in s.holes {
+        if h.at > mut_from { out.push(s.text[mut_from..h.at]) }
+        out.push(if d.caps().dollar_params { "$" } else { "?" })
+        out.push_u64(h.slot + 1u64)
+        mut_from = h.end
+    }
+    if mut_from < s.text.len() { out.push(s.text[mut_from..]) }
+    out
+}
+
+/// Render the statement and collect its binds in positional order.
+pub fn Sql.render_all(s: Sql, d: sql.Dialect) -> Rendered fails { Error } {
+    Sql.render_all_within(s, d, d.caps().max_bind_params)?
+}
+
+/// Render the statement and its binds under a tighter bind ceiling than the dialect allows.
+pub fn Sql.render_all_within(s: Sql, d: sql.Dialect, max_binds: u64) -> Rendered fails { Error } {
+    let sql_text: str = Sql.render_within(s, d, max_binds)?
+    Rendered { sql: sql_text, params: clone_binds(s.vals) }
+}
+
+/// Import SQL that already carries placeholders for `d`, binding `binds` to them in order.
+///
+/// Placeholders must be strictly ordered and used once: `?`/`?1, ?2` for SQLite and D1, `$1, $2`
+/// for PostgreSQL, with the count matching `binds`. That makes this the safe home for SQL generated
+/// elsewhere, such as static codegen output, while a repeated bind goes through `Sql.bind_slot`.
+/// Markers inside string literals, quoted identifiers and comments are ignored.
+pub fn Sql.import(d: sql.Dialect, lit: str, move binds: Vec<sql.Val>) -> Sql fails { Error } {
+    let found: Placeholders = placeholders(d, lit)?
+    let out_holes: Vec<Hole> = Vec.with_capacity<Hole>(found.slots.len())
+    let expect: u64 = 1u64
+    for p in found.slots {
+        let slot: u64 = if p.slot == 0u64 { expect } else { p.slot }
+        if slot != expect { fail Error.BadPlaceholders { at: p.at, found: slot, expect } }
+        out_holes.push(Hole { at: p.at, end: p.end, slot: slot - 1u64 })
+        expect += 1u64
+    }
+    if expect - 1u64 != binds.len() {
+        if found.foreign is .Some(at) { fail Error.WrongPlaceholderSyntax { at, dialect: d } }
+        fail Error.BindCount { placeholders: expect - 1u64, binds: binds.len() }
+    }
+    check_count(binds.len(), d.caps().max_bind_params)?
+    Sql { text: lit.clone(), holes: move out_holes, vals: move binds }
+}
+
+/// Find every bind placeholder in `lit`, skipping string literals, quoted identifiers and comments.
+/// Dialect rules come from `sql.DialectCaps`, so PostgreSQL reads `$1` and treats `?` as the
+/// operator it is, while SQLite and D1 read `?` and `?12`.
+pub fn placeholders(d: sql.Dialect, lit: str) -> Placeholders fails { Error } {
+    let caps: sql.DialectCaps = d.caps()
+    let n: u64 = lit.len()
+    let out: Placeholders = Placeholders { slots: [], foreign: Option.None }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = lit.byte(i)
+        if b == '\'' || b == '"' || b == '`' {
+            i = skip_quoted(lit, i, b, is_pg_escape_string(lit, i, caps.dialect))?
+            continue
+        }
+        if b == '[' && !caps.dollar_params {
+            i = skip_bracket(lit, i)?
+            continue
+        }
+        if b == '-' && i + 1u64 < n && lit.byte(i + 1u64) == '-' {
+            i = skip_line_comment(lit, i)
+            continue
+        }
+        if caps.dialect is .Mysql && b == '#' {
+            i = skip_line_comment(lit, i)
+            continue
+        }
+        if b == '/' && i + 1u64 < n && lit.byte(i + 1u64) == '*' {
+            i = skip_block_comment(lit, i, caps.dialect is .Postgres)?
+            continue
+        }
+        if b == '$' {
+            if caps.dollar_params {
+                match read_number(lit, i + 1u64) {
+                    .Some((slot, next)) => {
+                        out.slots.push(Placeholder { at: i, end: next, slot })
+                        i = next
+                        continue
+                    },
+                    .None => {},
+                }
+                i = skip_dollar_quote(lit, i)?
+                continue
+            }
+            if is_digit_at(lit, i + 1u64) { fail Error.WrongPlaceholderSyntax { at: i, dialect: caps.dialect } }
+            i += 1u64
+            continue
+        }
+        if b == '?' {
+            if !caps.dollar_params {
+                match read_number(lit, i + 1u64) {
+                    .Some((slot, next)) => {
+                        out.slots.push(Placeholder { at: i, end: next, slot })
+                        i = next
+                        continue
+                    },
+                    .None => {
+                        out.slots.push(Placeholder { at: i, end: i + 1u64, slot: 0u64 })
+                        i += 1u64
+                        continue
+                    },
+                }
+            }
+            if out.foreign is .None { out.foreign = Option.Some(i) }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Quote an identifier for `d` after `sql`'s identifier rules reject anything unsafe.
+pub fn quote_ident(d: sql.Dialect, name: str) -> str fails { sql.Error } {
+    sql.validate_ident(name)?
+    let q: str = if d.caps().quote_byte == '`' { "`" } else { "\"" }
+    let out: str = ""
+    out.push(q)
+    out.push(name)
+    out.push(q)
+    out
+}
+
+priv fn check_count(count: u64, limit: u64) -> () fails { Error } {
+    if count > limit { fail Error.TooManyBinds { count, limit } }
+}
+
+/// Copy bound values out of a statement, in positional order, for a caller that has to hand an owned
+/// list to a driver.
+pub fn clone_binds(vals: [sql.Val]) -> Vec<sql.Val> {
+    let out: Vec<sql.Val> = Vec.with_capacity<sql.Val>(vals.len())
+    for v in vals { out.push(v.clone()) }
+    out
+}
+
+priv fn is_digit_at(s: str, i: u64) -> bool {
+    if i >= s.len() { return false }
+    let b: u8 = s.byte(i)
+    b >= '0' && b <= '9'
+}
+
+/// Read the decimal run starting at `i`, returning its value and the offset after it, or `None`
+/// when no digit follows the marker.
+priv fn read_number(s: str, i: u64) -> Option<(u64, u64)> {
+    let n: u64 = s.len()
+    let j: u64 = i
+    let value: u64 = 0u64
+    let seen: u64 = 0u64
+    while j < n {
+        let b: u8 = s.byte(j)
+        if b < '0' || b > '9' { break }
+        value = value * 10u64 + (b - '0').to_u64()
+        seen += 1u64
+        j += 1u64
+    }
+    if seen == 0u64 { return Option.None }
+    Option.Some((value, j))
+}
+
+/// PostgreSQL treats a backslash as an escape only inside `E'...'`, so scanning `'a\'` must not
+/// swallow the rest of the statement.
+priv fn is_pg_escape_string(s: str, quote_at: u64, d: sql.Dialect) -> bool {
+    if !(d is .Postgres) { return false }
+    if quote_at == 0u64 { return false }
+    let p: u8 = s.byte(quote_at - 1u64)
+    if p != 'e' && p != 'E' { return false }
+    if quote_at < 2u64 { return true }
+    let before: u8 = s.byte(quote_at - 2u64)
+    !(before == '_' || (before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z') || (before >= '0' && before <= '9'))
+}
+
+priv fn skip_quoted(s: str, start: u64, quote: u8, backslash: bool) -> u64 fails { Error } {
+    let n: u64 = s.len()
+    let i: u64 = start + 1u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if backslash && b == '\\' {
+            i += 2u64
+            continue
+        }
+        if b == quote {
+            if i + 1u64 < n && s.byte(i + 1u64) == quote {
+                i += 2u64
+                continue
+            }
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    fail Error.UnterminatedLiteral { at: start }
+}
+
+priv fn skip_bracket(s: str, start: u64) -> u64 fails { Error } {
+    let n: u64 = s.len()
+    let i: u64 = start + 1u64
+    while i < n {
+        if s.byte(i) == ']' { return i + 1u64 }
+        i += 1u64
+    }
+    fail Error.UnterminatedLiteral { at: start }
+}
+
+priv fn skip_line_comment(s: str, start: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == '\n' { return i }
+        i += 1u64
+    }
+    n
+}
+
+priv fn skip_block_comment(s: str, start: u64, nested: bool) -> u64 fails { Error } {
+    let n: u64 = s.len()
+    let i: u64 = start + 2u64
+    let depth: u64 = 1u64
+    while i < n {
+        if s.byte(i) == '*' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+            if depth == 1u64 { return i + 2u64 }
+            depth -= 1u64
+            i += 2u64
+            continue
+        }
+        if nested && s.byte(i) == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+            depth += 1u64
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    fail Error.UnterminatedLiteral { at: start }
+}
+
+/// Skip a PostgreSQL dollar-quoted body (`$$ ... $$`, `$tag$ ... $tag$`). Returns the offset after
+/// the closing tag, or one past the `$` when no opening tag starts here.
+priv fn skip_dollar_quote(s: str, start: u64) -> u64 fails { Error } {
+    let n: u64 = s.len()
+    let tag_start: u64 = start + 1u64
+    let j: u64 = tag_start
+    while j < n {
+        let b: u8 = s.byte(j)
+        let is_tag_byte: bool = b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if b == '$' { break }
+        if !is_tag_byte { return j }
+        if j == tag_start && b >= '0' && b <= '9' { return j }
+        j += 1u64
+    }
+    if j >= n { fail Error.UnterminatedLiteral { at: start } }
+    let tag_end: u64 = j
+    let width: u64 = (tag_end - tag_start) + 2u64
+    let i: u64 = tag_end + 1u64
+    while i < n {
+        if s.byte(i) == '$' && spans_tag(s, i, tag_start, tag_end) { return i + width }
+        i += 1u64
+    }
+    fail Error.UnterminatedLiteral { at: start }
+}
+
+/// Whether the `$` at `at` opens the same tag written between `tag_start` and `tag_end`.
+priv fn spans_tag(s: str, at: u64, tag_start: u64, tag_end: u64) -> bool {
+    let width: u64 = (tag_end - tag_start) + 2u64
+    if at + width > s.len() { return false }
+    let k: u64 = 0u64
+    while k < tag_end - tag_start {
+        if s.byte(at + 1u64 + k) != s.byte(tag_start + k) { return false }
+        k += 1u64
+    }
+    s.byte(at + 1u64 + (tag_end - tag_start)) == '$'
+}

@@ -1,0 +1,262 @@
+/// Row locks and advisory locks, rendered as SQL for the dialects that have them and refused for the
+/// ones that do not.
+namespace bf_transactions
+
+/// Which row lock a query asks for.
+@derive(Copy, Eq, Show)
+pub enum LockStrength {
+    /// `FOR UPDATE`: the strongest read-write row lock.
+    Update,
+    /// `FOR NO KEY UPDATE`: PostgreSQL only, and weaker than `FOR UPDATE`.
+    NoKeyUpdate,
+    /// `FOR SHARE`: lets other readers hold the same lock.
+    Share,
+    /// `FOR KEY SHARE`: PostgreSQL only, and weaker than `FOR SHARE`.
+    KeyShare,
+}
+
+/// What to do when a row is already locked by someone else.
+@derive(Copy, Eq, Show)
+pub enum LockWait {
+    /// Block until the lock is available, or until the engine's own timeout.
+    Wait,
+    /// `NOWAIT`: fail immediately instead of waiting.
+    Nowait,
+    /// `SKIP LOCKED`: leave the locked rows out of the result.
+    SkipLocked,
+}
+
+/// A row lock request: a strength plus a wait policy, which is exactly what the SQL clause says.
+@derive(Copy, Eq, Show)
+pub struct Lock {
+    priv strength: LockStrength,
+    priv wait: LockWait,
+}
+
+/// `FOR UPDATE`.
+pub fn Lock.update() -> Lock { Lock { strength: LockStrength.Update, wait: LockWait.Wait } }
+
+/// `FOR NO KEY UPDATE`, PostgreSQL only.
+pub fn Lock.no_key_update() -> Lock { Lock { strength: LockStrength.NoKeyUpdate, wait: LockWait.Wait } }
+
+/// `FOR SHARE`.
+pub fn Lock.share() -> Lock { Lock { strength: LockStrength.Share, wait: LockWait.Wait } }
+
+/// `FOR KEY SHARE`, PostgreSQL only.
+pub fn Lock.key_share() -> Lock { Lock { strength: LockStrength.KeyShare, wait: LockWait.Wait } }
+
+/// Set the wait policy, refusing to overwrite one that was already chosen.
+pub fn Lock.with_wait(l: Lock, w: LockWait) -> Lock fails { Error } {
+    if l.wait != LockWait.Wait && l.wait != w { fail Error.ConflictingWait }
+    Lock { strength: l.strength, wait: w }
+}
+
+/// `NOWAIT`.
+pub fn Lock.nowait(l: Lock) -> Lock fails { Error } { Lock.with_wait(l, LockWait.Nowait)? }
+
+/// `SKIP LOCKED`, the usual shape of a work queue that several workers drain at once.
+pub fn Lock.skip_locked(l: Lock) -> Lock fails { Error } { Lock.with_wait(l, LockWait.SkipLocked)? }
+
+/// The lock strength.
+pub fn Lock.strength(l: Lock) -> LockStrength { l.strength }
+
+/// The wait policy.
+pub fn Lock.wait(l: Lock) -> LockWait { l.wait }
+
+/// The SQL clause, with its leading space, for `d`.
+///
+/// SQLite and D1 have no row locks at all — a write transaction takes the whole database — so every
+/// request there fails `Error.Unsupported { RowLock }` rather than returning an empty clause. A
+/// repository written against `Scope.locked` therefore has to decide what to do on SQLite, which is
+/// the honest answer: it cannot get that behaviour from that engine.
+pub fn Lock.clause(l: Lock, d: sql.Dialect) -> str fails { Error } {
+    if !(d is .Postgres) && !(d is .Mysql) {
+        fail Error.Unsupported { what: Unsupported.RowLock, dialect: d }
+    }
+    // MySQL has `FOR UPDATE`, `NOWAIT` and `SKIP LOCKED`, but not the share-side spellings, which are
+    // PostgreSQL's (`LOCK IN SHARE MODE` is the MySQL equivalent and is not the same lock).
+    let verb: str = match l.strength {
+        .Update => " FOR UPDATE",
+        .Share => {
+            if !(d is .Postgres) { fail Error.Unsupported { what: Unsupported.RowLock, dialect: d } }
+            " FOR SHARE"
+        },
+        .NoKeyUpdate => {
+            if !(d is .Postgres) { fail Error.Unsupported { what: Unsupported.RowLock, dialect: d } }
+            " FOR NO KEY UPDATE"
+        },
+        .KeyShare => {
+            if !(d is .Postgres) { fail Error.Unsupported { what: Unsupported.RowLock, dialect: d } }
+            " FOR KEY SHARE"
+        },
+    }
+    let out: str = verb
+    match l.wait {
+        .Wait => {},
+        .Nowait => out.push(" NOWAIT"),
+        .SkipLocked => out.push(" SKIP LOCKED"),
+    }
+    out
+}
+
+/// Append a row-lock clause to a query, refusing a statement the dialect cannot lock.
+pub fn Sql.locked(mut s: Sql, l: Lock, d: sql.Dialect) -> () fails { Error } {
+    let clause: str = Lock.clause(l, d)?
+    let at: u64 = leading_word(s.text)
+    if !query_head(s.text, at) { fail Error.LockOnNonQuery { at } }
+    s.push(clause)
+}
+
+/// Build a statement that asks for a row lock in this scope's dialect.
+pub fn Scope.locked(s: Scope, move q: Sql, l: Lock) -> Sql fails { Error } {
+    let out: Sql = q
+    Sql.locked(mut out, l, s.dialect)?
+    out
+}
+
+/// Which advisory lock function to call.
+@derive(Copy, Eq, Show)
+pub enum Advisory {
+    /// `pg_advisory_lock`: exclusive, waits.
+    Lock,
+    /// `pg_try_advisory_lock`: exclusive, reports whether it was taken.
+    TryLock,
+    /// `pg_advisory_lock_shared`: shared, waits.
+    Share,
+    /// `pg_try_advisory_lock_shared`: shared, reports whether it was taken.
+    TryShare,
+}
+
+/// The function name for an acquire request.
+pub fn Advisory.fn_name(a: Advisory) -> str {
+    match a {
+        .Lock => "pg_advisory_lock",
+        .TryLock => "pg_try_advisory_lock",
+        .Share => "pg_advisory_lock_shared",
+        .TryShare => "pg_try_advisory_lock_shared",
+    }
+}
+
+/// The function name that releases `a`. A `Try` variant releases through the same function as its
+/// blocking form, because the lock the engine holds does not record how it was taken.
+pub fn Advisory.unlock_name(a: Advisory) -> str {
+    match a {
+        .Lock | .TryLock => "pg_advisory_unlock",
+        .Share | .TryShare => "pg_advisory_unlock_shared",
+    }
+}
+
+/// Whether the caller has to check a result, which is true for the `try` forms.
+pub fn Advisory.is_try(a: Advisory) -> bool { a is .TryLock || a is .TryShare }
+
+/// A statement that takes an advisory lock. Keys arrive as binds, so a lock name built from user data
+/// cannot become SQL text.
+///
+/// PostgreSQL has both a one-key and a two-key form; anything else fails `Error.AdvisoryKeys`. Other
+/// dialects fail `Error.Unsupported { AdvisoryLock }` because they have no advisory locks.
+pub fn Scope.advisory(s: Scope, a: Advisory, keys: [u64]) -> Sql fails { Error, sql.Error } {
+    let out: Sql = advisory_call(Advisory.fn_name(a), s.dialect, keys)?
+    out
+}
+
+/// A statement that releases an advisory lock taken with `Scope.advisory`.
+pub fn Scope.advisory_unlock(s: Scope, a: Advisory, keys: [u64]) -> Sql fails { Error, sql.Error } {
+    let out: Sql = advisory_call(Advisory.unlock_name(a), s.dialect, keys)?
+    out
+}
+
+/// Take an advisory lock and report whether it was obtained, for the `try` forms.
+pub fn Scope.advisory_try(s: Scope, a: Advisory, keys: [u64]) -> bool needs { sql.Db } fails { Error, sql.Error } {
+    let q: Sql = Scope.advisory(s, a, keys)?
+    if !Advisory.is_try(a) { fail Error.AdvisoryKeys { count: 0u64, limit: 0u64 } }
+    Scope.scalar<bool>(s, move q)?
+}
+
+priv fn advisory_call(name: str, d: sql.Dialect, keys: [u64]) -> Sql fails { Error, sql.Error } {
+    if !(d is .Postgres) { fail Error.Unsupported { what: Unsupported.AdvisoryLock, dialect: d } }
+    if keys.len() == 0u64 || keys.len() > 2u64 {
+        fail Error.AdvisoryKeys { count: keys.len(), limit: 2u64 }
+    }
+    let out: Sql = Sql.literal("SELECT ")
+    out.push(name)
+    out.push("(")
+    let _ = out.bind(keys[0])?
+    if keys.len() == 2u64 {
+        out.push(", ")
+        let _ = out.bind(keys[1])?
+    }
+    out.push(")")
+    out
+}
+
+/// Offset of the first word in a statement, past whitespace and comments.
+pub fn leading_word(text: str) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+            continue
+        }
+        if b == '-' && i + 1u64 < n && text.byte(i + 1u64) == '-' {
+            i = line_end(text, i)
+            continue
+        }
+        if b == '/' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            i = block_end(text, i)
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// Whether the word at `at` is one a row lock may follow.
+priv fn query_head(text: str, at: u64) -> bool {
+    word_at(text, at, "SELECT") || word_at(text, at, "WITH")
+}
+
+/// Whether `word`, written upper case, is the word in `text` at offset `at`, bounded by a
+/// non-identifier byte either side. Case-insensitive, so it reads statements however they were typed.
+pub fn word_at(text: str, at: u64, word: str) -> bool {
+    let n: u64 = text.len()
+    let w: u64 = word.len()
+    if at + w > n { return false }
+    let i: u64 = 0u64
+    while i < w {
+        let b: u8 = text.byte(at + i)
+        let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if up != word.byte(i) { return false }
+        i += 1u64
+    }
+    if at + w < n {
+        let after: u8 = text.byte(at + w)
+        if is_alnum(after) || after == '_' { return false }
+    }
+    true
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn line_end(text: str, start: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start
+    while i < n {
+        if text.byte(i) == '\n' { return i }
+        i += 1u64
+    }
+    n
+}
+
+priv fn block_end(text: str, start: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = start + 2u64
+    while i + 1u64 < n {
+        if text.byte(i) == '*' && text.byte(i + 1u64) == '/' { return i + 2u64 }
+        i += 1u64
+    }
+    n
+}

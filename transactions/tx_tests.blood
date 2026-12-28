@@ -1,0 +1,380 @@
+/// `Tx` and `Savepoint`: interactive transactions with typed scopes, and the capability witness that
+/// decides whether a wiring can hold a transaction open at all.
+namespace bf_transactions
+
+priv fn tins(id: i64, name: str) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
+    let _ = q.bind(id)?
+    q.push(", ")
+    let _ = q.bind(name)?
+    q.push(")")
+    q
+}
+
+priv fn tsentinel() -> bf_transactions.Error { bf_transactions.Error.EmptyList }
+
+priv fn tcount(s: Scope) -> i64 needs { sql.Db } fails { Error, sql.Error } {
+    let q: Sql = Sql.literal("SELECT count(*) FROM person")
+    Scope.scalar<i64>(s, move q)?
+}
+
+/// The transaction-control statements in submission order, so a savepoint test reads as the SQL a
+/// database actually saw rather than as an index into every call the recorder logged.
+priv fn savepoint_texts(calls: [sql.RecordedCall], want: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in calls {
+        let text: str = match c {
+            .TxExec { tx_id: _, sql: t, params: _ } => t,
+            .Exec { sql: t, params: _ } => t,
+            _ => "",
+        }
+        if text.contains("SAVEPOINT") { out.push(text.clone()) }
+    }
+    let n: u64 = out.len()
+    assert n == want
+    out
+}
+
+test "a transaction commits when its body returns and rolls back when it fails" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let done: i64 = transaction(|mut t| {
+            assert t.is_open()
+            assert t.id() == 1u64
+            assert t.dialect() == .Postgres
+            let s: Scope = t.scope()
+            assert s.in_transaction()
+            assert s.tx() == sql.TxScope.In(1u64)
+            let q: Sql = tins(1i64, "ada")?
+            Scope.exec(s, move q)?
+        })?
+        assert done == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == 4u64
+        assert calls[1] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[2] == sql.RecordedCall.TxExec {
+            tx_id: 1u64,
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(1i64), sql.text("ada")],
+        }
+        assert calls[3] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_begin(2u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_rollback_ok()
+        let failed: i64 = transaction(|mut t| {
+            let q: Sql = tins(2i64, "bob")?
+            Scope.run(t.scope(), move q)?
+            fail tsentinel()
+        }) catch {
+            bf_transactions.Error.EmptyList => -1i64
+            e => fail e,
+        }
+        assert failed == -1i64
+        let again: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert again.len() == 4u64
+        assert again[1] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert again[3] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+    }
+}
+
+test "a transaction body can queue a batch that joins it" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = transaction(|mut t| {
+            let a: Sql = tins(1i64, "ada")?
+            let c: Sql = tins(2i64, "bob")?
+            let b: Batch = t.batch()
+            assert b.scope().tx() == sql.TxScope.In(1u64)
+            let _ = b.exec(move a) ?? no_slot()
+            let _ = b.exec(move c) ?? no_slot()
+            let r: BatchResults = Batch.run(move b)?
+            let n: u64 = BatchResults.len(r)
+            BatchResults.discard(move r)
+            n.to_i64()
+        })?
+        assert out == 2i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[2] == sql.RecordedCall.TxExec {
+            tx_id: 1u64,
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(1i64), sql.text("ada")],
+        }
+        assert calls[3] == sql.RecordedCall.TxExec {
+            tx_id: 1u64,
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(2i64), sql.text("bob")],
+        }
+        assert calls[4] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+test "an explicit isolation level costs one extra statement inside an interactive transaction" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let o: BeginOptions = BeginOptions.serializable_deferrable()
+        assert !o.is_plain()
+        let out: i64 = transaction_with(o, |mut t| {
+            let q: Sql = tins(1i64, "ada")?
+            Scope.exec(t.scope(), move q)?
+        })?
+        assert out == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[1] == sql.RecordedCall.Begin { mode: sql.TxMode.ReadOnly }
+        assert calls[2] == sql.RecordedCall.TxExec {
+            tx_id: 1u64,
+            sql: "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+            params: [],
+        }
+        assert calls[4] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+test "savepoints nest, release on success and roll back to themselves on failure" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(1u64)
+        for i in 0u64..8u64 { sql.RecorderCtrl.push_exec(0i64) }
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = transaction(|mut t| {
+            t.savepoint(|mut sp| {
+                assert sp.dialect() == .Postgres
+                let a: Sql = tins(1i64, "ada")?
+                Scope.run(sp.scope(), move a)?
+                sp.savepoint(|mut deep| {
+                    assert deep.name() == "sp_t1_1_1"
+                    let b: Sql = tins(2i64, "bob")?
+                    Scope.run(deep.scope(), move b)?
+                    fail tsentinel()
+                }) catch {
+                    bf_transactions.Error.EmptyList => {
+                        let got: str = sp.name()
+                        assert got == "sp_t1_1"
+                    }
+                    e => fail e,
+                }
+                let c: Sql = tins(3i64, "cid")?
+                Scope.run(sp.scope(), move c)?
+                1i64
+            })?
+        })?
+        assert out == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == 11u64
+        let texts: Vec<str> = savepoint_texts(calls.view_of(), 5u64)
+        assert texts[0] == "SAVEPOINT \"sp_t1_1\""
+        assert texts[1] == "SAVEPOINT \"sp_t1_1_1\""
+        assert texts[2] == "ROLLBACK TO SAVEPOINT \"sp_t1_1_1\""
+        assert texts[3] == "RELEASE SAVEPOINT \"sp_t1_1_1\""
+        assert texts[4] == "RELEASE SAVEPOINT \"sp_t1_1\""
+        assert calls[10] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+test "a wiring whose interactive witness names another dialect is refused before BEGIN" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Sqlite) } {
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let out: i64 = transaction(|mut t| {
+            let q: Sql = tins(1i64, "ada")?
+            Scope.exec(t.scope(), move q)?
+        }) catch {
+            bf_transactions.Error.Unsupported { what: w, dialect: d } => {
+                assert w == Unsupported.InteractiveTx
+                assert d == sql.Dialect.Postgres
+                -1i64
+            }
+            e => fail e,
+        }
+        assert out == -1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == before + 1u64
+        assert calls[before] == sql.RecordedCall.Dialect
+    }
+}
+
+test "a dialect without savepoint syntax is told so before any statement" {
+    provide { sql.Recorder(.Duckdb), InteractiveTx.ForDialect(.Duckdb) } {
+        assert !supports_savepoint(.Duckdb)
+        assert supports_savepoint(.Postgres)
+        assert supports_savepoint(.Sqlite)
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = transaction(|mut t| {
+            let before: u64 = sql.RecorderCtrl.call_count()
+            let inner: i64 = t.savepoint(|mut sp| {
+                let q: Sql = tins(1i64, "ada")?
+                Scope.run(sp.scope(), move q)?
+                0i64
+            }) catch {
+                bf_transactions.Error.Unsupported { what: w, dialect: d } => {
+                    assert w == Unsupported.Savepoint
+                    assert d == sql.Dialect.Duckdb
+                    assert sql.RecorderCtrl.call_count() == before
+                    -2i64
+                }
+                e => fail e,
+            }
+            inner
+        })?
+        assert out == -2i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == 3u64
+        assert calls[1] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        // The body handled the refusal, so the transaction still commits: no savepoint statement was
+        // ever sent, which is the point of checking before the first statement.
+        assert calls[2] == sql.RecordedCall.Commit { tx_id: 1u64 }
+    }
+}
+
+test "a real SQLite transaction commits, rolls back, and stays usable after a failed savepoint" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        exercise_tx()?
+    }
+}
+
+test "PostgreSQL recovers from a unique violation inside a savepoint" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.os.env("BF_TX_TEST_URL")?)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), InteractiveTx.ForDialect(.Postgres) } {
+            exercise_tx()?
+        }
+    }
+}
+
+priv fn exercise_tx() needs { sql.Db, InteractiveTx } fails { Error, sql.Error } {
+    let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+    let s = Scope.conn()
+    let n: i64 = transaction(|mut t| {
+        let q: Sql = tins(1i64, "ada")?
+        Scope.exec(t.scope(), move q)?
+    })?
+    assert n == 1i64
+    assert tcount(s)? == 1i64
+    let failed: i64 = transaction(|mut t| {
+        let q: Sql = tins(2i64, "bob")?
+        Scope.run(t.scope(), move q)?
+        assert tcount(t.scope())? == 2i64
+        fail tsentinel()
+    }) catch {
+        bf_transactions.Error.EmptyList => {
+            assert tcount(s)? == 1i64
+            -1i64
+        }
+        e => fail e,
+    }
+    assert failed == -1i64
+    let kept: i64 = transaction(|mut t| {
+        let outer: Sql = tins(3i64, "cid")?
+        Scope.run(t.scope(), move outer)?
+        let undone: i64 = t.savepoint(|mut sp| {
+            let deep: Sql = tins(4i64, "dee")?
+            Scope.run(sp.scope(), move deep)?
+            let boom: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(3, 'dup')")
+            Scope.run(sp.scope(), move boom)?
+            0i64
+        }) catch {
+            sql.Error.UniqueViolation => {
+                // `dee` is gone but `cid`, taken before the savepoint, survives it.
+                assert tcount(t.scope())? == 2i64
+                1i64
+            }
+            e => fail e,
+        }
+        assert undone == 1i64
+        assert tcount(t.scope())? == 2i64
+        let keep: Sql = tins(5i64, "eve")?
+        Scope.run(t.scope(), move keep)?
+        2i64
+    })?
+    assert kept == 2i64
+    assert tcount(s)? == 3i64
+    let names: Vec<Person> = Scope.query_as<Person>(s, Sql.literal("SELECT id, name FROM person ORDER BY id"))?
+    assert names.len() == 3u64
+    assert names[0].name == "ada"
+    assert names[1].name == "cid"
+    assert names[2].name == "eve"
+}
+
+test "a scope carrying limits opens a transaction that keeps them" {
+    provide { sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        let conn = Scope.conn()
+        let capped: Scope = conn.limited(Limits { max_statements: 4u64, max_binds: 2u64, max_request_binds: 0u64 })
+        sql.RecorderCtrl.push_begin(1u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let out: i64 = capped.transaction(BeginOptions.plain(), |mut t| {
+            let s: Scope = t.scope()
+            assert s.max_binds() == 2u64
+            assert s.max_statements() == 4u64
+            let q: Sql = tins(1i64, "ada")?
+            Scope.exec(s, move q)?
+        })?
+        assert out == 1i64
+        sql.RecorderCtrl.push_begin(2u64)
+        sql.RecorderCtrl.push_rollback_ok()
+        let too_many: i64 = capped.transaction(BeginOptions.plain(), |mut t| {
+            let q: Sql = three_binds()?
+            Scope.run(t.scope(), move q)?
+            0i64
+        }) catch {
+            bf_transactions.Error.TooManyBinds { count: c, limit: l } => {
+                assert c == 3u64
+                assert l == 2u64
+                -1i64
+            }
+            e => fail e,
+        }
+        assert too_many == -1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+    }
+}
+
+test "a savepoint batch joins the transaction and its rows undo with the savepoint" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+        let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let s = Scope.conn()
+        let seed: Sql = tins(1i64, "ada")?
+        Scope.run(s, move seed)?
+        let kept: i64 = transaction(|mut t| {
+            let held: i64 = t.savepoint(|mut sp| {
+                let bob: Sql = tins(2i64, "bob")?
+                let cid: Sql = tins(3i64, "cid")?
+                let b: Batch = sp.batch()
+                assert b.scope().tx() == sp.scope().tx()
+                assert b.scope().in_transaction()
+                assert b.dialect() == .Sqlite
+                let _ = b.exec(move bob) ?? no_slot()
+                let _ = b.exec(move cid) ?? no_slot()
+                b.consume()?
+                tcount(sp.scope())?
+            })?
+            assert held == 3i64
+            t.savepoint(|mut sp| {
+                let dee: Sql = tins(4i64, "dee")?
+                let clash: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(1, 'dup')")
+                let b: Batch = sp.batch()
+                let _ = b.exec(move dee) ?? no_slot()
+                let _ = b.exec(move clash) ?? no_slot()
+                assert b.len() == 2u64
+                b.consume()?
+                0i64
+            }) catch {
+                sql.Error.UniqueViolation => tcount(t.scope())?
+                e => fail e,
+            }
+        })?
+        assert kept == 3i64
+        assert tcount(s)? == 3i64
+        let names: Vec<Person> = Scope.query_as<Person>(s, Sql.literal("SELECT id, name FROM person ORDER BY id"))?
+        assert names[2].name == "cid"
+    }
+}

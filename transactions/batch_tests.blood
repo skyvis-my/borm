@@ -1,0 +1,436 @@
+/// `Batch`: several statements rendered once for the scope's dialect and submitted as one unit, with
+/// results read back through the slots the batch handed out.
+namespace bf_transactions
+
+/// A statement with two binds, built before any batch exists so the batch's own failures stay the only
+/// ones a `?` here can propagate.
+priv fn bins(id: i64, name: str) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(")
+    let _ = q.bind(id)?
+    q.push(", ")
+    let _ = q.bind(name)?
+    q.push(")")
+    q
+}
+
+priv fn bsel(id: i64) -> Sql fails { sql.Error } {
+    let q: Sql = Sql.literal("SELECT id, name FROM person WHERE id = ")
+    let _ = q.bind(id)?
+    q
+}
+
+priv fn bcount() -> Sql { Sql.literal("SELECT count(*) FROM person") }
+
+priv fn brows() -> sql.Rows {
+    sql.Rows {
+        columns: ["id", "name"],
+        items: [
+            sql.Record { vals: [sql.int(1i64), sql.text("ada")] },
+            sql.Record { vals: [sql.int(2i64), sql.text("bob")] },
+        ],
+    }
+}
+
+priv fn bnone() -> sql.Rows { sql.Rows { columns: ["id", "name"], items: [] } }
+
+/// A submission that stopped at a failing statement, for reading a batch outcome that never arrived.
+priv fn nothing(s: Scope) -> BatchResults { BatchResults { scope: s, outs: [] } }
+
+priv fn no_slot() -> ExecSlot { ExecSlot { at: 999u64 } }
+
+priv fn no_rows_slot<T>() -> RowsSlot<T> { RowsSlot<T> { at: 999u64 } }
+
+priv fn no_opt_slot<T>() -> OptSlot<T> { OptSlot<T> { at: 999u64 } }
+
+priv fn no_one_slot<T>() -> OneSlot<T> { OneSlot<T> { at: 999u64 } }
+
+priv fn count_people(s: Scope) -> i64 needs { sql.Db } fails { Error, sql.Error } {
+    let q: Sql = bcount()
+    Scope.scalar<i64>(s, move q)?
+}
+
+test "a batch renders every statement for its dialect and keeps binds in order" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let a: Sql = bins(1i64, "ada")?
+        let b: Sql = bins(2i64, "bob")?
+        let c: Sql = bsel(1i64)?
+        let batch: Batch = conn.batch()
+        let one: ExecSlot = batch.exec(move a) ?? no_slot()
+        let two: ExecSlot = batch.exec(move b) ?? no_slot()
+        let three: RowsSlot<Person> = batch.query_all<Person>(move c) ?? no_rows_slot<Person>()
+        assert batch.len() == 3u64
+        assert !batch.is_empty()
+        assert one.index() == 0u64
+        assert two.index() == 1u64
+        assert three.index() == 2u64
+        assert batch.dialect() == .Postgres
+        assert batch.max_binds() == 32_767u64
+        assert batch.max_statements() == 0u64
+        let queued: Vec<sql.BatchOp> = batch.ops()
+        assert queued.len() == 3u64
+        assert queued[0].kind == sql.BatchKind.Exec
+        assert queued[0].sql == "INSERT INTO person(id, name) VALUES($1, $2)"
+        assert queued[2].kind == sql.BatchKind.Query
+        assert queued[2].sql == "SELECT id, name FROM person WHERE id = $1"
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_rows(brows())
+        let out: BatchResults = Batch.run(move batch)?
+        assert BatchResults.len(out) == 3u64
+        assert BatchResults.exec(out, one)? == 1i64
+        assert BatchResults.exec(out, two)? == 1i64
+        let rows: Vec<Person> = BatchResults.rows<Person>(out, three)?
+        assert rows.len() == 2u64
+        assert rows[1] == Person { id: 2i64, name: "bob" }
+        BatchResults.discard(move out)
+        let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert got.len() == 4u64
+        assert got[0] == sql.RecordedCall.Dialect
+        assert got[1] == sql.RecordedCall.Exec {
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(1i64), sql.text("ada")],
+        }
+        assert got[3] == sql.RecordedCall.Query {
+            sql: "SELECT id, name FROM person WHERE id = $1",
+            params: [sql.int(1i64)],
+        }
+    }
+}
+
+test "batch slots read back rows, exactly one row, an optional row and nothing at all" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let a: Sql = bsel(1i64)?
+        let b: Sql = bsel(2i64)?
+        let c: Sql = bcount()
+        let batch: Batch = conn.batch()
+        let all: RowsSlot<Person> = batch.query_all<Person>(move a) ?? no_rows_slot<Person>()
+        let only: OneSlot<Person> = batch.query_one<Person>(move b) ?? no_one_slot<Person>()
+        let maybe: OptSlot<Person> = batch.query_opt<Person>(move c) ?? no_opt_slot<Person>()
+        sql.RecorderCtrl.push_rows(brows())
+        sql.RecorderCtrl.push_rows(one_person())
+        sql.RecorderCtrl.push_rows(bnone())
+        let out: BatchResults = Batch.run(move batch)?
+        assert BatchResults.rows<Person>(out, all)?.len() == 2u64
+        assert BatchResults.one<Person>(out, only)? == Person { id: 1i64, name: "ada" }
+        assert BatchResults.opt<Person>(out, maybe)? is .None
+        let raw: sql.Rows = BatchResults.rows_out(out, 0u64)?
+        assert raw.columns.len() == 2u64
+        BatchResults.discard(move out)
+    }
+}
+
+test "a slot read as the wrong shape names the mismatch and an index past the submission is refused" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let a: Sql = bins(1i64, "ada")?
+        let batch: Batch = conn.batch()
+        let slot: ExecSlot = batch.exec(move a) ?? no_slot()
+        sql.RecorderCtrl.push_exec(1i64)
+        let out: BatchResults = Batch.run(move batch)?
+        assert !out.is_empty()
+        let wrong: sql.Rows = BatchResults.rows_out(out, slot.index()) catch {
+            bf_transactions.Error.KindMismatch { at: here, want: want, got: got } => {
+                assert here == 0u64
+                assert want == sql.BatchKind.Query
+                assert got == sql.BatchKind.Exec
+                bnone()
+            }
+            e => fail e,
+        }
+        assert wrong.items.len() == 0u64
+        let past: sql.Rows = BatchResults.rows_out(out, 7u64) catch {
+            bf_transactions.Error.BadSlot { at: here, len: have } => {
+                assert here == 7u64
+                assert have == 1u64
+                bnone()
+            }
+            e => fail e,
+        }
+        assert past.items.len() == 0u64
+        BatchResults.discard(move out)
+    }
+}
+
+test "a batch built from a transaction scope routes every statement into that transaction" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let tx: Scope = conn.in_tx(sql.TxScope.In(4u64))
+        let a: Sql = bins(1i64, "ada")?
+        let b: Sql = bsel(1i64)?
+        let batch: Batch = tx.batch()
+        let _ = batch.exec(move a) ?? no_slot()
+        let rows: RowsSlot<Person> = batch.query_all<Person>(move b) ?? no_rows_slot<Person>()
+        assert batch.scope().in_transaction()
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_rows(brows())
+        let out: BatchResults = Batch.run(move batch)?
+        assert BatchResults.rows<Person>(out, rows)?.len() == 2u64
+        assert BatchResults.scope(out).tx() == sql.TxScope.In(4u64)
+        assert BatchResults.dialect(out) == .Postgres
+        BatchResults.discard(move out)
+        let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert got[1] == sql.RecordedCall.TxExec {
+            tx_id: 4u64,
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(1i64), sql.text("ada")],
+        }
+        assert got[2] == sql.RecordedCall.TxQuery {
+            tx_id: 4u64,
+            sql: "SELECT id, name FROM person WHERE id = $1",
+            params: [sql.int(1i64)],
+        }
+    }
+}
+
+test "an envelope batch carries its own start and commit around the work" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let a: Sql = bins(1i64, "ada")?
+        let o: BeginOptions = BeginOptions.with_isolation(BeginOptions.plain(), Isolation.Serializable)
+        let batch: Batch = Batch.envelope(conn, o)?
+        assert batch.is_empty()
+        assert batch.len() == 2u64
+        let _ = batch.exec(move a) ?? no_slot()
+        assert !batch.is_empty()
+        assert batch.len() == 3u64
+        sql.RecorderCtrl.push_exec(0i64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_exec(0i64)
+        let out: BatchResults = Batch.run(move batch)?
+        assert BatchResults.len(out) == 3u64
+        BatchResults.discard(move out)
+        let got: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert got[1] == sql.RecordedCall.Exec {
+            sql: "START TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE",
+            params: [],
+        }
+        assert got[3] == sql.RecordedCall.Exec { sql: "COMMIT", params: [] }
+    }
+}
+
+test "an envelope refuses a scope that already runs inside a transaction" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let tx: Scope = conn.in_tx(sql.TxScope.In(6u64))
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let made: Batch = Batch.envelope(tx, BeginOptions.plain()) catch {
+            bf_transactions.Error.AlreadyInTx { tx_id: open_id } => {
+                assert open_id == 6u64
+                Batch.at(tx)
+            }
+            e => fail e,
+        }
+        made.discard()
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
+
+test "submission ceilings stop a batch before it is sent" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let empty: Batch = conn.batch()
+        let before: u64 = sql.RecorderCtrl.call_count()
+        assert (try empty.check()).err() == .Some(bf_transactions.Error.EmptyBatch)
+        empty.discard()
+        let a: Sql = bins(1i64, "ada")?
+        let b: Sql = bins(2i64, "bob")?
+        let by_count: Scope = conn.limited(Limits { max_statements: 1u64, max_binds: 32_767u64, max_request_binds: 0u64 })
+        let many: Batch = by_count.batch()
+        let _ = many.exec(move a) ?? no_slot()
+        let _ = many.exec(move b) ?? no_slot()
+        assert (try many.check()).err() == .Some(bf_transactions.Error.TooManyStatements { count: 2u64, limit: 1u64 })
+        many.discard()
+        let by_binds: Scope = conn.limited(Limits { max_statements: 0u64, max_binds: 32_767u64, max_request_binds: 3u64 })
+        let c: Sql = bins(3i64, "cid")?
+        let d: Sql = bins(4i64, "dee")?
+        let wide: Batch = by_binds.batch()
+        let _ = wide.exec(move c) ?? no_slot()
+        let _ = wide.exec(move d) ?? no_slot()
+        assert (try wide.check()).err() == .Some(bf_transactions.Error.TooManyBinds { count: 4u64, limit: 3u64 })
+        assert (try wide.check()).err() == .Some(bf_transactions.Error.TooManyBinds { count: 4u64, limit: 3u64 })
+        wide.discard()
+        let per_statement: Scope = conn.limited(Limits { max_statements: 0u64, max_binds: 1u64, max_request_binds: 0u64 })
+        let e: Sql = bins(5i64, "eve")?
+        let tight: Batch = per_statement.batch()
+        let slot: ExecSlot = tight.exec(move e) ?? no_slot()
+        assert slot.index() == 999u64
+        assert tight.len() == 0u64
+        assert (try tight.check()).err() == .Some(bf_transactions.Error.EmptyBatch)
+        tight.discard()
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
+
+test "batches run against a real SQLite connection, and only an envelope is atomic" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let s = Scope.conn()
+        let good: Sql = bins(1i64, "ada")?
+        let clash: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(1, 'dup')")
+        let later: Sql = bins(2i64, "bob")?
+        let plain: Batch = s.batch()
+        let _ = plain.exec(move good) ?? no_slot()
+        let _ = plain.exec(move clash) ?? no_slot()
+        let _ = plain.exec(move later) ?? no_slot()
+        let out: BatchResults = Batch.run(move plain) catch {
+            sql.Error.UniqueViolation => nothing(s),
+            e => fail e,
+        }
+        assert out.is_empty()
+        assert count_people(s)? == 1i64
+        let eve: Sql = bins(5i64, "eve")?
+        let clash2: Sql = Sql.literal("INSERT INTO person(id, name) VALUES(5, 'dup')")
+        let fay: Sql = bins(6i64, "fay")?
+        let wrapped: Batch = Batch.envelope(s, BeginOptions.plain())?
+        let _ = wrapped.exec(move eve) ?? no_slot()
+        let _ = wrapped.exec(move clash2) ?? no_slot()
+        let _ = wrapped.exec(move fay) ?? no_slot()
+        assert wrapped.len() == 5u64
+        let out2: BatchResults = Batch.run(move wrapped) catch {
+            sql.Error.UniqueViolation => nothing(s),
+            e => fail e,
+        }
+        BatchResults.discard(move out2)
+        assert count_people(s)? == 1i64
+        let gid: Sql = bins(7i64, "gil")?
+        let read: Sql = bsel(7i64)?
+        let commit: Batch = Batch.envelope(s, BeginOptions.plain())?
+        let _ = commit.exec(move gid) ?? no_slot()
+        let found: RowsSlot<Person> = commit.query_all<Person>(move read) ?? no_rows_slot<Person>()
+        let out3: BatchResults = Batch.run(move commit)?
+        assert BatchResults.rows<Person>(out3, found)?.len() == 1u64
+        BatchResults.discard(move out3)
+        assert count_people(s)? == 2i64
+    }
+}
+
+priv fn one_name(name: str) -> sql.Rows {
+    sql.Rows { columns: ["name"], items: [sql.Record { vals: [sql.text(name)] }] }
+}
+
+test "a scalar slot needs no derived row type and reads back through the batch results" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let counted: Sql = bcount()
+        let named: Sql = bsel(1i64)?
+        let batch: Batch = conn.batch()
+        let count: OneSlot<i64> = batch.scalar<i64>(move counted) ?? no_one_slot<i64>()
+        let name: OptSlot<str> = batch.scalar_opt<str>(move named) ?? no_opt_slot<str>()
+        assert count.index() == 0u64
+        assert name.index() == 1u64
+        assert batch.len() == 2u64
+        sql.RecorderCtrl.push_rows(one_count(7i64))
+        sql.RecorderCtrl.push_rows(one_name("ada"))
+        let out: BatchResults = Batch.run(move batch)?
+        assert BatchResults.scalar<i64>(out, count)? == 7i64
+        assert BatchResults.scalar_opt<str>(out, name)? == .Some("ada")
+        BatchResults.discard(move out)
+        let empty_q: Sql = bcount()
+        let dup: Sql = bins(1i64, "ada")?
+        let second: Batch = conn.batch()
+        let blank: OptSlot<i64> = second.scalar_opt<i64>(move empty_q) ?? no_opt_slot<i64>()
+        let written: ExecSlot = second.exec(move dup) ?? no_slot()
+        sql.RecorderCtrl.push_rows(bnone())
+        sql.RecorderCtrl.push_exec(1i64)
+        let out2: BatchResults = Batch.run(move second)?
+        assert BatchResults.scalar_opt<i64>(out2, blank)? is .None
+        let mismatch: i64 = BatchResults.scalar<i64>(out2, OneSlot<i64> { at: written.index() }) catch {
+            bf_transactions.Error.KindMismatch { at: here, want: w, got: g } => {
+                assert here == 1u64
+                assert w == sql.BatchKind.Query
+                assert g == sql.BatchKind.Exec
+                -1i64
+            }
+            other => fail other,
+        }
+        assert mismatch == -1i64
+        BatchResults.discard(move out2)
+    }
+}
+
+test "consume submits a write-only batch, and a scalar reads back on a real connection" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let s = Scope.conn()
+        let ada: Sql = bins(1i64, "ada")?
+        let bob: Sql = bins(2i64, "bob")?
+        let writes: Batch = s.batch()
+        let _ = writes.exec(move ada) ?? no_slot()
+        let _ = writes.exec(move bob) ?? no_slot()
+        assert writes.len() == 2u64
+        writes.consume()?
+        assert count_people(s)? == 2i64
+        let counted: Sql = bcount()
+        let reads: Batch = s.batch()
+        let n: OneSlot<i64> = reads.scalar<i64>(move counted) ?? no_one_slot<i64>()
+        let out: BatchResults = Batch.run(move reads)?
+        assert BatchResults.scalar<i64>(out, n)? == 2i64
+        BatchResults.discard(move out)
+        let nothing: Batch = s.batch()
+        let refused: bool = false
+        Batch.consume(move nothing) catch {
+            bf_transactions.Error.EmptyBatch => { refused = true }
+            other => fail other,
+        }
+        assert refused
+    }
+}
+
+test "a batch queues RETURNING mutations and reads the touched rows back" {
+    provide { sql.Recorder(.Postgres) } {
+        let conn = Scope.conn()
+        let a: Sql = bins(1i64, "ada")?
+        let b: Sql = bins(2i64, "bob")?
+        let c: Sql = bins(3i64, "cid")?
+        let batch: Batch = conn.batch()
+        let all: RowsSlot<Person> = batch.returning_all<Person>(move a) ?? no_rows_slot<Person>()
+        let only: OneSlot<Person> = batch.returning_one<Person>(move b) ?? no_one_slot<Person>()
+        let maybe: OptSlot<Person> = batch.returning_opt<Person>(move c) ?? no_opt_slot<Person>()
+        assert all.index() == 0u64
+        assert only.index() == 1u64
+        assert maybe.index() == 2u64
+        assert batch.len() == 3u64
+        let queued: Vec<sql.BatchOp> = batch.ops()
+        assert queued[0].kind == sql.BatchKind.Returning
+        sql.RecorderCtrl.push_rows(brows())
+        sql.RecorderCtrl.push_rows(one_person())
+        sql.RecorderCtrl.push_rows(bnone())
+        let out: BatchResults = Batch.run(move batch)?
+        assert BatchResults.rows<Person>(out, all)?.len() == 2u64
+        assert BatchResults.one<Person>(out, only)? == Person { id: 1i64, name: "ada" }
+        assert BatchResults.opt<Person>(out, maybe)? is .None
+        BatchResults.discard(move out)
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls[1] == sql.RecordedCall.Returning {
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(1i64), sql.text("ada")],
+        }
+    }
+}
+
+test "a returning slot is refused on a dialect without RETURNING, before the batch is queued" {
+    provide { sql.Recorder(.Mysql) } {
+        let lite: bf_transactions.Scope = Scope.at(.Mysql, sql.TxScope.Auto, .None, Transport.Direct)
+        let a: Sql = bins(1i64, "ada")?
+        let b: Sql = bins(2i64, "bob")?
+        let c: Sql = bins(3i64, "cid")?
+        let before: u64 = sql.RecorderCtrl.call_count()
+        let batch: Batch = lite.batch()
+        let all: RowsSlot<Person> = batch.returning_all<Person>(move a) ?? no_rows_slot<Person>()
+        let only: OneSlot<Person> = batch.returning_one<Person>(move b) ?? no_one_slot<Person>()
+        let maybe: OptSlot<Person> = batch.returning_opt<Person>(move c) ?? no_opt_slot<Person>()
+        assert all.index() == 999u64
+        assert only.index() == 999u64
+        assert maybe.index() == 999u64
+        assert batch.len() == 0u64
+        let refused: BatchResults = Batch.run(move batch) catch {
+            bf_transactions.Error.EmptyBatch => nothing(lite)
+            other => fail other,
+        }
+        assert refused.is_empty()
+        BatchResults.discard(move refused)
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
