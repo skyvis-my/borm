@@ -1,0 +1,183 @@
+namespace bf_integration
+
+priv fn seam_server_message(severity: str, code: str) -> pg.ServerError {
+    pg.ServerError {
+        severity: severity.clone()
+        code: code.clone()
+        message: "the server said no"
+        detail: ""
+        hint: "check the column type"
+        position: 22
+        schema: ""
+        table: ""
+        column: ""
+        constraint: ""
+    }
+}
+
+priv fn seam_request(limit: u64) -> Request fails { ScopeError, TraceError } {
+    let scope = RequestScope.checked(RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(2000000000) })?
+    Request.begin(scope, Tenancy.new("harbour-1", "tenant_ro")?,
+        TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?, limit)?
+}
+
+priv fn seam_step(label: str, sql: str, rows: u64, duration_ns: u64, at_ns: u64) -> Step fails { OrderedError } {
+    Step { label: label.clone(), plan: Ordered.parse(sql.clone())?, tenant: "harbour-1", at_ns, rows, duration_ns }
+}
+
+priv fn pick(fields: [SpanField], key: str) -> str {
+    for f in fields {
+        if f.key == key { return f.value.clone() }
+    }
+    ""
+}
+
+priv fn is_hex_text(value: str) -> bool {
+    if value.len() != 16 { return false }
+    loop (i: u64 = 0) {
+        if i >= 16 { break }
+        let c = value.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+        continue(i + 1)
+    }
+    true
+}
+
+test "the seam runs a whole request without a database" {
+    let request = seam_request(4)?
+    let steps = [
+        seam_step("notice.pending", "select state from guest_notice_outbox where deal_id=$1::uuid", 2, 4000, 1000000000)?
+        seam_step("deal.create", "insert into deals(id) values($1)", 1, 1000, 1100000000)?
+    ]
+    let out = drive(mut request, steps)?
+    assert out.len() == 3
+    assert out[0].name == "bf.statement"
+    assert out[2].name == "bf.request"
+    assert request.statements == 2
+    assert request.rows == 3
+    assert request.recorder.events.len() == 2
+    assert request.recorder.dropped == 0
+    assert pick(out[0].fields, "bf.statement") == "notice.pending"
+    assert pick(out[0].fields, "bf.statement.binds") == "1"
+    assert pick(out[0].fields, "bf.statement.rows") == "2"
+    assert pick(out[0].fields, "bf.statement.status") == "ok"
+    assert pick(out[0].fields, "bf.budget.ms") == "1000"
+    assert pick(out[1].fields, "bf.budget.ms") == "900"
+    assert pick(out[2].fields, "bf.statements") == "2"
+    assert pick(out[2].fields, "bf.tenant") == "harbour-1"
+}
+
+test "spans carry digests instead of statement text" {
+    let request = seam_request(4)?
+    let step = seam_step("notice.pending", "select state from guest_notice_outbox where deal_id=$1::uuid", 1, 900, 500000000)?
+    let span = request.note(step)?
+    let digest = pick(span.fields, "bf.statement.digest")
+    assert is_hex_text(digest)
+    assert digest != "0000000000000000"
+    for f in span.fields {
+        assert !f.value.contains("select")
+        assert !f.value.contains("guest_notice_outbox")
+        assert !f.value.contains("$1")
+        assert !f.value.contains("@")
+    }
+    let carrier = request.carrier()
+    assert carrier.fields.len() > 8
+    for f in carrier.fields {
+        assert !f.value.contains("@")
+        assert !f.value.contains("seller")
+    }
+    assert pick(carrier.fields, "bf.correlation_id") == "6f6f6f6f-0000-4000-8000-000000000001"
+}
+
+test "a cancelled request admits nothing more" {
+    let request = seam_request(4)?
+    let step = seam_step("notice.pending", "select state from guest_notice_outbox where deal_id=$1::uuid", 1, 100, 900000000)?
+    assert (try request.admit(900000000)) is .Ok(_)
+    assert request.note(step)?.name == "bf.statement"
+    assert request.statements == 1
+    assert (try request.admit(2000000000)) is .Err(Cancelled { reason: .Deadline })
+    assert !request.alive(2500000000)
+    assert request.gate.reason == .Some(.Deadline)
+    assert pick(request.carrier().fields, "bf.cancelled") == "true"
+    assert request.rows == 1
+}
+
+test "a row from another tenant stops the request" {
+    let request = seam_request(4)?
+    let plan = Ordered.parse("select state from guest_notice_outbox where deal_id=$1::uuid")?
+    let step = Step { label: "notice.pending", plan, tenant: "harbour-2", at_ns: 1 }
+    assert (try request.note(step)) is .Err(TenancyError.CrossTenant { want: "harbour-1", got: "harbour-2" })
+    assert request.statements == 0
+    assert request.recorder.events.len() == 0
+}
+
+test "notices attach to the statement that produced them" {
+    let request = seam_request(4)?
+    let plan = Ordered.parse("select state from guest_notice_outbox where deal_id=$1::uuid")?
+    let digest = statement_digest(plan.sql)
+    let step = Step {
+        label: "notice.pending"
+        plan
+        tenant: "harbour-1"
+        at_ns: 100000000
+        rows: 1
+        notices: [seam_server_message("NOTICE", "00000"), seam_server_message("WARNING", "01P01")]
+    }
+    let span = request.note(step)?
+    assert request.notices.len() == 2
+    assert request.notices[0].digest == digest
+    assert request.notices[1].digest == digest
+    assert request.worst() == .Some(Notice {
+        severity: .Warning
+        code: "01P01"
+        message: "the server said no"
+        detail: ""
+        hint: "check the column type"
+        position: 22
+        digest
+    })
+    assert pick(span.fields, "bf.notice.code") == "01P01"
+    assert pick(span.fields, "bf.notice.severity").contains("Warning")
+    assert pick(request.carrier().fields, "bf.notices") == "2"
+}
+
+test "an over-full recorder still runs the request" {
+    let request = seam_request(1)?
+    let steps = [
+        seam_step("notice.pending", "select $1", 1, 10, 0)?
+        seam_step("deal.create", "insert into deals(id) values($1)", 1, 10, 0)?
+    ]
+    let out = drive(mut request, steps)?
+    assert out.len() == 3
+    assert request.statements == 2
+    assert request.recorder.events.len() == 1
+    assert request.recorder.dropped == 1
+    assert pick(out[0].fields, "bf.statement.recorded") == "true"
+    assert pick(out[1].fields, "bf.statement.recorded") == "false"
+    assert pick(out[2].fields, "bf.dropped") == "1"
+}
+
+test "an inbound traceparent opens the same trace" {
+    let ctx = TraceContext.from_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")?
+    let scope = RequestScope.checked(RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(2000000000) })?
+    let request = Request.begin(scope, Tenancy.new("harbour-1", "tenant_ro")?, ctx, 4)?
+    let carrier = request.carrier()
+    assert carrier.name == "bf.request"
+    assert pick(carrier.fields, "trace.traceparent") == "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    assert pick(carrier.fields, "trace.sampled") == "true"
+    assert pick(carrier.fields, "trace.parent") == ""
+    assert pick(carrier.fields, "bf.cancelled") == "false"
+    assert pick(carrier.fields, "bf.role") == "tenant_ro"
+    assert request.alive(1000000000)
+    let step = seam_step("notice.pending", "select $1", 1, 5, 1000000000)?
+    let span = request.note(step)?
+    assert pick(span.fields, "trace.id") == "0af7651916cd43dd8448eb211c80319c"
+    assert pick(span.fields, "trace.span") == "b7ad6b7169203331"
+}
+
+test "mismatched request and role tenants are refused before any statement" {
+    let r = seam_request(1)?
+    let wrong = Tenancy.new("harbour-2", "tenant_ro")?
+    let result = try Request.begin(r.scope, wrong, r.ctx, 1)
+    assert result is .Err(.OutOfScope { .. })
+}

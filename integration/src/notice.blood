@@ -1,0 +1,187 @@
+namespace bf_integration
+
+/// Notice failures.
+@derive(Eq, Show)
+pub enum NoticeError {
+    BadColumns { want: u64, got: u64 }
+    UnknownState { state: str }
+    MissingColumn { column: str }
+    BadChannel { channel: str }
+    BadSide { side: str }
+}
+
+/// Server message severity, from the `S` field PostgreSQL sends.
+@derive(Eq, Show)
+pub enum Severity {
+    Debug
+    Log
+    Info
+    Notice
+    Warning
+    Error
+    Fatal
+    Panic
+    Other { text: str }
+}
+
+/// Map the server's severity text. Anything unrecognised stays `Other` so a future server cannot
+/// silently downgrade a message.
+pub fn severity_of(text: str) -> Severity {
+    if text == "DEBUG" { return .Debug }
+    if text == "LOG" { return .Log }
+    if text == "INFO" { return .Info }
+    if text == "NOTICE" { return .Notice }
+    if text == "WARNING" { return .Warning }
+    if text == "ERROR" { return .Error }
+    if text == "FATAL" { return .Fatal }
+    if text == "PANIC" { return .Panic }
+    .Other { text: text.clone() }
+}
+
+/// Ordering used to pick the worst message attached to a statement.
+pub fn Severity.rank(s: Severity) -> u64 {
+    match s {
+        .Debug => 0
+        .Log => 1
+        .Info => 2
+        .Notice => 3
+        .Warning => 4
+        .Error => 5
+        .Fatal => 6
+        .Panic => 7
+        .Other { .. } => 4
+    }
+}
+
+/// Messages that arrive beside a statement that still succeeded.
+pub fn Severity.is_informational(s: Severity) -> bool {
+    Severity.rank(s) <= Severity.rank(.Warning)
+}
+
+/// A server message captured while a statement ran, keyed to that statement's digest.
+@derive(Eq, Show)
+pub struct Notice {
+    pub severity: Severity
+    pub code: str
+    pub message: str
+    pub detail: str
+    pub hint: str
+    pub position: u64
+    pub digest: u64
+}
+
+/// Take the server's notice or error fields into the typed form. `digest` ties the message to the
+/// statement that produced it without storing the statement.
+pub fn notice_of(from: pg.ServerError, digest: u64) -> Notice {
+    Notice {
+        severity: severity_of(from.severity)
+        code: from.code.clone()
+        message: from.message.clone()
+        detail: from.detail.clone()
+        hint: from.hint.clone()
+        position: from.position.to_u64()
+        digest
+    }
+}
+
+/// The worst message in a drained batch, or `.None` when the batch is empty.
+pub fn worst_of(notices: [Notice]) -> Option<Notice> {
+    if notices.is_empty() { return .None }
+    let best: u64 = 0
+    loop (i: u64 = 1) {
+        if i >= notices.len() { break .Some(notices[best].clone()) }
+        if Severity.rank(notices[i].severity) > Severity.rank(notices[best].severity) { best = i }
+        continue(i + 1)
+    }
+}
+
+/// Column order the guest notice projection must return: state, reason, destination, message,
+/// failures. SkyConnect's outbox keeps these five facts separate, so the order is the contract.
+pub const NOTICE_COLUMNS: u64 = 5
+
+/// Ordered projection for the notice a guest should see for one deal revision and side.
+pub fn outbox_plan() -> Ordered fails { OrderedError } {
+    Ordered.parse(move outbox_sql())?
+}
+
+pub fn outbox_sql() -> str {
+    std.text.join([
+        "select o.state, o.reason, d.destination, d.message, coalesce(r.failures, 0)",
+        "from guest_notice_outbox o",
+        "left join guest_notice_deliveries d on d.deal_id = o.deal_id and d.revision = o.revision and d.side = o.side",
+        "left join guest_notice_retries r on r.deal_id = o.deal_id and r.revision = o.revision and r.side = o.side",
+        "where o.deal_id = $1::uuid and o.revision = $2::integer and o.side = $3"
+    ], " ")
+}
+
+/// Ordered binds for `outbox_plan`.
+pub fn outbox_binds(deal_id: str, revision: u64, side: str) -> Vec<Option<str>> fails { NoticeError } {
+    if side != "buyer" && side != "seller" { fail .BadSide { side: side.clone() } }
+    [.Some(deal_id.clone()), .Some(std.text.show(revision)), .Some(side.clone())]
+}
+
+/// The notice a guest is owed for one deal revision.
+@derive(Eq, Show)
+pub enum GuestNotice {
+    Queued
+    Delivered { destination: str, message: str }
+    Suppressed { reason: str }
+    Retrying { failures: u64 }
+    DeadLettered { failures: u64, reason: str }
+    Absent
+}
+
+/// Decode the positional row `outbox_plan` returns. An unknown state is refused instead of being
+/// reported as delivered, and a missing text column is an error rather than an empty message.
+pub fn GuestNotice.decode(row: [Option<str>]) -> GuestNotice fails { NoticeError } {
+    if row.len() != NOTICE_COLUMNS { fail .BadColumns { want: NOTICE_COLUMNS, got: row.len() } }
+    let state = if row[0] is .Some(text) {
+        text.clone()
+    } else {
+        return .Absent
+    }
+    let reason = if row[1] is .Some(text) { text.clone() } else { "" }
+    let failures = if row[4] is .Some(count) {
+        std.num.parse_u64(count) ?? 0
+    } else {
+        0
+    }
+    if state == "queued" {
+        if failures > 0 { return .Retrying { failures } }
+        return .Queued
+    }
+    if state == "delivered" {
+        let destination = if row[2] is .Some(text) {
+            text.clone()
+        } else {
+            fail .MissingColumn { column: "destination" }
+        }
+        let message = if row[3] is .Some(text) {
+            text.clone()
+        } else {
+            fail .MissingColumn { column: "message" }
+        }
+        return .Delivered { destination, message }
+    }
+    if state == "suppressed" {
+        if failures > 0 { return .DeadLettered { failures, reason: reason.clone() } }
+        return .Suppressed { reason: reason.clone() }
+    }
+    fail .UnknownState { state }
+}
+
+/// LISTEN channels the harness may use. Channels are not parameterizable, so the name is checked
+/// character by character before it reaches statement text.
+pub fn check_channel(channel: str) -> () fails { NoticeError } {
+    let n = channel.len()
+    if n == 0 || n > 63 { fail .BadChannel { channel: channel.clone() } }
+    let first = channel.byte(0)
+    if !((first >= 'a' && first <= 'z') || first == '_') { fail .BadChannel { channel: channel.clone() } }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = channel.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { fail .BadChannel { channel: channel.clone() } }
+        continue(i + 1)
+    }
+}

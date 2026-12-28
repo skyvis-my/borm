@@ -1,0 +1,321 @@
+namespace bf_integration
+
+/// Largest bind count the PostgreSQL extended-query protocol accepts.
+pub const MAX_BINDS: u64 = 65535
+
+/// Failures raised while planning or binding an ordered statement. Declared `affine` in
+/// `blood-lint.json`: a plan error travels to the caller that reports it, it is never duplicated.
+@derive(Eq, Show)
+pub enum OrderedError {
+    Empty
+    TrailingDollar { at: u64 }
+    BadPlaceholder { at: u64 }
+    ZeroIndex { at: u64 }
+    IndexLimit { at: u64, index: u64 }
+    OutOfOrder { at: u64, index: u64, expected: u64 }
+    Arity { want: u64, got: u64 }
+    NulParameter { index: u64 }
+    Unterminated { at: u64 }
+}
+
+/// One `$n` occurrence, recorded in the order it appears in the SQL text.
+@derive(Copy, Eq, Show)
+pub struct Placeholder {
+    pub at: u64
+    pub index: u64
+}
+
+/// SQL text plus the ordered `$1`, `$2`, ... bind plan its placeholders imply.
+///
+/// Numbering must be dense and first appear in ascending order, which is the shape SkyConnect's
+/// `sky.db.query(sql, Vec<str>)` calls assume: the nth supplied parameter fills `$n`. A
+/// placeholder may repeat, as in a multi-row `values` list.
+pub struct Ordered {
+    pub sql: str
+    pub placeholders: Vec<Placeholder>
+    pub arity: u64
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_tag_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Skip a single-quoted literal or double-quoted identifier opened at `start`, honouring the
+/// doubled-quote escape.
+priv fn skip_delimited(sql: str, start: u64, quote: u8) -> u64 fails { OrderedError } {
+    let n = sql.len()
+    let i = start + 1
+    while i < n {
+        if sql.byte(i) == quote {
+            if i + 1 < n && sql.byte(i + 1) == quote {
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        i += 1
+    }
+    fail .Unterminated { at: start }
+}
+
+priv fn skip_line_comment(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start + 2
+    while i < n && sql.byte(i) != '\n' {
+        i += 1
+    }
+    if i < n { i + 1 } else { i }
+}
+
+/// Skip a `/* */` comment. PostgreSQL nests block comments, so depth is tracked.
+priv fn skip_block_comment(sql: str, start: u64) -> u64 fails { OrderedError } {
+    let n = sql.len()
+    let depth: u64 = 1
+    let i = start + 2
+    while i < n {
+        if sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/' {
+            depth -= 1
+            if depth == 0 { return i + 2 }
+            i += 2
+            continue
+        }
+        if sql.byte(i) == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    fail .Unterminated { at: start }
+}
+
+priv fn tag_matches(sql: str, open: u64, len: u64, at: u64) -> bool {
+    let n = sql.len()
+    if at + len > n { return false }
+    loop (k: u64 = 0) {
+        if k >= len { break true }
+        if sql.byte(open + k) != sql.byte(at + k) { break false }
+        continue(k + 1)
+    }
+}
+
+/// End offset just past a `$tag$ ... $tag$` body opened at `start`. `.None` means the `$` is not
+/// an opener, so the caller reads a placeholder instead.
+priv fn skip_dollar_quote(sql: str, start: u64) -> Option<u64> fails { OrderedError } {
+    let n = sql.len()
+    let j = start + 1
+    while j < n && is_tag_byte(sql.byte(j)) {
+        j += 1
+    }
+    if j >= n || sql.byte(j) != '$' { return .None }
+    let tag_len = j - start + 1
+    let k = j + 1
+    while k + tag_len <= n {
+        if sql.byte(k) == '$' && tag_matches(sql, start, tag_len, k) { return .Some(k + tag_len) }
+        k += 1
+    }
+    fail .Unterminated { at: start }
+}
+
+/// Read the bind plan for `sql`: every placeholder in appearance order, checked for the dense
+/// ascending numbering the ordered contract requires.
+pub fn Ordered.parse(move sql: str) -> Ordered fails { OrderedError } {
+    if sql.is_empty() { fail .Empty }
+    let n = sql.len()
+    let marks: Vec<Placeholder> = []
+    let arity: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        if c == '\'' || c == '"' {
+            i = skip_delimited(sql, i, c)?
+            continue
+        }
+        if c == '-' {
+            if i + 1 < n && sql.byte(i + 1) == '-' {
+                i = skip_line_comment(sql, i)
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i = skip_block_comment(sql, i)?
+            continue
+        }
+        if c == '$' {
+            let quoted = skip_dollar_quote(sql, i)?
+            if quoted is .Some(end) {
+                i = end
+                continue
+            }
+            let j = i + 1
+            let index: u64 = 0
+            let digits: u64 = 0
+            while j < n && is_digit(sql.byte(j)) {
+                index = index * 10 + (sql.byte(j) - '0').to_u64()
+                digits += 1
+                j += 1
+            }
+            if digits == 0 {
+                if j >= n { fail .TrailingDollar { at: i } }
+                fail .BadPlaceholder { at: i }
+            }
+            if index == 0 { fail .ZeroIndex { at: i } }
+            if index > MAX_BINDS { fail .IndexLimit { at: i, index } }
+            if index > arity {
+                if index != arity + 1 {
+                    fail .OutOfOrder { at: i, index, expected: arity + 1 }
+                }
+                arity = index
+            }
+            marks.push(Placeholder { at: i, index })
+            i = j
+            continue
+        }
+        i += 1
+    }
+    Ordered { sql: move sql, placeholders: move marks, arity }
+}
+
+/// Positional PostgreSQL parameters: `.None` sends SQL NULL, every value is text format, and an
+/// embedded NUL is rejected before it reaches the wire.
+pub fn Ordered.bind(o: Ordered, params: [Option<str>]) -> Vec<pg.Param> fails { OrderedError } {
+    if params.len() != o.arity { fail .Arity { want: o.arity, got: params.len() } }
+    let bound: Vec<pg.Param> = Vec.with_capacity(params.len())
+    for k in 0..params.len() {
+        if params[k] is .Some(value) {
+            let bytes: [u8] = value
+            for byte in bytes {
+                if byte == 0 { fail .NulParameter { index: k + 1 } }
+            }
+            bound.push(pg.Param.text(value))
+        } else {
+            bound.push(pg.Param.null())
+        }
+    }
+    bound
+}
+
+/// SkyConnect's exact baseline: every parameter is a non-null text value supplied in `$n` order.
+pub fn Ordered.bind_text(o: Ordered, params: [str]) -> Vec<pg.Param> fails { OrderedError } {
+    let values: Vec<Option<str>> = Vec.with_capacity(params.len())
+    for value in params {
+        values.push(.Some(value.clone()))
+    }
+    Ordered.bind(o, values.view_of())?
+}
+
+/// How many times each `$n` is used, indexed from zero.
+pub fn Ordered.uses(o: Ordered) -> Vec<u64> {
+    let counts = Vec.filled<u64>(o.arity, 0)
+    for mark in o.placeholders {
+        counts[mark.index - 1] += 1
+    }
+    counts
+}
+
+/// Stable 64-bit statement identity for trace attributes. Whitespace runs collapse to one space,
+/// quoted literals and dollar-quoted bodies mask to `?`, comments drop, and unquoted text folds to
+/// lower case. No bound value contributes, so a digest is safe to record.
+pub fn digest_sql(sql: str) -> u64 fails { OrderedError } {
+    let n = sql.len()
+    let hash: u64 = 14695981039346656037
+    let seen_space: bool = true
+    let prev_ident: bool = false
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        if c == '\'' {
+            hash = mix(hash, '?')
+            i = skip_delimited(sql, i, c)?
+            seen_space = false
+            prev_ident = false
+            continue
+        }
+        if c == '"' {
+            let closed = skip_delimited(sql, i, '"')?
+            hash = mix_str(hash, sql[i..closed])
+            i = closed
+            seen_space = false
+            prev_ident = false
+            continue
+        }
+        if c == '$' {
+            let quoted = skip_dollar_quote(sql, i)?
+            if quoted is .Some(end) {
+                hash = mix(hash, '?')
+                i = end
+                seen_space = false
+                prev_ident = false
+                continue
+            }
+            hash = mix(hash, '$')
+            i += 1
+            seen_space = false
+            prev_ident = true
+            continue
+        }
+        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i = skip_line_comment(sql, i)
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i = skip_block_comment(sql, i)?
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !seen_space {
+                hash = mix(hash, ' ')
+                seen_space = true
+                prev_ident = false
+            }
+            i += 1
+            continue
+        }
+        if is_digit(c) && !prev_ident {
+            while i < n && is_digit(sql.byte(i)) {
+                i += 1
+            }
+            hash = mix(hash, '#')
+            seen_space = false
+            prev_ident = false
+            continue
+        }
+        hash = mix(hash, c)
+        seen_space = false
+        prev_ident = is_ident_byte(c)
+        i += 1
+    }
+    hash
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_'
+}
+
+priv fn fold_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    c
+}
+
+@overflow(wrap)
+priv fn mix(hash: u64, c: u8) -> u64 {
+    let folded = (hash ^ fold_byte(c).to_u64()) * 1099511628211
+    folded
+}
+
+@overflow(wrap)
+priv fn mix_str(hash: u64, s: str) -> u64 {
+    let acc = hash
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break acc }
+        acc = (acc ^ s.byte(i).to_u64()) * 1099511628211
+        continue(i + 1)
+    }
+}

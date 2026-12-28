@@ -1,0 +1,151 @@
+namespace bf_integration
+
+/// Trace failures.
+@derive(Eq, Show)
+pub enum TraceError {
+    BadLength { field: str, want: u64, got: u64 }
+    NonHex { field: str, at: u64 }
+    BadVersion { version: str }
+    BadFlags { flags: str }
+    MalformedTraceparent
+}
+
+/// Outcome of one traced statement. Only the SQLSTATE travels, never SQL text or bound values.
+@derive(Eq, Show)
+pub enum TraceStatus {
+    Ok
+    Rejected
+    Failed { code: str }
+    Cancelled
+}
+
+/// Counters and timing for a finished statement.
+@derive(Copy, Eq, Show)
+pub struct StatementOutcome {
+    pub rows: u64 = 0
+    pub duration_ns: u64 = 0
+    pub ok: bool = true
+}
+
+/// What one statement contributes to a trace.
+pub struct StatementTrace {
+    pub label: str
+    pub digest: u64
+    pub binds: u64
+    pub rows: u64
+    pub duration_ns: u64
+    pub status: TraceStatus
+    pub trace_id: str
+    pub span_id: str
+    pub tenant: str
+}
+
+/// W3C trace ids, held as validated lowercase hex.
+pub struct TraceContext {
+    pub trace_id: str
+    pub span_id: str
+    pub parent_id: str
+    pub sampled: bool
+}
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+priv fn check_hex(value: str, field: str, want: u64) -> () fails { TraceError } {
+    let n = value.len()
+    if n != want { fail .BadLength { field: field.clone(), want, got: n } }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if !is_hex(value.byte(i)) { fail .NonHex { field: field.clone(), at: i } }
+        continue(i + 1)
+    }
+}
+
+/// Root context for an inbound request. `parent_id` stays empty until a child is derived.
+pub fn TraceContext.root(trace_id: str, span_id: str, sampled: bool) -> TraceContext fails { TraceError } {
+    check_hex(trace_id, "trace_id", 32)?
+    check_hex(span_id, "span_id", 16)?
+    TraceContext { trace_id: trace_id.clone(), span_id: span_id.clone(), parent_id: "", sampled }
+}
+
+/// Same trace, new span, with the current span recorded as the parent.
+pub fn TraceContext.child(ctx: TraceContext, span_id: str) -> TraceContext fails { TraceError } {
+    check_hex(span_id, "span_id", 16)?
+    TraceContext {
+        trace_id: ctx.trace_id.clone()
+        span_id: span_id.clone()
+        parent_id: ctx.span_id.clone()
+        sampled: ctx.sampled
+    }
+}
+
+/// `traceparent` header value for forwarding to another service.
+pub fn TraceContext.to_traceparent(ctx: TraceContext) -> str {
+    let flags = if ctx.sampled { "01" } else { "00" }
+    std.text.join(["00-", ctx.trace_id.clone(), "-", ctx.span_id.clone(), "-", flags], "")
+}
+
+/// Parse an inbound `traceparent`. Unknown versions and extra fields are refused rather than
+/// guessed at, so a request cannot smuggle an unvalidated id into a span.
+pub fn TraceContext.from_traceparent(text: str) -> TraceContext fails { TraceError } {
+    let parts = text.split("-")
+    if parts.len() != 4 { fail .MalformedTraceparent }
+    if parts[0] != "00" { fail .BadVersion { version: parts[0].clone() } }
+    check_hex(parts[1], "trace_id", 32)?
+    check_hex(parts[2], "span_id", 16)?
+    let flags = parts[3]
+    if flags != "00" && flags != "01" { fail .BadFlags { flags: flags.clone() } }
+    TraceContext { trace_id: parts[1].clone(), span_id: parts[2].clone(), parent_id: "", sampled: flags == "01" }
+}
+
+/// Record for a finished statement. `digest` comes from the ordered plan, so no SQL text is stored.
+pub fn StatementTrace.new(label: str, plan: Ordered, tenant: str, ctx: TraceContext, outcome: StatementOutcome, status: TraceStatus) -> StatementTrace {
+    StatementTrace {
+        label: label.clone()
+        digest: statement_digest(plan.sql)
+        binds: plan.arity
+        rows: outcome.rows
+        duration_ns: outcome.duration_ns
+        status: status.clone()
+        trace_id: ctx.trace_id.clone()
+        span_id: ctx.span_id.clone()
+        tenant: tenant.clone()
+    }
+}
+
+/// Digest of an ordered statement, ignoring literal bytes in the same way `digest_sql` does.
+pub fn statement_digest(sql: str) -> u64 {
+    digest_sql(sql) ?? 0
+}
+
+/// Bounded trace recorder. A value the caller owns: no global sink, no background task, and a
+/// request that overflows the limit keeps running with the excess counted.
+pub struct Recorder {
+    pub events: Vec<StatementTrace>
+    pub limit: u64
+    pub dropped: u64
+}
+
+pub fn Recorder.new(limit: u64) -> Recorder {
+    Recorder { events: [], limit, dropped: 0 }
+}
+
+/// Keep the record unless the limit is reached, reporting whether it was stored.
+pub fn Recorder.record(mut r: Recorder, move event: StatementTrace) -> bool {
+    if r.events.len() >= r.limit {
+        r.dropped += 1
+        return false
+    }
+    r.events.push(move event)
+    true
+}
+
+/// Statements recorded for one trace id.
+pub fn Recorder.for_trace(r: Recorder, trace_id: str) -> u64 {
+    let hits: u64 = 0
+    for event in r.events {
+        if event.trace_id == trace_id { hits += 1 }
+    }
+    hits
+}

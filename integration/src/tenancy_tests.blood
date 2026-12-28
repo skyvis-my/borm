@@ -1,0 +1,63 @@
+namespace bf_integration
+
+test "tenant predicate keeps the value as an ordered bind" {
+    let tenancy = Tenancy.new("harbour-1", "tenant_ro")?
+    let clause = tenancy.predicate("tenant_id", 1)?
+    assert clause == "tenant_id=$1"
+    assert !clause.contains("harbour-1")
+    let plan = Ordered.parse(move "select id from deals where $1 = 1")?
+    assert plan.arity == 1
+}
+
+test "tenant predicate refuses anything that is not a bare identifier" {
+    let tenancy = Tenancy.new("harbour-1", "tenant_ro")?
+    assert (try tenancy.predicate("tenant_id; drop table deals", 1)) is .Err(.BadIdentifier { .. })
+    assert (try tenancy.predicate("TenantId", 1)) is .Err(.BadIdentifier { .. })
+    assert (try tenancy.predicate("", 1)) is .Err(.BadIdentifier { .. })
+    assert (try tenancy.predicate("tenant_id--", 1)) is .Err(.BadIdentifier { .. })
+    assert (try tenancy.predicate("tenant_id", 9223372036854775807)) is .Ok(_)
+}
+
+test "roles are constrained because set role takes no parameter" {
+    assert (try check_role("tenant_ro")) is .Ok(_)
+    assert (try check_role("a_b-c.d$1")) is .Ok(_)
+    assert (try check_role("ro; drop role admin")) is .Err(.BadByte { field: "role", .. })
+    assert (try check_role("\"reader\"")) is .Err(.BadByte { field: "role", .. })
+    assert (try check_role("")) is .Err(.Missing { field: "role", .. })
+    assert (try check_role("1tenant")) is .Err(.BadByte { field: "role", .. })
+    let filler: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i > 8 { break }
+        filler.push("abcdefgh")
+        continue(i + 1)
+    }
+    assert (try check_role(std.text.join(filler, ""))) is .Err(.TooLong { field: "role", limit: 63, .. })
+}
+
+test "set role emits only a validated identifier" {
+    let tenancy = Tenancy.new("harbour-1", "tenant_ro")?
+    let emitted = tenancy.set_role()?
+    assert emitted == "set local role \"tenant_ro\""
+    assert emitted.contains("tenant_ro")
+    assert !emitted.contains(";")
+    assert !emitted.contains("--")
+    assert !emitted.contains("$1")
+    assert (try Tenancy.new("harbour-1", "ro' or 1=1")) is .Err(.BadByte { field: "role", .. })
+    assert (try Tenancy.new("harbour-1", "ro\" or 1=1")) is .Err(.BadByte { field: "role", .. })
+}
+
+test "tenancy refuses a row from another tenant" {
+    let tenancy = Tenancy.new("harbour-1", "tenant_ro")?
+    assert tenancy.allows("harbour-1")
+    assert !tenancy.allows("harbour-2")
+    assert (try tenancy.assert_allows("harbour-2")) is .Err(.CrossTenant { want: "harbour-1", got: "harbour-2" })
+    assert (try tenancy.assert_allows("harbour-1")) is .Ok(_)
+}
+
+test "tenancy reuses scope value rules for the tenant" {
+    assert (try Tenancy.new("", "tenant_ro")) is .Err(.Missing { field: "tenant", .. })
+    assert (try check_role("ro")) is .Ok(_)
+    let tab: str = std.text.from_utf8([97, 9, 98])?
+    assert (try Tenancy.new(tab, "tenant_ro")) is .Err(.BadByte { field: "tenant", at: 1, .. })
+    assert (try Tenancy.new("harbour-1", "bad role")) is .Err(.BadByte { field: "role", .. })
+}

@@ -1,0 +1,207 @@
+namespace host_probe
+
+/// Run only through tools/with-postgres against synthetic disposable data.
+pub fn main() fails { bf_integration.DbError, bf_integration.OrderedError, bf_integration.ScopeError, bf_integration.TenancyError, bf_integration.NoticeError, pg.Error, NotFound, bf_select.Error } {
+    // create, read, update and delete through the ordered path
+    assert bf_integration.CrudPlans.build()?.insert.arity == 4
+    provide { std.sys.Host } {
+        let endpoint = std.os.env("BLOODFLOW_TEST_URL")?
+        let db = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move db)
+        bf_integration.install_schema(mut db)?
+        let plans = bf_integration.CrudPlans.build()?
+        let seen = bf_integration.crud_pass(mut db, plans, "6f6f6f6f-0000-4000-8000-000000000001", "harbour-1")?
+        assert seen == ["harbour walk", "draft", "harbour walk (amended)", "1"]
+        assert db.take_notices().is_empty()
+        assert db.statements == 8
+    }
+    // one bind list feeds two rows and the complex statement runs
+    assert bf_integration.CrudPlans.build()?.outbox.placeholders.len() == 10
+    provide { std.sys.Host } {
+        let endpoint = std.os.env("BLOODFLOW_TEST_URL")?
+        let db = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move db)
+        bf_integration.install_schema(mut db)?
+        let plans = bf_integration.CrudPlans.build()?
+        let deal = "6f6f6f6f-0000-4000-8000-000000000002"
+        let draft = "{\"status\":\"draft\",\"side\":\"both\"}"
+        let only = "{\"status\":\"draft\"}"
+        assert db.plan_exec(plans.insert, [deal.clone(), "harbour-1", "harbour walk", draft])? == 1
+        assert db.plan_exec(plans.outbox, [deal.clone(), "1", "sms:+6580000000", "your documents are ready", "queued", "2", "email:seller@harbour.example.test"])? == 2
+        // The builder and handwritten baseline must agree on this connection.
+        let generated = bf_select.Select.new(bf_select.row2(
+            bf_select.column<str>("title"), bf_select.column<str>("tenant_id")
+        )).from_table("bf_deal")
+            .r#where(bf_select.compare(bf_select.column<str>("id"), .Eq, .Text(deal.clone())))
+            .r#where(bf_select.compare(bf_select.column<str>("tenant_id"), .Eq, .Text("harbour-1")))
+            .render(.Postgres)?
+        let params = Vec.new<str>()
+        for value in generated.binds {
+            let .Text(text) = value else { fail bf_integration.DbError.Parameter }
+            params.push(text.clone())
+        }
+        let ordered = bf_integration.Ordered.parse(generated.sql.clone())?
+        let actual = db.plan_query(ordered, params)?
+        let baseline = db.plan_query(plans.select, [deal.clone(), "harbour-1"])?
+        assert actual.len() == 1
+        assert actual[0][0] == baseline[0][0]
+        assert actual[0][1] == baseline[0][2]
+        let rows = db.plan_query(plans.complex, ["queued", "3", deal.clone(), only, "harbour-1", "side"])?
+        assert rows.len() == 2
+        assert rows[0][0] == .Some("harbour walk")
+        assert rows[0][1] == .Some("draft")
+        assert rows[0][2] == .Some("1")
+        assert rows[0][3] == .Some("sms:+6580000000")
+        assert rows[0][4] == .Some("0")
+        assert rows[0][5] == .Some("1")
+        assert rows[1][2] == .Some("2")
+        assert rows[1][3] == .Some("email:seller@harbour.example.test")
+    }
+    // the guest notice projection decodes queued, delivered and dead-lettered
+    assert bf_integration.NOTICE_COLUMNS == 5
+    provide { std.sys.Host } {
+        let endpoint = std.os.env("BLOODFLOW_TEST_URL")?
+        let db = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move db)
+        bf_integration.install_guest_schema(mut db)?
+        let plans = bf_integration.GuestPlans.build()?
+        let deal = "6f6f6f6f-0000-4000-8000-000000000003"
+        let seen = bf_integration.guest_notice_pass(mut db, plans, deal, "buyer")?
+        assert seen == [
+            bf_integration.GuestNotice.Queued
+            bf_integration.GuestNotice.Delivered { destination: "sms:+6580000000", message: "your documents are ready" }
+            bf_integration.GuestNotice.DeadLettered { failures: 5, reason: "opt_out" }
+        ]
+        db.plan_exec(plans.pending, [deal.clone(), "1", "buyer"])?
+        let row = bf_integration.peek_notice(mut db, plans.outbox, deal, "1", "buyer")?
+        let refused = try { bf_integration.GuestNotice.decode(row)? }
+        assert refused is .Err(bf_integration.NoticeError.UnknownState { state: "pending" })
+    }
+    // one request scope installs, reads back and rolls back
+    assert bf_integration.ScopePlan.build()?.install.arity == 8
+    provide { std.sys.Host } {
+        let endpoint = std.os.env("BLOODFLOW_TEST_URL")?
+        let db = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move db)
+        let original = db.query("select current_user", [])?
+        bf_integration.install_schema(mut db)?
+        let plan = bf_integration.ScopePlan.build()?
+        let scope = bf_integration.RequestScope.checked(bf_integration.RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(2000000000) })?
+        let tenancy = bf_integration.Tenancy.new("harbour-1", "bf_tenant_ro")?
+        db.begin()?
+        db.script("CREATE ROLE bf_tenant_ro NOLOGIN; CREATE TABLE bf_scoped (tenant_id text, label text); INSERT INTO bf_scoped VALUES ('harbour-1','visible'),('harbour-2','hidden'); ALTER TABLE bf_scoped ENABLE ROW LEVEL SECURITY; CREATE POLICY bf_scope ON bf_scoped FOR SELECT USING (tenant_id = current_setting('app.tenant_id', true)); GRANT SELECT ON bf_scoped TO bf_tenant_ro")?
+        let installed = db.binds(plan.install, plan.install.bind(plan.installs(scope))?)?
+        assert installed.len() == 1
+        let back = db.binds(plan.verify, plan.verify.bind(plan.verifies())?)?
+        plan.assert_matches(back[0], scope)?
+        let clause = tenancy.predicate("tenant_id", 1)?
+        assert clause == "tenant_id=$1"
+        let guarded_sql = std.text.join(["select count(*) from bf_deal where", clause], " ")
+        let guarded = db.query(guarded_sql, ["harbour-1"])?
+        assert guarded[0][0] == .Some("0")
+        let who = db.assume_role(tenancy)?
+        assert who == "bf_tenant_ro"
+        let visible = db.query("SELECT label FROM bf_scoped", [])?
+        assert visible.len() == 1
+        assert visible[0][0] == .Some("visible")
+        let hidden = db.query("SELECT label FROM bf_scoped WHERE tenant_id=$1", ["harbour-2"])?
+        assert hidden.is_empty()
+        db.rollback()?
+        // Transaction-local settings and role both unwind; an unset GUC reads back as empty text.
+        let outside = db.query("select current_user, current_setting('app.tenant_id', true)", [])?
+        assert outside[0][0] == original[0][0]
+        assert outside[0][1] == .Some("")
+    }
+    // the server sends typed notices beside statements that succeeded
+    assert bf_integration.severity_of("WARNING") == .Warning
+    provide { std.sys.Host } {
+        let endpoint = std.os.env("BLOODFLOW_TEST_URL")?
+        let db = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move db)
+        let noisy = r#"do $$ begin raise notice 'parity %', 1; raise warning 'check the column type'; end $$"#
+        db.script(noisy)?
+        let notes = db.take_notices()
+        assert notes.len() == 2
+        assert notes[0].severity == .Notice
+        assert notes[0].message == "parity 1"
+        assert notes[0].digest == bf_integration.statement_digest(noisy)
+        assert notes[1].severity == .Warning
+        assert notes[1].code == "01000"
+        assert notes[1].digest == notes[0].digest
+        assert db.worst_notice() == .None
+        bf_integration.check_channel("bf_notice")?
+        db.script(r#"listen bf_notice"#)?
+        let sent = db.query("select pg_notify($1::text, $2::text)", ["bf_notice", "ping"])?
+        assert sent[0][0] == .Some("")
+        let events = db.notifications()
+        assert events.len() == 1
+        assert events[0].channel == "bf_notice"
+        assert events[0].payload == "ping"
+        assert events[0].pid == db.pid()
+        assert db.notifications().is_empty()
+    }
+    // statement timeout interrupts the query and the session survives
+    assert bf_integration.cancel_plan()?.arity == 1
+    provide { std.sys.Host } {
+        let endpoint = std.os.env("BLOODFLOW_TEST_URL")?
+        let db = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move db)
+        let plan = bf_integration.ScopePlan.build()?
+        db.begin()?
+        db.binds(plan.timeout, plan.timeout.bind(plan.times_out(150)?)?)?
+        let slow = try { db.query("select pg_sleep(5)", [])? }
+        if slow is .Err(error) {
+            assert error == bf_integration.DbError.Server("57014")
+        } else {
+            assert false
+        }
+        db.rollback()?
+        let after = db.query("select $1::integer + 1", ["41"])?
+        assert after[0][0] == .Some("42")
+        let cancel = bf_integration.cancel_plan()?
+        let supervisor = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move supervisor)
+        assert supervisor.cancel(cancel, db.pid())?
+        assert supervisor.statements == 1
+    }
+    // bad parameters and server failures keep the baseline error shape
+    assert bf_integration.CrudPlans.build()?.select.arity == 2
+    provide { std.sys.Host } {
+        let endpoint = std.os.env("BLOODFLOW_TEST_URL")?
+        let db = bf_integration.connect(endpoint)?
+        defer bf_integration.close(move db)
+        let plans = bf_integration.CrudPlans.build()?
+        bf_integration.install_schema(mut db)?
+        let spent = db.statements
+        let nul = try { db.exec("select $1", ["begin\0end"])? }
+        assert nul is .Err(bf_integration.DbError.Parameter)
+        let short = try { db.plan_query(plans.select, ["only-one"])? }
+        assert short is .Err(bf_integration.DbError.Parameter)
+        assert db.statements == spent
+        let missing = try { db.query("select * from bf_no_such_table", [])? }
+        assert missing is .Err(bf_integration.DbError.Server("42P01"))
+        let broken = try { db.query("select 1 from where", [])? }
+        assert broken is .Err(bf_integration.DbError.Server("42601"))
+        let divided = try { db.query("select 1/0", [])? }
+        assert divided is .Err(bf_integration.DbError.Server("22012"))
+        let deal = "6f6f6f6f-0000-4000-8000-000000000004"
+        let draft = "{\"status\":\"draft\"}"
+        assert db.plan_exec(plans.insert, [deal.clone(), "harbour-1", "first", draft.clone()])? == 1
+        let clash = try { db.plan_exec(plans.insert, [deal.clone(), "harbour-1", "again", draft.clone()])? }
+        assert clash is .Err(bf_integration.DbError.Server("23505"))
+        let escaped = db.query("select $1", ["quote ' and \" double \" and backslash \\ end"])?
+        assert escaped[0][0] == .Some("quote ' and \" double \" and backslash \\ end")
+        let commit = try { db.commit()? }
+        assert commit is .Err(bf_integration.DbError.Transaction)
+        db.begin()?
+        let twice = try { db.begin()? }
+        assert twice is .Err(bf_integration.DbError.Transaction)
+        db.rollback()?
+        let idle = try { db.rollback()? }
+        assert idle is .Ok(_)
+        // `exec` reports the command-tag count, so a select returns its row count, never negative.
+        assert db.exec("select 1", [])? == 1
+        assert db.exec("select 1 where false", [])? == 0
+        assert db.is_open()
+    }
+}

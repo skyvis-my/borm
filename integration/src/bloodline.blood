@@ -1,0 +1,192 @@
+namespace bf_integration
+
+// Optional host seam.
+//
+// Bloodflow is independent of Bloodline, and this package takes no Bloodline dependency: nothing
+// here imports a Bloodline type or calls into a Bloodline runtime. What it does provide is the
+// shape such an integration needs — one value that carries the request scope, the tenancy guard,
+// the trace context, the cancellation gate, the notice buffer and the statement recorder, plus the
+// four calls a host makes around it. A Bloodline binding, an HTTP middleware stack, or a test can
+// drive the same functions in the same order, which is why `drive` below is a synthetic stand-in
+// runtime rather than an adapter: it proves the seam is enough to run a request without a
+// database, and the real wiring stays in the host that owns the dependency.
+
+/// Flat key/value pair a host forwards to its exporter. Values are text so any sink can carry them
+/// without a shared schema.
+@derive(Eq, Show)
+pub struct SpanField {
+    pub key: str
+    pub value: str
+}
+
+/// One exportable record: the request itself, or one statement.
+@derive(Eq, Show)
+pub struct Span {
+    pub name: str
+    pub fields: Vec<SpanField>
+}
+
+/// A statement the host ran inside a request. `plan` is prepared once by the host and reused, `at_ns`
+/// is the monotonic reading taken before it ran, and `notices` are the messages the server sent
+/// beside it.
+pub struct Step {
+    pub label: str
+    pub plan: Ordered
+    pub tenant: str
+    pub at_ns: u64 = 0
+    pub rows: u64 = 0
+    pub duration_ns: u64 = 0
+    pub status: TraceStatus = .Ok
+    pub notices: Vec<pg.ServerError> = []
+}
+
+/// Everything one request carries between admission and the last statement.
+pub struct Request {
+    pub scope: RequestScope
+    pub tenancy: Tenancy
+    pub ctx: TraceContext
+    pub gate: Gate
+    pub recorder: Recorder
+    pub notices: Vec<Notice>
+    pub statements: u64
+    pub rows: u64
+}
+
+priv fn field(key: str, value: str) -> SpanField {
+    SpanField { key: key.clone(), value: value.clone() }
+}
+
+priv fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn status_text(status: TraceStatus) -> str {
+    match status {
+        .Ok => "ok"
+        .Rejected => "rejected"
+        .Cancelled => "cancelled"
+        .Failed { .. } => "failed"
+    }
+}
+
+/// Lowercase hex for a digest, so a span attribute stays printable and fixed width.
+priv fn hex64(value: u64) -> str {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= 16 { break }
+        let nibble = (value >> (4 * (15 - i))) & 15
+        out.push(digits[nibble].clone())
+        continue(i + 1)
+    }
+    std.text.join(out, "")
+}
+
+/// Open a request from parts each module has already validated. A host builds the scope with
+/// `RequestScope.checked`, the guard with `Tenancy.new`, and the context with `TraceContext.root` or
+/// `TraceContext.from_traceparent`; the seam never re-reads unvalidated text.
+pub fn Request.begin(scope: RequestScope, tenancy: Tenancy, ctx: TraceContext, limit: u64) -> Request fails { ScopeError } {
+    if scope.tenant != tenancy.tenant {
+        fail ScopeError.OutOfScope { want: scope.tenant.clone(), got: tenancy.tenant.clone() }
+    }
+    Request {
+        scope: scope.clone()
+        tenancy: tenancy.clone()
+        ctx: ctx.clone()
+        gate: Gate.from_scope(scope)
+        recorder: Recorder.new(limit)
+        notices: []
+        statements: 0
+        rows: 0
+    }
+}
+
+/// Refuse to begin another statement once the deadline or a parent has cancelled the request.
+pub fn Request.admit(mut r: Request, now_ns: u64) -> () fails { Cancelled } {
+    r.gate.check(now_ns)?
+}
+
+/// Record one finished statement: guard the tenant, trace the plan, keep the notices, and hand back
+/// the span a host would export.
+pub fn Request.note(mut r: Request, step: Step) -> Span fails { TenancyError } {
+    r.tenancy.assert_allows(step.tenant)?
+    let digest = statement_digest(step.plan.sql)
+    let event = StatementTrace.new(step.label, step.plan, step.tenant, r.ctx,
+        StatementOutcome { rows: step.rows, duration_ns: step.duration_ns, ok: step.status == .Ok }, step.status)
+    let stored = r.recorder.record(event)
+    let worst: Option<Notice> = .None
+    for raw in step.notices {
+        let note = notice_of(raw, digest)
+        r.notices.push(note.clone())
+        let better = if worst is .Some(held) {
+            Severity.rank(note.severity) > Severity.rank(held.severity)
+        } else {
+            true
+        }
+        if better { worst = .Some(note) }
+    }
+    r.statements += 1
+    r.rows += step.rows
+    let fields: Vec<SpanField> = [
+        field("bf.statement", step.label)
+        field("bf.tenant", step.tenant)
+        field("bf.statement.digest", hex64(digest))
+        field("bf.statement.binds", std.text.show(step.plan.arity))
+        field("bf.statement.rows", std.text.show(step.rows))
+        field("bf.statement.duration_ns", std.text.show(step.duration_ns))
+        field("bf.statement.status", status_text(step.status))
+        field("bf.statement.recorded", bool_text(stored))
+        field("trace.id", r.ctx.trace_id)
+        field("trace.span", r.ctx.span_id)
+    ]
+    if r.gate.timeout_ms(step.at_ns) is .Some(ms) { fields.push(field("bf.budget.ms", std.text.show(ms))) }
+    if worst is .Some(note) {
+        fields.push(field("bf.notice.severity", std.text.show(note.severity)))
+        fields.push(field("bf.notice.code", note.code))
+    }
+    Span { name: "bf.statement", fields }
+}
+
+/// The request-level span: scope identity, counters and trace ids. The actor is deliberately absent,
+/// and no statement text or bind value appears anywhere in a span.
+pub fn Request.carrier(r: Request) -> Span {
+    let fields: Vec<SpanField> = [
+        field("bf.tenant", r.scope.tenant)
+        field("bf.workspace", r.scope.workspace)
+        field("bf.correlation_id", r.scope.correlation_id)
+        field("bf.role", r.tenancy.role)
+        field("trace.id", r.ctx.trace_id)
+        field("trace.span", r.ctx.span_id)
+        field("trace.parent", r.ctx.parent_id)
+        field("trace.sampled", bool_text(r.ctx.sampled))
+        field("trace.traceparent", r.ctx.to_traceparent())
+        field("bf.statements", std.text.show(r.statements))
+        field("bf.rows", std.text.show(r.rows))
+        field("bf.notices", std.text.show(r.notices.len()))
+        field("bf.dropped", std.text.show(r.recorder.dropped))
+        field("bf.cancelled", bool_text(r.gate.is_cancelled()))
+    ]
+    Span { name: "bf.request", fields }
+}
+
+/// Worst message the request collected, if any.
+pub fn Request.worst(r: Request) -> Option<Notice> {
+    worst_of(r.notices)
+}
+
+/// Whether the request may still hand work to the server.
+pub fn Request.alive(mut r: Request, now_ns: u64) -> bool {
+    r.gate.poll(now_ns)
+}
+
+/// Synthetic stand-in for a host pipeline: admit, run, account, then close the request span. The
+/// request stays with the caller, so a test can read the counters and notices afterwards.
+pub fn drive(mut r: Request, steps: [Step]) -> Vec<Span> fails { Cancelled, TenancyError } {
+    let spans: Vec<Span> = []
+    for step in steps {
+        r.admit(step.at_ns)?
+        spans.push(r.note(step)?)
+    }
+    spans.push(r.carrier())
+    spans
+}

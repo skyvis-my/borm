@@ -58,3 +58,9 @@ It does not require Cloudflare credentials.
 Run `make eager` to exercise [eager relations](relations/README.md).
 The example loads three levels in three SQL statements and applies a
 separate limit to each author's posts.
+
+## Request integration
+
+Run `make host-check` to exercise [request scopes and ordered SQL](integration/README.md)
+with synthetic data. The native probe checks tenant isolation, notices,
+timeout recovery and query results against a handwritten SQL baseline.

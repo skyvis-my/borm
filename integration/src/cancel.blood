@@ -1,0 +1,114 @@
+namespace bf_integration
+
+/// Why a request stopped doing work.
+@derive(Copy, Eq, Show)
+pub enum CancelReason {
+    Deadline
+    Parent
+    Client
+    Admin
+}
+
+/// Raised when work is refused or interrupted because the scope is cancelled.
+@derive(Copy, Eq, Show)
+pub struct Cancelled {
+    pub reason: CancelReason
+}
+
+/// Cooperative cancellation for one request: a monotonic deadline and a flag the caller trips.
+///
+/// A gate is a value carried by the request, not a global registry, and it never preempts a
+/// statement on its own. Between statements the caller polls it; `timeout_ms` is what the server is
+/// told to allow so a statement left running is cut short by PostgreSQL rather than by a thread.
+/// Declared `affine` in `blood-lint.json`: a gate that copied itself on assignment could trip and
+/// the caller would never see it.
+pub struct Gate {
+    pub deadline_ns: Option<u64>
+    pub reason: Option<CancelReason>
+}
+
+/// Gate for a request scope's deadline.
+pub fn Gate.from_scope(scope: RequestScope) -> Gate {
+    Gate { deadline_ns: scope.deadline_ns, reason: .None }
+}
+
+/// Gate with no deadline, tripped only by the caller.
+pub fn Gate.open() -> Gate {
+    Gate { deadline_ns: .None, reason: .None }
+}
+
+/// Whether the gate is already tripped.
+pub fn Gate.is_cancelled(g: Gate) -> bool {
+    g.reason.is_some()
+}
+
+/// Trip the gate. Re-tripping keeps the first reason, which is the one that caused the stop.
+pub fn Gate.cancel(mut g: Gate, reason: CancelReason) -> CancelReason {
+    if g.reason is .Some(first) { return first }
+    g.reason = .Some(reason)
+    reason
+}
+
+/// Trip the gate if the deadline has passed and report whether work may proceed.
+pub fn Gate.poll(mut g: Gate, now_ns: u64) -> bool {
+    if g.reason is .Some(_) { return false }
+    if g.deadline_ns is .Some(deadline) {
+        if deadline <= now_ns {
+            g.reason = .Some(.Deadline)
+            return false
+        }
+    }
+    true
+}
+
+/// Refuse to run more work once the gate is tripped.
+pub fn Gate.check(mut g: Gate, now_ns: u64) -> () fails { Cancelled } {
+    if !poll(mut g, now_ns) {
+        fail Cancelled { reason: g.reason ?? .Deadline }
+    }
+}
+
+/// Whole milliseconds of budget left, or `.None` when the gate is spent or has no deadline.
+pub fn Gate.timeout_ms(g: Gate, now_ns: u64) -> Option<u64> {
+    if g.reason is .Some(_) { return .None }
+    if g.deadline_ns is .Some(deadline) {
+        if deadline <= now_ns { return .None }
+        let left = deadline - now_ns
+        let ms = left / 1000000
+        if ms == 0 { return .Some(1) }
+        return .Some(ms)
+    }
+    .None
+}
+
+/// Ordered statement a supervisor connection runs to interrupt another backend's query.
+pub fn cancel_plan() -> Ordered fails { OrderedError } {
+    Ordered.parse(move "select pg_cancel_backend($1::integer)")?
+}
+
+/// Ordered binds for `cancel_plan`.
+pub fn cancel_binds(pid: u32) -> Vec<Option<str>> {
+    [.Some(std.text.show(pid.to_u64()))]
+}
+
+/// Ask PostgreSQL to cancel the statement `pid` is running, through a second connection.
+/// Returns whether the backend reported that a cancellation was sent.
+pub fn request_cancel(mut admin: pg.Conn, plan: Ordered, pid: u32) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error, OrderedError } {
+    let bound = plan.bind(cancel_binds(pid))?
+    let result = admin.query(plan.sql, bound, 0, .None)?
+    if result.rows.is_empty() { return false }
+    if result.rows[0][0] is .Some(answer) {
+        return answer.len() == 1 && answer[0] == 't'
+    }
+    false
+}
+
+/// Poll against the ambient monotonic clock, so a caller can drop the gate into any `needs` row.
+pub fn Gate.poll_now(mut g: Gate) -> bool needs { std.sys.Clock } {
+    poll(mut g, std.sys.Clock.now())
+}
+
+/// Budget left against the ambient clock.
+pub fn Gate.timeout_ms_now(g: Gate) -> Option<u64> needs { std.sys.Clock } {
+    timeout_ms(g, std.sys.Clock.now())
+}

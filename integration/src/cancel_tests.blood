@@ -1,0 +1,70 @@
+namespace bf_integration
+
+test "gate trips once the deadline passes and stays tripped" {
+    let gate = Gate { deadline_ns: .Some(1000), reason: .None }
+    assert gate.poll(999)
+    assert !gate.poll(1000)
+    assert gate.is_cancelled()
+    assert gate.reason == .Some(.Deadline)
+    assert !gate.poll(500)
+}
+
+test "gate keeps the first reason it was tripped with" {
+    let open_gate = Gate.open()
+    assert !open_gate.is_cancelled()
+    assert open_gate.cancel(.Client) == .Client
+    assert open_gate.cancel(.Admin) == .Client
+    assert open_gate.timeout_ms(1) == .None
+}
+
+test "gate refuses further work with the reason it tripped" {
+    let gate = Gate { deadline_ns: .Some(10), reason: .None }
+    assert (try gate.check(1)) is .Ok(_)
+    assert (try gate.check(10)) is .Err(Cancelled { reason: .Deadline })
+    let manual = Gate.open()
+    manual.cancel(.Parent)
+    assert (try manual.check(0)) is .Err(Cancelled { reason: .Parent })
+}
+
+test "gate converts remaining budget into whole milliseconds" {
+    let gate = Gate { deadline_ns: .Some(2000000000), reason: .None }
+    assert gate.timeout_ms(1000000000) == .Some(1000)
+    assert gate.timeout_ms(1999999500) == .Some(1)
+    assert gate.timeout_ms(2000000000) == .None
+    assert Gate.open().timeout_ms(7) == .None
+}
+
+test "gate reads the ambient clock service" {
+    provide { std.sys.Clock.Fixed } {
+        let spent = Gate { deadline_ns: .Some(0), reason: .None }
+        assert !spent.poll_now()
+        assert spent.reason == .Some(.Deadline)
+        let live = Gate { deadline_ns: .Some(5000000), reason: .None }
+        assert live.timeout_ms_now() == .Some(5)
+        assert live.poll_now()
+    }
+}
+
+test "gate follows the request scope it was built from" {
+    let scope = RequestScope.checked(RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(1500000000) })?
+    let gate = Gate.from_scope(scope)
+    assert gate.deadline_ns == .Some(1500000000)
+    assert gate.timeout_ms(1000000000) == scope.budget_ms(1000000000)
+    let plan = ScopePlan.build()?
+    let binds = plan.times_out(gate.timeout_ms(1000000000) ?? 0)?
+    assert binds.len() == 1
+    assert binds[0] == .Some("500")
+    assert (try plan.times_out(gate.timeout_ms(1500000000) ?? 0)) is .Err(.NoBudget)
+}
+
+test "cancel statement is an ordered single bind" {
+    let plan = cancel_plan()?
+    assert plan.arity == 1
+    assert plan.sql.contains("pg_cancel_backend($1::integer)")
+    let binds = cancel_binds(4242)
+    assert binds.len() == 1
+    assert binds[0] == .Some("4242")
+    let bound = plan.bind(binds)?
+    assert bound.len() == 1
+    assert bound[0].bytes == .Some(std.bytes.of_str("4242"))
+}

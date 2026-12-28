@@ -1,0 +1,103 @@
+namespace bf_integration
+
+priv fn sample_scope() -> RequestScope fails { ScopeError } {
+    RequestScope.checked(RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(2000000000) })?
+}
+
+test "one install statement carries the whole request scope" {
+    let plan = ScopePlan.build()?
+    assert plan.install.arity == 8
+    assert plan.install.placeholders.len() == 8
+    assert plan.verify.arity == 4
+    assert plan.reset.arity == 4
+    assert plan.timeout.arity == 1
+    assert plan.install.sql.starts_with("select set_config($1,")
+    let dots = plan.install.sql.split("set_config").len()
+    assert dots == 5
+}
+
+test "scope values are bound and never written into statement text" {
+    let plan = ScopePlan.build()?
+    let scope = sample_scope()?
+    let binds = plan.installs(scope)
+    assert binds.len() == 8
+    assert binds[0] == .Some(TENANT_SETTING)
+    assert binds[1] == .Some("harbour-1")
+    assert binds[4] == .Some(ACTOR_SETTING)
+    assert binds[6] == .Some(CORRELATION_SETTING)
+    assert !plan.install.sql.contains("harbour-1")
+    assert !plan.install.sql.contains("seller@harbour.example.test")
+    let bound = plan.install.bind_text(["app.tenant_id", "harbour-1", "app.workspace_id", "shop-west", "app.actor", "seller@harbour.example.test", "app.correlation_id", "6f6f6f6f-0000-4000-8000-000000000001"])?
+    assert bound.len() == 8
+    assert bound[1].bytes == .Some(std.bytes.of_str("harbour-1"))
+}
+
+test "scope rejects empty, oversized and control-character values" {
+    assert (try RequestScope.checked(RequestScope { tenant: "", workspace: "shop", actor: "actor", correlation_id: "corr", deadline_ns: .None })) is .Err(.Missing { field: "tenant", .. })
+    assert (try RequestScope.checked(RequestScope { tenant: "harbour", workspace: "shop", actor: "", correlation_id: "corr", deadline_ns: .None })) is .Err(.Missing { field: "actor", .. })
+    let line: str = std.text.from_utf8([97, 10, 98])?
+    assert (try RequestScope.checked(RequestScope { tenant: line, workspace: "shop", actor: "actor", correlation_id: "corr", deadline_ns: .None })) is .Err(.BadByte { field: "tenant", at: 1, .. })
+    let nul: str = std.text.from_utf8([97, 0, 98])?
+    assert (try RequestScope.checked(RequestScope { tenant: "tenant", workspace: nul, actor: "actor", correlation_id: "corr", deadline_ns: .None })) is .Err(.BadByte { at: 1, .. })
+}
+
+test "oversized scope values are refused before session state" {
+    let filler: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i > 64 { break }
+        filler.push("toolongtoolongtoolongtoolongtoolong")
+        continue(i + 1)
+    }
+    let value = std.text.join(filler, "")
+    assert value.len() > MAX_SCOPE_FIELD
+    assert (try RequestScope.checked(RequestScope { tenant: "tenant", workspace: value, actor: "actor", correlation_id: "corr", deadline_ns: .None })) is .Err(.TooLong { field: "workspace", .. })
+}
+
+test "setting names stay qualified and lowercase" {
+    assert (try validate_setting(TENANT_SETTING)) is .Ok(_)
+    assert (try validate_setting("statement_timeout")) is .Err(.BadSetting { .. })
+    assert (try validate_setting("tenant")) is .Err(.BadSetting { .. })
+    assert (try validate_setting("App.tenant")) is .Err(.BadSetting { .. })
+    assert (try validate_setting("app..tenant")) is .Err(.BadSetting { .. })
+    assert (try validate_setting("app.tenant; reset all")) is .Err(.BadSetting { .. })
+    assert (try validate_setting("")) is .Err(.BadSetting { .. })
+}
+
+test "scope budget and expiry read the monotonic clock value" {
+    let scope = sample_scope()?
+    assert scope.budget_ms(1000000000) == .Some(1000)
+    assert scope.budget_ms(1999500000) == .Some(0)
+    assert scope.budget_ms(2000000000) == .None
+    assert scope.budget_ms(3000000000) == .None
+    assert !scope.expired(1999999999)
+    assert scope.expired(2000000000)
+    let forever = RequestScope.checked(RequestScope { tenant: "harbour-1", workspace: "shop", actor: "actor", correlation_id: "corr", deadline_ns: .None })?
+    assert forever.budget_ms(9000) == .None
+    assert !forever.expired(9000)
+}
+
+test "timeout binds stay inside a bounded budget" {
+    let plan = ScopePlan.build()?
+    let binds = plan.times_out(150)?
+    assert binds[0] == .Some("150")
+    assert (try plan.times_out(0)) is .Err(.NoBudget)
+    assert (try plan.times_out(600001)) is .Err(.NoBudget)
+}
+
+test "read-back detects a scope that leaked from another request" {
+    let plan = ScopePlan.build()?
+    let scope = sample_scope()?
+    assert (try plan.assert_matches([.Some("harbour-1"), .Some("shop-west"), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Ok(_)
+    assert (try plan.assert_matches([.Some("other-2"), .Some("shop-west"), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.OutOfScope { want: "harbour-1", got: "other-2" })
+    assert (try plan.assert_matches([.Some("harbour-1")], scope)) is .Err(.OutOfScope { .. })
+    assert (try plan.assert_matches([.Some("harbour-1"), .None, .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.OutOfScope { got: "", .. })
+}
+
+test "verify projection order matches the settings the scope owns" {
+    let plan = ScopePlan.build()?
+    let names = plan.verifies()
+    assert names.len() == 4
+    assert names[0] == .Some(TENANT_SETTING)
+    assert names[3] == .Some(CORRELATION_SETTING)
+    assert plan.resets().len() == 4
+}

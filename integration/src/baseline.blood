@@ -1,0 +1,468 @@
+namespace bf_integration
+
+// Synthetic contract checks for SkyConnect’s ordered parameters, positional rows and SQLSTATE errors.
+// Deliberate additions, kept beside the baseline rather than inside it: `plan_query` and `plan_exec`
+// take an `Ordered` plan so placeholder numbering and arity are checked before a round trip, and
+// every call drains `NoticeResponse` messages into typed `Notice` values keyed by statement digest.
+// `Db.query` itself stays pass-through, exactly like `sky.db.query`, so a statement the planner
+// would reject still reaches the server on the parity path.
+
+/// Failure surface matching `sky.db.Error`, so a host can swap one for the other.
+@derive(Eq, Show)
+pub enum DbError {
+    Config
+    Connection
+    Parameter
+    Encoding
+    Transaction
+    /// PostgreSQL SQLSTATE. Server messages can include values from the statement.
+    Server(str)
+}
+
+/// Map a driver error the way the baseline does: only the SQLSTATE travels, everything else is a
+/// connection problem.
+priv fn db_error(error: pg.Error) -> DbError {
+    match error {
+        .Server(server) => .Server(server.code.clone())
+        _ => .Connection
+    }
+}
+
+/// One connection plus the notices it has produced. Linear, like `sky.db.Db`: no pool, no global.
+pub linear struct Db {
+    priv conn: pg.Conn
+    priv notes: Vec<Notice>
+    pub statements: u64
+}
+
+/// Whether a target may be opened by `connect`: loopback only, and never a TLS mode the baseline
+/// would silently downgrade. Checked before a socket opens, so a refused target reports `Config`.
+pub fn accepts_loopback(config: pg.Config) -> bool {
+    config.host == "127.0.0.1" && !(config.sslmode is .Require) && !(config.sslmode is .VerifyFull)
+}
+
+/// Open a loopback-only database, as the baseline does for its synthetic local cluster. A host that
+/// needs TLS or a remote host builds the `pg.Config` itself and calls `open_with`.
+pub fn connect(url: str) -> Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DbError } {
+    let config = try { pg.Config.from_url(url)? } catch { _ => fail .Config }
+    if !accepts_loopback(config) { fail .Config }
+    config.sslmode = .Disable
+    open_with(mut config)?
+}
+
+pub fn open_with(mut config: pg.Config) -> Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DbError } {
+    let conn = try { pg.connect(config)? } catch { error => fail db_error(error) }
+    Db { conn: move conn, notes: [], statements: 0 }
+}
+
+pub fn close(move db: Db) needs { std.sys.Net, std.sys.Poll } {
+    let Db { conn, .. } = move db
+    conn.close()
+}
+
+/// Ordered text parameters, rejected before they reach the server if one holds an embedded NUL.
+priv fn bind_params(params: Vec<str>) -> Vec<pg.Param> fails { DbError } {
+    let bound: Vec<pg.Param> = Vec.with_capacity(params.len())
+    for value in params {
+        let bytes: [u8] = value
+        for byte in bytes {
+            if byte == 0 { fail .Parameter }
+        }
+        bound.push(pg.Param.text(value))
+    }
+    bound
+}
+
+/// Positional decode: fields in SQL order, SQL NULL as `.None`, non-UTF-8 bytes as `Encoding`.
+priv fn decode(result: pg.QueryResult) -> Vec<Vec<Option<str>>> fails { DbError } {
+    let rows: Vec<Vec<Option<str>>> = Vec.with_capacity(result.rows.len())
+    for values in result.rows {
+        let row: Vec<Option<str>> = Vec.with_capacity(values.len())
+        for value in values {
+            if value is .Some(bytes) {
+                let field = try { std.text.from_utf8_slice(bytes)? } catch { _ => fail .Encoding }
+                row.push(.Some(move field))
+            } else {
+                row.push(.None)
+            }
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+/// Keep every notice the statement produced, tagged with that statement's digest.
+priv fn Db.collect(mut db: Db, digest: u64) {
+    let drained = db.conn.drain_notices()
+    for raw in drained {
+        db.notes.push(notice_of(raw, digest))
+    }
+}
+
+/// Runs a parameterized query. Fields are in SQL order, with SQL NULL represented as `.None`.
+pub fn Db.query(mut db: Db, sql: str, params: Vec<str>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    let bound = bind_params(params)?
+    let result = try { db.conn.query(sql, bound, 0, .None)? } catch { error => fail db_error(error) }
+    db.collect(statement_digest(sql))
+    db.statements += 1
+    decode(result)?
+}
+
+/// Runs one parameterized statement and returns the affected-row count.
+pub fn Db.exec(mut db: Db, sql: str, params: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    let bound = bind_params(params)?
+    let count = try { db.conn.exec(sql, bound, 0, .None)? } catch { error => fail db_error(error) }
+    db.collect(statement_digest(sql))
+    db.statements += 1
+    if count < 0 { return 0 }
+    count.to_u64()
+}
+
+/// Runs a plan whose parameters the caller bound with `Ordered.bind`. This is how a statement that
+/// must carry SQL NULL — a scope reset, a nullable column — reaches the server, since the ordered
+/// text path has no way to say "no value".
+pub fn Db.binds(mut db: Db, plan: Ordered, params: Vec<pg.Param>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    let result = try { db.conn.query(plan.sql, params, 0, .None)? } catch { error => fail db_error(error) }
+    db.collect(statement_digest(plan.sql))
+    db.statements += 1
+    decode(result)?
+}
+
+/// Switch the session role behind the tenancy guard and report who the server answered as.
+pub fn Db.assume_role(mut db: Db, tenancy: Tenancy) -> str needs { std.sys.Net, std.sys.Poll } fails { DbError, ScopeError, pg.Error } {
+    let stmt = tenancy.set_role()?
+    db.script(stmt)?
+    let rows = db.query("select current_user", [])?
+    if rows.is_empty() { fail .Transaction }
+    if rows[0][0] is .Some(name) { return name.clone() }
+    ""
+}
+
+/// Ask a supervisor connection to interrupt the backend holding `target_pid`. The statement is an
+/// ordered single bind, so the pid never appears in SQL text.
+pub fn Db.cancel(mut supervisor: Db, plan: Ordered, target_pid: u32) -> bool needs { std.sys.Net, std.sys.Poll } fails { DbError, OrderedError } {
+    let bound = plan.bind(cancel_binds(target_pid))?
+    let rows = supervisor.binds(plan, bound)?
+    if rows.is_empty() { return false }
+    if rows[0][0] is .Some(answer) { return answer == "t" }
+    false
+}
+
+/// Runs trusted, static multi-statement SQL such as a migration.
+pub fn Db.script(mut db: Db, sql: str) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    let _ = try { db.conn.simple_query(sql)? } catch { error => fail db_error(error) }
+    db.collect(statement_digest(sql))
+    db.statements += 1
+}
+
+/// Query through a plan the host prepared once. Numbering and arity are checked before the round trip.
+pub fn Db.plan_query(mut db: Db, plan: Ordered, params: Vec<str>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    if plan.arity != params.len() { fail .Parameter }
+    let bound = bind_params(params)?
+    let result = try { db.conn.query(plan.sql, bound, 0, .None)? } catch { error => fail db_error(error) }
+    db.collect(statement_digest(plan.sql))
+    db.statements += 1
+    decode(result)?
+}
+
+/// Statement through a plan the host prepared once.
+pub fn Db.plan_exec(mut db: Db, plan: Ordered, params: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    if plan.arity != params.len() { fail .Parameter }
+    let bound = bind_params(params)?
+    let count = try { db.conn.exec(plan.sql, bound, 0, .None)? } catch { error => fail db_error(error) }
+    db.collect(statement_digest(plan.sql))
+    db.statements += 1
+    if count < 0 { return 0 }
+    count.to_u64()
+}
+
+pub fn Db.begin(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    if !(db.conn.tx_status() is .Idle) { fail .Transaction }
+    db.script("BEGIN")?
+    if !(db.conn.tx_status() is .InTx) { fail .Transaction }
+}
+
+pub fn Db.commit(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    if !(db.conn.tx_status() is .InTx) { fail .Transaction }
+    let result = try { db.conn.simple_query("COMMIT")? } catch { error => fail db_error(error) }
+    db.collect(statement_digest("COMMIT"))
+    db.statements += 1
+    if result.len() != 1 || result[0].command_tag != "COMMIT" || !(db.conn.tx_status() is .Idle) {
+        fail .Transaction
+    }
+}
+
+pub fn Db.rollback(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    if db.conn.is_closed() { fail .Connection }
+    if db.conn.tx_status() is .Idle { return }
+    db.script("ROLLBACK")?
+    if !(db.conn.tx_status() is .Idle) { fail .Transaction }
+}
+
+/// Whether the connection is usable, for a caller that retries after a server-side cancel.
+pub fn Db.is_open(db: Db) -> bool {
+    !db.conn.is_closed()
+}
+
+/// Backend pid, for `pg_cancel_backend` from a supervisor connection.
+pub fn Db.pid(db: Db) -> u32 {
+    db.conn.backend_pid()
+}
+
+/// Server messages typed and digest-tagged, oldest first. Taking them clears the buffer.
+pub fn Db.take_notices(mut db: Db) -> Vec<Notice> {
+    std.mem.take(mut db.notes)
+}
+
+/// Notice count without taking them.
+pub fn Db.notice_count(db: Db) -> u64 {
+    db.notes.len()
+}
+
+/// Worst message so far, or `.None` when the server said nothing.
+pub fn Db.worst_notice(db: Db) -> Option<Notice> {
+    worst_of(db.notes)
+}
+
+/// Asynchronous `NOTIFY` payloads still queued on the connection.
+pub fn Db.notifications(mut db: Db) -> Vec<pg.Notification> {
+    db.conn.drain_notifications()
+}
+
+/// Synthetic schema for the parity fixtures. Temporary tables, so a disposable cluster needs no
+/// cleanup and no real deployment schema is reproduced.
+pub fn schema_sql() -> str {
+    std.text.join([
+        "create temporary table bf_deal(",
+        "  id uuid primary key,",
+        "  tenant_id text not null,",
+        "  title text not null,",
+        "  payload jsonb not null default '{\"status\":\"draft\"}'::jsonb",
+        ");",
+        "create temporary table bf_notice_outbox(",
+        "  deal_id uuid not null references bf_deal(id),",
+        "  revision integer not null,",
+        "  side text not null check (side in ('buyer', 'seller')),",
+        "  destination text,",
+        "  message text,",
+        "  state text not null check (state in ('queued', 'delivered', 'suppressed')),",
+        "  failures integer not null default 0,",
+        "  primary key (deal_id, revision, side)",
+        ");",
+        "create index bf_outbox_pending on bf_notice_outbox(deal_id) where state = 'queued'"
+    ], " ")
+}
+
+/// Install the fixture schema. Trusted static SQL, so it goes through `script`.
+pub fn install_schema(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    db.script(schema_sql())?
+}
+
+pub struct CrudPlans {
+    pub insert: Ordered
+    pub select: Ordered
+    pub update: Ordered
+    pub delete: Ordered
+    pub outbox: Ordered
+    pub complex: Ordered
+}
+
+/// Every statement the fixtures run, planned once and reused. Each is `$1`, `$2`, ... in text order.
+pub fn CrudPlans.build() -> CrudPlans fails { OrderedError } {
+    CrudPlans {
+        insert: Ordered.parse(move "insert into bf_deal(id, tenant_id, title, payload) values($1::uuid, $2, $3, $4::jsonb)")?
+        select: Ordered.parse(move "select title, payload->>'status', tenant_id from bf_deal where id = $1::uuid and tenant_id = $2")?
+        update: Ordered.parse(move "update bf_deal set payload = jsonb_set(payload, '{status}', $1::jsonb), title = $2 where id = $3::uuid")?
+        delete: Ordered.parse(move "delete from bf_deal where id = $1::uuid")?
+        outbox: Ordered.parse(move outbox_batch_sql())?
+        complex: Ordered.parse(move complex_sql())?
+    }
+}
+
+/// Two outbox rows from one bind list, with `$1` and `$4` reused across both value tuples.
+pub fn outbox_batch_sql() -> str {
+    std.text.join([
+        "insert into bf_notice_outbox(deal_id, revision, side, destination, message, state)",
+        "values($1::uuid, $2, 'buyer', $3, $4, $5),($1::uuid, $6, 'seller', $7, $4, $5)",
+        "on conflict (deal_id, revision, side) do nothing"
+    ], " ")
+}
+
+/// CTE, jsonb predicates, an explicit cast, a partial-index predicate, a scalar subselect and a
+/// correlated join — the shapes a parity harness has to survive, all on the synthetic tables.
+pub fn complex_sql() -> str {
+    std.text.join([
+        "with pending as (",
+        "  select o.deal_id, o.revision, o.destination, o.failures",
+        "  from bf_notice_outbox o",
+        "  where o.state = $1 and o.failures < $2::integer and o.deal_id = $3::uuid",
+        ")",
+        "select d.title, d.payload->>'status', p.revision, p.destination, p.failures,",
+        "  (select count(*) from bf_deal s where s.tenant_id = d.tenant_id and s.payload @> $4::jsonb) as siblings",
+        "from pending p",
+        "join bf_deal d on d.id = p.deal_id",
+        "where d.tenant_id = $5 and d.payload ? $6",
+        "  and (select count(*) from bf_notice_outbox q where q.deal_id = p.deal_id and q.state = $1) > 0",
+        "order by p.revision, d.title"
+    ], " ")
+}
+
+/// Create, read, update, delete on the synthetic tables through the planned path, returning what
+/// each read saw.
+pub fn crud_pass(mut db: Db, plans: CrudPlans, deal_id: str, tenant: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    let created = db.plan_exec(plans.insert, [deal_id.clone(), tenant.clone(), "harbour walk", "{\"status\":\"draft\"}"])?
+    if created != 1 { fail .Transaction }
+    let before = db.plan_query(plans.select, [deal_id.clone(), tenant.clone()])?
+    if before.is_empty() { fail .Transaction }
+    let first = before[0]
+    let title = if first[0] is .Some(text) { text.clone() } else { "" }
+    let status = if first[1] is .Some(text) { text.clone() } else { "" }
+    let rows = db.plan_exec(plans.update, ["{\"status\":\"signed\"}", "harbour walk (amended)", deal_id.clone()])?
+    if rows != 1 { fail .Transaction }
+    let after = db.plan_query(plans.select, [deal_id.clone(), "other-tenant"])?
+    if !after.is_empty() { fail .Transaction }
+    let moved = db.plan_query(plans.select, [deal_id.clone(), tenant.clone()])?
+    let amended = if moved.is_empty() { "" } else if moved[0][0] is .Some(text) { text.clone() } else { "" }
+    let deleted = db.plan_exec(plans.delete, [deal_id.clone()])?
+    if deleted != 1 { fail .Transaction }
+    let gone = db.plan_query(plans.select, [deal_id.clone(), tenant.clone()])?
+    if !gone.is_empty() { fail .Transaction }
+    [title, status, amended, std.text.show(deleted)]
+}
+/// The outbox trio behind the typed notice example: what is owed, what was delivered, what is being
+/// retried. Synthetic names and shapes, temporary so nothing persists between runs.
+pub fn guest_schema_sql() -> str {
+    std.text.join([
+        "create temporary table guest_notice_outbox(",
+        "  deal_id uuid not null,",
+        "  revision integer not null,",
+        "  side text not null,",
+        "  state text not null,",
+        "  reason text,",
+        "  sent_at timestamptz,",
+        "  primary key (deal_id, revision, side)",
+        ");",
+        "create temporary table guest_notice_deliveries(",
+        "  deal_id uuid not null,",
+        "  revision integer not null,",
+        "  side text not null,",
+        "  destination text not null,",
+        "  message text not null,",
+        "  delivered_at timestamptz not null default now()",
+        ");",
+        "create temporary table guest_notice_retries(",
+        "  deal_id uuid not null,",
+        "  revision integer not null,",
+        "  side text not null,",
+        "  failures integer not null default 0,",
+        "  last_failed_at timestamptz,",
+        "  next_attempt_at timestamptz,",
+        "  dead_lettered_at timestamptz",
+        ");"
+    ], " ")
+}
+
+pub fn install_guest_schema(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    db.script(guest_schema_sql())?
+}
+
+pub struct GuestPlans {
+    pub outbox: Ordered
+    pub queue: Ordered
+    pub deliver: Ordered
+    pub suppress: Ordered
+    pub retry: Ordered
+    pub delivery: Ordered
+    pub pending: Ordered
+}
+
+/// Every statement the guest notice example runs, planned once. Bind order is text order, and the
+/// read uses `outbox_plan` from the typed notice module.
+pub fn GuestPlans.build() -> GuestPlans fails { OrderedError } {
+    GuestPlans {
+        outbox: outbox_plan()?
+        queue: Ordered.parse("insert into guest_notice_outbox(deal_id, revision, side, state) values($1::uuid, $2::integer, $3, $4)")?
+        deliver: Ordered.parse("update guest_notice_outbox set sent_at = now(), state = $1 where deal_id = $2::uuid and revision = $3::integer and side = $4")?
+        suppress: Ordered.parse("update guest_notice_outbox set reason = $1, state = 'suppressed' where deal_id = $2::uuid and revision = $3::integer and side = $4")?
+        retry: Ordered.parse("insert into guest_notice_retries(deal_id, revision, side, failures, dead_lettered_at) values($1::uuid, $2::integer, $3, $4, case when $4::integer > 0 then now() else null end)")?
+        delivery: Ordered.parse("insert into guest_notice_deliveries(deal_id, revision, side, destination, message) values($1::uuid, $2::integer, $3, $4, $5)")?
+        pending: Ordered.parse("update guest_notice_outbox set state = 'pending' where deal_id = $1::uuid and revision = $2::integer and side = $3")?
+    }
+}
+
+/// Queue, deliver, then dead-letter one guest notice, reading it back through the typed projection
+/// after each change. Returns what each read decoded to.
+pub fn guest_notice_pass(mut db: Db, plans: GuestPlans, deal_id: str, side: str) -> Vec<GuestNotice> needs { std.sys.Net, std.sys.Poll } fails { DbError, NoticeError } {
+    let revision = "1"
+    let read: Vec<GuestNotice> = []
+    db.plan_exec(plans.queue, [deal_id.clone(), revision.clone(), side.clone(), "queued"])?
+    read.push(GuestNotice.decode(peek_notice(mut db, plans.outbox, deal_id, revision, side)?)?)
+    db.plan_exec(plans.deliver, ["delivered", deal_id.clone(), revision.clone(), side.clone()])?
+    db.plan_exec(plans.delivery, [deal_id.clone(), revision.clone(), side.clone(), "sms:+6580000000", "your documents are ready"])?
+    read.push(GuestNotice.decode(peek_notice(mut db, plans.outbox, deal_id, revision, side)?)?)
+    db.plan_exec(plans.suppress, ["opt_out", deal_id.clone(), revision.clone(), side.clone()])?
+    db.plan_exec(plans.retry, [deal_id.clone(), revision.clone(), side.clone(), "5"])?
+    read.push(GuestNotice.decode(peek_notice(mut db, plans.outbox, deal_id, revision, side)?)?)
+    read
+}
+
+/// One projection read, as positional text columns.
+pub fn peek_notice(mut db: Db, plan: Ordered, deal_id: str, revision: str, side: str) -> Vec<Option<str>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+    let rows = db.plan_query(plan, [deal_id.clone(), revision.clone(), side.clone()])?
+    if rows.is_empty() { return [] }
+    rows[0].clone()
+}
+
+
+test "ordered text parameters preserve bytes and reject embedded nul" {
+    let bound = bind_params(["Déjà vu '", ""])?
+    assert bound[0].bytes == .Some(std.bytes.of_str("Déjà vu '"))
+    assert bound[1].bytes == .Some([])
+    assert bound.len() == 2
+    assert (try bind_params(["begin\0end"])) is .Err(.Parameter)
+    assert (try bind_params(["ok", "\0"])) is .Err(.Parameter)
+    let empty: Vec<str> = []
+    assert bind_params(empty)?.len() == 0
+}
+
+test "only the sqlstate travels out of the driver" {
+    let clash = pg.Error.Server(pg.ServerError {
+        severity: "ERROR"
+        code: "23505"
+        message: "duplicate key value violates unique constraint \"bf_deal_pkey\""
+        detail: "Key (id)=(6f6f6f6f-0000-4000-8000-000000000001) already exists."
+        hint: ""
+        position: 0
+        schema: "pg_temp"
+        table: "bf_deal"
+        column: "id"
+        constraint: "bf_deal_pkey"
+    })
+    assert db_error(clash) == .Server("23505")
+    assert db_error(pg.Error.Closed) == .Connection
+    assert db_error(pg.Error.Io("unexpected EOF")) == .Connection
+    assert db_error(pg.Error.Protocol("bad message")) == .Connection
+    assert db_error(pg.Error.Auth("password authentication failed")) == .Connection
+    assert db_error(pg.Error.Tls("handshake failed")) == .Connection
+    assert db_error(pg.Error.Config("bad url")) == .Connection
+    assert db_error(pg.Error.Unsupported("binary params")) == .Connection
+}
+
+test "rows decode positionally and refuse undecodable bytes" {
+    let result = pg.QueryResult {
+        fields: []
+        rows: [[.Some(std.bytes.of_str("queued")), .None, .Some(std.bytes.of_str("harbour walk"))]]
+        rows_affected: 1
+        command_tag: "SELECT"
+    }
+    let rows = decode(result)?
+    assert rows.len() == 1
+    assert rows[0].len() == 3
+    assert rows[0][0] == .Some("queued")
+    assert rows[0][1] == .None
+    assert rows[0][2] == .Some("harbour walk")
+    let broken = pg.QueryResult { fields: [], rows: [[.Some([128, 200, 129])]], rows_affected: 0, command_tag: "SELECT" }
+    assert (try decode(broken)) is .Err(.Encoding)
+    let none: Vec<Vec<Option<Vec<u8>>>> = []
+    assert decode(pg.QueryResult { fields: [], rows: none, rows_affected: 0, command_tag: "DELETE" })?.is_empty()
+}

@@ -1,0 +1,116 @@
+namespace bf_integration
+
+priv fn indexes(plan: Ordered) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in plan.placeholders {
+        out.push(p.index)
+    }
+    out
+}
+
+test "every fixture statement is dense and ascending on first appearance" {
+    let plans = CrudPlans.build()?
+    assert indexes(plans.insert) == [1, 2, 3, 4]
+    assert indexes(plans.select) == [1, 2]
+    assert indexes(plans.update) == [1, 2, 3]
+    assert indexes(plans.delete) == [1]
+    assert plans.insert.arity == 4
+    assert plans.select.arity == 2
+    assert plans.update.arity == 3
+    assert plans.delete.arity == 1
+    assert plans.outbox.arity == 7
+    assert plans.complex.arity == 6
+    assert plans.outbox.placeholders.len() == 10
+    assert plans.complex.placeholders.len() == 7
+    assert indexes(plans.outbox) == [1, 2, 3, 4, 5, 1, 6, 7, 4, 5]
+    assert indexes(plans.complex) == [1, 2, 3, 4, 5, 6, 1]
+}
+
+test "one bind list feeds two value tuples" {
+    let plans = CrudPlans.build()?
+    let deal = "6f6f6f6f-0000-4000-8000-000000000001"
+    let bound = plans.outbox.bind([
+        .Some(deal.clone())
+        .Some("1")
+        .Some("sms:+6580000000")
+        .Some("your documents are ready")
+        .Some("queued")
+        .Some("2")
+        .Some("email:seller@harbour.example.test")
+    ])?
+    assert bound.len() == 7
+    assert bound[0].bytes == .Some(std.bytes.of_str(deal))
+    assert bound[4].bytes == .Some(std.bytes.of_str("queued"))
+    assert plans.outbox.sql.contains("values($1::uuid, $2, 'buyer', $3, $4, $5),($1::uuid, $6, 'seller', $7, $4, $5)")
+    assert plans.outbox.sql.contains("on conflict (deal_id, revision, side) do nothing")
+    assert (try plans.outbox.bind_text(["short", "list"])) is .Err(OrderedError.Arity { want: 7, got: 2 })
+}
+
+test "the complex fixture keeps casts, jsonb operators and quoted keys intact" {
+    let plans = CrudPlans.build()?
+    assert plans.complex.sql.contains("with pending as (")
+    assert plans.complex.sql.contains("d.payload->>'status'")
+    assert plans.complex.sql.contains("s.payload @> $4::jsonb")
+    assert plans.complex.sql.contains("d.payload ? $6")
+    assert plans.complex.sql.contains("q.state = $1")
+    assert plans.complex.sql.contains("order by p.revision, d.title")
+    assert plans.insert.sql.contains("values($1::uuid, $2, $3, $4::jsonb)")
+    assert statement_digest(plans.insert.sql) != statement_digest(plans.select.sql)
+    assert statement_digest(plans.complex.sql) != 0
+}
+
+test "the fixture schema is temporary, non-destructive and placeholder free" {
+    let ddl = schema_sql()
+    assert ddl.contains("create temporary table bf_deal(")
+    assert ddl.contains("create temporary table bf_notice_outbox(")
+    assert ddl.contains("check (side in ('buyer', 'seller'))")
+    assert ddl.contains("check (state in ('queued', 'delivered', 'suppressed'))")
+    assert ddl.contains("where state = 'queued'")
+    assert !ddl.contains("drop")
+    assert !ddl.contains("$1")
+    let plan = Ordered.parse(ddl.clone())?
+    assert plan.arity == 0
+    assert plan.placeholders.is_empty()
+    assert Ordered.parse("create table bf_deal(id uuid)")?.arity == 0
+}
+
+/// Why a target was refused: `parse` when the driver rejects the url, `target` when it parses a host
+/// or TLS mode the harness will not open, empty when the target is allowed.
+priv fn refusal(url: str) -> str needs { std.sys.Host } {
+    let made = try { pg.Config.from_url(url)? }
+    if made is .Err(_) { return "parse" }
+    if made is .Ok(config) {
+        if !accepts_loopback(config) { return "target" }
+    }
+    ""
+}
+
+test "connection setup refuses anything but a plain loopback target" {
+    provide { std.sys.Host } {
+    let remote = ["db.example.test", "10.0.0.8", "localhost", "postgres.internal"]
+    for host in remote {
+        let url = std.text.join(["postgres://bf@", host.clone(), ":5432/bf"], "")
+        assert refusal(url) != ""
+    }
+    assert refusal("postgres://bf@127.0.0.1:5432/bf?sslmode=require") != ""
+    assert refusal("postgres://bf@127.0.0.1:5432/bf?sslmode=verify-full") != ""
+    assert refusal("postgres://bf@127.0.0.1:5432/bf?sslmode=verify-ca") != ""
+    assert refusal("postgres://bf@127.0.0.1:5432/bf?sslmode=prefer") == ""
+    assert refusal("not a database url") != ""
+    assert refusal("") != ""
+    assert refusal("postgres://bf@127.0.0.1:55432/bf") == ""
+    assert refusal("postgresql://bf:pw@127.0.0.1:55432/bf?sslmode=disable") == ""
+    }
+}
+
+
+test "the error surface is the one hosts already handle" {
+    let codes = [DbError.Server("23505"), DbError.Server("42P01"), DbError.Server("57014")]
+    assert codes[0] == DbError.Server("23505")
+    assert codes[0] != codes[1]
+    assert std.text.show(codes[2]).contains("57014")
+    let plain = [DbError.Config, DbError.Connection, DbError.Parameter, DbError.Encoding, DbError.Transaction]
+    assert plain.len() == 5
+    assert plain[2] == DbError.Parameter
+    assert DbError.Server("") != DbError.Parameter
+}

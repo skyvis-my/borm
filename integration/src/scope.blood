@@ -1,0 +1,157 @@
+namespace bf_integration
+
+/// Session settings a request scope installs. Custom settings keep the `app.` prefix so they never
+/// collide with a PostgreSQL built-in.
+pub const TENANT_SETTING: str = "app.tenant_id"
+pub const WORKSPACE_SETTING: str = "app.workspace_id"
+pub const ACTOR_SETTING: str = "app.actor"
+pub const CORRELATION_SETTING: str = "app.correlation_id"
+pub const TIMEOUT_SETTING: str = "statement_timeout"
+
+/// Longest accepted scope value. Values land in session state and in server logs, so a request
+/// payload must not be able to widen them.
+pub const MAX_SCOPE_FIELD: u64 = 512
+
+/// Scope and setting validation failures.
+@derive(Eq, Show)
+pub enum ScopeError {
+    Missing { field: str }
+    TooLong { field: str, limit: u64, got: u64 }
+    BadByte { field: str, at: u64 }
+    BadSetting { name: str }
+    OutOfScope { want: str, got: str }
+    NoBudget
+}
+
+/// The identity a request is allowed to see, plus the monotonic instant it stops being valid.
+///
+/// A scope is a value, never a global: the caller carries it to the plan that installs it and to
+/// every statement run inside it.
+pub struct RequestScope {
+    pub tenant: str
+    pub workspace: str
+    pub actor: str
+    pub correlation_id: str
+    pub deadline_ns: Option<u64>
+}
+
+/// Reject a scope value that is empty, oversized, or holds a control character.
+pub fn check_scope_value(value: str, field: str) -> () fails { ScopeError } {
+    if value.is_empty() { fail .Missing { field: field.clone() } }
+    let n = value.len()
+    if n > MAX_SCOPE_FIELD { fail .TooLong { field: field.clone(), limit: MAX_SCOPE_FIELD, got: n } }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let byte = value.byte(i)
+        if byte < 32 || byte == 127 { fail .BadByte { field: field.clone(), at: i } }
+        continue(i + 1)
+    }
+}
+
+/// Accept only a qualified lowercase setting name, such as `app.tenant_id`.
+pub fn validate_setting(name: str) -> () fails { ScopeError } {
+    let n = name.len()
+    if n == 0 || n > 128 { fail .BadSetting { name: name.clone() } }
+    let dot: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+        if !ok { fail .BadSetting { name: name.clone() } }
+        if c == '.' {
+            if i == 0 || i + 1 >= n { fail .BadSetting { name: name.clone() } }
+            if dot != 0 { fail .BadSetting { name: name.clone() } }
+            dot = i
+        }
+        if i == 0 && (c < 'a' || c > 'z') { fail .BadSetting { name: name.clone() } }
+        continue(i + 1)
+    }
+    if dot == 0 { fail .BadSetting { name: name.clone() } }
+}
+
+/// Validate every field and build the scope.
+pub fn RequestScope.checked(move scope: RequestScope) -> RequestScope fails { ScopeError } {
+    check_scope_value(scope.tenant, "tenant")?
+    check_scope_value(scope.workspace, "workspace")?
+    check_scope_value(scope.actor, "actor")?
+    check_scope_value(scope.correlation_id, "correlation_id")?
+    scope
+}
+
+/// Ordered statements that install, read back and clear a request scope, plus the per-request
+/// statement timeout. Each is parsed once and reused for every request.
+pub struct ScopePlan {
+    pub install: Ordered
+    pub verify: Ordered
+    pub reset: Ordered
+    pub timeout: Ordered
+}
+
+pub const INSTALL_SQL: str = "select set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true), set_config($7, $8, true)"
+pub const VERIFY_SQL: str = "select current_setting($1, true), current_setting($2, true), current_setting($3, true), current_setting($4, true)"
+pub const RESET_SQL: str = "select set_config($1, null, true), set_config($2, null, true), set_config($3, null, true), set_config($4, null, true)"
+pub const TIMEOUT_SQL: str = "select set_config('statement_timeout', $1, true)"
+
+/// Parse the four scope statements. A failure here is a bug in this package, not request input.
+pub fn ScopePlan.build() -> ScopePlan fails { OrderedError } {
+    ScopePlan {
+        install: Ordered.parse(move INSTALL_SQL)?
+        verify: Ordered.parse(move VERIFY_SQL)?
+        reset: Ordered.parse(move RESET_SQL)?
+        timeout: Ordered.parse(move TIMEOUT_SQL)?
+    }
+}
+
+/// Eight ordered binds: setting name then value, in install order.
+pub fn ScopePlan.installs(plan: ScopePlan, scope: RequestScope) -> Vec<Option<str>> {
+    [
+        .Some(TENANT_SETTING), .Some(scope.tenant.clone())
+        .Some(WORKSPACE_SETTING), .Some(scope.workspace.clone())
+        .Some(ACTOR_SETTING), .Some(scope.actor.clone())
+        .Some(CORRELATION_SETTING), .Some(scope.correlation_id.clone())
+    ]
+}
+
+/// Four ordered binds naming the settings the scope owns, matching `verify` projection order.
+pub fn ScopePlan.verifies(plan: ScopePlan) -> Vec<Option<str>> {
+    [.Some(TENANT_SETTING), .Some(WORKSPACE_SETTING), .Some(ACTOR_SETTING), .Some(CORRELATION_SETTING)]
+}
+
+/// Four ordered binds clearing the same settings.
+pub fn ScopePlan.resets(plan: ScopePlan) -> Vec<Option<str>> {
+    ScopePlan.verifies(plan)
+}
+
+/// Bind the timeout in whole milliseconds; PostgreSQL reads a bare number in the GUC's own unit.
+pub fn ScopePlan.times_out(plan: ScopePlan, budget_ms: u64) -> Vec<Option<str>> fails { ScopeError } {
+    if budget_ms == 0 || budget_ms > 600000 { fail .NoBudget }
+    [.Some(std.text.show(budget_ms))]
+}
+
+/// Compare the settings the server reports back against the scope that should own them.
+pub fn ScopePlan.assert_matches(plan: ScopePlan, seen: [Option<str>], scope: RequestScope) -> () fails { ScopeError } {
+    if seen.len() != 4 { fail .OutOfScope { want: scope.tenant.clone(), got: "" } }
+    let want: Vec<str> = [scope.tenant.clone(), scope.workspace.clone(), scope.actor.clone(), scope.correlation_id.clone()]
+    for k in 0..4 {
+        if seen[k] is .Some(effective) {
+            if effective != want[k] { fail .OutOfScope { want: want[k].clone(), got: effective.clone() } }
+        } else {
+            fail .OutOfScope { want: want[k].clone(), got: "" }
+        }
+    }
+}
+
+/// Milliseconds left before the scope expires, or `.None` once it has. `now_ns` comes from
+/// `std.sys.Clock.now()`, so tests drive it with a fixed clock.
+pub fn RequestScope.budget_ms(scope: RequestScope, now_ns: u64) -> Option<u64> {
+    if scope.deadline_ns is .None { return .None }
+    let deadline: u64 = scope.deadline_ns ?? 0
+    if deadline <= now_ns { return .None }
+    .Some((deadline - now_ns) / 1000000)
+}
+
+/// Whether the scope has already expired.
+pub fn RequestScope.expired(scope: RequestScope, now_ns: u64) -> bool {
+    if scope.deadline_ns is .Some(deadline) { return deadline <= now_ns }
+    false
+}

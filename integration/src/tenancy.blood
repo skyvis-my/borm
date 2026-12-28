@@ -1,0 +1,88 @@
+namespace bf_integration
+
+/// Setting holding the role a request acts as, alongside the tenant settings in `scope.blood`.
+pub const ROLE_SETTING: str = "app.role"
+
+/// Tenant binding plus the role the request acts as.
+///
+/// Kept apart from `RequestScope` so a deployment can enforce tenancy with row-level security, with
+/// predicates in the statement, or with both.
+pub struct Tenancy {
+    pub tenant: str
+    pub role: str
+}
+
+/// Failures from statement fragments and row guards. Scope and role text is validated with the
+/// `ScopeError` rules in `scope.blood`, so a bad tenant and a bad role report the same way.
+@derive(Eq, Show)
+pub enum TenancyError {
+    BadIdentifier { ident: str }
+    CrossTenant { want: str, got: str }
+}
+
+priv fn is_role_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.' || c == '-'
+}
+
+/// PostgreSQL role names reach `set role`, which takes no parameter, so the name is checked
+/// character by character instead of bound.
+pub fn check_role(role: str) -> () fails { ScopeError } {
+    if role.is_empty() { fail .Missing { field: "role" } }
+    let n = role.len()
+    if n > 63 { fail .TooLong { field: "role", limit: 63, got: n } }
+    let first = role.byte(0)
+    if !((first >= 'a' && first <= 'z') || first == '_') { fail .BadByte { field: "role", at: 0 } }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if !is_role_byte(role.byte(i)) { fail .BadByte { field: "role", at: i } }
+        continue(i + 1)
+    }
+}
+
+/// Validate and bind a tenant with its role.
+pub fn Tenancy.new(tenant: str, role: str) -> Tenancy fails { ScopeError } {
+    check_scope_value(tenant, "tenant")?
+    check_role(role)?
+    Tenancy { tenant: tenant.clone(), role: role.clone() }
+}
+
+/// A lowercase, unquoted SQL identifier, safe to place in generated statement text.
+pub fn check_identifier(ident: str) -> () fails { TenancyError } {
+    let n = ident.len()
+    if n == 0 || n > 63 { fail .BadIdentifier { ident: ident.clone() } }
+    let first = ident.byte(0)
+    if !((first >= 'a' && first <= 'z') || first == '_') { fail .BadIdentifier { ident: ident.clone() } }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = ident.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { fail .BadIdentifier { ident: ident.clone() } }
+        continue(i + 1)
+    }
+}
+
+/// `column=$index`, the tenant predicate carried inside a statement when the deployment does not
+/// rely on row-level security alone. The value stays an ordered bind.
+pub fn Tenancy.predicate(t: Tenancy, column: str, index: u64) -> str fails { TenancyError } {
+    check_identifier(column)?
+    std.text.join([column.clone(), "=", "$", std.text.show(index)], "")
+}
+
+/// `set local role` text for the validated role. The role is quoted, never interpolated raw, and the
+/// switch is transaction-local, so a request that rolls back leaves the session as it found it.
+pub fn Tenancy.set_role(t: Tenancy) -> str fails { ScopeError, pg.Error } {
+    check_role(t.role)?
+    std.text.join(["set local role ", pg.quote_ident(t.role)?], "")
+}
+
+/// The in-code guard: a row whose tenant differs from the request scope never leaves the adapter.
+pub fn Tenancy.allows(t: Tenancy, row_tenant: str) -> bool {
+    t.tenant == row_tenant
+}
+
+/// Fail rather than return a row from another tenant.
+pub fn Tenancy.assert_allows(t: Tenancy, row_tenant: str) -> () fails { TenancyError } {
+    if !allows(t, row_tenant) {
+        fail .CrossTenant { want: t.tenant.clone(), got: row_tenant.clone() }
+    }
+}

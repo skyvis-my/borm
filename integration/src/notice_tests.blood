@@ -1,0 +1,153 @@
+namespace bf_integration
+
+priv fn server_message(severity: str, code: str) -> pg.ServerError {
+    pg.ServerError {
+        severity: severity.clone()
+        code: code.clone()
+        message: "the server said no"
+        detail: ""
+        hint: "try another statement"
+        position: 8
+        schema: ""
+        table: ""
+        column: ""
+        constraint: ""
+    }
+}
+
+priv fn notice_row(state: str, reason: str, destination: str, message: str, failures: str) -> Vec<Option<str>> {
+    [
+        if state == "" { .None } else { .Some(state.clone()) }
+        if reason == "" { .None } else { .Some(reason.clone()) }
+        if destination == "" { .None } else { .Some(destination.clone()) }
+        if message == "" { .None } else { .Some(message.clone()) }
+        if failures == "" { .None } else { .Some(failures.clone()) }
+    ]
+}
+
+test "severity text maps and anything unknown stays visible" {
+    assert severity_of("DEBUG") == .Debug
+    assert severity_of("LOG") == .Log
+    assert severity_of("INFO") == .Info
+    assert severity_of("NOTICE") == .Notice
+    assert severity_of("WARNING") == .Warning
+    assert severity_of("ERROR") == .Error
+    assert severity_of("FATAL") == .Fatal
+    assert severity_of("PANIC") == .Panic
+    assert severity_of("TRACE") == .Other { text: "TRACE" }
+    assert severity_of("notice") == .Other { text: "notice" }
+    assert severity_of("") == .Other { text: "" }
+    assert Severity.rank(.Notice) < Severity.rank(.Warning)
+    assert Severity.rank(.Error) < Severity.rank(.Fatal)
+    assert Severity.rank(.Fatal) < Severity.rank(.Panic)
+    assert Severity.rank(.Other { text: "TRACE" }) == Severity.rank(.Warning)
+    assert Severity.is_informational(.Notice)
+    assert Severity.is_informational(.Warning)
+    assert !Severity.is_informational(.Error)
+}
+
+test "a notice keeps the sqlstate and the statement digest" {
+    let note = notice_of(server_message("WARNING", "01000"), 777001)
+    assert note.severity == .Warning
+    assert note.code == "01000"
+    assert note.message == "the server said no"
+    assert note.hint == "try another statement"
+    assert note.detail == ""
+    assert note.position == 8
+    assert note.digest == 777001
+}
+
+test "the worst message in a drained batch wins" {
+    let batch = [
+        notice_of(server_message("NOTICE", "00000"), 1)
+        notice_of(server_message("WARNING", "01000"), 2)
+        notice_of(server_message("INFO", "00000"), 3)
+    ]
+    let worst = worst_of(batch)
+    assert worst.is_some()
+    assert worst == .Some(Notice {
+        severity: .Warning
+        code: "01000"
+        message: "the server said no"
+        detail: ""
+        hint: "try another statement"
+        position: 8
+        digest: 2
+    })
+    let one = worst_of([notice_of(server_message("PANIC", "XX000"), 9)])
+    assert one == .Some(Notice {
+        severity: .Panic
+        code: "XX000"
+        message: "the server said no"
+        detail: ""
+        hint: "try another statement"
+        position: 8
+        digest: 9
+    })
+    let empty: Vec<Notice> = []
+    assert worst_of(empty) == .None
+}
+
+test "the outbox projection is dense, ordered and bound" {
+    let plan = outbox_plan()?
+    assert plan.arity == 3
+    assert plan.placeholders.len() == 3
+    assert plan.placeholders[0] == Placeholder { at: plan.sql.find("$1")?, index: 1 }
+    assert plan.placeholders[1] == Placeholder { at: plan.sql.find("$2")?, index: 2 }
+    assert plan.placeholders[2] == Placeholder { at: plan.sql.find("$3")?, index: 3 }
+    assert plan.sql.contains("o.deal_id = $1::uuid")
+    assert plan.sql.contains("o.revision = $2::integer")
+    assert plan.sql.contains("o.side = $3")
+    assert plan.sql.contains("coalesce(r.failures, 0)")
+    assert !plan.sql.contains("insert")
+    let binds = outbox_binds("6f6f6f6f-0000-4000-8000-000000000001", 7, "buyer")?
+    assert binds.len() == 3
+    assert binds[0] == .Some("6f6f6f6f-0000-4000-8000-000000000001")
+    assert binds[1] == .Some("7")
+    assert binds[2] == .Some("buyer")
+    let bound = plan.bind(binds)?
+    assert bound.len() == 3
+    assert bound[0].bytes == .Some(std.bytes.of_str("6f6f6f6f-0000-4000-8000-000000000001"))
+    assert bound[2].bytes == .Some(std.bytes.of_str("buyer"))
+    assert (try outbox_binds("6f6f6f6f-0000-4000-8000-000000000001", 7, "guest")) is .Err(.BadSide { side: "guest" })
+    assert (try outbox_binds("6f6f6f6f-0000-4000-8000-000000000001", 7, "buyer; drop table deals")) is .Err(.BadSide { .. })
+}
+
+test "guest notice decode reads the positional column contract" {
+    assert (try GuestNotice.decode(notice_row("queued", "", "", "", "0"))) == .Ok(.Queued)
+    assert (try GuestNotice.decode(notice_row("delivered", "", "sms:+6580000000", "your documents are ready", "0"))) ==
+        .Ok(.Delivered { destination: "sms:+6580000000", message: "your documents are ready" })
+    assert (try GuestNotice.decode(notice_row("suppressed", "opt_out", "", "", "0"))) == .Ok(.Suppressed { reason: "opt_out" })
+    assert (try GuestNotice.decode(notice_row("queued", "", "", "", "2"))) == .Ok(.Retrying { failures: 2 })
+    assert (try GuestNotice.decode(notice_row("suppressed", "provider", "", "", "5"))) ==
+        .Ok(.DeadLettered { failures: 5, reason: "provider" })
+    assert (try GuestNotice.decode(notice_row("", "", "", "", ""))) == .Ok(.Absent)
+    assert (try GuestNotice.decode(notice_row("delivered", "", "sms:+6580000000", "your documents are ready", ""))) ==
+        .Ok(.Delivered { destination: "sms:+6580000000", message: "your documents are ready" })
+}
+
+test "guest notice decode refuses guesses" {
+    assert (try GuestNotice.decode(notice_row("pending", "", "", "", "0"))) is .Err(.UnknownState { state: "pending" })
+    assert (try GuestNotice.decode([.Some(""), .None, .None, .None, .None])) is .Err(.UnknownState { state: "" })
+    assert (try GuestNotice.decode(notice_row("Delivered", "", "sms:+6580000000", "m", "0"))) is .Err(.UnknownState { .. })
+    assert (try GuestNotice.decode([.Some("queued"), .None])) is .Err(.BadColumns { want: 5, got: 2 })
+    let wide = notice_row("queued", "", "", "", "0")
+    wide.push(.None)
+    assert (try GuestNotice.decode(wide.view_of())) is .Err(.BadColumns { want: 5, got: 6 })
+    assert (try GuestNotice.decode(notice_row("delivered", "", "", "message only", "0"))) is .Err(.MissingColumn { column: "destination" })
+    assert (try GuestNotice.decode(notice_row("delivered", "", "sms:+6580000000", "", "0"))) is .Err(.MissingColumn { column: "message" })
+}
+
+test "listen channels are checked before they reach statement text" {
+    assert (try check_channel("bf_notice")) is .Ok(_)
+    assert (try check_channel("_cold_start_1")) is .Ok(_)
+    let exactly63 = std.text.join(["abcdefgh", "abcdefgh", "abcdefgh", "abcdefgh", "abcdefgh", "abcdefgh", "abcdefgh", "abcdefg"], "")
+    assert exactly63.len() == 63
+    assert (try check_channel(exactly63)) is .Ok(_)
+    assert (try check_channel("Bf_notice")) is .Err(.BadChannel { channel: "Bf_notice" })
+    assert (try check_channel("1notice")) is .Err(.BadChannel { .. })
+    assert (try check_channel("notice; notify x")) is .Err(.BadChannel { .. })
+    assert (try check_channel("notice one")) is .Err(.BadChannel { .. })
+    assert (try check_channel("")) is .Err(.BadChannel { channel: "" })
+    assert (try check_channel(std.text.join([exactly63.clone(), "x"], ""))) is .Err(.BadChannel { .. })
+}

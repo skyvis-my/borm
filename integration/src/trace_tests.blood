@@ -1,0 +1,73 @@
+namespace bf_integration
+
+test "trace ids are validated hex" {
+    let root = TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?
+    assert root.parent_id == ""
+    assert root.sampled
+    let child = root.child("00f067aa0ba902b7")?
+    assert child.trace_id == root.trace_id
+    assert child.parent_id == "b7ad6b7169203331"
+    assert child.span_id == "00f067aa0ba902b7"
+    assert (try TraceContext.root("0AF7651916CD43DD8448EB211C80319C", "b7ad6b7169203331", true)) is .Err(.NonHex { field: "trace_id", at: 1, .. })
+    assert (try TraceContext.root("0af7651916cd43dd8448eb211c80319", "b7ad6b7169203331", true)) is .Err(.BadLength { want: 32, got: 31, .. })
+    assert (try root.child("short")) is .Err(.BadLength { field: "span_id", .. })
+}
+
+test "traceparent round trips and refuses anything unvalidated" {
+    let root = TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?
+    let header = root.to_traceparent()
+    assert header == "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    let parsed = TraceContext.from_traceparent(header)?
+    assert parsed.trace_id == root.trace_id
+    assert parsed.span_id == root.span_id
+    assert parsed.sampled
+    let unsampled = TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", false)?
+    assert !TraceContext.from_traceparent(unsampled.to_traceparent())?.sampled
+    assert (try TraceContext.from_traceparent("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")) is .Err(.BadVersion { version: "01", .. })
+    assert (try TraceContext.from_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331")) is .Err(.MalformedTraceparent)
+    assert (try TraceContext.from_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-ff")) is .Err(.BadFlags { .. })
+    assert (try TraceContext.from_traceparent("00-zzzz651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")) is .Err(.NonHex { field: "trace_id", at: 0, .. })
+}
+
+test "a recorded statement carries a digest instead of sql text" {
+    let plan = Ordered.parse(move "select id from guest_notice_outbox where deal_id=$1::uuid and state=$2")?
+    let ctx = TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?
+    let outcome = StatementOutcome { rows: 3, duration_ns: 4200, ok: true }
+    let event = StatementTrace.new("notice.pending", plan, "harbour-1", ctx, outcome, .Ok)
+    assert event.digest == digest_sql(plan.sql)?
+    assert event.digest != 0
+    assert event.binds == 2
+    assert event.rows == 3
+    assert event.duration_ns == 4200
+    assert event.tenant == "harbour-1"
+    assert event.span_id == "b7ad6b7169203331"
+    assert !event.label.contains("select")
+}
+
+test "failure status records only the sqlstate" {
+    let plan = Ordered.parse(move "insert into deals(id) values($1)")?
+    let ctx = TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?
+    let event = StatementTrace.new("deal.insert", plan, "harbour-1", ctx, StatementOutcome { rows: 0, ok: false }, .Failed { code: "23505" })
+    assert event.status == .Failed { code: "23505" }
+    assert event.binds == 1
+}
+
+test "recorder is bounded and counts what it drops" {
+    let plan = Ordered.parse(move "select $1")?
+    let ctx = TraceContext.root("0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331", true)?
+    let mut_rec = Recorder.new(2)
+    assert mut_rec.record(StatementTrace.new("a", plan, "harbour-1", ctx, StatementOutcome {}, .Ok))
+    assert mut_rec.record(StatementTrace.new("b", plan, "harbour-1", ctx, StatementOutcome {}, .Ok))
+    assert !mut_rec.record(StatementTrace.new("c", plan, "harbour-1", ctx, StatementOutcome {}, .Rejected))
+    assert mut_rec.events.len() == 2
+    assert mut_rec.dropped == 1
+    assert mut_rec.for_trace("0af7651916cd43dd8448eb211c80319c") == 2
+    assert mut_rec.for_trace("ffffffffffffffffffffffffffffffff") == 0
+}
+
+test "statement digest matches the ordered plan text" {
+    let first = statement_digest("select 1 from deals where tenant = 'a'")
+    let second = statement_digest("select 1 from deals where tenant = 'b'")
+    assert first == second
+    assert first != statement_digest("select 1 from lines where tenant = 'a'")
+}
