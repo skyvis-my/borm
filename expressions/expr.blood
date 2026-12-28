@@ -13,6 +13,10 @@ priv enum Piece {
     Bind(sql.Val),
     Named(str),
     Alt(Spell),
+    /// An `ORDER BY` item whose null placement PostgreSQL and SQLite spell with a `NULLS` clause and
+    /// MySQL spells by repeating the expression under an `IS [NOT] NULL` key. Resolved at render, so
+    /// the item carries its expression once.
+    NullOrder(NullOrder),
 }
 
 /// One SQL construct spelled per dialect.
@@ -53,12 +57,6 @@ priv fn spell(pg: str, lite: str, move mysql: Option<str>) -> Spell {
 @inline
 priv fn spell_mysql(s: str) -> Spell {
     spell("", "", Option.Some(s.clone()))
-}
-
-/// Text PostgreSQL and SQLite accept and MySQL has no equivalent for.
-@inline
-priv fn spell_no_mysql(s: str) -> Spell {
-    spell(s, s, Option.None)
 }
 
 /// Text PostgreSQL and MySQL accept and SQLite has no equivalent for.
@@ -143,9 +141,11 @@ priv fn quoted_len(chain: str) -> u64 {
 ///
 /// Holds an ordered sequence of `Piece` entries: literal SQL text, deferred identifiers (quoted by
 /// `Ident` validation but spelled with the render dialect's delimiter), interleaved bind slots, open
-/// `param` holes, and dialect-dependent text (`Piece.Alt`) chosen when the fragment is rendered.
-/// Because literal text never contains a bind value, the same `Expr` renders for any `Dialect` and
-/// splicing a fragment into a larger one cannot renumber placeholders early.
+/// `param` holes, dialect-dependent text (`Piece.Alt`) chosen when the fragment is rendered, and
+/// ordering items (`Piece.NullOrder`) resolved against the dialect at render (a `NULLS` clause on
+/// PostgreSQL and SQLite, a doubled `IS [NOT] NULL` key on MySQL). Because literal text never contains
+/// a bind value, the same `Expr` renders for any `Dialect` and splicing a fragment into a larger one
+/// cannot renumber placeholders early.
 ///
 /// Construction is infallible. The first validation or encoding failure is recorded in `err`,
 /// turns later appends into no-ops, propagates when the fragment is spliced into another `Expr`,
@@ -283,6 +283,30 @@ priv fn push_expr(mut e: Expr, src: Expr) {
     }
 }
 
+/// Append an ordering item that places `NULL` rows. PostgreSQL and SQLite render it as
+/// `expr DIR NULLS {FIRST|LAST}`; MySQL 8, which has no `NULLS` clause, renders it as
+/// `expr IS NOT NULL, expr DIR` (first) or `expr IS NULL, expr DIR` (last) — the same expression twice.
+///
+/// The stored bind and open-parameter counts hold a *single* occurrence, the PostgreSQL form. MySQL's
+/// second copy is emitted at render time, so `Expr.render`/`Expr.to_query` for `Dialect.Mysql` bind the
+/// item's parameters twice (its `?` placeholders are anonymous and filled in reading order), while
+/// `bind_count`, `open_params`, `is_dynamic` and `Expr.fill` stay on the one-occurrence count.
+priv fn push_null_order(mut e: Expr, inner: Expr, dir: Dir, nulls: Nulls) {
+    if e.err is Option.Some { .. } { return }
+    if inner.err is Option.Some(err) {
+        mark(mut e, err)
+        return
+    }
+    let overhead: u64 = 2u64 + dir.keyword().len() + nulls.keyword().len()
+    e.pieces.push(Piece.NullOrder(NullOrder { inner: inner.clone(), dir: dir, nulls: nulls }))
+    e.binds += inner.binds
+    e.opens += inner.opens
+    e.bytes += inner.bytes + overhead
+    if inner.dyn_text {
+        e.dyn_text = true
+    }
+}
+
 /// Whether `e` is still free of a recorded error.
 pub fn Expr.is_ok(e: Expr) -> bool { e.err is Option.None }
 
@@ -320,7 +344,26 @@ priv fn builder_append(mut b: SqlBuilder, e: Expr) fails { Error } {
             },
             Piece.Named(name) => fail Error.UnboundParameter { name: name.clone() },
             Piece.Alt(s) => push_spelled(mut b.out, s, b.dialect)?,
+            Piece.NullOrder(o) => append_null_order(mut b, o)?,
         }
+    }
+}
+
+/// Render an ordering item into `b`: the `NULLS` clause on PostgreSQL and SQLite, or the doubled
+/// `IS [NOT] NULL` key on MySQL, which has no nulls clause and cannot reference one bind twice.
+priv fn append_null_order(mut b: SqlBuilder, o: NullOrder) fails { Error } {
+    if b.dialect is Dialect.Mysql {
+        b.expr(o.inner.clone())?
+        std.text.push(mut b.out, if o.nulls is Nulls.First { " IS NOT NULL, " } else { " IS NULL, " })
+        b.expr(o.inner.clone())?
+        std.text.push(mut b.out, " ")
+        std.text.push(mut b.out, o.dir.keyword())
+    } else {
+        b.expr(o.inner.clone())?
+        std.text.push(mut b.out, " ")
+        std.text.push(mut b.out, o.dir.keyword())
+        std.text.push(mut b.out, " ")
+        std.text.push(mut b.out, o.nulls.keyword())
     }
 }
 

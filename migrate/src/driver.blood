@@ -85,12 +85,17 @@ priv fn db_error(output: str) -> Error {
     .Database(text)
 }
 
-priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn send(mut conn: Connection, sql: str) -> str needs { std.sys.Clock } fails { Error } {
     let mark = "__borm_result_${conn.child.pid()}_${std.sys.Clock.now()}__"
     let tag = "$mark "
     let tail = if conn.mysql { "SELECT '$mark 00000';\n" } else if conn.postgres { "\\echo $mark :SQLSTATE\n" } else { ".print $mark 00000\n" }
     let request = "$sql\n$tail"
     conn.child.write_all(request) catch { e => fail Error.Database("database session write failed: ${std.text.show(e)}") }
+    tag
+}
+
+/// Read the reply to `send`, which may still be running on the server.
+priv fn recv(mut conn: Connection, tag: str, timeout: Option<u64>) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let output = std.bytes.Bytes.new()
     let begun = std.sys.Clock.now()
     loop {
@@ -135,6 +140,11 @@ priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str ne
     }
 }
 
+priv fn exchange(mut conn: Connection, sql: str, timeout: Option<u64>) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let tag = send(mut conn, sql)?
+    recv(mut conn, tag, timeout)?
+}
+
 priv fn execute_statement(mut conn: Connection, sql: str, timeout: Option<u64>, capture: bool) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let statement = "$sql\n;"
     if capture || conn.mysql { return exchange(mut conn, statement, timeout)? }
@@ -157,16 +167,47 @@ priv fn begin(mut conn: Connection) needs { std.sys.Process, std.sys.Clock } fai
     exec(mut conn, if conn.postgres || conn.mysql { "BEGIN" } else { "BEGIN IMMEDIATE" })?
 }
 
+/// MySQL named lock for the selected database. The server drops it when the holding session ends.
+priv fn mysql_lock_sql(timeout: u64) -> str {
+    "SELECT GET_LOCK(CONCAT('borm:', LEFT(SHA2(DATABASE(), 256), 54)), $timeout / 1000.0)"
+}
+
 priv fn advisory_lock(mut conn: Connection, timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if conn.mysql {
-        let acquired = query(mut conn, "SELECT GET_LOCK(CONCAT('borm:', LEFT(SHA2(DATABASE(), 256), 54)), $timeout / 1000.0)")?
-        if acquired != "1" { fail Error.LockTimeout("could not acquire MySQL migration lock") }
+        if query(mut conn, mysql_lock_sql(timeout))? != "1" { fail Error.LockTimeout("could not acquire MySQL migration lock") }
         return
     }
     // First 64 bits of SHA-256("borm:migrate"), interpreted as a signed bigint.
     exec(mut conn, "SET lock_timeout = $timeout")?
     exec(mut conn, "SELECT pg_advisory_lock(6619810462113878974)")?
     exec(mut conn, "RESET lock_timeout")?
+}
+
+/// Move the MySQL migration lock from a session that can no longer write history onto a fresh one.
+priv fn handoff_mysql(mut stale: Connection, url: str, lock: u64) -> Connection needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let fresh = open(url, false, false, true)?
+    configure(mut fresh, lock) catch { e => {
+        close(move fresh)
+        fail e
+    } }
+    // Send the request before disconnecting. MySQL does not guarantee waiter order,
+    // so the caller must recheck the pending attempt after the grant.
+    let pending = send(mut fresh, "${mysql_lock_sql(lock)};") catch { e => {
+        close(move fresh)
+        fail e
+    } }
+    // RELEASE_LOCK needs the very session that just failed to be writable, and a wedged client would keep
+    // its server session holding the lock and its half-finished transaction's rows. Killing ends both.
+    let _ = try std.sys.Process.kill(stale.child.pid().to_u64(), 9)
+    let granted = recv(mut fresh, pending, .Some(lock)) catch { e => {
+        close(move fresh)
+        fail e
+    } }
+    if granted != "1" {
+        close(move fresh)
+        fail Error.LockTimeout("could not acquire MySQL migration lock")
+    }
+    fresh
 }
 
 priv fn configure(mut conn: Connection, lock_timeout: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {

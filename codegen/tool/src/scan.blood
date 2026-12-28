@@ -41,9 +41,13 @@ pub struct Scan {
     markers: Vec<Marker> = []
 }
 
-priv fn delimited(sql: str, at: u64, quote: u8) -> u64 {
+priv fn delimited(sql: str, at: u64, quote: u8, escapes: bool) -> u64 {
     let i = at + 1
     while i < sql.len() {
+        if escapes && sql.byte(i) == 92 && i + 1 < sql.len() {
+            i += 2
+            continue
+        }
         if sql.byte(i) == quote {
             if i + 1 >= sql.len() || sql.byte(i + 1) != quote {
                 return i + 1
@@ -118,9 +122,12 @@ pub fn scan(sql: str) -> Scan {
             i = block_comment(sql, i)
             continue
         }
-        if c == 39 || c == 34 || c == 96 {
-            i = delimited(sql, i, c)
-            result.tokens.push(Token { text: sql[start..i].clone(), start: start, depth: depth, identifier: c != 39 })
+        // Recognize the prefix at a token boundary, before scanning identifiers.
+        let escaped = (c == 69 || c == 101) && i + 1 < sql.len() && sql.byte(i + 1) == 39
+        if escaped || c == 39 || c == 34 || c == 96 {
+            if escaped { i += 1 }
+            i = delimited(sql, i, sql.byte(i), escaped)
+            result.tokens.push(Token { text: sql[start..i].clone(), start: start, depth: depth, identifier: c == 34 || c == 96 })
             continue
         }
         if c == 36 {

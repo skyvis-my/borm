@@ -48,7 +48,10 @@ outside the selected schema. `render` returns a script and
 `render_statements` returns the ordered statements. SQLite replays stored
 CREATE statements, while PostgreSQL rebuilds tables from catalog columns
 and constraints. Give the renderer trusted schemas and provision referenced
-namespaces, extensions and custom types before replay.
+namespaces, extensions, custom types and custom collations before replay.
+PostgreSQL columns whose collation differs from the type default carry
+`collation` and `collationSchema`. The renderer qualifies user-defined
+collations so a different search path cannot change the sort order.
 
 Run `make introspection` for the offline and disposable database tests.
 Run `blood test -k bf_introspect --skip-tag postgres` for the offline and

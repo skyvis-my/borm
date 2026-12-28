@@ -48,7 +48,7 @@ schemas, enums, tables, views, sequences, roles, policies, renames
 | `schemas` | plain strings | sorted |
 | `enums` | `name, schema, values` | `(schema, name)`; `values` keep declaration order |
 | `tables` | `name, schema, columns, primaryKey, indexes, foreignKeys, uniqueConstraints, checkConstraints, isRLSEnabled` | `(schema, name)` |
-| — `columns` | `name, type, nullable, default` + `typeSchema, dimensions, autoincrement, isUnique, uniqueName, nullsNotDistinct, generated{kind,as}, identity{...}` when set | declaration order, never sorted |
+| — `columns` | `name, type, nullable, default` + `typeSchema, dimensions, collation, collationSchema, autoincrement, isUnique, uniqueName, nullsNotDistinct, generated{kind,as}, identity{...}` when set | declaration order, never sorted |
 | — `primaryKey` | `columns, name, explicit` | `columns` in key order |
 | — `indexes` | `name, columns, unique` + `where, method, concurrently, with{fillfactor}` when set | by `name` |
 | —— index `columns` | `expression, isExpression, ascending, nullsFirst` + `opclass` when set | index order |
@@ -100,9 +100,11 @@ Migration provenance counts `privileges`, `procedures`, and `defaults` rows in `
 ### Deltas
 
 `apply_deltas` replays `create` / `alter` / `delete` / `rename` onto a row list keyed by identity.
-An `alter` or `rename` moves the row to the end of the replay order. This can change column
-declaration order. `merge_states` combines the parents of a squashed migration and reports
-`duplicate_entity` when parents disagree on a row.
+An `alter` or `rename` preserves the row's position. A `create` appends a row.
+Replay reports `duplicate_entity` for duplicate input identities or a change that
+would overwrite another row. For squashed migrations, `merge_states` visits
+parents in `prevIds` order and keeps each row's first position. Conflicting
+versions of the same row produce a `duplicate_entity` error.
 
 ### Chain rules
 
@@ -131,6 +133,7 @@ declaration order. `merge_states` combines the parents of a squashed migration a
 | Renames are reported from 0.x `_meta` maps or 1.x `"a.b->c.d"` strings. A rename string with anything but one arrow, or mismatched arity, is malformed. | `pg-v6-rename`, `v8-entities-chain` |
 | `turso` and `d1` normalize to `sqlite`; `pg`/`postgres` to `postgresql`; an unrecognized value reports `unsupported_dialect`. | `sqlite-v6`, `pg-v7-*` |
 | A native document may arrive in the introspection model's spelling: an empty table `schema` becomes `null`, a check's `definition` becomes `value`, and a generated column's `mode`/`expression` become `kind`/`as`. | `fixtures/native/mysql.snapshot.json`, `bf_introspect` models read by `borm pull` |
+| A column's `collation` carries through, with `collationSchema` only when the reference is qualified. A null or empty `collation` drops both keys, so a pulled column without an explicit collation canonicalizes like one that never declared the field. | `bf_introspect` PostgreSQL models read by `borm pull` |
 
 ## Compatibility matrix
 

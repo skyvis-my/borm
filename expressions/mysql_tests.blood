@@ -22,3 +22,50 @@ test "mysql concatenation quotes each qualified segment and keeps null-safe comp
     assert e.render(.Mysql)?.sql == "CONCAT(`order`.`name`, ?)"
     assert distinct_from(column("id")?, 7i64).render(.Mysql)?.sql == "NOT (`id` <=> ?)"
 }
+
+test "mysql rewrites every direction and null placement into a repeated boolean key" {
+    assert order(column("a")?, Dir.Asc, Nulls.First).render(.Mysql)?.sql == "`a` IS NOT NULL, `a` ASC"
+    assert order(column("a")?, Dir.Asc, Nulls.Last).render(.Mysql)?.sql == "`a` IS NULL, `a` ASC"
+    assert order(column("a")?, Dir.Desc, Nulls.First).render(.Mysql)?.sql == "`a` IS NOT NULL, `a` DESC"
+    assert order(column("a")?, Dir.Desc, Nulls.Last).render(.Mysql)?.sql == "`a` IS NULL, `a` DESC"
+}
+
+test "mysql is the only dialect that rewrites the null placement" {
+    let o: Order = order(column("a")?, Dir.Desc, Nulls.Last)
+    assert o.render(.Postgres)?.sql == "\"a\" DESC NULLS LAST"
+    assert o.render(.Sqlite)?.sql == "\"a\" DESC NULLS LAST"
+    assert o.render(.Mysql)?.sql == "`a` IS NULL, `a` DESC"
+}
+
+test "a bound order expression binds once per copy on mysql but counts one occurrence" {
+    let o: Order = order(add(1i64, 2i64), Dir.Desc, Nulls.Last)
+    assert o.bind_count() == 2u64
+    let my: Built = o.render(.Mysql)?
+    assert my.sql == "(? + ?) IS NULL, (? + ?) DESC"
+    assert my.binds.len() == 4u64
+    assert my.binds[0] == sql.int(1i64)
+    assert my.binds[3] == sql.int(2i64)
+    assert o.render(.Postgres)?.binds.len() == 2u64
+}
+
+test "mysql keyset ordering repeats the boolean key for each item" {
+    let items: Vec<Order> = Vec.new<Order>()
+    items.push(order(column("created_at")?, Dir.Asc, Nulls.Last))
+    items.push(order(column("id")?, Dir.Desc, Nulls.First))
+    assert order_items(items.view_of()).render(.Mysql)?.sql ==
+        "`created_at` IS NULL, `created_at` ASC, `id` IS NOT NULL, `id` DESC"
+}
+
+test "to_query agrees with render on the mysql null rewrite" {
+    let template = order(add(param("left")?, param("right")?), Dir.Asc, Nulls.First).expr()
+    assert template.param_names() == ["left", "right"]
+    assert template.has_param("right") && template.open_params() == 2
+    let values_by_name = Params.new()
+    values_by_name.set("right", 2i64)?
+    let e = template.fill_value("left", 1i64)?.filled(values_by_name)?
+    let built: Built = e.render(.Mysql)?
+    let (statement, values) = e.to_query(.Mysql)?.build(.Mysql)?
+    assert built.sql == "(? + ?) IS NOT NULL, (? + ?) ASC"
+    assert built.binds == [sql.int(1), sql.int(2), sql.int(1), sql.int(2)]
+    assert statement == built.sql && values == built.binds
+}

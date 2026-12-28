@@ -53,11 +53,13 @@ pub fn Value.as_i64(v: Value) -> Option<i64> {
     }
 }
 
-/// Numeric read. Integers widen exactly; TEXT is not coerced.
+/// Numeric read. A `REAL` is returned as stored, an `INTEGER` only when the f64 mantissa
+/// holds every bit of it, and nothing else is coerced. `.None` therefore covers both a
+/// non-numeric class and an integer too wide to widen; the row readers keep those apart.
 pub fn Value.as_f64(v: Value) -> Option<f64> {
     match v {
         .Real(f) => .Some(f),
-        .Int(i) => .Some(i.to_f64()),
+        .Int(i) => exact_f64(i),
         _ => .None,
     }
 }
@@ -114,4 +116,19 @@ priv fn own_bytes(bytes: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(bytes)
     out
+}
+
+/// Every integer up to 2^53 in magnitude is held exactly by an f64.
+priv const EXACT_MAGNITUDE_MAX: u64 = 9_007_199_254_740_992u64
+
+/// Widen an integer to f64, refusing the ones the mantissa would round. Above
+/// `EXACT_MAGNITUDE_MAX` a value survives only while its trailing zeros leave an odd part
+/// below 2^53, which is why `std.i64.MIN` at 2^63 is exact while 2^53 + 1 is not.
+priv fn exact_f64(i: i64) -> Option<f64> {
+    let magnitude = std.i64.unsigned_abs(i)
+    if magnitude > EXACT_MAGNITUDE_MAX {
+        let odd = magnitude >> std.u64.trailing_zeros(magnitude)
+        if odd >= EXACT_MAGNITUDE_MAX { return .None }
+    }
+    .Some(i.to_f64())
 }

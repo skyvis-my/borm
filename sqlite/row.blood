@@ -31,10 +31,11 @@ priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
 
 /// One result row, addressed by position.
 ///
-/// Every reader separates the three things a positional read can mean: the position is
+/// Every reader separates the four things a positional read can mean: the position is
 /// past the end of the row (`Error.Column { why: .Missing }`), the cell is SQL NULL
-/// (`.None` from an `opt_` reader, `ColumnWhy.UnexpectedNull` from a strict one), and
-/// the storage class is not the one asked for (`.TypeMismatch`).
+/// (`.None` from an `opt_` reader, `ColumnWhy.UnexpectedNull` from a strict one), the
+/// storage class is not the one asked for (`.TypeMismatch`), and, for the numeric
+/// readers, the class is right but an `INTEGER` is too wide for an f64 (`.LostPrecision`).
 @derive(Eq, Show)
 pub struct Row {
     pub values: Vec<Value>,
@@ -84,20 +85,26 @@ pub fn Row.opt_int(r: Row, i: u64) -> Option<i64> fails { Error } {
     }
 }
 
-/// Strict numeric read. Integers widen exactly.
+/// Strict numeric read. A `REAL` is returned as stored and an `INTEGER` widens only when
+/// the f64 mantissa holds it exactly, so a wide integer fails `.LostPrecision` instead of
+/// arriving rounded.
 pub fn Row.real(r: Row, i: u64) -> f64 fails { Error } {
     let v = Row.value(r, i)?
-    match Value.as_f64(v) {
-        .Some(x) => x,
-        .None => fail strict_failure(i, v),
+    match real_read(v) {
+        .Held(f) => f,
+        .Rounded => fail Error.Column { at: i, why: ColumnWhy.LostPrecision },
+        .Absent => fail strict_failure(i, v),
     }
 }
 
+/// Nullable numeric read. `.None` means SQL NULL; a wide integer still fails
+/// `.LostPrecision` rather than reporting a missing value.
 pub fn Row.opt_real(r: Row, i: u64) -> Option<f64> fails { Error } {
     let v = Row.value(r, i)?
-    match Value.as_f64(v) {
-        .Some(x) => .Some(x),
-        .None => if Value.is_null(v) { .None } else { fail Error.Column { at: i, why: ColumnWhy.TypeMismatch } },
+    match real_read(v) {
+        .Held(f) => .Some(f),
+        .Rounded => fail Error.Column { at: i, why: ColumnWhy.LostPrecision },
+        .Absent => if Value.is_null(v) { .None } else { fail Error.Column { at: i, why: ColumnWhy.TypeMismatch } },
     }
 }
 
@@ -220,6 +227,26 @@ priv fn kind_accepts(want: Kind, got: Kind) -> bool {
         .Real => got == Kind.Int,
         .Any => got == Kind.Int || got == Kind.Real,
         _ => false,
+    }
+}
+
+/// What a numeric read found: an f64 that holds the cell exactly, an `INTEGER` the
+/// mantissa cannot hold, or a cell that is not a number at all.
+@derive(Copy)
+priv enum RealRead {
+    Held(f64),
+    Rounded,
+    Absent,
+}
+
+priv fn real_read(v: Value) -> RealRead {
+    match v {
+        .Real(f) => .Held(f),
+        .Int(i) => match exact_f64(i) {
+            .Some(f) => .Held(f),
+            .None => .Rounded,
+        },
+        _ => .Absent,
     }
 }
 

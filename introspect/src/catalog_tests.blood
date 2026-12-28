@@ -160,6 +160,9 @@ CREATE TABLE explicit_child (parent_id integer REFERENCES explicit_parent (id));
         let id_column = named(authors, "id")?
         assert text(id_column, "identity") == "always"
         assert flag(field(id_column, "sequence"), "owned")
+        assert text(named(authors, "nickname")?, "collation") == "C"
+        assert field(named(authors, "name")?, "collation").is_null()
+        assert field(named(authors, "email")?, "collation").is_null()
         let posts = named(tables, "posts")?
         let sequence = field(named(items(posts, "columns"), "id")?, "sequence")
         assert text(sequence, "name") == "posts_id_seq"
@@ -180,10 +183,24 @@ CREATE TABLE explicit_child (parent_id integer REFERENCES explicit_parent (id));
         assert items(parse(pull("postgres", source, "pg_catalog")?)?, "tables").is_empty()
 
         let statements = render_statements(first)?
+        let rendered_collate = false
         for statement in statements {
+            if statement.contains("COLLATE \"C\"") { rendered_collate = true }
             pg_exec(target, statement)?
         }
-        assert pull("postgres", target, "")? == first
+        assert rendered_collate
+        let rebuilt = pull("postgres", target, "")?
+        assert rebuilt == first
+        let order_probe = """
+            WITH added AS (
+                INSERT INTO authors(name, nickname, email)
+                VALUES ('one', 'a', 'one@test'), ('two', 'Z', 'two@test')
+                RETURNING nickname
+            )
+            SELECT string_agg(nickname, ',' ORDER BY nickname) FROM added
+        """
+        assert pg_exec(source, order_probe)? == "Z,a"
+        assert pg_exec(target, order_probe)? == "Z,a"
         assert pg_exec(target, "INSERT INTO generated_test(n) VALUES (21) RETURNING twice")? == "42"
     }
 }

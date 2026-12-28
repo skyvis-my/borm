@@ -73,10 +73,70 @@ test "an integer widens exactly to a real, but a real never narrows to an intege
     assert Row.real(i, 0)? == 3.0
     let big = Row.of([Value.int(9_007_199_254_740_993)])
     assert Row.int(big, 0)? == 9_007_199_254_740_993
-    let widen = Value.as_f64(Value.int(9_007_199_254_740_993))
-        assert (widen ?? 0.0) > 0.0
+    assert Value.as_f64(Value.int(9_007_199_254_740_993)) == .None
+    assert refused(try Row.real(big, 0), Error.Column { at: 0, why: ColumnWhy.LostPrecision })
     let r = Row.of([Value.real(3.5)])
     assert refused(try Row.int(r, 0), Error.Column { at: 0, why: ColumnWhy.TypeMismatch })
+    assert Row.real(r, 0)? == 3.5
+    assert Value.as_f64(Value.real(std.f64.NAN)).is_some()
+    assert Value.as_f64(Value.text("3")) == .None
+    assert Value.as_f64(Value.null()) == .None
+}
+
+test "a numeric read refuses only the integers the mantissa cannot hold" {
+    assert Row.of([Value.int(std.i64.MIN)]).real(0)? == -9_223_372_036_854_775_808.0
+    assert Row.of([Value.int(-4_611_686_018_427_387_904)]).real(0)? == -4_611_686_018_427_387_904.0
+    assert Row.of([Value.int(9_007_199_254_740_992)]).real(0)? == 9_007_199_254_740_992.0
+    assert Row.of([Value.int(-9_007_199_254_740_992)]).real(0)? == -9_007_199_254_740_992.0
+    assert Row.of([Value.int(9_007_199_254_740_994)]).real(0)? == 9_007_199_254_740_994.0
+    assert Row.of([Value.int(0)]).real(0)? == 0.0
+
+    let odd = Row.of([Value.int(9_007_199_254_740_993)])
+    assert refused(try Row.real(odd, 0), Error.Column { at: 0, why: ColumnWhy.LostPrecision })
+    assert refused(try Row.opt_real(odd, 0), Error.Column { at: 0, why: ColumnWhy.LostPrecision })
+    assert refused(try Row.real(Row.of([Value.int(std.i64.MAX)]), 0), Error.Column { at: 0, why: ColumnWhy.LostPrecision })
+    assert refused(try Row.real(Row.of([Value.int(-9_007_199_254_740_993)]), 0), Error.Column { at: 0, why: ColumnWhy.LostPrecision })
+
+    let nulls = Row.of([Value.null(), Value.text("3"), Value.int(9_007_199_254_740_993)])
+    assert Row.opt_real(nulls, 0)? == .None
+    assert refused(try Row.real(nulls, 0), Error.Column { at: 0, why: ColumnWhy.UnexpectedNull })
+    assert refused(try Row.opt_real(nulls, 1), Error.Column { at: 1, why: ColumnWhy.TypeMismatch })
+    assert refused(try Row.opt_real(nulls, 2), Error.Column { at: 2, why: ColumnWhy.LostPrecision })
+    assert refused(try Row.real(nulls, 3), Error.Column { at: 3, why: ColumnWhy.Missing })
+    assert ColumnWhy.LostPrecision.label().contains("exactly")
+}
+
+test "the engine keeps a wide integer exact or refuses it, never both" {
+    provide { std.sys.MemFs } {
+        let c = Conn.open_memory()?
+        defer Conn.close(move c)
+        Conn.script(mut c, "CREATE TABLE wide (v INTEGER)")?
+        let binds: Vec<Value> = [
+            Value.int(std.i64.MIN),
+            Value.int(std.i64.MAX),
+            Value.int(9_007_199_254_740_993),
+            Value.int(9_007_199_254_740_992),
+        ]
+        Conn.run(mut c, "INSERT INTO wide VALUES(?1), (?2), (?3), (?4)", binds)?
+        let rs = Conn.all(mut c, "SELECT v, typeof(v) FROM wide ORDER BY rowid", [])?
+        assert rs.width() == 2u64
+
+        let min = rs.rows[0].clone()
+        assert Row.text(min, 1)? == "integer"
+        assert Row.int(min, 0)? == std.i64.MIN
+        assert Row.real(min, 0)? == -9_223_372_036_854_775_808.0
+        assert Row.opt_real(min, 0)? == .Some(std.i64.MIN.to_f64())
+
+        let max = rs.rows[1].clone()
+        assert Row.int(max, 0)? == std.i64.MAX
+        assert refused(try Row.real(max, 0), Error.Column { at: 0, why: ColumnWhy.LostPrecision })
+
+        let odd = rs.rows[2].clone()
+        assert refused(try Row.opt_real(odd, 0), Error.Column { at: 0, why: ColumnWhy.LostPrecision })
+
+        let whole = rs.rows[3].clone()
+        assert Row.real(whole, 0)? == 9_007_199_254_740_992.0
+    }
 }
 
 test "TRUE and FALSE are the integers one and zero" {

@@ -1,0 +1,21 @@
+namespace mysql_example
+
+/// Cross a tie and then the NULL boundary using the same query as the first page.
+priv fn nullable_pages(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
+    fails { bf_mysql.Error, bf_select.Error, std.Overflow } {
+    let _ = db.run("CREATE TEMPORARY TABLE scores (id INT PRIMARY KEY, score INT)", [])?
+    let _ = db.run("INSERT INTO scores VALUES (1,NULL),(2,7),(3,NULL),(4,7),(5,9)", [])?
+    let cursors: Vec<Vec<bf_select.Bind>> = [[], [.I64(7), .I64(2)], [.Null, .I64(1)]]
+    let expected: Vec<Vec<Option<Vec<u8>>>> = [
+        [.Some(b"5"), .Some(b"2")], [.Some(b"4"), .Some(b"1")], [.Some(b"3")]
+    ]
+    for i in 0..cursors.len() {
+        let id = bf_select.column<i64>("id")
+        let keys: Vec<bf_select.SeekKey> = [bf_select.SeekKey.desc(bf_select.column<i64>("score")).nulls(.Last), bf_select.SeekKey.asc(id.clone())]
+        let stmt = bf_select.Select.new(bf_select.row1(id)).from_table("scores")
+            .seek(keys, cursors[i].clone(), 2)?.render(.Mysql)?
+        let rows = db.run(stmt.sql, borm.sql_driver.select_params(stmt)?)?.rows
+        assert rows.len() == expected[i].len()
+        for j in 0..rows.len() { assert rows[j][0] == expected[i][j] }
+    }
+}

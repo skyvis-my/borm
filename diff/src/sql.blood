@@ -50,6 +50,21 @@ priv fn primary_name(table: Table) -> str {
     truncate_name("${table.name}_pkey")
 }
 
+/// The COLLATE clause that follows a column type, empty when the column has no explicit collation.
+/// PostgreSQL searches pg_catalog before every other path entry, so a catalog collation resolves the
+/// same unqualified; only a collation from a user schema has to travel with its schema name.
+priv fn collation_clause(column: Column) -> str {
+    if column.collation.is_empty() {
+        return ""
+    }
+    let reference = if column.collation_schema.is_empty() || column.collation_schema == "pg_catalog" {
+        quote(.Postgres, column.collation)
+    } else {
+        "${quote(.Postgres, column.collation_schema)}.${quote(.Postgres, column.collation)}"
+    }
+    " COLLATE $reference"
+}
+
 priv fn foreign_name(table: Table, fk: ForeignKey) -> str {
     if !fk.name.is_empty() {
         return fk.name.clone()
@@ -68,6 +83,7 @@ priv fn column_sql(dialect: Dialect, table: Table, column: Column, inline_primar
     }
     let declared = emit_type(dialect, column)
     let definition = "${quote(dialect, column.name)} $declared"
+    definition.push(collation_clause(column))
     let rowid = inline_primary && dialect == .SQLite && is_single_key(table, column)
     if rowid {
         definition.push(" PRIMARY KEY")

@@ -78,13 +78,111 @@ test "a postgres dialect does not read question marks" {
 }
 
 test "identifiers ending in digits are not markers" {
-    let found = scan_placeholders(r"SELECT col$1, x$2 FROM t", Dialect.Postgres)
+    let found = scan_placeholders(r"SELECT col$1, x$2, 名$3, col$$4 FROM t", Dialect.Postgres)
     assert found.len() == 0
 }
 
 test "quoted identifiers escape doubled quotes" {
     assert quote_ident(Dialect.Postgres, "id") == "\"id\""
     assert quote_ident(Dialect.Sqlite, "we\"ird") == "\"we\"\"ird\""
+}
+
+// PostgreSQL reads `\` as an escape only inside an `E'...'` literal, and reads the `E` as a prefix
+// only where a token starts. Every statement below was prepared against PostgreSQL 18.7 with
+// standard_conforming_strings=on and its parameters read back from pg_prepared_statements, so the
+// slot lists here are the server's own and not the scanner's opinion. `$9` is the canary in each
+// text: it is counted only when a literal ends one quote earlier than it should, and the placeholder
+// after it is lost only when a literal runs one quote too long.
+
+test "a postgres escape string keeps an escaped quote inside" {
+    let upper = scan_placeholders(r"SELECT E'a\'b $9', $1", Dialect.Postgres)
+    assert upper.len() == 1
+    assert upper[0] == 1
+    let lower = scan_placeholders(r"SELECT e'a\'b $9', $1", Dialect.Postgres)
+    assert lower.len() == 1
+    assert lower[0] == 1
+    let only_quote = scan_placeholders(r"SELECT E'\'' || 'x$9', $1", Dialect.Postgres)
+    assert only_quote.len() == 1
+    assert only_quote[0] == 1
+    let doubled = scan_placeholders(r"SELECT E'a''$9', $1", Dialect.Postgres)
+    assert doubled.len() == 1
+    assert doubled[0] == 1
+}
+
+test "an escaped backslash ends a postgres escape string" {
+    let closed = scan_placeholders(r"SELECT E'a\\', $1", Dialect.Postgres)
+    assert closed.len() == 1
+    assert closed[0] == 1
+    let lead = scan_placeholders(r"SELECT E'\\' || 'x$9', $1", Dialect.Postgres)
+    assert lead.len() == 1
+    assert lead[0] == 1
+}
+
+test "an escaped slash hides the byte it escapes in a postgres escape string" {
+    let slash = scan_placeholders(r"SELECT E'\/a $9', $1", Dialect.Postgres)
+    assert slash.len() == 1
+    assert slash[0] == 1
+    let backslash_slash = scan_placeholders(r"SELECT E'\\/', $1", Dialect.Postgres)
+    assert backslash_slash.len() == 1
+    assert backslash_slash[0] == 1
+    // the escaped quote leaves `/*` inside the literal, where it is text and not a comment
+    let opener = scan_placeholders(r"SELECT E'\/* $9', $1", Dialect.Postgres)
+    assert opener.len() == 1
+    assert opener[0] == 1
+    // and a closed escape string still lets a real comment hide the marker behind it
+    let comment = scan_placeholders(r"SELECT E'\\/' /* $9 */, $1", Dialect.Postgres)
+    assert comment.len() == 1
+    assert comment[0] == 1
+}
+
+test "a postgres escape prefix counts only at a token boundary" {
+    // name'2020\' is the type name `name` followed by an ordinary string, so `\` is a plain byte and
+    // the literal closes before `||`. Reading the `e` as a prefix instead swallows the whole tail.
+    let typed = scan_placeholders(r"SELECT name'2020\' || 'x$9', $1", Dialect.Postgres)
+    assert typed.len() == 1
+    assert typed[0] == 1
+    // `$` carries an identifier past its lead byte, so col$e is one name and its `e` is no prefix.
+    let dollar = scan_placeholders(r"SELECT col$e'x\' || 'y$9', $1", Dialect.Postgres)
+    assert dollar.len() == 1
+    assert dollar[0] == 1
+    // a high byte belongs to a name or to a UTF-8 sequence, so it cannot end a token either.
+    let high = scan_placeholders(r"SELECT ée'x\' || 'y$9', $1", Dialect.Postgres)
+    assert high.len() == 1
+    assert high[0] == 1
+    // where the prefix does start a token, the escapes apply again.
+    let paren = scan_placeholders(r"SELECT (e'a\'b $9')::text, $1", Dialect.Postgres)
+    assert paren.len() == 1
+    assert paren[0] == 1
+    let comma = scan_placeholders(r"SELECT 1, e'a\'b $9', $1", Dialect.Postgres)
+    assert comma.len() == 1
+    assert comma[0] == 1
+    // a prefix in the first position of the text is still a prefix
+    let first = scan_placeholders(r"E'a\'b $9'", Dialect.Postgres)
+    assert first.len() == 0
+}
+
+test "a postgres standard string takes a backslash as a plain byte" {
+    let joined = scan_placeholders(r"SELECT 'a\' || 'b$9', $1", Dialect.Postgres)
+    assert joined.len() == 1
+    assert joined[0] == 1
+    let doubled_backslash = scan_placeholders(r"SELECT 'a\\', $1", Dialect.Postgres)
+    assert doubled_backslash.len() == 1
+    assert doubled_backslash[0] == 1
+    // `'a\'` is complete on its own, so the marker behind it is real and the following quote opens a
+    // literal that runs to the end of the text. The server rejects this statement outright, which is
+    // itself the proof that the literal ended before `$9`.
+    let exposed = scan_placeholders(r"SELECT 'a\' $9', $1", Dialect.Postgres)
+    assert exposed.len() == 1
+    assert exposed[0] == 9
+}
+
+test "sqlite reads e'...' as a name and a plain string" {
+    let lite = scan_placeholders(r"SELECT E'a\'b $9', $1", Dialect.Sqlite)
+    assert lite.len() == 1
+    assert lite[0] == 9
+    let pg = scan_placeholders(r"SELECT E'a\'b $9', $1", Dialect.Postgres)
+    assert pg.len() == 1
+    assert pg[0] == 1
 }
 
 // MySQL 8 differs from the two dialects above in every rule the scanner depends on: markers are

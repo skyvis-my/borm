@@ -13,6 +13,11 @@ pub extern service Client {
     priv fn width(h: Handle) -> u64 = "bf_mysql_width"
     priv fn changes(h: Handle) -> u64 = "bf_mysql_changes"
     priv fn insert_id(h: Handle) -> u64 = "bf_mysql_insert_id"
+    priv fn column_count(h: Handle) -> u64 = "bf_mysql_column_count"
+    priv fn column_type(h: Handle, index: u64) -> i64 = "bf_mysql_column_type"
+    priv fn column_flags(h: Handle, index: u64) -> i64 = "bf_mysql_column_flags"
+    priv fn column_label_size(h: Handle, index: u64) -> i64 = "bf_mysql_column_name_size"
+    priv fn column_label(h: Handle, index: u64, mut data: [u8]) -> i32 = "bf_mysql_column_name"
     priv fn next(h: Handle) -> i32 = "bf_mysql_next"
     priv fn size(h: Handle, index: u64) -> i64 = "bf_mysql_size"
     priv fn read(h: Handle, index: u64, mut data: [u8]) -> i32 = "bf_mysql_read"
@@ -65,6 +70,8 @@ pub fn Conn.open(config: Config) -> Conn needs { Client } fails { Error } {
 /// and the original bytes for binary columns. NULL is distinct from empty.
 pub struct ResultSet {
     pub rows: Vec<Vec<Option<Vec<u8>>>> = []
+    /// Column definitions from the executed statement, even for an empty result set.
+    pub columns: Vec<Column> = []
     pub changes: u64 = 0
     pub insert_id: u64 = 0
 }
@@ -73,6 +80,34 @@ priv fn check_status(code: i32) fails { Error } {
     if code == -2 { fail .Arity }
     if code < 0 { fail .ClientFailure }
     if code > 0 { fail .Database(code.to_u32()) }
+}
+
+/// The name MySQL gave one column, copied out of the client library's storage so it outlives the
+/// statement. `.None` says the statement reports no column at that index.
+priv fn read_label(h: Handle, index: u64) -> Option<str> needs { Client } fails { Error } {
+    let size = Client.column_label_size(h, index)
+    if size < 0 { return .None }
+    let bytes = std.bytes.Bytes.zeroed(size.to_u64())
+    if size > 0 { check_status(Client.column_label(h, index, mut bytes.slice_mut(0, size.to_u64())))? }
+    let label = bytes.into_str_lossy()
+    .Some(label)
+}
+
+/// Copy metadata after execution, before fetching rows or closing the statement.
+priv fn read_columns(h: Handle) -> Vec<Column> needs { Client } fails { Error } {
+    let count = Client.column_count(h)
+    let columns = Vec.with_capacity<Column>(count)
+    for i in 0..count {
+        let code = Client.column_type(h, i)
+        let flags = Client.column_flags(h, i)
+        if code < 0 || flags < 0 { fail .ClientFailure }
+        let label = match read_label(h, i)? {
+            .Some(label) => label
+            .None => fail .ClientFailure
+        }
+        columns.push(Column { label, code: code.to_u32(), flags: flags.to_u32() })
+    }
+    columns
 }
 
 pub fn Conn.run(mut c: Conn, statement: str, params: [sql.Val]) -> ResultSet needs { Client } fails { Error } {
@@ -96,7 +131,7 @@ pub fn Conn.run(mut c: Conn, statement: str, params: [sql.Val]) -> ResultSet nee
     if width == 0 {
         return ResultSet { changes: Client.changes(h), insert_id: Client.insert_id(h) }
     }
-    let result = ResultSet {}
+    let result = ResultSet { columns: read_columns(h)? }
     loop {
         let status = Client.next(h)
         if status == -3 { break }

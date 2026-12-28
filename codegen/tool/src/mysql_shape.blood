@@ -1,0 +1,345 @@
+namespace bf_gen
+
+// MySQL's `enum_field_types` numbers, grouped by the Blood type a compiled field holds. The groups
+// follow `resolve_type`: every SQL name it maps to one shape is covered by that shape's numbers, and
+// a number another shape owns is left out, so a plan that disagrees with the server is reported
+// rather than decoded anyway. The temporal types with no Blood type yet (`time`, `year`) sit under
+// text, which is what `--on-unknown text` maps them to.
+priv fn mysql_codes(logical: Logical) -> Vec<u32> {
+    let out: Vec<u32> = match logical.variant {
+        "SmallInt" => [1, 2],
+        "Integer" => [3, 9],
+        "BigInt" => [8],
+        "Boolean" => [1, 16],
+        "Real" => [4, 5],
+        "DoublePrecision" => [4, 5],
+        "Decimal" => [0, 246],
+        "Date" => [10, 14],
+        "Timestamp" => [7, 12],
+        "TimestampWithZone" => [7, 12],
+        "Blob" => [15, 249, 250, 251, 252, 253, 254],
+        _ => [11, 13, 15, 245, 247, 248, 249, 250, 251, 252, 253, 254]
+    }
+    out
+}
+
+// The readers a decoded column needs, in the order their helpers are emitted. `Logical.method` names
+// one of these, so a generated decoder calls the same reader the runtime's own row does.
+priv const MYSQL_METHODS: [str; 5] = ["i64", "bool", "f64", "text", "bytes"]
+
+/// One projected column, as the generated check describes it.
+priv struct MysqlSlot {
+    field: str
+    label: str
+    codes: Vec<u32> = []
+    /// Whether the plan reads the column as never null, and so fails on a null value.
+    nullable: bool = true
+    /// Whether MySQL's own not-null flag is required as well. Only a column the statement names, and
+    /// whose nullability came from a declaration, is pinned: for an expression the server is free to
+    /// describe the flag more loosely than the compiler reasoned about it.
+    pin: bool = false
+    method: str
+}
+
+/// One query that returns columns, with the block emitted for it.
+priv struct MysqlEntry {
+    name: str
+    title: str
+    row: str
+    slots: Vec<MysqlSlot> = []
+    text: str = ""
+}
+
+/// Everything `--mysql` adds beyond SQL text and a binder: which queries return a shape, and which
+/// readers their columns need.
+priv struct MysqlPlan {
+    entries: Vec<MysqlEntry> = []
+    methods: Vec<str> = []
+}
+
+/// One block of the shared vocabulary: the readers it serves, the names it declares, and its text. A
+/// block serves no reader of its own when it is the vocabulary every other block assumes.
+priv struct MysqlPart {
+    methods: Vec<str> = []
+    symbols: Vec<str> = []
+    text: str
+}
+
+/// What `--mysql` emits for these queries: one entry per query that returns columns, and the readers
+/// those columns need. A projection's duplicate field names are reported by [`emit_query`] for the same
+/// query, so this builds the plan against a throwaway sink rather than saying it twice.
+priv fn mysql_plan(queries: [CompiledQuery]) -> MysqlPlan {
+    let diags = Diagnostics {}
+    let plan = MysqlPlan {}
+    for compiled in queries {
+        if compiled.projections.is_empty() { continue }
+        let fields = row_fields(compiled, compiled.source, mut diags)
+        let entry = MysqlEntry {
+            name: blood_ident(compiled.query.name),
+            title: compiled.query.name.clone(),
+            row: row_type(compiled.query.name)
+        }
+        for i in 0..compiled.projections.len() {
+            let p = compiled.projections[i]
+            let method = p.logical.method()
+            if !plan.methods.contains(method) { plan.methods.push(method.clone()) }
+            entry.slots.push(MysqlSlot {
+                field: fields[i].clone(),
+                label: p.label.clone(),
+                codes: mysql_codes(p.logical),
+                nullable: p.nullable,
+                pin: !p.nullable && p.declared,
+                method: move method
+            })
+        }
+        plan.entries.push(move entry)
+    }
+    let order: Vec<str> = []
+    for method in MYSQL_METHODS {
+        if plan.methods.contains(method) { order.push(method.clone()) }
+    }
+    plan.methods = order
+    for entry in mut plan.entries { entry.text = mysql_query_text(entry) }
+    plan
+}
+
+priv fn mysql_selected(part: MysqlPart, plan: MysqlPlan) -> bool {
+    if part.methods.is_empty() { return true }
+    for method in part.methods {
+        if plan.methods.contains(method) { return true }
+    }
+    false
+}
+
+/// The shape vocabulary a plan needs, or the empty string for a plan that decodes nothing. A write
+/// has no result to describe, so a group of writes alone keeps the file at SQL text and binders.
+priv fn mysql_vocabulary(plan: MysqlPlan) -> str {
+    if plan.entries.is_empty() { return "" }
+    let out = ""
+    for part in mysql_parts() {
+        if !mysql_selected(part, plan) { continue }
+        out.push(part.text)
+    }
+    out
+}
+
+/// Every name the shape vocabulary declares, so the collision check sees the same set the emitter
+/// does. A plan that decodes nothing declares nothing.
+priv fn mysql_symbols(plan: MysqlPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    if plan.entries.is_empty() { return out }
+    for part in mysql_parts() {
+        if !mysql_selected(part, plan) { continue }
+        for symbol in part.symbols { out.push(symbol.clone()) }
+    }
+    out
+}
+
+/// The names emitted for one query whose result has a shape, and no names for a statement that
+/// returns no columns.
+priv fn mysql_query_symbols(name: str) -> Vec<str> {
+    ["${name}_mysql_columns", "check_mysql_$name", "decode_mysql_$name", "read_mysql_$name"]
+}
+
+/// Whether `mysql_block` would emit a block for this query.
+priv fn mysql_declares(plan: MysqlPlan, name: str) -> bool {
+    for entry in plan.entries {
+        if entry.name == name { return true }
+    }
+    false
+}
+
+priv fn mysql_codes_text(slot: MysqlSlot) -> str {
+    let numbers: Vec<str> = []
+    for code in slot.codes { numbers.push(std.text.show(code)) }
+    "[${std.text.join(numbers, ", ")}]"
+}
+
+priv fn mysql_query_text(entry: MysqlEntry) -> str {
+    let name = entry.name
+    let row = entry.row
+    let out = "/// What MySQL has to report for '${entry.title}' to hand back the row that was compiled: one\n"
+    out.push("/// expectation per projected column, in the order the statement projects them.\n")
+    out.push("pub fn ${name}_mysql_columns() -> Vec<MysqlColumn> {\n    [\n")
+    for slot in entry.slots {
+        let pin = if slot.pin { ", flags: MYSQL_NOT_NULL_FLAG, mask: MYSQL_NOT_NULL_FLAG" } else { "" }
+        out.push("        MysqlColumn { label: ${blood_string(slot.label)}, codes: ${mysql_codes_text(slot)}$pin },\n")
+    }
+    out.push("    ]\n}\n\n")
+    out.push("/// Checks a result MySQL described against what '$row' was compiled from. `.None` says the\n")
+    out.push("/// statement's own columns agree: the same count, the same names in the same order, types that\n")
+    out.push("/// can carry the compiled fields, and not null wherever the plan reads a value that cannot be.\n")
+    out.push("pub fn check_mysql_$name(got: [MysqlField]) -> Option<MysqlShape> {\n    mysql_shape(${name}_mysql_columns(), got)\n}\n\n")
+    out.push("/// Decodes one '$row' from the cells a MySQL read buffered, in projection order. Nulls and value\n")
+    out.push("/// shapes are checked as each cell is read; the order the columns arrived in and the types MySQL\n")
+    out.push("/// reported are [`check_mysql_$name`]'s, and [`read_mysql_$name`] runs it first.\n")
+    out.push("pub fn decode_mysql_$name(mut cells: Vec<Option<Vec<u8>>>) -> $row fails { borm_codegen.DecodeError } {\n    $row {\n")
+    for i in 0..entry.slots.len() {
+        let slot = entry.slots[i]
+        let optional = if slot.nullable { "opt_" } else { "" }
+        out.push("        ${slot.field}: mysql_${optional}${slot.method}_at(mut cells, $i, ${blood_string(slot.label)})?,\n")
+    }
+    out.push("    }\n}\n\n")
+    out.push("/// Checks the descriptor, then decodes the row: the whole promise '$row' makes about a MySQL\n")
+    out.push("/// result, verified against the statement before any value becomes a field. The descriptor to\n")
+    out.push("/// check is the one the driver reported, as `MysqlField.of(column.label, column.code, column.flags)`.\n")
+    out.push("pub fn read_mysql_$name(got: [MysqlField], mut cells: Vec<Option<Vec<u8>>>) -> $row fails { MysqlShape, borm_codegen.DecodeError } {\n")
+    out.push("    let .Some(fault) = check_mysql_$name(got) else { return decode_mysql_$name(mut cells)? }\n    fail fault\n}\n\n")
+    out
+}
+
+/// The shape block for one query, or the empty string for a statement that returns no columns.
+priv fn mysql_block(plan: MysqlPlan, name: str) -> str {
+    for entry in plan.entries {
+        if entry.name == name { return entry.text.clone() }
+    }
+    ""
+}
+
+priv fn mysql_parts() -> Vec<MysqlPart> {
+    let out: Vec<MysqlPart> = []
+    out.push(MysqlPart { symbols: ["MYSQL_NOT_NULL_FLAG", "MysqlField", "MysqlColumn", "MysqlShape", "mysql_shape", "mysql_slot", "mysql_present", "mysql_mismatch"], text: mysql_part_shape() })
+    out.push(MysqlPart { methods: ["i64", "f64", "bool", "text"], symbols: ["mysql_str"], text: mysql_part_text() })
+    out.push(MysqlPart { methods: ["i64"], symbols: ["mysql_i64", "mysql_i64_at", "mysql_opt_i64_at"], text: mysql_part_i64() })
+    out.push(MysqlPart { methods: ["f64"], symbols: ["mysql_f64", "mysql_f64_at", "mysql_opt_f64_at"], text: mysql_part_f64() })
+    out.push(MysqlPart { methods: ["bool"], symbols: ["mysql_bool", "mysql_bool_at", "mysql_opt_bool_at"], text: mysql_part_bool() })
+    out.push(MysqlPart { methods: ["text"], symbols: ["mysql_text_at", "mysql_opt_text_at"], text: mysql_part_text_at() })
+    out.push(MysqlPart { methods: ["bytes"], symbols: ["mysql_bytes_at", "mysql_opt_bytes_at"], text: mysql_part_bytes() })
+    out
+}
+
+priv fn mysql_part_shape() -> str {
+    let out = "/// MySQL's `NOT NULL` field flag, the one bit a compiled plan can require of a column.\n"
+    out.push("pub const MYSQL_NOT_NULL_FLAG: u32 = 1\n\n")
+    out.push("/// How MySQL described one result column of a prepared statement.\n")
+    out.push("///\n")
+    out.push("/// A driver reports the same three facts for the same column. They are kept here as plain data so\n")
+    out.push("/// these checks reach a binary that never links a MySQL client library, and so a live result maps\n")
+    out.push("/// onto them by renaming, never by re-resolving a type.\n")
+    out.push("@derive(Eq, Show)\npub struct MysqlField {\n")
+    out.push("    /// The name MySQL gave the column.\n    pub label: str\n")
+    out.push("    /// MySQL's `enum_field_types` number for it.\n    pub code: u32\n")
+    out.push("    /// MySQL's field flag bits for it.\n    pub flags: u32\n}\n\n")
+    out.push("/// Bridges a driver's own column into the shape these checks read.\n")
+    out.push("pub fn MysqlField.of(label: str, code: u32, flags: u32) -> MysqlField {\n    MysqlField { label: label.clone(), code, flags }\n}\n\n")
+    out.push("/// What a compiled query expects MySQL to say about one position of its result.\n")
+    out.push("@derive(Eq, Show)\npub struct MysqlColumn {\n")
+    out.push("    /// The label the statement gives this column, matched as the server spelled it: a column\n")
+    out.push("    /// MySQL renamed is a different result from the one that was compiled.\n    pub label: str\n")
+    out.push("    /// The MySQL type numbers that carry the compiled field's Blood type.\n    pub codes: Vec<u32>\n")
+    out.push("    /// Flag bits that have to be set, read through `mask`.\n    pub flags: u32 = 0\n")
+    out.push("    /// The flag bits this expectation compares. Zero requires none of them.\n    pub mask: u32 = 0\n}\n\n")
+    out.push("/// Whether one reported column satisfies this expectation, in all three respects.\n")
+    out.push("pub fn MysqlColumn.matches(want: MysqlColumn, got: MysqlField) -> bool {\n    want.agrees(got) && want.carries(got) && want.pins_hold(got)\n}\n\n")
+    out.push("priv fn MysqlColumn.agrees(want: MysqlColumn, got: MysqlField) -> bool { want.label == got.label }\n")
+    out.push("priv fn MysqlColumn.carries(want: MysqlColumn, got: MysqlField) -> bool { want.codes.contains(got.code) }\n")
+    out.push("priv fn MysqlColumn.pins_hold(want: MysqlColumn, got: MysqlField) -> bool { (got.flags & want.mask) == want.flags }\n\n")
+    out.push("/// The ways a MySQL result can disagree with what this group compiled.\n")
+    out.push("@derive(Eq, Show)\npub enum MysqlShape {\n")
+    out.push("    /// The statement reported `got` columns where the query projects `want`.\n    Arity { want: u64, got: u64 }\n")
+    out.push("    /// Position `at` holds a column named `found` where the plan named `label`. A projection that\n")
+    out.push("    /// moved, or one added or dropped ahead of it, both read this way.\n    Label { at: u64, label: str, found: str }\n")
+    out.push("    /// Position `at` carries MySQL type `code`, which none of the types that hold the compiled\n")
+    out.push("    /// field include.\n    Type { at: u64, label: str, code: u32 }\n")
+    out.push("    /// The plan reads position `at` as never null and MySQL did not report the column as not null,\n")
+    out.push("    /// so a row could carry a null this decoder has no shape for.\n    Null { at: u64, label: str }\n}\n\n")
+    out.push("/// Why a result disagreed with the compiled plan, in one line.\n")
+    out.push("pub fn MysqlShape.message(fault: MysqlShape) -> str {\n    match fault {\n")
+    out.push("        .Arity { want, got } => \"mysql reported $${got} column(s) where $${want} were compiled\"\n")
+    out.push("        .Label { at, label, found } => \"mysql column $${at} is named `$${found}` where the plan names `$${label}`\"\n")
+    out.push("        .Type { at, label, code } => \"mysql column $${at} `$${label}` is type $${code}, which cannot carry the compiled field\"\n")
+    out.push("        .Null { at, label } => \"mysql column $${at} `$${label}` is not reported not null, which the plan requires\"\n")
+    out.push("    }\n}\n\n")
+    out.push("/// The first disagreement between a compiled plan and a result MySQL described, walking the plan\n")
+    out.push("/// position by position. Labels are compared where they sit, so a column the statement put in a\n")
+    out.push("/// different order is one named fault rather than two unreadable cells.\n")
+    out.push("pub fn mysql_shape(want: [MysqlColumn], got: [MysqlField]) -> Option<MysqlShape> {\n")
+    out.push("    if want.len() != got.len() { return .Some(MysqlShape.Arity { want: want.len(), got: got.len() }) }\n")
+    out.push("    for at in 0..want.len() {\n        let column = want[at]\n        let field = got[at]\n")
+    out.push("        if !column.agrees(field) { return .Some(MysqlShape.Label { at, label: column.label.clone(), found: field.label.clone() }) }\n")
+    out.push("        if !column.carries(field) { return .Some(MysqlShape.Type { at, label: column.label.clone(), code: field.code }) }\n")
+    out.push("        if !column.pins_hold(field) { return .Some(MysqlShape.Null { at, label: column.label.clone() }) }\n")
+    out.push("    }\n    .None\n}\n\n")
+    out.push("/// One cell of a row MySQL fetched, moved out of the row the way a decoder for any dialect does.\n")
+    out.push("/// `.None` is SQL NULL. A position past the end of the row means the row is not the projection\n")
+    out.push("/// that was compiled, which is what `MissingSlot` reports.\n")
+    out.push("priv fn mysql_slot(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Option<Vec<u8>> fails { borm_codegen.DecodeError } {\n")
+    out.push("    if at >= cells.len() { fail borm_codegen.DecodeError.MissingSlot { index: at, label: label.clone(), row_len: cells.len() } }\n")
+    out.push("    std.mem.take(mut cells[at])\n}\n\n")
+    out.push("/// As [`mysql_slot`], for a column the plan reads as never null. A SQL NULL here is the promise the\n")
+    out.push("/// query was compiled against breaking, so it names the column rather than stopping short.\n")
+    out.push("priv fn mysql_present(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Vec<u8> fails { borm_codegen.DecodeError } {\n")
+    out.push("    let .Some(raw) = mysql_slot(mut cells, at, label)? else { fail borm_codegen.DecodeError.UnexpectedNull { index: at, label: label.clone() } }\n    move raw\n}\n\n")
+    out.push("/// A cell that carried what the compiled field cannot hold, reported with both shapes so a\n")
+    out.push("/// generated decoder and the runtime's own readers fail the same way.\n")
+    out.push("priv fn mysql_mismatch(at: u64, label: str, expected: borm_codegen.TypeTag, found: borm_codegen.TypeTag) -> borm_codegen.DecodeError {\n")
+    out.push("    borm_codegen.DecodeError.TypeMismatch { at: borm_codegen.SlotMismatch { index: at, label: label.clone(), expected, found } }\n}\n\n")
+    out
+}
+
+priv fn mysql_part_text() -> str {
+    let out = "/// The text MySQL printed for one cell. A cell that is not text reports as bytes, which is what\n"
+    out.push("/// this looks like when a binary column met a plan that reads it as characters: the driver hands\n")
+    out.push("/// back what MySQL sent, and only the bytes say whether they are text.\n")
+    out.push("priv fn mysql_str(move raw: Vec<u8>, at: u64, label: str) -> str fails { borm_codegen.DecodeError } {\n")
+    out.push("    std.bytes.Bytes.from_vec(move raw).into_str() catch { _ => fail mysql_mismatch(at, label, .Text, .Bytes) }\n}\n\n")
+    out
+}
+
+priv fn mysql_part_i64() -> str {
+    let out = "/// An integer MySQL printed. Digits that do not fit the compiled type — a column signed\n"
+    out.push("/// differently than the plan, or text that was never a number — report the column with what\n")
+    out.push("/// arrived, because the cell says more about the value than the plan assumed.\n")
+    out.push("priv fn mysql_i64(move raw: Vec<u8>, at: u64, label: str) -> i64 fails { borm_codegen.DecodeError } {\n")
+    out.push("    let text = mysql_str(move raw, at, label)?\n")
+    out.push("    std.num.parse_i64(text) catch { _ => fail mysql_mismatch(at, label, .I64, .Text) }\n}\n\n")
+    out.push("priv fn mysql_i64_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> i64 fails { borm_codegen.DecodeError } {\n")
+    out.push("    let raw = mysql_present(mut cells, at, label)?\n    mysql_i64(move raw, at, label)?\n}\n\n")
+    out.push("priv fn mysql_opt_i64_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Option<i64> fails { borm_codegen.DecodeError } {\n")
+    out.push("    let .Some(raw) = mysql_slot(mut cells, at, label)? else { return .None }\n    .Some(mysql_i64(move raw, at, label)?)\n}\n\n")
+    out
+}
+
+priv fn mysql_part_f64() -> str {
+    let out = "/// A number MySQL printed with a point in it. MySQL formats a float with the digits it stores,\n"
+    out.push("/// so this reads what the column held rather than a fixed rounding of it.\n")
+    out.push("priv fn mysql_f64(move raw: Vec<u8>, at: u64, label: str) -> f64 fails { borm_codegen.DecodeError } {\n")
+    out.push("    let text = mysql_str(move raw, at, label)?\n")
+    out.push("    std.num.parse_f64(text) catch { _ => fail mysql_mismatch(at, label, .F64, .Text) }\n}\n\n")
+    out.push("priv fn mysql_f64_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> f64 fails { borm_codegen.DecodeError } {\n")
+    out.push("    let raw = mysql_present(mut cells, at, label)?\n    mysql_f64(move raw, at, label)?\n}\n\n")
+    out.push("priv fn mysql_opt_f64_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Option<f64> fails { borm_codegen.DecodeError } {\n")
+    out.push("    let .Some(raw) = mysql_slot(mut cells, at, label)? else { return .None }\n    .Some(mysql_f64(move raw, at, label)?)\n}\n\n")
+    out
+}
+
+priv fn mysql_part_bool() -> str {
+    let out = "/// A MySQL boolean. A `tinyint(1)` arrives as the digit MySQL printed for it and a `bit(1)` as\n"
+    out.push("/// the byte it stored, and both mean the same value here. Anything wider is not a boolean.\n")
+    out.push("priv fn mysql_bool(move raw: Vec<u8>, at: u64, label: str) -> bool fails { borm_codegen.DecodeError } {\n")
+    out.push("    if raw.len() != 1 { fail mysql_mismatch(at, label, .Bool, .Text) }\n    match raw[0] {\n")
+    out.push("        '0' => false\n        '1' => true\n        _ => fail mysql_mismatch(at, label, .Bool, .Bytes)\n    }\n}\n\n")
+    out.push("priv fn mysql_bool_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> bool fails { borm_codegen.DecodeError } {\n")
+    out.push("    let raw = mysql_present(mut cells, at, label)?\n    mysql_bool(move raw, at, label)?\n}\n\n")
+    out.push("priv fn mysql_opt_bool_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Option<bool> fails { borm_codegen.DecodeError } {\n")
+    out.push("    let .Some(raw) = mysql_slot(mut cells, at, label)? else { return .None }\n    .Some(mysql_bool(move raw, at, label)?)\n}\n\n")
+    out
+}
+
+priv fn mysql_part_text_at() -> str {
+    let out = "/// Text exactly as MySQL sent it, which is what the plan's `str` field holds: a date, a\n"
+    out.push("/// decimal's digits, a JSON document or a label, each in the server's own printed form.\n")
+    out.push("priv fn mysql_text_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> str fails { borm_codegen.DecodeError } {\n")
+    out.push("    let raw = mysql_present(mut cells, at, label)?\n    mysql_str(move raw, at, label)?\n}\n\n")
+    out.push("priv fn mysql_opt_text_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Option<str> fails { borm_codegen.DecodeError } {\n")
+    out.push("    let .Some(raw) = mysql_slot(mut cells, at, label)? else { return .None }\n    .Some(mysql_str(move raw, at, label)?)\n}\n\n")
+    out
+}
+
+priv fn mysql_part_bytes() -> str {
+    let out = "/// A binary column's bytes, untouched. MySQL sends a binary payload as it stored it, so the\n"
+    out.push("/// only shape questions here are whether the cell is there and whether it is null.\n")
+    out.push("priv fn mysql_bytes_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Vec<u8> fails { borm_codegen.DecodeError } {\n    mysql_present(mut cells, at, label)?\n}\n\n")
+    out.push("priv fn mysql_opt_bytes_at(mut cells: Vec<Option<Vec<u8>>>, at: u64, label: str) -> Option<Vec<u8>> fails { borm_codegen.DecodeError } {\n    mysql_slot(mut cells, at, label)?\n}\n\n")
+    out
+}

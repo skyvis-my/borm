@@ -32,7 +32,7 @@ blood run bf_gen.main -- generate --group blog \
 | `--check` | report drift, write nothing, exit 2 if there is any |
 | `--print NAME` | render one file (`models`, `metadata`, or a query name) to stdout and stop |
 | `--no-prune` | keep outputs this generator no longer produces |
-| `--mysql` | also generate `mysql.blood` with anonymous markers and MySQL binders |
+| `--mysql` | also generate `mysql.blood` with anonymous markers, binders and typed row decoders |
 | `--on-unknown text` | map an unmappable SQL type to `str` instead of refusing (warns per column) |
 | `--json` | diagnostics and the per-group summary as one JSON object on stdout |
 | `--quiet` | no summary when there is nothing to report; errors are still printed |
@@ -81,7 +81,7 @@ One directory per group, one namespace per directory (`borm_codegen.gen.<group>`
 | --- | --- |
 | `models.blood` | one struct per table, plus `table_meta()` for each |
 | `q_<query>.blood` | row struct, both baked `StaticQuery` constants, `bind_<query>()`, `decode_<query>()`, `<query>_meta()` |
-| `mysql.blood` | optional MySQL SQL text and binders |
+| `mysql.blood` | optional MySQL SQL text, binders, column checks and row decoders |
 | `metadata.blood` | `schema_meta()` — the whole group, self-describing |
 | `manifest.json` | digests of the above, and of the inputs that produced them |
 
@@ -100,6 +100,11 @@ order (`BETWEEN $2 AND $1`), and a bare `?` takes the next slot; the binder stil
 declaration order. Strings, quoted identifiers, comments and dollar-quoted bodies are masked before
 markers are found, so `'$1'` stays text. With `--mysql`, each real marker becomes an anonymous `?`. The
 MySQL binder takes arguments in declaration order and pushes one value per marker in SQL order.
+Set `"mysql": true` on a configuration group to enable this output for that group.
+Convert each result column to `MysqlField.of(column.label, column.code, column.flags)`.
+Use `check_mysql_<query>` once per result set, even when empty, then
+`decode_mysql_<query>` for each row. For one row, `read_mysql_<query>` combines
+both steps. Decoding consumes the supplied cells.
 
 ## Incremental generation
 

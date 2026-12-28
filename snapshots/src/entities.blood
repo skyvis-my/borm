@@ -60,9 +60,17 @@ priv fn map_rows(rows: Map<str, std.json.Value>) -> Vec<std.json.Value> {
     result
 }
 
+// Rows carry the slot they first occupied, so an alter or rename that changes identity
+// cannot reorder the state behind the deltas that follow it.
 pub fn apply_deltas(rows: Vec<std.json.Value>, deltas: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Error } {
-    let state: Map<str, std.json.Value> = Map.new()
-    for row in rows { state.insert(entity_key(row)?, row.clone()) }
+    let state: Map<str, (u64, std.json.Value)> = Map.new()
+    let next: u64 = 0
+    for row in rows {
+        let key = entity_key(row)?
+        if state.contains(key) { fail diagnostic("duplicate_entity", "duplicate input entity ${s(key).encode()}") }
+        state.insert(move key, (next, row.clone()))
+        next += 1
+    }
     for delta in deltas {
         if !delta.is_object() { fail invalid("a delta must be an object") }
         let op = field(delta, "op")
@@ -70,24 +78,39 @@ pub fn apply_deltas(rows: Vec<std.json.Value>, deltas: Vec<std.json.Value>) -> V
             let row = get(delta, "row")
             let key = entity_key(row) catch { _ => fail invalid("a create delta needs a row with a known entityType") }
             if state.contains(key) { fail diagnostic("duplicate_entity", "delta creates ${s(key).encode()}, which already exists") }
-            state.insert(move key, move row)
+            state.insert(move key, (next, move row))
+            next += 1
         } else if op == "alter" || op == "rename" || op == "delete" {
             let key = field(delta, "key")
-            let .Some(row) = state.shift_remove(key) else {
+            let .Some(entry) = state.shift_remove(key) else {
                 fail invalid("delta ${op}s ${s(key).encode()}, which the parent state does not declare")
             }
             if op == "delete" { continue }
             let updates = get(delta, "set")
             if !updates.is_object() { fail invalid("an $op delta needs a set object") }
+            let (slot, row) = entry
             for name in keys(updates) {
                 if name != "entityType" { put(mut row, name, get(updates, name)) }
             }
-            state.insert(entity_key(row)?, move row)
+            let moved = entity_key(row)?
+            if state.contains(moved) {
+                fail diagnostic("duplicate_entity", "delta ${op}s ${s(key).encode()} to ${s(moved).encode()}, which already exists")
+            }
+            state.insert(move moved, (slot, move row))
         } else {
             fail invalid("unknown delta operation '$op'")
         }
     }
-    map_rows(state)
+    slot_rows(state)
+}
+
+priv fn slot_rows(state: Map<str, (u64, std.json.Value)>) -> Vec<std.json.Value> {
+    let ordered: Vec<(u64, std.json.Value)> = []
+    state.for_each { _, entry => ordered.push((entry.0, entry.1.clone())) }
+    ordered.sort_by { a, z => a.0.cmp(z.0) }
+    let result: Vec<std.json.Value> = []
+    for entry in ordered { result.push(entry.1.clone()) }
+    result
 }
 
 priv fn entity_rows(data: std.json.Value, version: i64, parent: Option<Vec<std.json.Value>>) -> Vec<std.json.Value> fails { Error } {

@@ -48,8 +48,9 @@ SQLite SQL against the binding, checks the catalog and exercises the Wasm
 harness. Some workerd releases deny sqlite_version(). The probe records
 that exact restriction separately from the workerd version. This local
 exercise makes no hosted calls. The D1 and MySQL generated-query probes
-check the same expected row for a bound email lookup. The MySQL generator
-currently emits SQL and binders without a typed MySQL row decoder.
+check the same expected row for a bound email lookup. Run `make mysql-native`
+to exercise the generated typed decoder against MySQL and check that it
+rejects reordered columns, incompatible types and unexpected nullability.
 
 ## Release measurements
 

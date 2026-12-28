@@ -31,21 +31,33 @@ pub fn Nulls.keyword(n: Nulls) -> str {
     }
 }
 
-/// One `ORDER BY` item, always written with an explicit `NULLS` clause.
+/// One `ORDER BY` item, always written with an explicit null placement.
 ///
-/// The dialects disagree by default: PostgreSQL sorts `ASC NULLS LAST` and `DESC NULLS FIRST`,
-/// while SQLite and MySQL sort `ASC NULLS FIRST` and `DESC NULLS LAST` (`sql` reports this as
-/// `nulls_first_on_asc`). Emitting the clause keeps one fragment ordering the same on the two that
-/// accept it, which a keyset cursor depends on. `NULLS FIRST` and `NULLS LAST` need SQLite 3.30 or
-/// newer (Cloudflare D1 bundles a later version).
+/// The dialects disagree by default: PostgreSQL sorts `ASC NULLS LAST` and `DESC NULLS FIRST`, while
+/// SQLite and MySQL sort `ASC NULLS FIRST` and `DESC NULLS LAST` (`sql` reports this as
+/// `nulls_first_on_asc`). Naming the placement keeps one fragment ordering the same on every engine,
+/// which a keyset cursor depends on. `NULLS FIRST` and `NULLS LAST` need SQLite 3.30 or newer
+/// (Cloudflare D1 bundles a later version).
 ///
-/// MySQL 8 has no `NULLS` clause at all, so an item built here fails with `Error.DialectMismatch` when
-/// rendered for `Dialect.Mysql` rather than dropping the clause and silently changing where `NULL`
-/// rows land. MySQL needs its own item (`ORDER BY x IS NULL, x ASC`), which this package does not
-/// build; compose one with the interpolator and the `expr` package's column fragments if required.
+/// MySQL 8 has no `NULLS` clause, so an item is rewritten for it rather than rejected: `NULLS FIRST`
+/// becomes `expr IS NOT NULL, expr DIR` and `NULLS LAST` becomes `expr IS NULL, expr DIR`. The leading
+/// boolean key sorts the `NULL` block to the required end and the repeated expression carries the real
+/// direction. Emitting the expression twice binds any `param`/bind inside it twice on MySQL, because its
+/// anonymous `?` placeholders are filled in reading order and one value cannot stand for two positions;
+/// the stored `bind_count`/`open_params` still report the single PostgreSQL occurrence. PostgreSQL and
+/// SQLite keep the one-item `expr DIR NULLS {FIRST|LAST}` spelling.
 @derive(Eq, Show)
 pub struct Order {
     priv e: Expr,
+}
+
+/// The stored form of an `Order`: the expression, the direction, and where `NULL` sorts. Rendering
+/// resolves `e`'s single `Piece.NullOrder` against the dialect.
+@derive(Eq, Show)
+priv struct NullOrder {
+    priv inner: Expr,
+    priv dir: Dir,
+    priv nulls: Nulls,
 }
 
 /// One ordering item for `dir` and `nulls`. Records `Error.EmptyList` when the expression is empty.
@@ -56,11 +68,7 @@ pub fn order<A: ToExpr>(a: A, dir: Dir, nulls: Nulls) -> Order {
         mark(mut out, Error.EmptyList)
         return Order { e: out }
     }
-    push_expr(mut out, inner)
-    push_text(mut out, " ")
-    push_text(mut out, dir.keyword())
-    push_text(mut out, " ")
-    push_spell(mut out, spell_no_mysql(nulls.keyword()))
+    push_null_order(mut out, inner, dir, nulls)
     Order { e: out }
 }
 

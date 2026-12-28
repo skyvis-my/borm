@@ -17,7 +17,7 @@ Options:
   --describe            JSON query contracts for database verification, no writes
   --check               report drift without writing
   --no-prune            keep outputs this generator no longer produces
-  --mysql               also emit mysql.blood with anonymous ? markers
+  --mysql               also emit mysql.blood: ? markers, checked row decoders
   --print NAME          write one rendered file to stdout
   --json                diagnostic and per-group summary as JSON
   --quiet               suppress summaries and warnings
@@ -46,6 +46,7 @@ priv struct Options {
 }
 
 priv struct Group {
+    mysql: bool = false
     write_models: bool = false
     pg_codecs: bool = false
     name: str
@@ -218,7 +219,7 @@ priv fn groups_for(opts: Options, mut diags: Diagnostics) -> Vec<Group> needs { 
         }
         let dir = string_field(entry, "out")
         if dir.is_empty() { dir = std.path.join("gen", name) }
-        out.push(Group { write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
+        out.push(Group { mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
     }
     out
 }
@@ -280,7 +281,7 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
         }
     }
     if diags.errors != errors { return .None }
-    check_collisions(group.name, tables, queries, opts.mysql, mut diags)
+    check_collisions(group.name, tables, queries, opts.mysql || group.mysql, mut diags)
     if diags.errors != errors { return .None }
 
     if opts.describe { return .Some(describe_group(group.name, queries)) }
@@ -301,7 +302,7 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
     if group.pg_codecs && !queries.is_empty() {
         files.insert("pg_codecs.blood", emit_pg_codecs(group.name, queries, listed, mut diags))
     }
-    if opts.mysql && !queries.is_empty() {
+    if (opts.mysql || group.mysql) && !queries.is_empty() {
         files.insert("mysql.blood", emit_mysql(group.name, queries, listed))
     }
     if !opts.print_file.is_empty() {
@@ -363,6 +364,10 @@ priv fn print_one(wanted: str, group: str, files: Map<str, str>, mut diags: Diag
 priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], mysql: bool, mut diags: Diagnostics) {
     let registry: Map<str, str> = Map.new()
     let files: Map<str, str> = Map.new()
+    let shape = if mysql { mysql_plan(queries) } else { MysqlPlan {} }
+    for symbol in mysql_symbols(shape) {
+        claim(group, symbol, "mysql result checks", mut registry, mut diags)
+    }
     registry.insert("schema_meta", "group metadata")
     for table in tables {
         let owner = "table '${table.name}'"
@@ -384,6 +389,11 @@ priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], 
         if mysql {
             claim(group, "${name}_mysql", owner, mut registry, mut diags)
             claim(group, "bind_${name}_mysql", owner, mut registry, mut diags)
+            if mysql_declares(shape, name) {
+                for symbol in mysql_query_symbols(name) {
+                    claim(group, symbol, owner, mut registry, mut diags)
+                }
+            }
         }
         claim(group, "q_${snake(query.name)}.blood", owner, mut files, mut diags)
         let params: Map<str, str> = Map.new()

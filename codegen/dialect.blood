@@ -53,9 +53,10 @@ pub fn quote_ident(d: Dialect, name: str) -> str {
 
 /// 1-based parameter slots in `sql`, in order of appearance. String literals, quoted identifiers,
 /// dollar-quoted bodies and comment forms are skipped, so a `$1`, `?2` or `?` written inside text
-/// is never counted. A bare SQLite `?` takes one more than the largest slot already seen, matching
-/// SQLite's own numbering. A bare MySQL `?` can only ever be the next slot, because MySQL counts
-/// its anonymous markers by position.
+/// is never counted. A PostgreSQL `E'...'` literal is no exception: `\` hides the byte it escapes, so
+/// the literal ends at the first quote the escape runs do not reach. A bare SQLite `?` takes one more
+/// than the largest slot already seen, matching SQLite's own numbering. A bare MySQL `?` can only ever
+/// be the next slot, because MySQL counts its anonymous markers by position.
 ///
 /// Unlike the build-time scanner, this one is dialect-filtered: PostgreSQL treats `?` as an
 /// operator, and MySQL reads neither `$n` nor `?n` as a marker, so a statement baked for another
@@ -165,7 +166,7 @@ priv fn executable_comment_body(sql: str, at: u64, d: Dialect) -> Option<u64> {
 }
 
 priv fn inside_ident(sql: str, at: u64) -> bool {
-    at > 0 && is_ident_part(sql.byte(at - 1))
+    at > 0 && continues_ident(sql.byte(at - 1))
 }
 
 priv fn is_digit(c: u8) -> bool {
@@ -231,13 +232,17 @@ priv fn skip_block_comment(sql: str, at: u64, d: Dialect) -> u64 {
 }
 
 /// `at` points at the opening quote; returns the offset past the closing one. A MySQL string literal
-/// additionally honours `\` escapes, so `'\''` does not close the literal and cannot expose a `?`
-/// behind it; a MySQL quoted identifier does not, because the lexer takes `\` there as an ordinary
-/// character. UTF-8 continuation bytes are all above 0x7F, so a byte-wise walk cannot land inside a
+/// honours `\` escapes, so `'\''` does not close the literal and cannot expose a `?` behind it; a
+/// MySQL quoted identifier does not, because the lexer takes `\` there as an ordinary character.
+/// PostgreSQL honours them in an `E'...'` literal only, and only when the prefix stands at a token
+/// boundary. UTF-8 continuation bytes are all above 0x7F, so a byte-wise walk cannot land inside a
 /// multi-byte character.
 priv fn skip_quoted(sql: str, at: u64, quote: u8, d: Dialect) -> u64 {
     if d is .Mysql && quote != 0x60 {
-        return skip_mysql_literal(sql, at, quote)
+        return skip_backslash_literal(sql, at, quote)
+    }
+    if d is .Postgres && quote == 0x27 && is_escape_prefix(sql, at) {
+        return skip_backslash_literal(sql, at, quote)
     }
     skip_delimited(sql, at, quote)
 }
@@ -260,7 +265,10 @@ priv fn skip_delimited(sql: str, at: u64, quote: u8) -> u64 {
     }
 }
 
-priv fn skip_mysql_literal(sql: str, at: u64, quote: u8) -> u64 {
+/// `at` points at the opening quote of a literal whose `\` escapes the byte after it: a MySQL string,
+/// or a PostgreSQL `E'...'` literal. A doubled quote remains an escape, so both `''` and `\'` stay
+/// inside the literal and `\\'` is an escaped backslash followed by the terminator.
+priv fn skip_backslash_literal(sql: str, at: u64, quote: u8) -> u64 {
     let n = sql.len()
     loop (i: u64 = at + 1) {
         if i >= n {
@@ -278,6 +286,27 @@ priv fn skip_mysql_literal(sql: str, at: u64, quote: u8) -> u64 {
         }
         continue(i + 1)
     }
+}
+
+/// True when the `'` at `at` carries an `E`/`e` escape prefix. PostgreSQL reads the prefix only at a
+/// token boundary, so in `date'2020\...'` the `e` ends the identifier `date` and the literal behind it
+/// is an ordinary string in which `\` is a plain byte.
+priv fn is_escape_prefix(sql: str, at: u64) -> bool {
+    if at == 0 {
+        return false
+    }
+    let lead = sql.byte(at - 1)
+    if lead != 0x45 && lead != 0x65 {
+        return false
+    }
+    at == 1 || !continues_ident(sql.byte(at - 2))
+}
+
+/// Bytes that carry an identifier past its lead byte: the word characters, `$`, which PostgreSQL
+/// allows after the first byte so that `col$e` is one name, and any high byte, which either belongs
+/// to a name or continues a UTF-8 sequence and so cannot end a token.
+priv fn continues_ident(c: u8) -> bool {
+    is_ident_part(c) || c == 0x24 || c >= 0x80
 }
 
 /// `at` points at the `$` opening a dollar quote. `.None` unless it is `$$` or `$tag$`,

@@ -71,6 +71,11 @@ uses `BEGIN IMMEDIATE` and SQLite's busy timeout for each unit in the database i
 holds a named `GET_LOCK` on the session across the run and sets `innodb_lock_wait_timeout`
 per unit. Keep the lock file in place while any runner may be active. Status takes neither run lock.
 
+If the MySQL session cannot record a migration failure, a replacement session
+must acquire the database lock before writing history. If that also fails,
+the diagnostic includes both the migration error and the recording error.
+Check `borm status` before retrying a migration that may have committed DDL.
+
 - In managed PostgreSQL and SQLite migrations, let the runner own the transaction.
   Remove explicit transaction boundaries such as `BEGIN` and `COMMIT` from the file.
 - A failed transactional file rolls back its SQL and is automatically retried by the next

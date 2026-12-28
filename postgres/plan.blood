@@ -67,6 +67,7 @@ pub fn Plan.uses(p: Plan, index: u64) -> bool {
 }
 
 /// Scans `sql` once, skipping string literals, quoted identifiers, comments and dollar-quoted bodies.
+/// Assumes PostgreSQL's default `standard_conforming_strings=on`.
 ///
 /// Fails when the statement is truncated, uses `$0`, leaves a gap in the numbering, or names a
 /// placeholder above `MAX_TRACKED_PARAMS`.
@@ -94,6 +95,10 @@ pub fn Plan.of(sql: str) -> Plan fails { PlanError } {
             continue
         }
         if c == '$' {
+            if i > 0 && continues_ident(sql.byte(i - 1)) {
+                i += 1
+                continue
+            }
             match dollar_tag_end(sql, i, n) {
                 .Some(open) => {
                     i = skip_dollar_quoted(sql, i, open, n)?
@@ -311,9 +316,26 @@ priv fn skip_literal(sql: str, at: u64, n: u64, escaped: bool) -> u64 fails { Pl
     fail PlanError.Unterminated { at }
 }
 
-/// True when the `'` literal at `at` carries an `E`/`e` escape prefix.
+/// True when the `'` literal at `at` carries an `E`/`e` escape prefix. PostgreSQL reads the prefix
+/// only where a token starts, so `date'2020\'` is the typed literal `date` followed by an ordinary
+/// string: the `e` ends the name instead of standing alone, and `\` escapes nothing there.
 priv fn is_escape_prefix(sql: str, at: u64) -> bool {
-    at > 0 && (sql.byte(at - 1) == 'E' || sql.byte(at - 1) == 'e')
+    if at == 0 {
+        return false
+    }
+    let lead: u8 = sql.byte(at - 1)
+    if lead != 'E' && lead != 'e' {
+        return false
+    }
+    at == 1 || !continues_ident(sql.byte(at - 2))
+}
+
+/// Bytes that carry an identifier past its lead byte: the word characters, `$`, which PostgreSQL
+/// allows after the first byte so that `col$e` is one name, and any high byte, which either belongs
+/// to a name or continues a UTF-8 sequence and so cannot end a token.
+priv fn continues_ident(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        || c == '$' || c >= 128
 }
 
 priv fn mark(mut seen: [u64; 16], index: u64) {

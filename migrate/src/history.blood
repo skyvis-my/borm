@@ -207,10 +207,10 @@ priv fn record_applied(mut conn: Connection, a: Attempt, duration: u64) needs { 
         """)?
 }
 
-priv fn record_failed(mut conn: Connection, a: Attempt, duration: u64, reason: str, increment: bool) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn record_failed(mut conn: Connection, a: Attempt, duration: u64, reason: str, increment: bool, timeout: Option<u64> = .None) needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let added: u64 = if increment { 1 } else { 0 }
     if conn.mysql {
-        exec(mut conn, """
+        let _ = execute_statement(mut conn, """
             INSERT INTO $HISTORY_TABLE (migration_id, checksum, status, kind, started_at, duration_ms, attempts, batch, error)
             VALUES (${literal(a.id)}, ${literal(a.checksum)}, 'failed', ${literal(a.kind)}, ${literal(a.started_at)},
                     $duration, 1, ${a.batch}, ${literal(reason)})
@@ -223,7 +223,7 @@ priv fn record_failed(mut conn: Connection, a: Attempt, duration: u64, reason: s
               attempts = IF(status = 'applied', attempts, attempts + $added),
               batch = IF(status = 'applied', batch, ${a.batch}),
               error = IF(status = 'applied', error, ${literal(reason)})
-            """)?
+            """, timeout, false)?
         return
     }
     exec(mut conn, """

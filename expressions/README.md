@@ -76,12 +76,15 @@ Text that one dialect cannot accept is stored as an alternative rather than gues
   `Error.DialectMismatch` instead of emitting invalid SQL.
 - `IS DISTINCT FROM` ↔ `IS NOT`, `IS NOT DISTINCT FROM` ↔ `IS`, `now()` ↔ `datetime('now')`, and every
   `Cast` type name are chosen at render time from the same fragment.
-- `ORDER BY` always writes an explicit `NULLS FIRST`/`NULLS LAST`, because the dialects disagree on the
-  default (`sql` reports `nulls_first_on_asc` = false for PostgreSQL, true for SQLite) and a keyset
-  cursor must sort identically on both.
+- `ORDER BY` always names the null placement, because the dialects disagree on the default (`sql`
+  reports `nulls_first_on_asc` = false for PostgreSQL, true for SQLite) and a keyset cursor must sort
+  identically on all three. PostgreSQL and SQLite emit an explicit `NULLS FIRST`/`NULLS LAST`; MySQL 8
+  has no such clause, so the item is rewritten to a leading `expr IS NOT NULL` (first) or `expr IS NULL`
+  (last) key followed by `expr DIR`. The expression is repeated, which binds its parameters twice for
+  MySQL's anonymous `?` placeholders while the stored count stays at one.
 - Identifiers are validated when built and quoted at render time. MySQL uses
-  backticks. PostgreSQL and SQLite use double quotes. MySQL rejects explicit
-  NULL ordering and cast targets it cannot express.
+  backticks. PostgreSQL and SQLite use double quotes. MySQL rejects a cast target it cannot express;
+  explicit NULL ordering is rewritten for it (above) rather than refused.
 
 ## Raw SQL
 

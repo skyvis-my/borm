@@ -73,3 +73,43 @@ test "expand_contract retypes indexed PostgreSQL columns directly and stages the
     assert !plan_has_kind(steps, "drop_index") && !plan_has_kind(steps, "create_index")
     assert !plan_has_kind(steps, "rename_index") && !plan_has_kind(steps, "drop_primary_key")
 }
+
+test "a changed PostgreSQL column collation replans only the collation, not a staged swap" {
+    let before = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"users\",\"columns\":[{\"name\":\"nickname\",\"type\":\"text\",\"nullable\":false,\"collation\":\"C\"}]}]}"
+    let after = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"users\",\"columns\":[{\"name\":\"nickname\",\"type\":\"text\",\"nullable\":false,\"collation\":\"de_x\"}]}]}"
+    let steps = decode_steps(plan_with(before, after, "{}", false, [3, 35])?)?
+    assert steps.len() == 1
+    assert steps[0].sql.contains("COLLATE \"de_x\"")
+    assert steps[0].sql.contains("\"nickname\"")
+    assert !plan_text(steps).contains("__expansion_tmp")
+    assert !plan_has_kind(steps, "add_column") && !plan_has_kind(steps, "drop_column")
+}
+
+test "giving a PostgreSQL column an explicit collation is a change" {
+    let before = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"c\",\"type\":\"text\",\"nullable\":false}]}]}"
+    let after = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"c\",\"type\":\"text\",\"nullable\":false,\"collation\":\"C\"}]}]}"
+    let steps = decode_steps(plan_with(before, after, "{}", false, [3, 35])?)?
+    assert steps.len() == 1
+    assert plan_text(steps).contains("COLLATE \"C\"")
+    assert plan_text(steps).contains("\"c\"")
+}
+
+test "identical PostgreSQL column collations produce no change" {
+    let both = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"c\",\"type\":\"text\",\"nullable\":false,\"collation\":\"C\"}]}]}"
+    let steps = decode_steps(plan_with(both, both, "{}", true, [3, 35])?)?
+    assert steps.is_empty()
+    assert !plan_text(steps).contains("COLLATE")
+    let none = "{\"dialect\":\"postgresql\",\"tables\":[{\"name\":\"t\",\"columns\":[{\"name\":\"c\",\"type\":\"text\",\"nullable\":false}]}]}"
+    assert decode_steps(plan_with(none, none, "{}", true, [3, 35])?)?.is_empty()
+}
+
+test "widening a column still requires approval when comparison semantics change" {
+    let before = r#"{"dialect":"postgresql","tables":[{"name":"t","columns":[{"name":"c","type":"varchar(12)"}]}]}"#
+    let wider = before.replace("varchar(12)", "varchar(48)")
+    let after = wider.replace(r#""type":"varchar(48)""#, r#""type":"varchar(48)","collation":"lex","collationSchema":"custom""#)
+    let ordinary = decode_steps(plan_with(before, wider, "{}", false, [3, 35])?)?
+    assert ordinary.len() == 1 && !ordinary[0].destructive
+    let steps = decode_steps(plan_with(before, after, "{}", false, [3, 35])?)?
+    assert steps.len() == 1 && steps[0].destructive
+    assert steps[0].sql.contains(r#"COLLATE "custom"."lex""#)
+}

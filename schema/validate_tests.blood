@@ -60,6 +60,24 @@ test "a foreign key must match its target" {
     std.test.assert_eq_str("columns must be listed", foreign_code(no_columns()), "list.empty")
 }
 
+test "a foreign key target must stay unique in every row" {
+    std.test.assert_eq_str("partial unique index", foreign_code(partial_unique_target()), "value.invalid")
+    std.test.assert_eq_str("expression unique index", foreign_code(expression_unique_target()), "value.invalid")
+    std.test.assert_eq_str("expression among the key parts", foreign_code(mixed_unique_target()), "value.invalid")
+    std.test.assert_eq_str("unique index over plain columns", foreign_code(full_unique_target()), "")
+    std.test.assert_eq_str("unique constraint", foreign_code(constraint_target()), "")
+}
+
+/// The target screen takes no dialect, and SQLite supports both partial and expression indexes, so the
+/// same three outcomes have to hold there. A portable full unique index carries a key on SQLite too;
+/// `full_unique_target` bakes in `NULLS NOT DISTINCT` and `INCLUDE`, which SQLite refuses, so it is
+/// replaced by `plain_unique_target` here rather than reused.
+test "the foreign key target screen holds on sqlite" {
+    std.test.assert_eq_str("partial unique index", first_code(partial_unique_target(), .Sqlite), "value.invalid")
+    std.test.assert_eq_str("expression unique index", first_code(expression_unique_target(), .Sqlite), "value.invalid")
+    std.test.assert_eq_str("full unique index over plain columns", first_code(plain_unique_target(), .Sqlite), "")
+}
+
 test "type parameters and enum membership are checked" {
     let weird = Column.new("c", ColumnType.char(0))
     std.test.assert_eq_str("zero length", first_code(column_only(weird), .Postgres), "type.invalid")
@@ -234,6 +252,70 @@ priv fn unkeyed_target() -> Db {
     let db = Db.new()
     let parent = Table.new("parent")
     parent.add_column(Column.new("id", ColumnType.int()))
+    db.add_table(parent)
+    let child = Table.new("child")
+    child.add_column(Column.new("c", ColumnType.int()))
+    child.add_foreign_key(ForeignKey.to(["c"], "parent", ["id"]))
+    db.add_table(child)
+    db
+}
+
+/// A `parent` whose only key over `id` is `idx`, plus a child pointing a foreign key at it. `note` is
+/// there for the indexes that key or cover an expression rather than `id`.
+priv fn indexed_parent(idx: Index) -> Db {
+    let db = Db.new()
+    let parent = Table.new("parent")
+    parent.add_column(Column.new("id", ColumnType.int()))
+    parent.add_column(Column.new("note", ColumnType.varchar(64)))
+    parent.add_index(idx)
+    db.add_table(parent)
+    let child = Table.new("child")
+    child.add_column(Column.new("c", ColumnType.int()))
+    child.add_foreign_key(ForeignKey.to(["c"], "parent", ["id"]))
+    db.add_table(child)
+    db
+}
+
+priv fn partial_unique_target() -> Db {
+    let idx = Index.unique_index("parent_id_key", [IndexColumn.of("id")])
+    idx.predicate = "id > 0"
+    indexed_parent(idx)
+}
+
+priv fn expression_unique_target() -> Db {
+    indexed_parent(Index.unique_index("parent_note_key", [
+        IndexColumn.expression_sql("lower(note)")
+    ]))
+}
+
+/// The key parts are `id` and an expression, so dropping the expression leaves exactly the referenced
+/// column. That expression-free reading is what made the index look like a key here before.
+priv fn mixed_unique_target() -> Db {
+    indexed_parent(Index.unique_index("parent_id_note_key", [
+        IndexColumn.of("id"),
+        IndexColumn.expression_sql("lower(note)")
+    ]))
+}
+
+/// A unique index over plain columns carries a key even with payload columns and `NULLS NOT DISTINCT`,
+/// both PostgreSQL-only, which is the dialect these helpers screen on.
+priv fn full_unique_target() -> Db {
+    let idx = Index.unique_index("parent_id_key", [IndexColumn.of("id")])
+    idx.include = ["note"]
+    idx.nulls_not_distinct = true
+    indexed_parent(idx)
+}
+
+/// A unique index over `id` with nothing dialect-specific, so it is a valid target on every dialect.
+priv fn plain_unique_target() -> Db {
+    indexed_parent(Index.unique_index("parent_id_key", [IndexColumn.of("id")]))
+}
+
+priv fn constraint_target() -> Db {
+    let db = Db.new()
+    let parent = Table.new("parent")
+    parent.add_column(Column.new("id", ColumnType.int()))
+    parent.add_unique(UniqueConstraint.of(["id"]))
     db.add_table(parent)
     let child = Table.new("child")
     child.add_column(Column.new("c", ColumnType.int()))

@@ -72,7 +72,9 @@ pub fn Insert.build_upto(i: Insert, d: Dialect, limit: u64) -> Query fails { Bui
 /// A `RETURNING` list is repeated per statement, so the caller concatenates the row sets. Chunking an
 /// upsert keeps its `ON CONFLICT` clause in every statement, which means a later chunk cannot see a
 /// row written by an earlier one inside the same transaction only if the caller splits the
-/// transaction; one transaction over all chunks keeps that invisible.
+/// transaction; one transaction over all chunks keeps that invisible. Because that visibility turns a
+/// PostgreSQL refusal into a silent later-chunk win, `check_conflict_keys` rejects rows colliding on a
+/// named `DO UPDATE` arbiter over the whole batch before the first split is cut.
 pub fn Insert.chunks(i: Insert, d: Dialect) -> Vec<Query> fails { BuildError } {
     chunks_upto(i, d, d.params_limit())?
 }
@@ -162,7 +164,81 @@ priv fn check_insert(i: Insert, d: Dialect) fails { BuildError } {
     if i.conflict.is_some() && !d.supports(.OnConflict) {
         fail .Unsupported { dialect: d, feature: .OnConflict }
     }
+    // Runs after the dialect gates so an upsert the dialect cannot spell is still reported as
+    // `Unsupported`, and before `check_returning` because it is a property of the clause being refused.
+    check_conflict_keys(i, d)?
     check_returning(i)?
+}
+
+/// Refuse, over the whole batch, two rows that reach one stored row through the arbiter of a PostgreSQL
+/// `DO UPDATE`.
+///
+/// PostgreSQL rejects a single command that updates one row twice — `ON CONFLICT DO UPDATE command cannot
+/// affect row a second time` — and its `DO UPDATE ... WHERE` guard does not soften that: a false guard
+/// skips the write, not the collision. Cutting the batch into chunks would hide the error instead of fixing
+/// the batch, because rows in separate statements are separate commands: the same rows then land as the
+/// later chunk winning, so the outcome moves with the bind ceiling. Checking `i.rows` once, here, before
+/// any split, keeps one answer per `Insert` whatever the ceiling.
+///
+/// Only a collision the builder can prove is reported. An arbiter column the row list does not bind takes
+/// a server-side default, and an `ON CONSTRAINT` arbiter names a constraint whose columns this builder
+/// never sees, so neither is compared at all. A `.Null` is left out too: the `NULLS DISTINCT` default
+/// makes those rows ordinary insertions rather than collisions. Values are then compared as bound, with no
+/// folding, because `Table` records neither collations nor index definitions — a `Text` pair that differs
+/// in case, a `Decimal` pair that a numeric scale collapses, or two rows a partial index keeps apart all
+/// stay outside what the builder can decide. So the refusal covers the case the server always rejects, and
+/// passing it is no promise that the stored rows stay distinct.
+priv fn check_conflict_keys(i: Insert, d: Dialect) fails { BuildError } {
+    // A single row has no other row to collide with, so it needs no arbiter lookup and no map.
+    if d is .Postgres == false || i.rows.len() < 2 { return }
+    match i.conflict {
+        .Some(.DoUpdate { target: .Columns(arbiter), .. }) => check_conflict_rows(i, arbiter)?,
+        _ => {}
+    }
+}
+
+// PostgreSQL treats NaNs as equal for unique indexes. Keep the original
+// floating-point values in the statement and in duplicate diagnostics.
+@derive(Eq, Hash)
+priv enum ConflictPart {
+    Nan
+    Bound(Value)
+}
+
+/// Rows are shape-checked already, so `at` indexes are in range, and one arbiter name missing from `cols`
+/// means no row binds that column at all — the batch is then unknown, not partly known, so nothing is
+/// compared. The tuple is hashed once per row, which keeps a large batch linear rather than pairwise.
+priv fn check_conflict_rows(i: Insert, arbiter: Vec<str>) fails { BuildError } {
+    let at: Vec<u64> = []
+    for name in arbiter {
+        match (i.cols.find_index { c => c == name }) {
+            .Some(j) => at.push(j),
+            .None => return,
+        }
+    }
+    let seen: Map<Vec<ConflictPart>, u64> = Map.new()
+    for r in 0..i.rows.len() {
+        let key: Vec<ConflictPart> = []
+        for j in at {
+            let v = i.rows[r][j]
+            if v is .Null { break }
+            if v is .Float(n) && std.f64.is_nan(n) {
+                key.push(.Nan)
+            } else {
+                key.push(.Bound(v.clone()))
+            }
+        }
+        if key.len() == at.len() {
+            match seen.lookup(key) {
+                .Some(other) => {
+                    let keys: Vec<Value> = []
+                    for j in at { keys.push(i.rows[r][j].clone()) }
+                    fail .DuplicateConflictKeys { row: r, other, keys }
+                },
+                .None => seen.insert(key, r),
+            }
+        }
+    }
 }
 
 /// A NOT NULL column with no default has to receive a value, so it has to be named in the column list.

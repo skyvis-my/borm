@@ -9,6 +9,8 @@ typedef struct {
     MYSQL *db;
     MYSQL_STMT *stmt;
     MYSQL_BIND *params, *fields;
+    MYSQL_RES *meta;
+    MYSQL_FIELD *columns;
     char (*scratch)[64];
     unsigned long count;
     unsigned int width;
@@ -35,6 +37,7 @@ Connection *bf_mysql_open(const char *host, uint32_t port, const char *socket,
 
 void bf_mysql_reset(Connection *c) {
     if (c->stmt) mysql_stmt_close(c->stmt);
+    if (c->meta) mysql_free_result(c->meta);
     if (c->params)
         for (unsigned long i = 0; i < c->count; i++) free(c->params[i].buffer);
     free(c->params);
@@ -42,6 +45,8 @@ void bf_mysql_reset(Connection *c) {
     free(c->scratch);
     c->scratch = NULL;
     c->stmt = NULL;
+    c->meta = NULL;
+    c->columns = NULL;
     c->params = c->fields = NULL;
     c->count = c->width = 0;
 }
@@ -91,6 +96,11 @@ int32_t bf_mysql_execute(Connection *c) {
         mysql_stmt_execute(c->stmt)) return failure(c);
     c->width = mysql_stmt_field_count(c->stmt);
     if (!c->width) return 0;
+    // Parameters can change the actual result types after preparation.
+    c->meta = mysql_stmt_result_metadata(c->stmt);
+    if (!c->meta || mysql_num_fields(c->meta) != c->width) return -1;
+    c->columns = mysql_fetch_fields(c->meta);
+    if (!c->columns) return -1;
     c->fields = calloc(c->width, sizeof *c->fields);
     // Some client libraries only report the converted floating-point
     // length when the initial fetch has room for the formatted number.
@@ -112,6 +122,45 @@ int32_t bf_mysql_execute(Connection *c) {
 uint64_t bf_mysql_width(Connection *c) { return c->width; }
 uint64_t bf_mysql_changes(Connection *c) { return mysql_stmt_affected_rows(c->stmt); }
 uint64_t bf_mysql_insert_id(Connection *c) { return mysql_stmt_insert_id(c->stmt); }
+
+// Column definitions for the executed statement.
+// A type number is MySQL's own `enum_field_types` and the flags are its field flag bits; both are
+// returned as a wide signed number so that -1 can say "this statement reports no such column"
+// without colliding with a legitimate 0 (DECIMAL) or a set flag bit.
+static MYSQL_FIELD *column(Connection *c, uint64_t i) {
+    if (!c->columns || !c->meta || i >= mysql_num_fields(c->meta)) return NULL;
+    return &c->columns[i];
+}
+
+uint64_t bf_mysql_column_count(Connection *c) {
+    return c->meta ? mysql_num_fields(c->meta) : 0;
+}
+
+int64_t bf_mysql_column_type(Connection *c, uint64_t i) {
+    MYSQL_FIELD *f = column(c, i);
+    return f ? (int64_t)f->type : -1;
+}
+
+int64_t bf_mysql_column_flags(Connection *c, uint64_t i) {
+    MYSQL_FIELD *f = column(c, i);
+    return f ? (int64_t)f->flags : -1;
+}
+
+// Bytes of the column name, excluding the terminator MySQL keeps there. -1 for no such column.
+int64_t bf_mysql_column_name_size(Connection *c, uint64_t i) {
+    MYSQL_FIELD *f = column(c, i);
+    const char *name = f ? (const char *)f->name : NULL;
+    return name ? (int64_t)strlen(name) : (f ? 0 : -1);
+}
+
+// Copies exactly the reported name length, refusing a short buffer instead of truncating a label,
+// because a truncated label would read as a column the statement never named.
+int32_t bf_mysql_column_name(Connection *c, uint64_t i, void *data, size_t len) {
+    int64_t need = bf_mysql_column_name_size(c, i);
+    if (need < 0 || (uint64_t)len < (uint64_t)need) return -2;
+    if (need) memcpy(data, column(c, i)->name, (size_t)need);
+    return 0;
+}
 
 int32_t bf_mysql_next(Connection *c) {
     int rc = mysql_stmt_fetch(c->stmt);

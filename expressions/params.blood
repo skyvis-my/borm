@@ -74,10 +74,21 @@ pub fn Params.names(p: Params) -> Vec<str> {
 ///
 /// Fails with `Error.InvalidIdentifier` for a bad `name` and `Error.UnknownParameter` when `e`
 /// holds no such hole, which catches a typo that would otherwise silently drop a condition.
-/// Repeated holes share one encoded value, so the bind is cloned once per occurrence.
+/// Repeated holes share one encoded value, so the bind is cloned once per occurrence. A hole inside
+/// an ordering item is filled too, but counted once: the MySQL double render duplicates the bind at
+/// render time, not here.
 pub fn Expr.fill(e: Expr, name: str, move v: sql.Val) -> Expr fails { Error } {
     check_ident(name)?
     if e.err is Option.Some(err) { fail err.clone() }
+    let (out, hits) = fill_named(e, name, v)
+    if hits == 0u64 { fail Error.UnknownParameter { name: name.clone() } }
+    out
+}
+
+/// Rebuild `e` with every `param(name)` hole replaced by `v`, returning the fragment and the number
+/// of holes filled. Descends into `Piece.NullOrder`, where a filled hole stays a single stored bind
+/// regardless of how many times the dialect later repeats the expression.
+priv fn fill_named(e: Expr, name: str, move v: sql.Val) -> (Expr, u64) {
     let out: Expr = empty()
     let n: u64 = e.pieces.len()
     let hits: u64 = 0u64
@@ -91,16 +102,20 @@ pub fn Expr.fill(e: Expr, name: str, move v: sql.Val) -> Expr fails { Error } {
                     out.pieces.push(Piece.Named(hole.clone()))
                 }
             },
+            Piece.NullOrder(o) => {
+                let (inner, sub) = fill_named(o.inner.clone(), name, v.clone())
+                out.pieces.push(Piece.NullOrder(NullOrder { inner: inner, dir: o.dir, nulls: o.nulls }))
+                hits += sub
+            },
             other => out.pieces.push(other.clone()),
         }
     }
-    if hits == 0u64 { fail Error.UnknownParameter { name: name.clone() } }
     out.binds = e.binds + hits
     out.opens = e.opens - hits
     out.bytes = e.bytes
     out.dyn_text = e.dyn_text
     out.err = e.err.clone()
-    out
+    (out, hits)
 }
 
 /// Replace every `param(name)` hole in `e` with `x`, encoded through `sql.ToVal`.
@@ -119,6 +134,14 @@ pub fn Expr.fill_value<T: sql.ToVal>(e: Expr, name: str, x: T) -> Expr fails { E
 pub fn Expr.filled(e: Expr, p: Params) -> Expr fails { Error } {
     if e.opens == 0u64 { return e.clone() }
     if e.err is Option.Some(err) { fail err.clone() }
+    let (out, _) = fill_map(e, p)?
+    out
+}
+
+/// Rebuild `e` with every hole `p` supplies replaced by its value, returning the fragment and the
+/// number of holes filled. Descends into `Piece.NullOrder`, counting each filled hole once, as
+/// `fill_named` does.
+priv fn fill_map(e: Expr, p: Params) -> (Expr, u64) fails { Error } {
     let out: Expr = empty()
     let n: u64 = e.pieces.len()
     let filled: u64 = 0u64
@@ -133,6 +156,11 @@ pub fn Expr.filled(e: Expr, p: Params) -> Expr fails { Error } {
                     Option.None => fail Error.UnboundParameter { name: hole.clone() },
                 }
             },
+            Piece.NullOrder(o) => {
+                let (inner, sub) = fill_map(o.inner.clone(), p)?
+                out.pieces.push(Piece.NullOrder(NullOrder { inner: inner, dir: o.dir, nulls: o.nulls }))
+                filled += sub
+            },
             other => out.pieces.push(other.clone()),
         }
     }
@@ -141,13 +169,20 @@ pub fn Expr.filled(e: Expr, p: Params) -> Expr fails { Error } {
     out.bytes = e.bytes
     out.dyn_text = e.dyn_text
     out.err = e.err.clone()
-    out
+    (out, filled)
 }
 
 /// The hole names in `e`, in first-appearance order, without repeats. Use it to check that incoming
 /// keys are exactly the set a fragment expects before calling `Expr.filled`.
 pub fn Expr.param_names(e: Expr) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
+    collect_param_names(e, mut out)
+    out
+}
+
+/// Append each `param` hole name in `e` to `out`, skipping repeats, descending into the expression a
+/// `Piece.NullOrder` stores so a hole reached only through an ordering item is still reported.
+priv fn collect_param_names(e: Expr, mut out: Vec<str>) {
     let n: u64 = e.pieces.len()
     for i in 0u64..n {
         match e.pieces[i] {
@@ -159,18 +194,19 @@ pub fn Expr.param_names(e: Expr) -> Vec<str> {
                 }
                 if !dup { out.push(name.clone()) }
             },
+            Piece.NullOrder(o) => collect_param_names(o.inner.clone(), mut out),
             _ => {},
         }
     }
-    out
 }
 
-/// True when `e` holds a `param(name)` hole.
+/// True when `e` holds a `param(name)` hole, including one inside an ordering expression.
 pub fn Expr.has_param(e: Expr, name: str) -> bool {
     let n: u64 = e.pieces.len()
     for i in 0u64..n {
         match e.pieces[i] {
             Piece.Named(hole) => if hole == name { return true },
+            Piece.NullOrder(o) => if o.inner.has_param(name) { return true },
             _ => {},
         }
     }

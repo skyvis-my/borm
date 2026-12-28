@@ -31,6 +31,15 @@ bytes, and numbers as text. Use `begin()`, `commit()` and `rollback()` on the
 same connection. Errors include the server or client error number when
 available. Stored procedures with multiple result sets are outside this API.
 
+Each read returns the name, type number and flags for every result column in
+`columns`. The driver reads these after execution so the types reflect bound
+parameters. Metadata is available even when the query returns no rows. Use it
+to check whether a join made a column nullable or an aggregate returned a decimal.
+Read a [`Column`](column.blood) with `label`, `code` and `flags`, `kind()` for the
+type the number names, `describe()` for a diagnostic, and predicates such as
+`not_null()`, `unsigned()` and `binary()` for the bits. A statement with no result
+set reports no columns.
+
 Run `make mysql-native` with MySQL 8.0 installed. The harness uses
 `/opt/homebrew/opt/mysql@8.0/bin` by default. Set `MYSQL_80_BIN` for another
 installation. It creates a private socket-only server, runs the

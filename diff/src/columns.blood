@@ -222,6 +222,12 @@ priv fn stage_column(mut changes: Vec<Change>, table: Table, after: Column) {
     }
 }
 
+/// How a plan names a column collation in prose.
+priv fn collation_label(column: Column) -> str {
+    let key = collation_key(column)
+    if key.is_empty() { "the type default" } else { key }
+}
+
 priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, before: Column, after: Column,
                       staged_changes: bool, pinned: Set<str>) {
     if dialect == .MySQL {
@@ -257,9 +263,18 @@ priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, 
                 _ => "the target type is not a safe superset, so every value goes through the cast and may change meaning or fail",
             }
             let target = canonical_type(dialect, after.declared)
+            let recast = if same_collation(before, after) {
+                ""
+            } else {
+                " and collation '${collation_label(before)}' -> '${collation_label(after)}'"
+            }
             step(mut changes, "contract", "alter_column_type", table.name,
-                "$column SET DATA TYPE $target USING ${quote(dialect, after.name)}::$target", change != "widen",
-                "$label changes type '${before.declared}' -> '${after.declared}': $detail")
+                "$column SET DATA TYPE $target${collation_clause(after)} USING ${quote(dialect, after.name)}::$target", change != "widen" || !recast.is_empty(),
+                "$label changes type '${before.declared}' -> '${after.declared}'$recast: $detail")
+        } else if !same_collation(before, after) {
+            step(mut changes, "contract", "alter_column_collation", table.name,
+                "$column SET DATA TYPE ${canonical_type(dialect, after.declared)}${collation_clause(after)}", true,
+                "$label changes collation '${collation_label(before)}' -> '${collation_label(after)}': PostgreSQL recasts every value, so comparisons and index order follow the new collation and an index that needs uniqueness can reject rows already stored")
         }
 
         if default_key(before) != default_key(after) {

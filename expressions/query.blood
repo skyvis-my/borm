@@ -54,7 +54,26 @@ priv fn append_query(mut b: sql.QueryBuilder, e: Expr, d: Dialect) fails { Error
                     Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
                 },
             },
+            Piece.NullOrder(o) => append_query_order(mut b, o, d)?,
         }
+    }
+}
+
+/// Feed one ordering item to a `sql` builder for `d`: `expr DIR NULLS {FIRST|LAST}` on PostgreSQL and
+/// SQLite, or the doubled `expr IS [NOT] NULL, expr DIR` on MySQL 8, which has no nulls clause. The
+/// second MySQL copy re-pushes the expression's values, matching its anonymous `?` placeholders.
+priv fn append_query_order(mut b: sql.QueryBuilder, o: NullOrder, d: Dialect) fails { Error } {
+    append_query(mut b, o.inner.clone(), d)?
+    if d is Dialect.Mysql {
+        b.lit(if o.nulls is Nulls.First { " IS NOT NULL, " } else { " IS NULL, " })
+        append_query(mut b, o.inner.clone(), d)?
+        b.lit(" ")
+        b.lit(o.dir.keyword())
+    } else {
+        b.lit(" ")
+        b.lit(o.dir.keyword())
+        b.lit(" ")
+        b.lit(o.nulls.keyword())
     }
 }
 

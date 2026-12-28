@@ -43,8 +43,9 @@ assert Row.int(row, 1)? == 4_821
   highest index, checked as `Error.Arity { expected, given }` before the engine sees it.
 - **Rows** are positional. `Row.int/text/real/blob/boolean(row, i)` read cell `i`;
   `Error.Column { at, why }` distinguishes a missing position, a NULL in a required cell,
-  a wrong storage class and non-UTF-8 text. Column names are carried as `Column.name` for
-  diagnostics and for `ResultSet.column_index`, never as a key.
+  a wrong storage class, non-UTF-8 text and — for the numeric readers — an `INTEGER` the
+  f64 mantissa cannot hold (`ColumnWhy.LostPrecision`). Column names are carried as
+  `Column.name` for diagnostics and for `ResultSet.column_index`, never as a key.
 - **Everything runs on native `bsqlite`.** `Conn` is a linear wrapper around
   `bsqlite.Database`, so one owner, one connection, and `changes()` /
   `last_insert_rowid()` stay meaningful on the handle that just wrote.
@@ -127,6 +128,9 @@ the same engine with those caps, so a call that a Worker would reject fails with
 - NaN binds store SQL NULL (`typeof` → `null`); a real `0.0` does not.
 - Non-UTF-8 `TEXT` raises `ColumnWhy.NotUtf8` from `Row.text` while `Row.blob` still
   returns the bytes.
+- A stored `INTEGER` outside the 53-bit f64 mantissa raises `ColumnWhy.LostPrecision` from
+  `Row.real` and `Row.opt_real` (`value_row_tests.blood`); `std.i64.MIN` is 2^63, so it is
+  held exactly and reads as a real.
 - A two-statement script reports `changes()` for its **last** statement only
   (`changes == 1`, `total_changes == 2`); `Exec.total_changes` is the number to test.
 - A non-ASCII identifier (`"数据 point"`) and a non-ASCII literal round-trip through quoting

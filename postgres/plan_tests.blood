@@ -72,6 +72,81 @@ test "escape strings honour backslashes" {
     assert closed.params == 1
 }
 
+// Every statement below was prepared against PostgreSQL 18.7 with standard_conforming_strings=on and
+// the parameter list read back from pg_prepared_statements, so the arity asserted here is the server's
+// own. `$9` is the canary: it is counted only when a literal closes one quote earlier than it should,
+// and the real placeholder behind it is lost only when a literal runs one quote too long.
+
+test "an escape prefix is read only where a token starts" {
+    // name'2020\' is the type name `name` followed by an ordinary string, so the backslash-quote
+    // terminates it. Reading the `e` as a prefix instead swallows the rest of the statement.
+    let typed: Plan = Plan.of(r"SELECT name'2020\' || 'x$9', $1::int")?
+    assert typed.params == 1
+    assert typed.uses(1)
+    // `$` carries an identifier past its lead byte, so col$e is one name and its `e` is no prefix.
+    let dollar: Plan = Plan.of(r"SELECT col$e'x\' || 'y$9', $1::int")?
+    assert dollar.params == 1
+    assert dollar.uses(1)
+    // a high byte belongs to a name or continues a UTF-8 sequence, so it cannot end a token either.
+    let high: Plan = Plan.of(r"SELECT ée'x\' || 'y$9', $1::int")?
+    assert high.params == 1
+    assert high.uses(1)
+    // at a boundary the prefix does apply, and then `\'` stays inside the literal.
+    let paren: Plan = Plan.of(r"SELECT (e'a\'b $9')::text, $1::int")?
+    assert paren.params == 1
+    assert !paren.uses(9)
+    let comma: Plan = Plan.of(r"SELECT 1, e'a\'b $9', $1::int")?
+    assert comma.params == 1
+    assert !comma.uses(9)
+    let typed_date: Plan = Plan.of(r"SELECT date'2020-01-02' + $1::int")?
+    assert typed_date.params == 1
+}
+
+test "escape strings hide a marker behind every escape" {
+    let upper: Plan = Plan.of(r"SELECT E'a\'b $9', $1::int")?
+    assert upper.params == 1
+    assert !upper.uses(9)
+    let lower: Plan = Plan.of(r"SELECT e'a\'b $9', $1::int")?
+    assert lower.params == 1
+    let quote_only: Plan = Plan.of(r"SELECT E'\'' || 'x$9', $1::int")?
+    assert quote_only.params == 1
+    let doubled: Plan = Plan.of(r"SELECT E'a''$9', $1::int")?
+    assert doubled.params == 1
+    // E'a\\' is an escaped backslash and then the terminator, so the marker behind it is real.
+    let closed: Plan = Plan.of(r"SELECT E'a\\', $1::int")?
+    assert closed.params == 1
+    let reopened: Plan = Plan.of(r"SELECT E'\\' || 'x$9', $1::int")?
+    assert reopened.params == 1
+}
+
+test "an escaped slash consumes the byte after the backslash" {
+    let slash: Plan = Plan.of(r"SELECT E'\/a $9', $1::int")?
+    assert slash.params == 1
+    assert !slash.uses(9)
+    let backslash_slash: Plan = Plan.of(r"SELECT E'\\/', $1::int")?
+    assert backslash_slash.params == 1
+    // the escaped quote leaves `/*` inside the literal, where it is text and not a comment
+    let opener: Plan = Plan.of(r"SELECT E'\/* $9', $1::int")?
+    assert opener.params == 1
+    assert !opener.uses(9)
+    // and once the literal has closed, a real comment hides its marker again
+    let comment: Plan = Plan.of(r"SELECT E'\\/' /* $9 */, $1::int")?
+    assert comment.params == 1
+    assert !comment.uses(9)
+}
+
+test "a standard string takes a backslash as a plain byte" {
+    let joined: Plan = Plan.of(r"SELECT 'a\' || 'b$9', $1::int")?
+    assert joined.params == 1
+    assert joined.uses(1)
+    let doubled_backslash: Plan = Plan.of(r"SELECT 'a\\', $1::int")?
+    assert doubled_backslash.params == 1
+    // a standard string has no escapes to run out of, so only an escape literal can end unterminated
+    expect_plan_error(r"SELECT E'a\'", PlanError.Unterminated { at: 8 })
+    let closed: Plan = Plan.of(r"SELECT 'a\'")?
+    assert closed.params == 0
+}
+
 test "dollar-quoted bodies hide their placeholders" {
     let p: Plan = Plan.of(r"SELECT $$ body says $1 and $tag$ $2 $tag$ $$, $3")?
     assert p.params == 3
@@ -150,4 +225,9 @@ test "dense placeholder masks cover full words and the final partial word" {
         }
     }
     assert Stmt.of(text)?.arity == MAX_TRACKED_PARAMS
+}
+
+test "dollar signs in bare column names leave the real parameter dense" {
+    let plan = Plan.of(r"SELECT col$9, 名$7, col$$4, $1::int FROM t")?
+    assert plan.params == 1 && plan.dense
 }

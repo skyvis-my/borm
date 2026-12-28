@@ -518,12 +518,14 @@ priv fn check_foreign_key(db: Db, t: Table, f: ForeignKey, dialect: Dialect, mut
         out.push(.InvalidValue {
             kind: "foreign key",
             name: Table.foreign_key_name(t, f),
-            reason: "'$ref' has no primary key or unique constraint on $cols"
+            reason: "'$ref' has no primary key or unique constraint over $cols that holds for every row; a partial or expression unique index does not qualify"
         })
     }
 }
 
-/// A foreign key may only point at a key the target guarantees to be unique.
+/// A foreign key may only point at a key the target guarantees to be unique in every row. A partial
+/// unique index binds only the rows its predicate selects, and an index over an expression keeps the
+/// expression distinct rather than the column a key names, so neither carries a target.
 priv fn target_allows_reference(target: Table, columns: Vec<str>) -> bool {
     if target.primary_key is .Some(pk) && same_column_set(pk.columns, columns) {
         return true
@@ -534,21 +536,28 @@ priv fn target_allows_reference(target: Table, columns: Vec<str>) -> bool {
         }
     }
     for i in target.indexes {
-        if i.unique && same_column_set(index_column_names(i), columns) {
+        if full_unique_columns(i) is .Some(names) && same_column_set(names, columns) {
             return true
         }
     }
     false
 }
 
-priv fn index_column_names(i: Index) -> Vec<str> {
+/// The key parts of a unique index that holds table-wide, or `.None` when the index is not unique, is
+/// partial, or lists an expression as one of its key parts. The relations adapter screens candidates
+/// the same way, so a key this package refuses is never offered as a relation target either.
+priv fn full_unique_columns(i: Index) -> Option<Vec<str>> {
+    if !i.unique || !i.predicate.is_empty() || i.columns.is_empty() {
+        return .None
+    }
     let out: Vec<str> = []
     for c in i.columns {
-        if !c.column.is_empty() {
-            out.push(c.column.clone())
+        if c.is_expression() {
+            return .None
         }
+        out.push(c.column.clone())
     }
-    out
+    .Some(out)
 }
 
 /// Order-insensitive set comparison, matching how PostgreSQL treats a multi-column key.

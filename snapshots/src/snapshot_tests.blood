@@ -95,7 +95,7 @@ test "supported Drizzle histories preserve canonical bytes for every migration" 
             HistoryFixture { folder: "v10-entities-chain", layout: "folder", dialect: "postgresql", entries: [
                 ("20261228093619_init", "59ce54fd3da5ecb1b8e1250c3840a51de49b894613e800a51cda8b0689eed26a"),
                 ("20261228093628_more", "e762129dde49d4b7ade1138a4112af0ebb364656585e4be87a8d135989155d86"),
-                ("20261228093830_deltas", "50f5b8e525757da1ffc50a3f738e21917ccfba5ceec18dcf4756b63c8269e6fb"),
+                ("20261228093830_deltas", "d1b272b9b60de92567d481230eeb72bc7a393a95bc9d19b2b27040ec1ab8d1ae"),
             ] },
             HistoryFixture { folder: "v10-entities-indexdeltas", layout: "folder", dialect: "postgresql", entries: [
                 ("20261228110100_base", "59ce54fd3da5ecb1b8e1250c3840a51de49b894613e800a51cda8b0689eed26a"),
@@ -316,6 +316,69 @@ test "an entity rename retains declaration order and a squashed delta merges eve
     assert message(error).contains("merged parents disagree")
 }
 
+priv fn identity_names(rows: Vec<std.json.Value>) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in rows { names.push(field(row, "name").clone()) }
+    names
+}
+
+priv fn column(name: str) -> std.json.Value fails { Error } {
+    parse("{\"entityType\":\"columns\",\"schema\":\"public\",\"table\":\"users\",\"name\":\"$name\"}")?
+}
+
+priv fn retarget(op: str, from: std.json.Value, set: str) -> std.json.Value fails { Error } {
+    let out = obj()
+    put(mut out, "op", s(op))
+    put(mut out, "key", s(entity_key(from)?))
+    put(mut out, "set", parse(set)?)
+    out
+}
+
+test "a delta replay keeps every row in the slot it first held" {
+    let a = column("a")?
+    let b = column("b")?
+    let c = column("c")?
+    let rows: Vec<std.json.Value> = [a.clone(), b.clone(), c.clone()]
+    let created = obj()
+    put(mut created, "op", s("create"))
+    put(mut created, "row", column("d")?)
+    assert identity_names(apply_deltas(rows, [retarget("rename", b, "{\"name\":\"z\"}")?])?) == ["a", "z", "c"]
+    assert identity_names(apply_deltas(rows, [retarget("alter", b, "{\"default\":\"7\"}")?])?) == ["a", "b", "c"]
+    assert identity_names(apply_deltas(rows, [retarget("alter", b, "{\"default\":\"7\"}")?, retarget("rename", b, "{\"name\":\"z\"}")?, created.clone()])?) == ["a", "z", "c", "d"]
+    let dropped = obj()
+    put(mut dropped, "op", s("delete"))
+    put(mut dropped, "key", s(entity_key(a)?))
+    assert identity_names(apply_deltas(rows, [dropped, retarget("rename", b, "{\"name\":\"z\"}")?, created])?) == ["z", "c", "d"]
+}
+
+test "a delta that renames onto a declared identity reports duplicate_entity" {
+    let a = column("a")?
+    let b = column("b")?
+    let .Err(duplicate) = try apply_deltas([a.clone(), a.clone()], []) else {
+        fail invalid("replay silently merged duplicate input rows")
+    }
+    assert duplicate.code == "duplicate_entity"
+    let rows: Vec<std.json.Value> = [a.clone(), b.clone()]
+    let clash = retarget("rename", b, "{\"name\":\"a\"}")?
+    let result = try apply_deltas(rows, [clash])
+    let .Err(error) = result else {
+        assert false
+        return
+    }
+    assert error.code == "duplicate_entity"
+    assert message(error).contains("delta renames ")
+    assert message(error).contains("which already exists")
+    let altered = retarget("alter", b, "{\"name\":\"a\",\"default\":\"7\"}")?
+    let .Err(second) = try apply_deltas(rows, [altered]) else {
+        assert false
+        return
+    }
+    assert second.code == "duplicate_entity"
+    assert message(second).contains("delta alters ")
+    let kept = apply_deltas(rows, [retarget("rename", b, "{\"type\":\"text\"}")?])?
+    assert identity_names(kept) == ["a", "b"]
+}
+
 test "a squashed migration replays both parents and leaves provenance outside canonical JSON" {
     provide { std.sys.MemFs } {
         write_fixture("/snapshots", "000_base/snapshot.json", "{\"version\":\"10\",\"type\":\"base\",\"dialect\":\"postgres\",\"id\":\"base\",\"ddl\":[{\"entityType\":\"schemas\",\"name\":\"inventory\"},{\"entityType\":\"procedures\",\"schema\":\"inventory\",\"name\":\"insert_stock\"}]}")?
@@ -363,4 +426,12 @@ test "an unavailable generated expression stays explicit across snapshot round t
     let generated = get(get(table, "columns").at(1)?, "generated")
     assert field(generated, "kind") == "virtual"
     assert has(generated, "as") && get(generated, "as").is_null()
+}
+
+test "snapshot identity distinguishes collations with the same name in different schemas" {
+    let source = r#"{"format":"borm.snapshot","dialect":"postgresql","tables":[{"name":"t","columns":[{"name":"label","type":"text","collation":"local_order","collationSchema":"tenant_a"}]}]}"#
+    let canonical = loads(source)?
+    assert canonical == loads(canonical)?
+    assert canonical != loads(source.replace("tenant_a", "tenant_b"))?
+    assert canonical != loads(source.replace("local_order", "other_order"))?
 }

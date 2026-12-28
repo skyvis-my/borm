@@ -248,15 +248,32 @@ priv fn Ctx.tail(mut c: Ctx, q: Query) fails { Error } {
         let head = true
         for o in q.order_by {
             if !head { c.text(", ") }
-            c.fragment(o.expr)?
-            c.text(if o.dir is .Asc { " ASC" } else { " DESC" })
-            if o.nulls is .Some(nulls) {
-                if c.dialect is .Mysql {
-                    // MySQL has no NULLS FIRST / NULLS LAST. Prepend an `IS NULL` sort term by hand
-                    // if the placement matters.
-                    fail Error.UnsupportedClause { clause: "NULLS FIRST / NULLS LAST", dialect: c.dialect }
+            let dir = if o.dir is .Asc { " ASC" } else { " DESC" }
+            if c.dialect is .Mysql {
+                // MySQL 8 has no NULLS FIRST / NULLS LAST clause. Place the null block with a leading
+                // boolean key — `x IS NOT NULL` keeps NULLs first, `x IS NULL` keeps them last — then
+                // repeat the expression for the real direction. Emitting the expression twice duplicates
+                // any parameter it holds, which is what MySQL's bare `?` placeholders, bound strictly in
+                // reading order, require: one value cannot stand for two positions.
+                match o.nulls {
+                    .Some(nulls) => {
+                        c.fragment(o.expr.clone())?
+                        c.text(if nulls is .First { " IS NOT NULL, " } else { " IS NULL, " })
+                        c.fragment(o.expr)?
+                        c.text(dir)
+                    },
+                    .None => {
+                        c.fragment(o.expr)?
+                        c.text(dir)
+                    }
                 }
-                c.text(if nulls is .First { " NULLS FIRST" } else { " NULLS LAST" })
+            } else {
+                c.fragment(o.expr)?
+                c.text(dir)
+                if o.nulls is .Some(nulls) {
+                    // SQLite needs 3.30+ for these; Cloudflare D1 bundles a later version.
+                    c.text(if nulls is .First { " NULLS FIRST" } else { " NULLS LAST" })
+                }
             }
             head = false
         }

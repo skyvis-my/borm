@@ -267,3 +267,175 @@ test "chunk validation checks reordered columns even after the first chunk" {
     let got = try stmt.chunks_upto(.Postgres, 2)
     assert got.err() == .Some(BuildError.NullInRequired { column: "email" })
 }
+
+/// A `DO UPDATE` whose arbiter is the `email` column every row binds.
+priv fn dup_upsert(move rows: Vec<Vec<Value>>) -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["email"])
+            sets: [Assignment.excluded("nick")]
+            check: .None
+        })
+    }
+}
+
+/// A `DO UPDATE` over `users` with three bound columns, so the arbiter can name any subset of them.
+priv fn keyed(move names: Vec<str>, move rows: Vec<Vec<Value>>) -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email", "nick"]
+        rows
+        conflict: .Some(.DoUpdate {
+            target: .Columns(names)
+            sets: [Assignment.excluded("score")]
+            check: .None
+        })
+    }
+}
+
+/// The `DO NOTHING` twin of `keyed`, over the same three bound columns.
+priv fn ignoring(move names: Vec<str>, move rows: Vec<Vec<Value>>) -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email", "nick"]
+        rows
+        conflict: .Some(.DoNothing(.Columns(names)))
+    }
+}
+
+/// A `DO UPDATE` over a table that declares nothing, so any `Value` can become the arbiter key.
+priv fn keyed_untyped(move rows: Vec<Vec<Value>>) -> Insert {
+    Insert {
+        table: anonymous()
+        cols: ["k", "v"]
+        rows
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["k"])
+            sets: [Assignment.excluded("v")]
+            check: .None
+        })
+    }
+}
+
+test "the first colliding pair is reported and does not move with the ceiling" {
+    let batch = dup_upsert([
+        [Value.Int(1), Value.Text("a")],
+        [Value.Int(2), Value.Text("b")],
+        [Value.Int(3), Value.Text("a")],
+        [Value.Int(4), Value.Text("c")],
+        [Value.Int(5), Value.Text("a")],
+    ])
+    let first = BuildError.DuplicateConflictKeys { row: 2, other: 0, keys: [Value.Text("a")] }
+    assert (try batch.build(.Postgres)).err() == .Some(first.clone())
+    assert (try batch.chunks(.Postgres)).err() == .Some(first.clone())
+    assert (try batch.build_upto(.Postgres, 6)).err() == .Some(first.clone())
+    assert (try batch.chunks_upto(.Postgres, 2)).err() == .Some(first.clone())
+    assert (try batch.chunks_upto(.Postgres, 1)).err() == .Some(first)
+}
+
+test "an arbiter tuple is ordered, not a set of columns" {
+    let apart = keyed(["email", "nick"], [
+        [Value.Int(1), Value.Text("a"), Value.Text("n")],
+        [Value.Int(2), Value.Text("n"), Value.Text("a")],
+    ])
+    assert apart.build(.Postgres)?.binds.len() == 6
+    let pair = BuildError.DuplicateConflictKeys { row: 1, other: 0, keys: [Value.Text("a"), Value.Text("n")] }
+    let again = keyed(["email", "nick"], [
+        [Value.Int(1), Value.Text("a"), Value.Text("n")],
+        [Value.Int(2), Value.Text("a"), Value.Text("n")],
+    ])
+    assert (try again.build(.Postgres)).err() == .Some(pair.clone())
+    assert (try again.chunks_upto(.Postgres, 3)).err() == .Some(pair)
+    let flipped = keyed(["nick", "email"], [
+        [Value.Int(1), Value.Text("a"), Value.Text("n")],
+        [Value.Int(2), Value.Text("a"), Value.Text("n")],
+    ])
+    assert (try flipped.build(.Postgres)).err() == .Some(BuildError.DuplicateConflictKeys {
+        row: 1, other: 0, keys: [Value.Text("n"), Value.Text("a")]
+    })
+    let doubled = keyed(["email", "email"], [
+        [Value.Int(1), Value.Text("a"), Value.Text("n")],
+        [Value.Int(2), Value.Text("b"), Value.Text("m")],
+    ])
+    assert (try doubled.build(.Postgres)).err() == .Some(BuildError.DuplicateColumn { column: "email" })
+}
+
+test "null excuses a tuple only when it sits in the arbiter" {
+    let half = keyed(["email", "nick"], [
+        [Value.Int(1), Value.Text("a"), Value.Null],
+        [Value.Int(2), Value.Text("a"), Value.Null],
+        [Value.Int(3), Value.Text("a"), Value.Text("n")],
+    ])
+    assert half.build(.Postgres)?.binds.len() == 9
+    assert half.chunks_upto(.Postgres, 6)?.len() == 2
+    let loose = keyed(["email"], [
+        [Value.Int(1), Value.Text("a"), Value.Null],
+        [Value.Int(2), Value.Text("a"), Value.Text("n")],
+    ])
+    assert (try loose.build(.Postgres)).err() == .Some(BuildError.DuplicateConflictKeys {
+        row: 1, other: 0, keys: [Value.Text("a")]
+    })
+}
+
+test "the collision refusal is postgres only and never outranks a dialect refusal" {
+    let clashing = dup_upsert([[Value.Int(1), Value.Text("a")], [Value.Int(2), Value.Text("a")]])
+    let refused = BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict }
+    assert (try clashing.build(.Mysql)).err() == .Some(refused.clone())
+    assert (try clashing.chunks(.Mysql)).err() == .Some(refused)
+    assert clashing.build(.Sqlite)?.sql.ends_with("ON CONFLICT (\"email\") DO UPDATE SET \"nick\" = excluded.\"nick\"")
+    assert clashing.chunks_upto(.Sqlite, 2)?.len() == 2
+}
+
+test "do nothing keeps a repeated or null key and still chunks" {
+    let ign = ignoring(["email", "nick"], [
+        [Value.Int(1), Value.Text("a"), Value.Text("n")],
+        [Value.Int(2), Value.Text("a"), Value.Text("n")],
+        [Value.Int(3), Value.Text("b"), Value.Null],
+        [Value.Int(4), Value.Text("b"), Value.Null],
+    ])
+    assert ign.build(.Postgres)?.binds.len() == 12
+    let parts = ign.chunks_upto(.Postgres, 6)?
+    assert parts.len() == 2
+    assert parts[0].sql.ends_with("ON CONFLICT (\"email\", \"nick\") DO NOTHING")
+    assert parts[1].binds.len() == 6
+    let single = ignoring(["nick"], [
+        [Value.Int(1), Value.Text("a"), Value.Null],
+        [Value.Int(2), Value.Text("b"), Value.Null],
+    ])
+    assert single.chunks_upto(.Postgres, 3)?.len() == 2
+    let updated = keyed(["email", "nick"], [
+        [Value.Int(1), Value.Text("a"), Value.Text("n")],
+        [Value.Int(2), Value.Text("a"), Value.Text("n")],
+        [Value.Int(3), Value.Text("b"), Value.Null],
+        [Value.Int(4), Value.Text("b"), Value.Null],
+    ])
+    assert (try updated.build(.Postgres)).err() == .Some(BuildError.DuplicateConflictKeys {
+        row: 1, other: 0, keys: [Value.Text("a"), Value.Text("n")]
+    })
+}
+
+test "an empty bound key is still a key" {
+    let texts = keyed_untyped([[Value.Text(""), Value.Int(1)], [Value.Text(""), Value.Int(2)]])
+    assert (try texts.build(.Postgres)).err() == .Some(BuildError.DuplicateConflictKeys {
+        row: 1, other: 0, keys: [Value.Text("")]
+    })
+    let blobs = keyed_untyped([[Value.Blob([]), Value.Int(1)], [Value.Blob([]), Value.Int(2)]])
+    assert (try blobs.chunks_upto(.Postgres, 2)).err() == .Some(BuildError.DuplicateConflictKeys {
+        row: 1, other: 0, keys: [Value.Blob([])]
+    })
+    let alone = keyed_untyped([[Value.Text(""), Value.Int(1)]])
+    assert alone.build(.Postgres)?.binds.len() == 2
+}
+
+test "PostgreSQL upsert compares NaNs as equal across chunk boundaries" {
+    let batch = keyed_untyped([[.Float(std.f64.NAN), .Int(1)], [.Float(std.f64.NAN), .Int(2)]])
+    let .Err(.DuplicateConflictKeys { row, other, keys }) = try batch.chunks_upto(.Postgres, 2) else {
+        assert false
+        return
+    }
+    assert row == 1 && other == 0
+    assert keys[0] is .Float(n) && std.f64.is_nan(n)
+}

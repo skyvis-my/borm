@@ -1,0 +1,210 @@
+namespace bf_mysql
+
+/// Result field flags from mysql_com.h. A LEFT JOIN can clear FLAG_NOT_NULL
+/// on the nullable side even when the base column is declared NOT NULL.
+pub const FLAG_NOT_NULL: u32 = 1
+pub const FLAG_PRI_KEY: u32 = 2
+pub const FLAG_UNIQUE_KEY: u32 = 4
+pub const FLAG_MULTIPLE_KEY: u32 = 8
+pub const FLAG_BLOB: u32 = 16
+pub const FLAG_UNSIGNED: u32 = 32
+pub const FLAG_ZEROFILL: u32 = 64
+pub const FLAG_BINARY: u32 = 128
+pub const FLAG_ENUM: u32 = 256
+pub const FLAG_AUTO_INCREMENT: u32 = 512
+pub const FLAG_TIMESTAMP: u32 = 1024
+pub const FLAG_SET: u32 = 2048
+pub const FLAG_NO_DEFAULT_VALUE: u32 = 4096
+pub const FLAG_ON_UPDATE_NOW: u32 = 8192
+pub const FLAG_PART_KEY: u32 = 16384
+pub const FLAG_NUM: u32 = 32768
+
+/// How one value is carried, named by MySQL's own `enum_field_types` number.
+///
+/// The members are the types a prepared statement can report for a column. Numbers this enum does
+/// not name — a type added after this list, or one the client library passes through — are worth
+/// reading as their raw code, so [`Column`] keeps `code` beside [`Column.kind`].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    /// `DECIMAL` or `NEWDECIMAL`: the text protocol prints the digits the column stores.
+    Decimal
+    /// `TINY`: a tinyint, and the number a `BOOLEAN` column is stored as.
+    Tiny
+    /// `SHORT`: a smallint.
+    Short
+    /// `LONG`: an int.
+    Long
+    /// `FLOAT`.
+    Float
+    /// `DOUBLE`, and `REAL`.
+    Double
+    /// `NULL`: a column MySQL could not type, such as a bare `SELECT NULL`.
+    Null
+    /// `TIMESTAMP`, converted to the session time zone on the way out.
+    Timestamp
+    /// `LONGLONG`: a bigint, and the result of `COUNT`.
+    LongLong
+    /// `INT24`: a mediumint.
+    Int24
+    /// `DATE`.
+    Date
+    /// `TIME`.
+    Time
+    /// `DATETIME`: a wall clock reading, with no time-zone conversion.
+    DateTime
+    /// `YEAR`, printed as the bare year number.
+    Year
+    /// `NEWDATE`, an internal spelling of [`Kind.Date`].
+    NewDate
+    /// `VARCHAR`, which a server reports in place of [`Kind.VarString`].
+    VarChar
+    /// `BIT`, whose payload is bytes rather than printed digits.
+    Bit
+    /// `JSON`.
+    Json
+    /// `ENUM`: one of the type's labels.
+    Enum
+    /// `SET`: a comma-separated list of the type's labels.
+    Set
+    /// `TINY_BLOB`: a tinyblob, and a tinytext.
+    TinyBlob
+    /// `MEDIUM_BLOB`: a mediumblob, and a mediumtext.
+    MediumBlob
+    /// `LONG_BLOB`: a longblob, and a longtext.
+    LongBlob
+    /// `BLOB`: a blob, and a text column at the default size.
+    Blob
+    /// `VAR_STRING`: a varchar, and a varbinary carrying bytes.
+    VarString
+    /// `STRING`: a char, and a binary column carrying bytes.
+    String
+    /// `GEOMETRY`.
+    Geometry
+}
+
+/// The kind a MySQL field type number names, or `.None` for a number this driver does not name.
+pub fn kind_of(code: u32) -> Option<Kind> {
+    match code {
+        0 => .Some(Kind.Decimal)
+        1 => .Some(Kind.Tiny)
+        2 => .Some(Kind.Short)
+        3 => .Some(Kind.Long)
+        4 => .Some(Kind.Float)
+        5 => .Some(Kind.Double)
+        6 => .Some(Kind.Null)
+        7 => .Some(Kind.Timestamp)
+        8 => .Some(Kind.LongLong)
+        9 => .Some(Kind.Int24)
+        10 => .Some(Kind.Date)
+        11 => .Some(Kind.Time)
+        12 => .Some(Kind.DateTime)
+        13 => .Some(Kind.Year)
+        14 => .Some(Kind.NewDate)
+        15 => .Some(Kind.VarChar)
+        16 => .Some(Kind.Bit)
+        245 => .Some(Kind.Json)
+        246 => .Some(Kind.Decimal)
+        247 => .Some(Kind.Enum)
+        248 => .Some(Kind.Set)
+        249 => .Some(Kind.TinyBlob)
+        250 => .Some(Kind.MediumBlob)
+        251 => .Some(Kind.LongBlob)
+        252 => .Some(Kind.Blob)
+        253 => .Some(Kind.VarString)
+        254 => .Some(Kind.String)
+        255 => .Some(Kind.Geometry)
+        _ => .None
+    }
+}
+
+/// The name MySQL gives this kind in its own headers.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        Kind.Decimal => "NEWDECIMAL"
+        Kind.Tiny => "TINY"
+        Kind.Short => "SHORT"
+        Kind.Long => "LONG"
+        Kind.Float => "FLOAT"
+        Kind.Double => "DOUBLE"
+        Kind.Null => "NULL"
+        Kind.Timestamp => "TIMESTAMP"
+        Kind.LongLong => "LONGLONG"
+        Kind.Int24 => "INT24"
+        Kind.Date => "DATE"
+        Kind.Time => "TIME"
+        Kind.DateTime => "DATETIME"
+        Kind.Year => "YEAR"
+        Kind.NewDate => "NEWDATE"
+        Kind.VarChar => "VARCHAR"
+        Kind.Bit => "BIT"
+        Kind.Json => "JSON"
+        Kind.Enum => "ENUM"
+        Kind.Set => "SET"
+        Kind.TinyBlob => "TINY_BLOB"
+        Kind.MediumBlob => "MEDIUM_BLOB"
+        Kind.LongBlob => "LONG_BLOB"
+        Kind.Blob => "BLOB"
+        Kind.VarString => "VAR_STRING"
+        Kind.String => "STRING"
+        Kind.Geometry => "GEOMETRY"
+    }
+}
+
+/// How to say a field type number in a diagnostic: `LONGLONG (8)`, or the bare number when this
+/// driver does not name the type.
+pub fn kind_label(code: u32) -> str {
+    let .Some(kind) = kind_of(code) else { return std.text.show(code) }
+    "${kind.name()} ($code)"
+}
+
+/// One result column, holding the three facts MySQL reported for it: the label it chose, the field
+/// type number, and the flag bits.
+///
+/// Metadata is read after execution, including when the result has zero rows.
+///
+/// [`Conn.run`] copies the label out of the client library's own storage, so a [`Column`] stays
+/// valid after the statement is closed.
+@derive(Eq, Show)
+pub struct Column {
+    /// The name MySQL gave the column, `""` for an unnamed expression. Non-UTF-8 bytes are
+    /// replaced rather than refused: a name the server sent in another character set then shows up
+    /// as a label mismatch where labels are checked, instead of failing the read that found it.
+    pub label: str
+    /// The `enum_field_types` number. See [`kind_of`].
+    pub code: u32
+    /// The flag bits. See the `FLAG_*` constants and [`Column.has_flag`].
+    pub flags: u32
+}
+
+/// Whether one flag bit is set. Kept public so a caller can ask about a bit this file gives no
+/// predicate for, and so a plan can pin several bits at once.
+pub fn Column.has_flag(c: Column, bit: u32) -> bool {
+    (c.flags & bit) != 0
+}
+
+/// The kind MySQL's reported number names, `.None` for a type this driver does not know.
+pub fn Column.kind(c: Column) -> Option<Kind> {
+    kind_of(c.code)
+}
+
+/// How to say this column in a diagnostic: `` `id` LONGLONG (8) flags 32769 ``. The mask is decimal,
+/// as MySQL's own headers give it; ask [`Column.has_flag`] about a bit rather than reading the number.
+pub fn Column.describe(c: Column) -> str {
+    "`${c.label}` ${kind_label(c.code)} flags ${std.text.show(c.flags)}"
+}
+
+pub fn Column.not_null(c: Column) -> bool { c.has_flag(FLAG_NOT_NULL) }
+pub fn Column.primary_key(c: Column) -> bool { c.has_flag(FLAG_PRI_KEY) }
+pub fn Column.unique_key(c: Column) -> bool { c.has_flag(FLAG_UNIQUE_KEY) }
+pub fn Column.multiple_key(c: Column) -> bool { c.has_flag(FLAG_MULTIPLE_KEY) }
+pub fn Column.blob(c: Column) -> bool { c.has_flag(FLAG_BLOB) }
+pub fn Column.unsigned(c: Column) -> bool { c.has_flag(FLAG_UNSIGNED) }
+pub fn Column.zerofill(c: Column) -> bool { c.has_flag(FLAG_ZEROFILL) }
+pub fn Column.binary(c: Column) -> bool { c.has_flag(FLAG_BINARY) }
+pub fn Column.enum_type(c: Column) -> bool { c.has_flag(FLAG_ENUM) }
+pub fn Column.auto_increment(c: Column) -> bool { c.has_flag(FLAG_AUTO_INCREMENT) }
+pub fn Column.timestamp(c: Column) -> bool { c.has_flag(FLAG_TIMESTAMP) }
+pub fn Column.set_type(c: Column) -> bool { c.has_flag(FLAG_SET) }
+pub fn Column.no_default_value(c: Column) -> bool { c.has_flag(FLAG_NO_DEFAULT_VALUE) }
+pub fn Column.on_update_now(c: Column) -> bool { c.has_flag(FLAG_ON_UPDATE_NOW) }
+pub fn Column.numeric(c: Column) -> bool { c.has_flag(FLAG_NUM) }

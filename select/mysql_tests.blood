@@ -34,3 +34,108 @@ test "DISTINCT ON is PostgreSQL-only, so MySQL refuses it" {
     assert (try q.render(.Mysql)).err() ==
         .Some(Error.UnsupportedClause { clause: "DISTINCT ON", dialect: .Mysql })
 }
+
+/// `runs` ordered by `score` in `dir` with `NULL` placed at `nulls`, rendered for MySQL.
+priv fn mysql_order(dir: OrderDir, nulls: NullsOrder) -> str fails { Error } {
+    Select.new(row1(column<i64>("id")))
+        .from_table("runs")
+        .order(Order.by(column<i64>("score").fragment(), dir).nulls(nulls))
+        .limit(5)
+        .render(.Mysql)?
+        .sql
+}
+
+test "mysql places the null block with a leading boolean key for every direction and placement" {
+    assert mysql_order(.Asc, .First)? ==
+        "SELECT `id` FROM `runs` ORDER BY `score` IS NOT NULL, `score` ASC LIMIT 5"
+    assert mysql_order(.Asc, .Last)? ==
+        "SELECT `id` FROM `runs` ORDER BY `score` IS NULL, `score` ASC LIMIT 5"
+    assert mysql_order(.Desc, .First)? ==
+        "SELECT `id` FROM `runs` ORDER BY `score` IS NOT NULL, `score` DESC LIMIT 5"
+    assert mysql_order(.Desc, .Last)? ==
+        "SELECT `id` FROM `runs` ORDER BY `score` IS NULL, `score` DESC LIMIT 5"
+}
+
+test "mysql keeps the direction the null block repeats and drops the nulls clause" {
+    let q = Select.new(row1(column<i64>("id")))
+        .from_table("runs")
+        .order(Order.by(column<i64>("score").fragment(), .Desc).nulls(.Last))
+        .limit(5)
+    let lite = q.render(.Sqlite)?
+    let pg = q.render(.Postgres)?
+    let my = q.render(.Mysql)?
+    assert pg.sql == r#"SELECT "id" FROM "runs" ORDER BY "score" DESC NULLS LAST LIMIT 5"#
+    assert lite.sql == r#"SELECT "id" FROM "runs" ORDER BY "score" DESC NULLS LAST LIMIT 5"#
+    assert my.sql == "SELECT `id` FROM `runs` ORDER BY `score` IS NULL, `score` DESC LIMIT 5"
+}
+
+test "mysql binds a null-placing order expression once per emitted copy" {
+    let expr = Fragment.sql("(")
+        .append(column<i64>("score").fragment())
+        .append(Fragment.sql(" + "))
+        .append(Fragment.param(Bind.I64(7)))
+        .append(Fragment.sql(")"))
+    let out = Select.new(row1(column<i64>("id")))
+        .from_table("runs")
+        .order(Order.by(expr, .Desc).nulls(.First))
+        .limit(3)
+        .render(.Mysql)?
+    assert out.sql ==
+        "SELECT `id` FROM `runs` ORDER BY (`score` + ?) IS NOT NULL, (`score` + ?) DESC LIMIT 3"
+    assert out.binds == [Bind.I64(7), Bind.I64(7)]
+}
+
+test "an unplaced mysql order stays a bare direction with no boolean key" {
+    let out = Select.new(row1(column<i64>("id")))
+        .from_table("runs")
+        .order(Order.by(column<i64>("score").fragment(), .Desc))
+        .limit(5)
+        .render(.Mysql)?
+    assert out.sql == "SELECT `id` FROM `runs` ORDER BY `score` DESC LIMIT 5"
+    assert out.binds.is_empty()
+}
+
+test "a single nulls-last keyset key widens the comparison and rewrites the ordering" {
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek([SeekKey.asc(column<i64>("a")).nulls(.Last)], [Bind.I64(5)], 10)?
+        .render(.Mysql)?
+    assert page.sql ==
+        "SELECT `id` FROM `t` WHERE (`a` > ?) OR (`a` IS NULL) ORDER BY `a` IS NULL, `a` ASC LIMIT 10"
+    assert page.binds == [Bind.I64(5)]
+}
+
+test "a single nulls-first keyset key seeks past the null block on mysql" {
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek([SeekKey.asc(column<i64>("a")).nulls(.First)], [Bind.Null], 10)?
+        .render(.Mysql)?
+    assert page.sql ==
+        "SELECT `id` FROM `t` WHERE `a` IS NOT NULL ORDER BY `a` IS NOT NULL, `a` ASC LIMIT 10"
+    assert page.binds.is_empty()
+}
+
+test "a mysql keyset cursor crossing into the null block drops the dead branch" {
+    let score = column<i64>("score")
+    let id = column<i64>("id")
+    let page = Select.new(row1(id))
+        .from_table("runs")
+        .r#where(compare(column<i64>("tenant"), .Eq, Bind.I64(4)))
+        .seek([SeekKey.desc(score).nulls(.Last), SeekKey.asc(id)], [Bind.Null, Bind.U64(9)], 5)?
+        .render(.Mysql)?
+    assert page.sql ==
+        "SELECT `id` FROM `runs` WHERE (`tenant` = ?) AND ((`score` IS NULL) AND (`id` > ?)) ORDER BY `score` IS NULL, `score` DESC, `id` ASC LIMIT 5"
+    assert page.binds == [Bind.I64(4), Bind.U64(9)]
+}
+
+test "every mysql keyset page keeps the null placement in the ordering" {
+    let a = column<i64>("a")
+    let b = column<i64>("b")
+    let next = Select.new(row2(a, b))
+        .from_table("t")
+        .seek([SeekKey.asc(a).nulls(.Last), SeekKey.desc(b).nulls(.First)], [Bind.I64(1), Bind.I64(2)], 10)?
+        .render(.Mysql)?
+    assert next.sql ==
+        "SELECT `a`, `b` FROM `t` WHERE ((`a` > ?) OR (`a` IS NULL)) OR ((`a` = ?) AND (`b` < ?)) ORDER BY `a` IS NULL, `a` ASC, `b` IS NOT NULL, `b` DESC LIMIT 10"
+    assert next.binds == [Bind.I64(1), Bind.I64(1), Bind.I64(2)]
+}

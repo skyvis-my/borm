@@ -36,6 +36,15 @@ pub struct Query {
   `params_limit(.Mysql) == 65_535` (int16 parameter count of the prepared-statement protocol).
   Exceeding a limit is `BuildError.BindLimit`, never a silently truncated statement.
   `build_upto`/`chunks_upto` take an explicit ceiling for drivers with a lower one.
+- Before splitting a PostgreSQL `ON CONFLICT (cols) DO UPDATE` batch, the builder
+  checks for duplicate conflict keys across all rows. A single command that updates
+  the same row twice fails with SQLSTATE 21000. Splitting it could let a later chunk
+  overwrite an earlier one. `BuildError.DuplicateConflictKeys { row, other, keys }`
+  reports the first duplicate pair regardless of chunk size.
+- The check treats floating-point NaNs as equal and skips keys with NULL or omitted
+  columns. The database resolves named constraints, `NULLS NOT DISTINCT`, collations,
+  and numeric coercions. SQLite keeps its existing behavior. MySQL rejects this
+  clause as `Unsupported` before the scan.
 
 ## API
 
@@ -52,7 +61,7 @@ pub struct Query {
 | `strict.blood` | `Update.build_strict`/`build_strict_upto`/`confirm_all_rows`, same on `Delete` |
 | `concurrency.blood` | `Versioned`, `ApplyError`, `Update.bump_version`/`bump_version_upto`, `Versioned.verify` |
 | `query.blood` | `Query`, `Prepared`, `Returning` |
-| `error.blood` | `BuildError` (26 variants) |
+| `error.blood` | `BuildError` (27 variants) |
 
 ## Feature matrix
 

@@ -1,0 +1,106 @@
+namespace mysql_example
+
+priv fn labels(result: bf_mysql.ResultSet) -> Vec<str> {
+    let out = Vec.with_capacity<str>(result.columns.len())
+    for c in result.columns { out.push(c.label.clone()) }
+    out
+}
+
+priv fn codes(result: bf_mysql.ResultSet) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(result.columns.len())
+    for c in result.columns { out.push(c.code) }
+    out
+}
+
+/// Check metadata independently of row count and values.
+priv fn metadata(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
+    fails { bf_mysql.Error, std.Overflow, NotFound } {
+    let _ = db.run("DROP TABLE IF EXISTS bf_meta1", [])?
+    let _ = db.run("DROP TABLE IF EXISTS bf_meta2", [])?
+    let _ = db.run("CREATE TABLE bf_meta1 (`id` BIGINT NOT NULL PRIMARY KEY, `amount` DECIMAL(6,2) NULL, `note` VARCHAR(20) NULL, `bits` BIT(8) NULL) ENGINE=InnoDB", [])?
+    let _ = db.run("INSERT INTO bf_meta1 VALUES (1,-1.50,'',b'11110000'),(2,NULL,NULL,NULL)", [])?
+    let _ = db.run("CREATE TABLE bf_meta2 (`k` BIGINT NOT NULL, `v` VARCHAR(5) NOT NULL) ENGINE=InnoDB", [])?
+    let _ = db.run("INSERT INTO bf_meta2 VALUES (1,'abc')", [])?
+
+    // Aliases rename a column and nothing else. Two columns may carry the same label, and an
+    // unaliased expression is labelled with its own text, so a label names a position in the
+    // projection and never a column.
+    let aliased = db.run("SELECT id, id AS z, id AS z, NULL, '', 1+1, COUNT(*) AS total, '' AS `` FROM bf_meta1 GROUP BY id", [])?
+    assert labels(aliased) == ["id", "z", "z", "NULL", "", "1+1", "total", ""]
+    assert codes(aliased) == [8, 8, 8, 6, 253, 8, 8, 253]
+    assert aliased.columns[3].kind() is .Some(bf_mysql.Kind.Null)
+    assert aliased.columns[4].kind() is .Some(bf_mysql.Kind.VarString)
+    assert aliased.columns[0].primary_key() && aliased.columns[1].primary_key()
+    assert !aliased.columns[3].not_null() && aliased.columns[6].not_null()
+    assert aliased.columns[0].has_flag(bf_mysql.FLAG_PART_KEY)
+    assert aliased.rows.len() == 2
+    for row in aliased.rows { assert row.len() == aliased.columns.len() }
+
+    // An empty label is a real label, not a missing column: `''` reports `""`, which the driver has
+    // to tell apart from "no such index" instead of reading a zero length as absent.
+    let empty_label = db.run("SELECT '' AS ``, NULL AS bare, '' AS emp FROM bf_meta1 WHERE id = 1", [])?
+    assert labels(empty_label) == ["", "bare", "emp"]
+    assert empty_label.columns[0].kind() is .Some(bf_mysql.Kind.VarString)
+    assert empty_label.rows == [[.Some([]), .None, .Some([])]]
+
+    // `NULL` and `''` are distinct as values while sharing a projection slot's definition, and the
+    // definition does not change with the row that happens to be `NULL`.
+    let null_and_empty = db.run("SELECT id, note, amount FROM bf_meta1 ORDER BY id", [])?
+    assert null_and_empty.rows == [
+        [.Some(b"1"), .Some([]), .Some(b"-1.50")],
+        [.Some(b"2"), .None, .None]
+    ]
+    assert codes(null_and_empty) == [8, 253, 246]
+    assert null_and_empty.columns[1].kind() is .Some(bf_mysql.Kind.VarString)
+    assert null_and_empty.columns[2].kind() is .Some(bf_mysql.Kind.Decimal)
+
+    // A left join clears `NOT NULL` on the joined side, and a `BIT` column carries raw bytes rather
+    // than the digits of its value.
+    let joined = db.run("SELECT m1.id, m1.note, m2.v, m2.k FROM bf_meta1 m1 LEFT JOIN bf_meta2 m2 ON m2.k = m1.id ORDER BY m1.id", [])?
+    assert labels(joined) == ["id", "note", "v", "k"]
+    let base = db.run("SELECT v, k FROM bf_meta2", [])?
+    assert base.columns[0].not_null() && base.columns[1].not_null()
+    assert !joined.columns[2].not_null() && !joined.columns[3].not_null()
+    assert joined.rows == [
+        [.Some(b"1"), .Some([]), .Some(b"abc"), .Some(b"1")],
+        [.Some(b"2"), .None, .None, .None]
+    ]
+    let bit = db.run("SELECT bits FROM bf_meta1 WHERE id = 1", [])?
+    assert bit.columns[0].kind() is .Some(bf_mysql.Kind.Bit)
+    assert bit.columns[0].unsigned()
+    assert bit.rows == [[.Some([240u8])]]
+
+    // Reordering the projection reorders the definitions in step, position for position, so a
+    // decoded cell and its column never fall out of agreement.
+    let swapped = db.run("SELECT amount, id, bits, note FROM bf_meta1 WHERE id = 1", [])?
+    assert labels(swapped) == ["amount", "id", "bits", "note"]
+    assert codes(swapped) == [246, 8, 16, 253]
+    assert swapped.rows == [[.Some(b"-1.50"), .Some(b"1"), .Some([240u8]), .Some([])]]
+    assert swapped.columns.len() == swapped.rows[0].len()
+    let starred = db.run("SELECT *, id FROM bf_meta1 WHERE id = 1", [])?
+    assert labels(starred) == ["id", "amount", "note", "bits", "id"]
+    assert starred.rows[0] == [.Some(b"1"), .Some(b"-1.50"), .Some([]), .Some([240u8]), .Some(b"1")]
+
+    // Nothing matched, and the shape is still fully described: the same statement's definitions are
+    // identical with and without rows.
+    let empty = db.run("SELECT id, amount, note, bits FROM bf_meta1 WHERE 1 = 0", [])?
+    let filled = db.run("SELECT id, amount, note, bits FROM bf_meta1 WHERE id = 1", [])?
+    assert empty.rows.len() == 0
+    assert empty.columns == filled.columns
+    assert labels(empty) == ["id", "amount", "note", "bits"]
+    assert codes(empty) == [8, 246, 253, 16]
+    let limited = db.run("SELECT id, note FROM bf_meta1 ORDER BY id LIMIT 0", [])?
+    assert limited.rows.len() == 0 && limited.columns.len() == 2
+
+    // A statement with no result set describes no columns, and the next prepared statement reports
+    // only its own definitions.
+    let wrote = db.run("UPDATE bf_meta2 SET v = 'zzz' WHERE k = 1", [])?
+    assert wrote.columns.len() == 0 && wrote.rows.len() == 0
+    assert wrote.changes == 1
+    let after = db.run("SELECT k, v FROM bf_meta2", [])?
+    assert labels(after) == ["k", "v"]
+    assert after.rows == [[.Some(b"1"), .Some(b"zzz")]]
+
+    let _ = db.run("DROP TABLE bf_meta1", [])?
+    let _ = db.run("DROP TABLE bf_meta2", [])?
+}

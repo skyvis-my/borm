@@ -25,6 +25,10 @@ pub fn main() fails { bf_mysql.Error, bf_schema.Error, bf_mutations.BuildError, 
         let again = db.run("SELECT 1", [])?
         assert again.rows.len() == 1
         round_trip(mut db)?
+        nullable_pages(mut db)?
+        typed_cells(mut db)?
+        metadata(mut db)?
+        generated_read(mut db)?
         chaos(mut db)?
         std.sys.Stdio.write_out("MySQL prepared statements and chaos recovery passed\n")?
     }
@@ -181,4 +185,60 @@ priv fn chaos(mut db: bf_mysql.Conn) needs { bf_mysql.Client } fails { bf_mysql.
 
     assert open_statements(mut db)? == idle
     let _ = db.run("DROP TABLE bf_chaos", [])?
+}
+
+/// Pins what the server hands back for one typed row, read in projection order: the digits a
+/// `DECIMAL` keeps, the two's-complement bytes a `BIT` carries, an integer wider than the fetch
+/// scratch, the label order MySQL chooses for a `SET` and a `JSON` document, and `NULL` held apart
+/// from `''` and from a stored zero byte. A statement that matches nothing must read as no rows and
+/// leave the read after it intact.
+priv fn typed_cells(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
+    fails { bf_mysql.Error, std.Overflow, NotFound } {
+    let _ = db.run("DROP TABLE IF EXISTS bf_typed", [])?
+    let _ = db.run("CREATE TABLE bf_typed (`id` BIGINT PRIMARY KEY, `amount` DECIMAL(6,2), `big` BIGINT UNSIGNED, `note` VARCHAR(120), `wide` VARBINARY(200), `bits` BIT(8), `tags` SET('x','y'), `doc` JSON) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", [])?
+    let note = "漢字 O'Brien 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW"
+    let json_in = "{\"bb\": 1, \"a\": 2}"
+    let json_out = "{\"a\": 2, \"bb\": 1}"
+    let wide: Vec<u8> = std.bytes.Bytes.zeroed(80).into_vec()
+    let _ = db.run("INSERT INTO bf_typed (`id`, `amount`, `big`, `note`, `wide`, `bits`, `tags`, `doc`) VALUES (?, ?, ?, ?, ?, b'11110000', ?, ?)", [
+        .Int(1), .Text("-1.50"), .Text("18446744073709551615"), .Text(note.clone()),
+        .Bytes(wide.clone()), .Text("y,x"), .Text(json_in)
+    ])?
+    let _ = db.run("INSERT INTO bf_typed (`id`, `amount`, `big`, `note`, `wide`, `bits`, `tags`, `doc`) VALUES (2, 0.00, 0, '', X'', b'0', '', JSON_OBJECT())", [])?
+    let _ = db.run("INSERT INTO bf_typed (`id`) VALUES (3)", [])?
+
+    let swapped = db.run("SELECT `doc`, `bits`, `wide`, `note`, `tags`, `big`, `amount`, `id` FROM bf_typed WHERE `id` = 1", [])?.rows
+    let want: Vec<Option<Vec<u8>>> = [
+        .Some(std.bytes.of_str(json_out)), .Some([240u8]), .Some(wide.clone()),
+        .Some(std.bytes.of_str(note)), .Some(b"x,y"), .Some(b"18446744073709551615"),
+        .Some(b"-1.50"), .Some(b"1")
+    ]
+    assert swapped == [want]
+
+    // Aliases, including a repeated one, rename a column and nothing else: the cells stay in the
+    // order the projection lists them, so a decoded row never depends on a label.
+    let aliased = db.run("SELECT `note` AS z, `amount` AS `spaced name`, `id` AS z FROM bf_typed WHERE `id` = 1", [])?.rows
+    assert aliased == [[.Some(std.bytes.of_str(note)), .Some(b"-1.50"), .Some(b"1")]]
+
+    // `''`, a zero byte and a zero-length binary are three different things on the wire.
+    let blank = db.run("SELECT `id`, `amount`, `big`, `note`, `wide`, `bits`, `tags`, `doc` FROM bf_typed WHERE `id` = 2", [])?.rows
+    let want_blank: Vec<Option<Vec<u8>>> = [
+        .Some(b"2"), .Some(b"0.00"), .Some(b"0"), .Some([]), .Some([]), .Some([0u8]), .Some([]), .Some(b"{}")
+    ]
+    assert blank == [want_blank]
+
+    // Every typed column of a row that only set its key reads back as `NULL`, never as `''`.
+    let absent = db.run("SELECT `id`, `amount`, `big`, `note`, `wide`, `bits`, `tags`, `doc` FROM bf_typed WHERE `id` = 3", [])?.rows
+    let want_absent: Vec<Option<Vec<u8>>> = [.Some(b"3"), .None, .None, .None, .None, .None, .None, .None]
+    assert absent == [want_absent]
+
+    let counted = db.run("SELECT COUNT(*), SUM(`id`), MIN(`amount`) FROM bf_typed", [])?.rows
+    assert counted == [[.Some(b"3"), .Some(b"6"), .Some(b"-1.50")]]
+
+    let zero = db.run("SELECT `id`, `note`, `wide` FROM bf_typed WHERE `id` = 99", [])?
+    assert zero.rows.len() == 0
+    let after = db.run("SELECT `id`, `amount`, `wide` FROM bf_typed WHERE `id` = 1", [])?.rows
+    assert after == [[.Some(b"1"), .Some(b"-1.50"), .Some(wide)]]
+
+    let _ = db.run("DROP TABLE bf_typed", [])?
 }

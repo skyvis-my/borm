@@ -46,6 +46,13 @@ column-level `primaryKey` and `unique`, and `autoIncrement` or `identity`.
 For defaults, use `{"expr":"now()"}` for SQL and `{"literal":"now()"}` for data.
 A plain string under `default` is treated as a SQL expression.
 
+A PostgreSQL column may name an explicit collation with `collation`, qualified by
+`collationSchema`. A schema pulled from a database reports both only where the DDL wrote a
+`COLLATE` clause, so a column that takes its collation from the type declares neither. An empty
+schema and `pg_catalog` name one collation, because PostgreSQL searches `pg_catalog` ahead of every
+path entry, so a document that spells a catalog collation unqualified plans no change against a
+pulled `pg_catalog` one.
+
 ## Renames
 
 Pass `"{}"` or `"null"` for an empty rename map. A rename specification can use
@@ -90,6 +97,15 @@ Drops, narrowing conversions, casts, lost keys and sequence removals carry destr
 flags. Assigning a default or setting `NOT NULL` carries no data-loss flag. A required
 column without a default needs the caller to backfill values before enforcement.
 
+A changed column collation is a recast, so PostgreSQL carries it in `contract` with a destructive
+flag: `COLLATE` joins the `SET DATA TYPE` statement when the type changes too, and otherwise the
+step has kind `alter_column_collation` and restates the type beside the new collation. The stored
+bytes stay, but comparison, sort order and the uniqueness an index enforces move to the new
+collation, and the rewrite rebuilds every index on the column. A shadow column from an
+expand-contract rewrite is created with the target collation, so no separate step follows it.
+The plan names a collation and never creates one, so the target database has to provide a user-schema
+collation and the schema that holds it before the statement runs.
+
 `bf_diff.plan_with(before, after, renames, expand_contract, min_sqlite_version)` offers
 PostgreSQL shadow-column rewrites and lets callers set the lowest SQLite version they
 support. For columns with modeled key, index or automatic value dependencies,
@@ -126,8 +142,10 @@ the staging rename because other tables have triggers, the applier temporarily
 drops those triggers inside the transaction and restores their catalog definitions
 immediately after the rename. A failed rename or restoration rolls back the rebuild.
 
-CLI pushes and generated
-SQLite migrations refuse to replace a table with live triggers. Use a custom
+CLI pushes and generated SQLite migrations refuse to replace a table with
+live triggers. For SQLite and local D1, `borm push --dry-run --json` checks
+the live catalog read-only and reports blocking names in `blockingTriggers`
+alongside the planned steps with exit code 5. Use a custom
 migration that explicitly drops and recreates them around the swap.
 
 `bf_diff_sqlite.connect(path)` opens a `bf_sqlite.Conn` in autocommit mode.

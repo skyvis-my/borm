@@ -215,6 +215,57 @@ fails { std.sys.IoError, Mismatch, NotFound } {
     expect(sqlite(p, "dev.db", "PRAGMA table_info(parent)")?.contains("name|TEXT|0"), "refused push applied the rebuilt table anyway")?
     let _ = sqlite(p, "dev.db", "UPDATE parent SET name='ada' WHERE id=1")?
     expect(sqlite(p, "dev.db", "SELECT count(*) FROM audit_log")? == "1", "the surviving trigger no longer records updates")?
+    // A preview has to refuse for the same reason an apply does, otherwise --dry-run
+    // advertises a plan that cannot run and stays silent about the trigger it drops.
+    let preview = json_run(constrained, 5, ["push", "--dry-run", "--snapshot-out", "preview-snapshot.json"])?
+    expect(preview.get("dryRun")?.as_bool() == .Some(true), "push dry run did not report itself as a preview")?
+    expect((preview.get("error")?.as_str() ?? "").contains("audit_parent"), "push dry run refusal did not name the trigger in its message")?
+    let blocking = preview.get("blockingTriggers")?
+    expect(blocking.len() == 1 && blocking.at(0)?.as_str() == .Some("audit_parent"), "push dry run reported the wrong blocking triggers: ${blocking.encode()}")?
+    expect(preview.get("executed")?.encode() == "null", "push dry run reported executed statements")?
+    // Refusing keeps the plan it built: steps, summary and impact all stay in the payload.
+    let steps = preview.get("steps")?
+    expect(steps.len() > 0, "push dry run refusal dropped the planned steps")?
+    let swaps: u64 = 0
+    for i in 0..steps.len() {
+        if steps.at(i)?.get("operation")?.as_str() == .Some("rebuild_swap") { swaps += 1 }
+    }
+    expect(swaps == 1, "push dry run named a blocking trigger without keeping the rebuild step behind it")?
+    expect(preview.get("summary")?.get("kinds")?.get("rename")?.as_u64() == .Some(1), "push dry run refusal dropped the plan summary")?
+    expect(preview.get("impact")?.get("tables_affected")?.at(0)?.as_str() == .Some("parent"), "push dry run refusal dropped the impact report")?
+    expect(!exists(p, "preview-snapshot.json")?, "push dry run wrote a snapshot next to its refusal")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='audit_parent'")? == "1", "push dry run dropped the blocking trigger")?
+    expect(sqlite(p, "dev.db", "PRAGMA table_info(parent)")?.contains("name|TEXT|0"), "push dry run applied the rebuilt parent table")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name LIKE 'new_%'")? == "0", "push dry run left a staging table behind")?
+    expect(sqlite(p, "dev.db", "SELECT id, parent_id FROM child ORDER BY id")? == "10|1\n11|2", "push dry run disturbed the cascading rows")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM audit_log")? == "1", "push dry run replayed or cleared audit rows")?
+    // --allow-destructive authorizes declared data loss, not a silent trigger drop,
+    // so an authorized preview still refuses.
+    let authorized = json_run(constrained, 5, ["push", "--allow-destructive", "--dry-run"])?
+    expect(authorized.get("blockingTriggers")?.at(0)?.as_str() == .Some("audit_parent"), "authorized push dry run skipped the trigger guard")?
+    // D1 runs on the same local SQLite stand-in and shares the rebuild path, so its
+    // preview must refuse the same way.
+    let d1_root = std.path.join(p.root, "d1")
+    std.sys.Fs.make_dir_all(d1_root)?
+    let d1 = Project { binary: p.binary.clone(), root: d1_root }
+    init(d1, "d1")?
+    let _ = sqlite(d1, "dev.db", """
+        CREATE TABLE parent (id INTEGER PRIMARY KEY NOT NULL, name TEXT);
+        CREATE TABLE audit_log (id INTEGER);
+        INSERT INTO parent VALUES (1, 'ada'), (2, NULL);
+        CREATE TRIGGER audit_parent AFTER UPDATE ON parent BEGIN INSERT INTO audit_log VALUES (old.id); END;
+        """)?
+    write(d1, "schema/0001_core.json", """
+        {"dialect":"d1","tables":[
+            {"name":"parent","columns":[{"name":"id","type":"integer","nullable":false},
+                {"name":"name","type":"text","nullable":false}],"primaryKey":["id"]},
+            {"name":"audit_log","columns":[{"name":"id","type":"integer","nullable":true}]}
+        ]}
+        """)?
+    let d1_preview = json_run(d1, 5, ["push", "--dry-run"])?
+    expect(d1_preview.get("blockingTriggers")?.at(0)?.as_str() == .Some("audit_parent"), "D1 push dry run did not report the blocking trigger")?
+    expect(d1_preview.get("steps")?.len() > 0, "D1 push dry run dropped the plan it refused")?
+    expect(sqlite(d1, "dev.db", "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='audit_parent'")? == "1", "D1 push dry run dropped the blocking trigger")?
     let _ = sqlite(p, "dev.db", "DROP TRIGGER audit_parent")?
     let _ = json_run(constrained, 0, ["push", "--allow-destructive"])?
     expect(sqlite(p, "dev.db", "SELECT id, parent_id FROM child ORDER BY id")? == "10|1\n11|2", "rebuild dropped child rows through an ON DELETE CASCADE")?

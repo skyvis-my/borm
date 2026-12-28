@@ -212,13 +212,20 @@ priv fn attempt(file: Migration, kind: str, batch: u64) -> Attempt needs { std.s
 priv fn save_failure(mut conn: Connection, url: str, a: Attempt, duration: u64, reason: str, increment: bool, lock: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if conn.mysql {
         // Roll back the current pass before writing failure history outside the transaction.
-        let rolled_back = try exec(mut conn, "ROLLBACK")
-        if rolled_back.is_err() || (try record_failed(mut conn, a, duration, reason, increment)).is_err() {
-            let replacement = open(url, false, false, true)?
+        let rolled_back = try execute_statement(mut conn, "ROLLBACK", .Some(lock), false)
+        if rolled_back.is_err() || (try record_failed(mut conn, a, duration, reason, increment, .Some(lock))).is_err() {
+            // The original session still holds the migration lock, so the replacement takes it over.
+            let replacement = handoff_mysql(mut conn, url, lock)?
             defer { close(move replacement) }
-            configure(mut replacement, lock)?
-            advisory_lock(mut replacement, lock)?
-            record_failed(mut replacement, a, duration, reason, increment)?
+            // Another runner may have recovered this migration during the handoff.
+            let pending = execute_statement(mut replacement, """
+                SELECT COUNT(*) FROM $HISTORY_TABLE
+                WHERE migration_id = ${literal(a.id)} AND status = 'pending'
+                  AND checksum = ${literal(a.checksum)} AND started_at = ${literal(a.started_at)}
+                  AND batch = ${a.batch}
+                """, .Some(lock), true)?
+            if pending != "1" { fail Error.Database("migration history changed during lock handoff") }
+            record_failed(mut replacement, a, duration, reason, increment, .Some(lock))?
         }
     } else if conn.postgres {
         exec(mut conn, "ROLLBACK")?

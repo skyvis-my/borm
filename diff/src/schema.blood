@@ -33,6 +33,8 @@ priv struct Column {
     default_sql: str,
     auto_increment: bool,
     generated_sql: str = "",
+    collation: str = "",
+    collation_schema: str = "",
 }
 
 priv struct Index {
@@ -302,6 +304,23 @@ priv fn default_key(column: Column) -> str {
     column.default_sql.clone()
 }
 
+/// The form a plan compares a column collation by: empty when the column inherits one from its type,
+/// and unqualified for `pg_catalog`, which PostgreSQL searches ahead of any path entry so naming it
+/// changes nothing.
+priv fn collation_key(column: Column) -> str {
+    if column.collation.is_empty() {
+        return ""
+    }
+    if column.collation_schema.is_empty() || column.collation_schema == "pg_catalog" {
+        return column.collation.clone()
+    }
+    "${column.collation_schema}.${column.collation}"
+}
+
+priv fn same_collation(before: Column, after: Column) -> bool {
+    collation_key(before) == collation_key(after)
+}
+
 priv fn column_refs(value: std.json.Value, where: str) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
     match value {
@@ -406,6 +425,10 @@ priv fn read_column(raw: std.json.Value, where: str, dialect: Dialect) -> Column
         default_sql: default_value(dialect, pick(raw, ["default", "defaultValue"]), "$where.\"default\"")?,
         generated_sql: if dialect == .Postgres { "" } else { generated_clause(raw)? },
         auto_increment: read_bool(pick(raw, ["autoIncrement", "autoincrement", "auto_increment", "identity"]), "$where.\"autoIncrement\"", false)?,
+        collation: if dialect == .Postgres { optional_name(pick(raw, ["collation"]), "$where.\"collation\"")? } else { "" },
+        collation_schema: if dialect == .Postgres {
+            optional_name(pick(raw, ["collationSchema", "collation_schema"]), "$where.\"collationSchema\"")?
+        } else { "" },
     }
 }
 

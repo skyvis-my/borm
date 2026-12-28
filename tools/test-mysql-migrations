@@ -71,4 +71,50 @@ printf '# comment ;\nDROP TABLE accounts;\n' >"$root/migrations/0004_drop.sql"
 cli migrate --dry-run | jq -e '.risks.count==1 and .execution.implicitCommits==1' >/dev/null
 if cli migrate >"$root/error"; then exit 1; fi
 [[ $(db "SELECT COUNT(*) FROM accounts") == 1 ]]
+# Failure history has to outlive the session that hit the failure, and that session is the migration lock
+# holder: a replacement that queues behind it spends the whole lock timeout and loses the record. Refusing
+# only the first failed write pushes exactly one record_failed onto a replacement session. MyISAM keeps the
+# refusal behind the rolled back statement, so the fault lifts itself once and witnesses both sessions.
+db 'CREATE DATABASE history_fallback'
+echo '{"db":"mysql://root@localhost/history_fallback","out":"fallback"}' >"$root/fallback.json"
+fbcli() { ./build/borm --config "$root/fallback.json" --json "$@"; }
+mkdir "$root/fallback"
+echo 'CREATE TABLE history_work (id INT PRIMARY KEY);' >"$root/fallback/0001_history.sql"
+fbcli migrate >/dev/null
+mysql --no-defaults --socket="$MYSQL_UNIX_PORT" -uroot history_fallback <<'SQL'
+CREATE TABLE bf_history_fault (armed INT NOT NULL, refused BIGINT) ENGINE=MyISAM;
+INSERT INTO bf_history_fault VALUES (1, 0);
+CREATE TABLE bf_history_writes (who BIGINT, status VARCHAR(32)) ENGINE=MyISAM;
+DELIMITER $$
+CREATE TRIGGER bf_refuse_history BEFORE INSERT ON _bloodflow_migrations FOR EACH ROW
+BEGIN
+  IF NEW.status = 'failed' AND (SELECT armed FROM bf_history_fault LIMIT 1) = 1 THEN
+    UPDATE bf_history_fault SET armed = 0, refused = CONNECTION_ID() WHERE armed = 1;
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected history fault';
+  END IF;
+END$$
+DELIMITER ;
+CREATE TRIGGER bf_witness_history AFTER UPDATE ON _bloodflow_migrations FOR EACH ROW
+  INSERT INTO bf_history_writes VALUES (CONNECTION_ID(), NEW.status);
+SQL
+echo 'INSERT INTO missing_history_table VALUES (1);' >"$root/fallback/0002_history.sql"
+started=$SECONDS
+if fbcli migrate >"$root/fallback-error"; then exit 1; fi
+# The default lock timeout is 30s, so a replacement waiting on the holder it replaces cannot fit in this.
+(( SECONDS - started < 15 ))
+[[ $(db "SELECT CONCAT_WS('|',armed,refused > 0) FROM history_fallback.bf_history_fault") == '0|1' ]]
+jq -e '.error | contains("0002_history: statement 1") and contains("missing_history_table")
+  and (test("injected history fault|could not record failure|lock|timeout") | not)' "$root/fallback-error" >/dev/null
+[[ $(db "SELECT CONCAT_WS('|',status,attempts,error LIKE '%missing_history_table%')
+        FROM history_fallback._bloodflow_migrations WHERE migration_id='0002_history'") == 'failed|1|1' ]]
+# A second session wrote the record, so the original never got to keep the lock or the row.
+refused=$(db 'SELECT refused FROM history_fallback.bf_history_fault')
+[[ $(db "SELECT COUNT(*) FROM history_fallback.bf_history_writes WHERE status='failed'") == 1 ]]
+[[ $(db "SELECT who FROM history_fallback.bf_history_writes WHERE status='failed'") != "$refused" ]]
+fbcli status | jq -e '.recovery.needsRecovery' >/dev/null
+# The recorded failure reads like an in-session one: it recovers, and the same id applies afterwards.
+fbcli recover --migration-id 0002_history --action retry --yes >/dev/null
+echo 'CREATE TABLE history_late (id INT);' >"$root/fallback/0002_history.sql"
+fbcli migrate | jq -e '.result.count == 1' >/dev/null
+echo "MySQL failure history fallback passed"
 echo "MySQL migration, recovery, baseline, catalog and replay passed"

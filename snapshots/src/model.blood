@@ -87,6 +87,24 @@ priv fn add_map(mut result: std.json.Value, value: std.json.Value, key: str, kee
     put(mut result, key, sorted_object(item, false))
 }
 
+/// Copy an explicit column collation. Absent, null and empty forms drop both keys, so a pulled
+/// database that reports none and a hand-written column that omits the field canonicalize alike, and
+/// a schema only travels with the name it qualifies.
+priv fn copy_collation(mut out: std.json.Value, raw: std.json.Value) fails { Error } {
+    let name = get(raw, "collation")
+    let schema = get(raw, "collationSchema")
+    if !name.is_null() && !name.is_str() { fail invalid("'collation' must be a string [column]") }
+    if !schema.is_null() && !schema.is_str() { fail invalid("'collationSchema' must be a string [column]") }
+    let collation = string(name)
+    let qualifier = string(schema)
+    if collation.is_empty() {
+        if !qualifier.is_empty() { fail invalid("'collationSchema' needs a 'collation' [column]") }
+        return
+    }
+    put(mut out, "collation", s(collation))
+    if !qualifier.is_empty() { put(mut out, "collationSchema", s(qualifier)) }
+}
+
 priv fn canonical_column(raw: std.json.Value) -> std.json.Value fails { Error } {
     object_required(raw, "column")?
     require_text(raw, "name", "column")?
@@ -100,6 +118,7 @@ priv fn canonical_column(raw: std.json.Value) -> std.json.Value fails { Error } 
     copy_present(mut out, raw, ["typeSchema"])
     let dimensions = normalized_number(raw, "dimensions")?
     if truth(dimensions) { put(mut out, "dimensions", move dimensions) }
+    copy_collation(mut out, raw)?
     if truth(get(raw, "autoIncrement")) || truth(get(raw, "auto_increment")) {
         put(mut out, "autoincrement", b(true))
     } else { add_true(mut out, raw, "autoincrement") }
