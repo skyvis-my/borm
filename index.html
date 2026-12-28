@@ -121,22 +121,26 @@ let saved = upsert.build(.Postgres)?
     .filter(bf_mutations.Predicate.cmp(.Eq, "id", .Int(42)))
 let updated = patch.build(.Postgres)?
 </code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>UPDATE "notices" SET "title" = $1, "detail" = $2 WHERE "id" = $3
-</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.</p></article><article id='docs-select'><h1>Select and bind</h1><p>Keep the predicate value separate from the SQL text and the projected columns in the same order as the row decoder.</p><h2>Define a row</h2><p>The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>@derive(sql.Row, std.Json)
+</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.</p></article><article id='docs-select'><h1>Select and bind</h1><p>Build a typed query with a separate list of bound values. The driver matches the projected column names to the fields in your result type.</p><h2>Define a row</h2><p>The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>@derive(sql.Row, std.Json)
 pub struct Notice {
     pub id: i64
     pub title: str
     pub detail: Option&lt;str&gt;
 }
-</code></pre></div><h2>Select by key</h2><p>Inside a function with sql.Db available, render the typed expression for PostgreSQL. The adapter converts the bind list to driver parameters. The query expects exactly one notice.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let key = bf_select.column&lt;i64&gt;("id")
-let stmt = bf_select.Select.new(bf_select.row3(
-    key.clone(), bf_select.column&lt;str&gt;("title"),
-    bf_select.column&lt;str&gt;("detail").nulled()
-)).from_table("notices")
-    .r#where(bf_select.compare(key, .Eq, .I64(id)))
-    .render(.Postgres)?
-let params = bloodflow.sql_driver.select_params(stmt)?
-let notice = sql.query_one&lt;Notice&gt;(stmt.sql, params.view_of())?
-</code></pre></div><h2>Check the generated statement</h2><p>Run make catalog for this example. Run make compound for expression and compound-query checks. Inspect examples/catalog/expressions.blood for a parameterized range lookup.</p></article><article id='docs-expressions'><h1>Filter expressions</h1><p>bf_expressions keeps values out of the SQL text. Rendering returns a Built: the statement and an ordered bind vector.</p><h2>Write a range predicate</h2><p>Accept the endpoints in either order. least and greatest keep the comparison correct without inlining a value. A name after a colon is a hole.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let low = bf_expressions.least([bf_expressions.bind(first), bf_expressions.bind(last)])?
+</code></pre></div><h2>Select by key</h2><p>Render the typed projection inside a function with sql.Db available. The adapter converts the bind list to driver parameters and the query expects exactly one notice.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>pub fn find(id: i64) -&gt; Notice needs { sql.Db } fails { sql.Error, bf_select.Error, std.Overflow } {
+    let key = bf_select.column&lt;i64&gt;("id")
+    let stmt = bf_select.Select.new(bf_select.row3(
+        key.clone(), bf_select.column&lt;str&gt;("title"), bf_select.column&lt;str&gt;("detail").nulled()
+    )).from_table("notices")
+        .r#where(bf_select.compare(key, .Eq, .I64(id)))
+        .render(.Postgres)?
+    let params = bloodflow.sql_driver.select_params(stmt)?
+    sql.query_one&lt;Notice&gt;(stmt.sql, params.view_of())?
+}
+</code></pre></div><h2>Emitted SQL and binds</h2><p>Position i in the bind list fills placeholder i + 1, and the dialect picks the placeholder spelling along with the clauses it accepts.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>Postgres  SELECT "id", "title", "detail" FROM "notices" WHERE "id" = $1
+SQLite    SELECT "id", "title", "detail" FROM "notices" WHERE "id" = ?1
+binds     [Bind.I64(42)]
+</code></pre></div><p>Values become parameters through compare, in_values and keyset cursors. Limit and offset are written as literals, so a page size adds no bind. A lone filter is emitted bare, and a second one is combined with AND, parenthesized on both sides.</p><p>An empty value list renders as 1 = 0, which matches nothing, rather than a filter that silently disappears, and a filter switched off with only_if leaves the statement untouched.</p><p>Names are validated and then quoted, so a name that is not a plain identifier or a dotted path of them fails with BadIdentifier before any SQL is emitted. The driver conversion refuses an unsigned bind above the signed 64-bit maximum instead of wrapping it into a negative integer.</p><h2>Decode a result</h2><p>The projection must return id, title and detail. If you alias a column, match the new name in the struct or set the sql.Row column attribute. A missing or duplicate requested name fails with sql.Error.Decode.</p><p>SQL NULL decodes into Option. Mark a nullable expression with nulled, including columns on the unmatched side of an outer join. The query_one call returns NotFound for zero rows and Decode for more than one.</p><h2>Run the example</h2><p>Run make catalog to execute the read against a temporary PostgreSQL cluster. Run make compound to see how to combine query fragments.</p></article><article id='docs-expressions'><h1>Filter expressions</h1><p>bf_expressions keeps values out of the SQL text. Rendering returns a Built: the statement and an ordered bind vector.</p><h2>Write a range predicate</h2><p>Accept the endpoints in either order. least and greatest keep the comparison correct without inlining a value. A name after a colon is a hole.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let low = bf_expressions.least([bf_expressions.bind(first), bf_expressions.bind(last)])?
 let high = bf_expressions.greatest([bf_expressions.bind(first), bf_expressions.bind(last)])?
 let stmt: bf_expressions.Expr = bf_expressions"SELECT id, title, detail FROM notices WHERE title = :title AND id BETWEEN ${low} AND ${high}"
 let out = stmt.fill_value("title", title)?.render(.Sqlite)?
