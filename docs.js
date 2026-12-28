@@ -65,7 +65,7 @@ function show(){
  const p=pages.find(p=>p.id===hash.split('--')[0])||first,i=pages.indexOf(p);
  active=p;pages.forEach(a=>a.hidden=a!==p);
  guides.forEach((a,j)=>{if(i===j)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
- document.title=guides[i].textContent+' · Bloodflow Docs';
+ document.title=guides[i].textContent+' · Borm Docs';
  let h=guides[i];while(h&&h.tagName!=='H3')h=h.previousElementSibling;
  $('#category').textContent=h?.textContent||'Guides';
  $('#toc').replaceChildren(...Array.from(p.querySelectorAll('h2'),h=>link('#'+h.id,h.firstChild.textContent)));
