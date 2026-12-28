@@ -1,0 +1,88 @@
+namespace bf_select
+
+test "an empty fragment holds no SQL and no parameters" {
+    let f = Fragment.empty()
+    assert f.is_empty()
+    assert f.param_count() == 0
+}
+
+test "sql, ident and param chunks count their parameters" {
+    let f = Fragment.sql("a = ").append(Fragment.param(Bind.I64(1)))
+    assert f.param_count() == 1
+    assert !f.is_empty()
+    assert Fragment.ident("users").param_count() == 0
+}
+
+test "appending keeps parameters in SQL order" {
+    let f = Fragment.param(Bind.Text("first"))
+        .append(Fragment.sql(" AND "))
+        .append(Fragment.param(Bind.U64(2)))
+    assert f.param_count() == 2
+    let s = f.render(.Postgres)?
+    assert s.sql == r#"$1 AND $2"#
+    assert s.binds == [Bind.Text("first"), Bind.U64(2)]
+}
+
+test "from_sql turns markers into parameters in order" {
+    let f = Fragment.from_sql(r#"tenant = ? AND status = ?"#, [Bind.I64(7), Bind.Text("open")])?
+    let s = f.render(.Postgres)?
+    assert s.sql == r#"tenant = $1 AND status = $2"#
+    assert s.binds == [Bind.I64(7), Bind.Text("open")]
+    assert f.param_count() == 2
+}
+
+test "from_sql accepts a fragment with no markers" {
+    let f = Fragment.from_sql(r#"deleted_at IS NULL"#, [])?
+    assert f.param_count() == 0
+    let s = f.render(.Sqlite)?
+    assert s.sql == r#"deleted_at IS NULL"#
+    assert s.binds.is_empty()
+}
+
+test "a doubled question mark is a literal one, not a parameter" {
+    let f = Fragment.from_sql(r#"question ?? tenant = ?"#, [Bind.I64(3)])?
+    let s = f.render(.Postgres)?
+    assert s.sql == r#"question ? tenant = $1"#
+    assert s.binds == [Bind.I64(3)]
+}
+
+test "from_sql refuses a marker with no value left" {
+    let seen: (u64, u64) = try {
+        Fragment.from_sql(r#"a = ? AND b = ?"#, [Bind.I64(1)])?
+        (0, 0)
+    } catch {
+        Error.BindCountMismatch { params, binds } => (params, binds)
+        _ => ?
+    }
+    assert seen == (2, 1)
+}
+
+test "from_sql refuses a value with no marker for it" {
+    let seen: (u64, u64) = try {
+        Fragment.from_sql(r#"a = 1"#, [Bind.I64(1)])?
+        (0, 0)
+    } catch {
+        Error.BindCountMismatch { params, binds } => (params, binds)
+        _ => ?
+    }
+    assert seen == (0, 1)
+}
+
+test "join_fragments skips empty parts" {
+    let joined = join_fragments(" AND ", [Fragment.sql("a"), Fragment.empty(), Fragment.sql("b")])
+    let s = joined.render(.Postgres)?
+    assert s.sql == r#"a AND b"#
+}
+
+test "identifiers and dotted paths are accepted, everything else refused" {
+    assert is_identifier("users")
+    assert is_identifier("_private.users_id")
+    assert is_identifier("Public.Users2.Id")
+    assert !is_identifier("")
+    assert !is_identifier("1users")
+    assert !is_identifier("users.id; DROP TABLE x")
+    assert !is_identifier(r#"users."id""#)
+    assert !is_identifier("users.")
+    assert !is_identifier("users.id ")
+    assert !is_identifier("users-id")
+}

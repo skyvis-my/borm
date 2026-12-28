@@ -1,0 +1,224 @@
+namespace bf_select
+
+/// A select query whose result row shape is `Row`.
+///
+/// Every method takes the query by `move` and hands back the new one, so calls chain. The builder
+/// only assembles SQL: it never touches a connection, so a query can be built once and rendered for
+/// either dialect.
+pub struct Select<Row> {
+    pub query: Query
+}
+
+/// Start a query from a typed select list. `Row` is the projected shape, inferred from the
+/// projections themselves.
+pub fn Select.new<Row>(projections: Projections<Row>) -> Select<Row> {
+    Select<Row> { query: Query { projections: projections.slots.clone() } }
+}
+
+/// Start a query whose select list is assembled at runtime, and whose row shape the caller asserts.
+/// Use this when the projected columns depend on a request; `Select.render` still reports the
+/// nullability of every slot.
+pub fn Select.dynamic<Row>(move slots: Vec<Slot>) -> Select<Row> {
+    Select<Row> { query: Query { projections: slots } }
+}
+
+/// Append a projected value without checking it against `Row`.
+pub fn Select.project<Row, T>(move s: Select<Row>, move p: Projection<T>) -> Select<Row> {
+    s.query.projections.push(p.slot)
+    s
+}
+
+/// `*`, or `alias.*`. Like `Select.project`, this leaves `Row` to the caller: a star is not
+/// statically typed.
+pub fn Select.star<Row>(move s: Select<Row>, table: Option<str>) -> Select<Row> {
+    let expr = match table {
+        .Some(name) => Fragment.ident(name).append(Fragment.sql(".*"))
+        .None => Fragment.sql("*")
+    }
+    s.query.projections.push(Slot { expr })
+    s
+}
+
+pub fn Select.from<Row>(move s: Select<Row>, move source: Source) -> Select<Row> {
+    s.query.from.push(source)
+    s
+}
+
+/// Read from a table or view.
+pub fn Select.from_table<Row>(move s: Select<Row>, name: str) -> Select<Row> {
+    s.query.from.push(Source.table(name))
+    s
+}
+
+/// Read from a table or view under an alias.
+pub fn Select.from_aliased<Row>(move s: Select<Row>, name: str, alias: str) -> Select<Row> {
+    s.query.from.push(Source.aliased(name, alias))
+    s
+}
+
+/// Read from a subquery, which both databases require an alias for.
+pub fn Select.from_query<Row>(move s: Select<Row>, q: Query, alias: str) -> Select<Row> {
+    s.query.from.push(Source.derived(q.clone(), alias))
+    s
+}
+
+pub fn Select.join<Row>(
+    move s: Select<Row>,
+    kind: JoinKind,
+    move source: Source,
+    on: Option<Fragment>
+) -> Select<Row> {
+    s.query.joins.push(Join { kind, source, on: on.clone() })
+    s
+}
+
+/// `LEFT JOIN table ON on`, the outer join that widens the right side to nullable values.
+pub fn Select.left_join<Row>(move s: Select<Row>, table: str, on: Fragment) -> Select<Row> {
+    s.query.joins.push(Join { kind: .Left, source: Source.table(table), on: .Some(on.clone()) })
+    s
+}
+
+/// `JOIN table ON on`.
+pub fn Select.inner_join<Row>(move s: Select<Row>, table: str, on: Fragment) -> Select<Row> {
+    s.query.joins.push(Join { kind: .Inner, source: Source.table(table), on: .Some(on.clone()) })
+    s
+}
+
+/// Join a subquery.
+pub fn Select.join_query<Row>(
+    move s: Select<Row>,
+    kind: JoinKind,
+    q: Query,
+    alias: str,
+    on: Option<Fragment>
+) -> Select<Row> {
+    s.query.joins.push(Join { kind, source: Source.derived(q.clone(), alias), on: on.clone() })
+    s
+}
+
+/// Add a `WHERE` condition. Repeated calls combine with `AND`, and an empty fragment — a filter the
+/// caller dropped — adds nothing.
+pub fn Select.r#where<Row>(move s: Select<Row>, f: Fragment) -> Select<Row> {
+    s.query.filter = conjoin(s.query.filter, f.clone())
+    s
+}
+
+/// Replace `WHERE`.
+pub fn Select.set_where<Row>(move s: Select<Row>, f: Option<Fragment>) -> Select<Row> {
+    s.query.filter = f.clone()
+    s
+}
+
+/// Add a `HAVING` condition; repeated calls combine with `AND`.
+pub fn Select.having<Row>(move s: Select<Row>, f: Fragment) -> Select<Row> {
+    s.query.having = conjoin(s.query.having, f.clone())
+    s
+}
+
+/// Group by a projected value's expression, which does not have to be in the select list.
+pub fn Select.group<Row, T>(move s: Select<Row>, p: Projection<T>) -> Select<Row> {
+    s.query.group_by.push(p.slot.expr.clone())
+    s
+}
+
+/// Group by an arbitrary expression.
+pub fn Select.group_expr<Row>(move s: Select<Row>, move expr: Fragment) -> Select<Row> {
+    s.query.group_by.push(expr)
+    s
+}
+
+pub fn Select.order<Row>(move s: Select<Row>, move order: Order) -> Select<Row> {
+    s.query.order_by.push(order)
+    s
+}
+
+/// `LIMIT n`, written as a literal so the statement shape does not depend on the page size.
+pub fn Select.limit<Row>(move s: Select<Row>, n: u64) -> Select<Row> {
+    s.query.limit = .Some(n)
+    s
+}
+
+pub fn Select.offset<Row>(move s: Select<Row>, n: u64) -> Select<Row> {
+    s.query.offset = .Some(n)
+    s
+}
+
+pub fn Select.distinct<Row>(move s: Select<Row>) -> Select<Row> {
+    s.query.distinct = true
+    s
+}
+
+/// Postgres `DISTINCT ON (…)`. Rendering it for SQLite fails.
+pub fn Select.distinct_on<Row>(move s: Select<Row>, move exprs: Vec<Fragment>) -> Select<Row> {
+    s.query.distinct_on = exprs
+    s
+}
+
+/// A non-recursive `WITH` entry.
+pub fn Select.with_cte<Row>(move s: Select<Row>, name: str, q: Query) -> Select<Row> {
+    s.query.ctes.push(Cte { name: name.clone(), query: q.clone() })
+    s
+}
+
+/// A `WITH RECURSIVE name (columns) AS (…)` entry.
+pub fn Select.with_recursive<Row>(
+    move s: Select<Row>,
+    name: str,
+    move columns: Vec<str>,
+    q: Query
+) -> Select<Row> {
+    s.query.ctes.push(Cte { name: name.clone(), query: q.clone(), columns, recursive: true })
+    s
+}
+
+/// Combine with another query, which must project the same row shape.
+pub fn Select.set_op<Row>(
+    move s: Select<Row>,
+    kind: SetKind,
+    all: bool,
+    other: Select<Row>
+) -> Select<Row> {
+    s.query.set_ops.push(SetLink { kind, all, rhs: other.query.clone() })
+    s
+}
+
+pub fn Select.union<Row>(move s: Select<Row>, other: Select<Row>) -> Select<Row> {
+    s.set_op(.Union, false, other)
+}
+
+pub fn Select.union_all<Row>(move s: Select<Row>, other: Select<Row>) -> Select<Row> {
+    s.set_op(.Union, true, other)
+}
+
+pub fn Select.intersect<Row>(move s: Select<Row>, other: Select<Row>) -> Select<Row> {
+    s.set_op(.Intersect, false, other)
+}
+
+pub fn Select.except<Row>(move s: Select<Row>, other: Select<Row>) -> Select<Row> {
+    s.set_op(.Except, false, other)
+}
+
+/// Drop the row type, for use as a subquery, a common table expression or a set operand.
+pub fn Select.into_query<Row>(move s: Select<Row>) -> Query {
+    s.query
+}
+
+/// Render this query.
+pub fn Select.render<Row>(s: Select<Row>, dialect: Dialect) -> Statement fails { Error } {
+    s.query.render(dialect)?
+}
+
+/// Combine two predicates with `AND`, keeping a caller's absent filter absent.
+priv fn conjoin(existing: Option<Fragment>, move next: Fragment) -> Option<Fragment> {
+    if next.is_empty() { return existing.clone() }
+    match existing {
+        .Some(prev) => .Some(parenthesized(prev.clone()).append(Fragment.sql(" AND ")).append(parenthesized(next)))
+        .None => .Some(next)
+    }
+}
+
+/// Wrap a predicate in parentheses so a composed filter cannot reassociate.
+priv fn parenthesized(move f: Fragment) -> Fragment {
+    if f.is_empty() { return f }
+    wrap("(", f, ")")
+}

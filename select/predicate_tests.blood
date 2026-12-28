@@ -1,0 +1,123 @@
+namespace bf_select
+
+test "no conditions means no filter" {
+    let combined = all_of([Fragment.empty(), Fragment.empty()])
+    assert combined.is_empty()
+    assert any_of([Fragment.empty()]).param_count() == 0
+}
+
+test "one surviving condition is not parenthesized" {
+    let kept = compare(column<i64>("id"), .Eq, Bind.I64(1))
+    let s = all_of([kept, Fragment.empty()]).render(.Postgres)?
+    assert s.sql == r#""id" = $1"#
+    assert s.binds == [Bind.I64(1)]
+}
+
+test "several conditions are parenthesized and joined" {
+    let a = compare(column<i64>("id"), .Eq, Bind.I64(1))
+    let b = compare(column<str>("state"), .Ne, Bind.Text("x"))
+    let s = all_of([a, b]).render(.Postgres)?
+    assert s.sql == r#"("id" = $1) AND ("state" != $2)"#
+    assert s.binds == [Bind.I64(1), Bind.Text("x")]
+}
+
+test "alternatives are parenthesized, and none of them matches nothing" {
+    let a = compare(column<i64>("id"), .Gt, Bind.U64(1))
+    let b = is_null(column<str>("note"))
+    let s = any_of([a, b]).render(.Postgres)?
+    assert s.sql == r#"("id" > $1) OR ("note" IS NULL)"#
+    let none = any_of([Fragment.empty(), Fragment.empty()]).render(.Sqlite)?
+    assert none.sql == r#"1 = 0"#
+}
+
+test "negating no condition is still no condition" {
+    assert negate(Fragment.empty()).is_empty()
+    let s = negate(compare(column<i64>("id"), .Ge, Bind.F64(1.5))).render(.Postgres)?
+    assert s.sql == r#"NOT ("id" >= $1)"#
+    assert s.binds == [Bind.F64(1.5)]
+}
+
+test "every comparison operator has one spelling" {
+    let id = column<i64>("id")
+    assert spelled(id, .Eq)? == r#""id" = ?1"#
+    assert spelled(id, .Ne)? == r#""id" != ?1"#
+    assert spelled(id, .Lt)? == r#""id" < ?1"#
+    assert spelled(id, .Le)? == r#""id" <= ?1"#
+    assert spelled(id, .Gt)? == r#""id" > ?1"#
+    assert spelled(id, .Ge)? == r#""id" >= ?1"#
+    let out = compare(id, .Le, Bind.Text("x")).render(.Postgres)?
+    assert out.sql == r#""id" <= $1"#
+    assert out.binds == [Bind.Text("x")]
+}
+
+/// `id op ?1` for SQLite, the spelling one operator must produce.
+priv fn spelled<T>(p: Projection<T>, op: CompareOp) -> str fails { Error } {
+    let out = compare(p, op, Bind.I64(2)).render(.Sqlite)?
+    out.sql
+}
+
+test "a dynamic filter that is switched off contributes nothing" {
+    let on = only_if(true, compare(column<i64>("tenant"), .Eq, Bind.I64(5)))
+    let off = only_if(false, compare(column<i64>("tenant_id"), .Eq, Bind.I64(6)))
+    assert on.param_count() == 1
+    assert off.is_empty()
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .r#where(on)
+        .r#where(off)
+        .render(.Postgres)?
+    assert s.sql == r#"SELECT "id" FROM "t" WHERE "tenant" = $1"#
+    assert s.binds.len() == 1
+}
+
+test "an empty value list matches nothing instead of vanishing" {
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .r#where(in_values(column<i64>("id"), []))
+        .render(.Sqlite)?
+    assert s.sql == r#"SELECT "id" FROM "t" WHERE 1 = 0"#
+    assert s.binds.is_empty()
+}
+
+test "a value list becomes one parameter per value" {
+    let s = in_values(column<i64>("id"), [Bind.I64(1), Bind.I64(2), Bind.I64(3)]).render(.Postgres)?
+    assert s.sql == r#""id" IN ($1, $2, $3)"#
+    assert s.binds == [Bind.I64(1), Bind.I64(2), Bind.I64(3)]
+}
+
+test "join keys compare two identically typed columns" {
+    let s = equal(qualified<i64>("u", "id"), qualified<i64>("p", "user_id")).render(.Sqlite)?
+    assert s.sql == r#""u"."id" = "p"."user_id""#
+    assert s.binds.is_empty()
+}
+
+test "null tests" {
+    let a = is_null(column<str>("deleted_at")).render(.Postgres)?
+    let b = is_not_null(column<str>("email")).render(.Postgres)?
+    assert a.sql == r#""deleted_at" IS NULL"#
+    assert b.sql == r#""email" IS NOT NULL"#
+}
+
+test "subquery predicates number their own parameters after the outer ones" {
+    let inner = Select.new(row1(column<i64>("user_id")))
+        .from_table("orders")
+        .r#where(compare(column<i64>("total"), .Gt, Bind.I64(100)))
+        .into_query()
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("users")
+        .r#where(in_query(column<i64>("id"), inner.clone()))
+        .r#where(Fragment.not_exists(inner))
+        .render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "id" FROM "users" WHERE ("id" IN (SELECT "user_id" FROM "orders" WHERE "total" > $1)) AND (NOT EXISTS (SELECT "user_id" FROM "orders" WHERE "total" > $2))"#
+    assert s.binds == [Bind.I64(100), Bind.I64(100)]
+}
+
+test "a not-in subquery keeps its own filter" {
+    let inner = Select.new(row1(column<i64>("user_id"))).from_table("banned").into_query()
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("users")
+        .r#where(not_in_query(column<i64>("id"), inner))
+        .render(.Sqlite)?
+    assert s.sql == r#"SELECT "id" FROM "users" WHERE "id" NOT IN (SELECT "user_id" FROM "banned")"#
+}

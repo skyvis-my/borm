@@ -1,0 +1,214 @@
+namespace bf_select
+
+test "every join kind spells one way, with its condition" {
+    let u = qualified<i64>("u", "id")
+    let s = Select.new(row2(u.clone(), qualified<i64>("o", "id")))
+        .from_aliased("users", "u")
+        .join(.Inner, Source.aliased("orders", "o"), .Some(equal(u.clone(), qualified<i64>("o", "user_id"))))
+        .join(.Left, Source.aliased("runs", "r"), .Some(equal(u.clone(), qualified<i64>("r", "user_id"))))
+        .join(.Right, Source.aliased("teams", "t"), .Some(equal(u.clone(), qualified<i64>("t", "owner_id"))))
+        .join(.Full, Source.aliased("sessions", "s"), .Some(equal(u, qualified<i64>("s", "user_id"))))
+        .join(.Cross, Source.table("states"), .None)
+    let out = s.render(.Postgres)?
+    assert out.sql ==
+        r#"SELECT "u"."id", "o"."id" FROM "users" AS "u" INNER JOIN "orders" AS "o" ON "u"."id" = "o"."user_id" LEFT JOIN "runs" AS "r" ON "u"."id" = "r"."user_id" RIGHT JOIN "teams" AS "t" ON "u"."id" = "t"."owner_id" FULL JOIN "sessions" AS "s" ON "u"."id" = "s"."user_id" CROSS JOIN "states""#
+    assert out.binds.is_empty()
+}
+
+test "a non-cross join needs its condition, a cross join forbids one" {
+    let u = qualified<i64>("u", "id")
+    let missing = Select.new(row1(u.clone()))
+        .from_aliased("users", "u")
+        .join(.Right, Source.table("teams"), .None)
+    assert failure(missing, .Postgres) == .Some(Error.MissingJoinCondition { kind: .Right })
+    let stray = Select.new(row1(u)).from_table("a").join(.Cross, Source.table("b"), .Some(Fragment.sql("1 = 1")))
+    assert failure(stray, .Sqlite) == .Some(Error.CrossJoinOnClause)
+}
+
+test "a join needs a table to join against" {
+    let lonely = Select.new(row1(column<i64>("id")))
+        .inner_join("orders", equal(column<i64>("id"), column<i64>("user_id")))
+    assert failure(lonely, .Postgres) == .Some(Error.JoinWithoutFrom)
+}
+
+test "a derived table is parenthesized and aliased" {
+    let inner = Select.new(row1(column<i64>("id")))
+        .from_table("users")
+        .r#where(compare(column<i64>("id"), .Gt, Bind.I64(10)))
+        .into_query()
+    let s = Select.new(row1(qualified<i64>("s", "id")))
+        .from_query(inner.clone(), "s")
+        .join_query(.Left, inner, "t", .Some(equal(qualified<i64>("s", "id"), qualified<i64>("t", "id"))))
+        .limit(10)
+        .render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "s"."id" FROM (SELECT "id" FROM "users" WHERE "id" > $1) AS "s" LEFT JOIN (SELECT "id" FROM "users" WHERE "id" > $2) AS "t" ON "s"."id" = "t"."id" LIMIT 10"#
+    assert s.binds == [Bind.I64(10), Bind.I64(10)]
+}
+
+test "a table function is literal source SQL" {
+    let series = Fragment.sql("generate_series(1, 3)")
+    let s = Select.new(row1(expr<i64>(series.clone())))
+        .from(Source.expr(series))
+        .render(.Sqlite)?
+    assert s.sql == r#"SELECT generate_series(1, 3) FROM generate_series(1, 3)"#
+}
+
+test "distinct, and distinct on for Postgres only" {
+    let d = Select.new(row1(column<str>("kind"))).from_table("t").distinct().render(.Postgres)?
+    assert d.sql == r#"SELECT DISTINCT "kind" FROM "t""#
+    let on = Select.new(row2(column<i64>("user_id"), column<i64>("created_at")))
+        .from_table("events")
+        .distinct_on([Fragment.ident("user_id")])
+        .order(Order.desc(column<i64>("created_at")))
+        .render(.Postgres)?
+    assert on.sql ==
+        r#"SELECT DISTINCT ON ("user_id") "user_id", "created_at" FROM "events" ORDER BY "created_at" DESC"#
+    let refused = Select.new(row1(column<i64>("user_id")))
+        .from_table("events")
+        .distinct_on([Fragment.ident("user_id")])
+    assert failure(refused, .Sqlite) ==
+        .Some(Error.UnsupportedClause { clause: "DISTINCT ON", dialect: .Sqlite })
+}
+
+test "offset without a limit still gets an unlimited one" {
+    let a = Select.new(row1(column<i64>("id"))).from_table("t").offset(20).render(.Postgres)?
+    assert a.sql == r#"SELECT "id" FROM "t" LIMIT ALL OFFSET 20"#
+    let b = Select.new(row1(column<i64>("id"))).from_table("t").offset(20).render(.Sqlite)?
+    assert b.sql == r#"SELECT "id" FROM "t" LIMIT -1 OFFSET 20"#
+    let c = Select.new(row1(column<i64>("id"))).from_table("t").limit(5).offset(20).render(.Postgres)?
+    assert c.sql == r#"SELECT "id" FROM "t" LIMIT 5 OFFSET 20"#
+    assert c.binds.is_empty()
+}
+
+test "common table expressions, plain and recursive" {
+    let seed = Select.new(row1(column<i64>("n"))).from_table("starts").into_query()
+    let one = Select.new(row1(column<i64>("n")))
+        .from_table("tree")
+        .with_cte("seed", seed.clone())
+        .render(.Postgres)?
+    assert one.sql == r#"WITH "seed" AS (SELECT "n" FROM "starts") SELECT "n" FROM "tree""#
+    let two = Select.new(row1(column<i64>("n")))
+        .from_table("walked")
+        .with_cte("a", seed.clone())
+        .with_recursive("b", ["n", "depth"], seed)
+        .render(.Sqlite)?
+    assert two.sql ==
+        r#"WITH RECURSIVE "a" AS (SELECT "n" FROM "starts"), "b" ("n", "depth") AS (SELECT "n" FROM "starts") SELECT "n" FROM "walked""#
+}
+
+test "a set operation chain takes order and limit after the whole chain" {
+    let admins = Select.new(row1(column<i64>("id"))).from_table("admins")
+    let guests = Select.new(row1(column<i64>("id"))).from_table("guests")
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("users")
+        .union_all(admins)
+        .union(guests)
+        .order(Order.asc(column<i64>("id")))
+        .limit(50)
+        .render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "id" FROM "users" UNION ALL (SELECT "id" FROM "admins") UNION (SELECT "id" FROM "guests") ORDER BY "id" ASC LIMIT 50"#
+}
+
+test "a chain that resumes with intersect is refused, and one that descends is kept" {
+    let a = Select.new(row1(column<i64>("id"))).from_table("a")
+    let b = Select.new(row1(column<i64>("id"))).from_table("b")
+    let c = Select.new(row1(column<i64>("id"))).from_table("c")
+    let d = Select.new(row1(column<i64>("id"))).from_table("d")
+    assert failure(a.clone().union(b.clone()).intersect(c.clone()), .Postgres) ==
+        .Some(Error.MixedSetPrecedence { earlier: .Union, later: .Intersect })
+    let ok = a.intersect(b).union(c).except(d).render(.Postgres)?
+    assert ok.sql ==
+        r#"SELECT "id" FROM "a" INTERSECT (SELECT "id" FROM "b") UNION (SELECT "id" FROM "c") EXCEPT (SELECT "id" FROM "d")"#
+}
+
+test "group by and having keep their order, and their parameters" {
+    let s = Select.new(row2(column<i64>("tenant"), count_star()))
+        .from_table("events")
+        .r#where(compare(column<i64>("kind"), .Eq, Bind.I64(3)))
+        .group(column<i64>("tenant"))
+        .having(compare(count_star(), .Gt, Bind.I64(1)))
+        .render(.Sqlite)?
+    assert s.sql ==
+        r#"SELECT "tenant", COUNT(*) FROM "events" WHERE "kind" = ?1 GROUP BY "tenant" HAVING COUNT(*) > ?2"#
+    assert s.binds == [Bind.I64(3), Bind.I64(1)]
+}
+
+test "repeated where calls combine, and set_where replaces" {
+    let base = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .r#where(is_null(column<i64>("a")))
+        .r#where(is_null(column<i64>("b")))
+    assert base.render(.Postgres)?.sql == r#"SELECT "id" FROM "t" WHERE ("a" IS NULL) AND ("b" IS NULL)"#
+    let replaced = base.set_where(.Some(is_null(column<i64>("c"))))
+    assert replaced.render(.Postgres)?.sql == r#"SELECT "id" FROM "t" WHERE "c" IS NULL"#
+    assert replaced.set_where(.None).render(.Postgres)?.sql == r#"SELECT "id" FROM "t""#
+}
+
+test "the same query renders for both dialects with identical binds" {
+    let q = Select.new(row2(column<str>("email"), max(column<i64>("score"))))
+        .from_table("users")
+        .r#where(any_of([
+            compare(column<str>("email"), .Eq, Bind.Text("a@b")),
+            in_values(column<i64>("id"), [Bind.I64(1), Bind.U64(2)])
+        ]))
+        .r#where(Fragment.exists(Select.new(row1(column<i64>("one"))).from_table("bans").into_query()))
+    let pg = q.render(.Postgres)?
+    let lite = q.render(.Sqlite)?
+    assert pg.binds == lite.binds
+    assert pg.sql ==
+        r#"SELECT "email", MAX("score") FROM "users" WHERE (("email" = $1) OR ("id" IN ($2, $3))) AND (EXISTS (SELECT "one" FROM "bans"))"#
+    assert lite.sql ==
+        r#"SELECT "email", MAX("score") FROM "users" WHERE (("email" = ?1) OR ("id" IN (?2, ?3))) AND (EXISTS (SELECT "one" FROM "bans"))"#
+    assert pg.binds == [Bind.Text("a@b"), Bind.I64(1), Bind.U64(2)]
+}
+
+test "an empty select list is refused before any SQL is emitted" {
+    let empty: Vec<Slot> = []
+    let nothing = Select.dynamic<i64>(empty).from_table("t")
+    assert failure(nothing, .Postgres) == .Some(Error.EmptySelectList)
+}
+
+test "a table name that is not an identifier is refused" {
+    let bad = Select.new(row1(column<i64>("id"))).from_table(r#"users" --"#)
+    assert failure(bad, .Postgres) == .Some(Error.BadIdentifier { name: r#"users" --"# })
+}
+
+test "a predicate that arrives as SQL text is numbered with the rest" {
+    let raw = Fragment.from_sql(r#"name LIKE ? AND tenant = ?"#, [Bind.Text("a%"), Bind.I64(9)])?
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .r#where(compare(column<i64>("id"), .Gt, Bind.I64(5)))
+        .r#where(raw)
+        .limit(2)
+    let s = page.render(.Postgres)?
+    assert s.sql == r#"SELECT "id" FROM "t" WHERE ("id" > $1) AND (name LIKE $2 AND tenant = $3) LIMIT 2"#
+    let lite = page.render(.Sqlite)?
+    assert lite.sql == r#"SELECT "id" FROM "t" WHERE ("id" > ?1) AND (name LIKE ?2 AND tenant = ?3) LIMIT 2"#
+    assert lite.binds == [Bind.I64(5), Bind.Text("a%"), Bind.I64(9)]
+}
+
+test "project appends without changing the row shape" {
+    let wide: Select<i64> = Select.new(row1(column<i64>("id"))).from_table("t").project(count_star())
+    assert wide.render(.Postgres)?.sql == r#"SELECT "id", COUNT(*) FROM "t""#
+}
+
+/// Render, and report the error instead of the statement.
+priv fn failure<Row>(s: Select<Row>, dialect: Dialect) -> Option<Error> {
+    try {
+        s.render(dialect)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+test "sqlite nests limited set operands and rejects unsupported ALL variants" {
+    let left = Select.new(row1(column<i64>("id"))).from_table("a")
+    let right = Select.new(row1(column<i64>("id"))).from_table("b").limit(2)
+    let stmt = left.clone().union_all(right).render(.Sqlite)?
+    assert stmt.sql == r#"SELECT "id" FROM "a" UNION ALL SELECT * FROM (SELECT "id" FROM "b" LIMIT 2)"#
+    let invalid = try left.set_op(.Except, true, right).render(.Sqlite)
+    assert invalid.is_err()
+}

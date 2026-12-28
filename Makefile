@@ -1,5 +1,5 @@
 .PHONY: check native compat
-check: native oracle catalog
+check: native oracle catalog compound
 	tools/negative
 
 native:
@@ -30,3 +30,9 @@ pg-matrix:
 	blood build catalog.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
 	tools/pg-matrix
+
+.PHONY: compound
+compound:
+	mkdir -p build
+	blood build catalog.compound.main -o build/compound
+	./build/compound | python3 tools/compound.py

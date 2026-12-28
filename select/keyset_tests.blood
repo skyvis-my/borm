@@ -1,0 +1,125 @@
+namespace bf_select
+
+test "an empty cursor is the first page" {
+    let created = column<i64>("created_at")
+    let page = Select.new(row2(column<i64>("id"), column<str>("email")))
+        .from_table("users")
+        .seek([SeekKey.asc(created)], [], 20)?
+    let s = page.render(.Postgres)?
+    assert s.sql == r#"SELECT "id", "email" FROM "users" ORDER BY "created_at" ASC LIMIT 20"#
+    assert s.binds.is_empty()
+}
+
+test "one key seeks with a single comparison" {
+    let created = column<i64>("created_at")
+    let page = Select.new(row2(column<i64>("id"), column<str>("email")))
+        .from_table("users")
+        .seek([SeekKey.asc(created)], [Bind.I64(1000)], 20)?
+    let s = page.render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "id", "email" FROM "users" WHERE "created_at" > $1 ORDER BY "created_at" ASC LIMIT 20"#
+    assert s.binds == [Bind.I64(1000)]
+}
+
+test "a descending key flips the comparison and the ordering" {
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("runs")
+        .seek([SeekKey.desc(column<i64>("score"))], [Bind.I64(90)], 5)?
+    let s = page.render(.Sqlite)?
+    assert s.sql == r#"SELECT "id" FROM "runs" WHERE "score" < ?1 ORDER BY "score" DESC LIMIT 5"#
+}
+
+test "keys in one direction use a row-value comparison" {
+    let created = column<i64>("created_at")
+    let id = column<i64>("id")
+    let asc = Select.new(row2(id, created))
+        .from_table("users")
+        .seek([SeekKey.asc(created), SeekKey.asc(id)], [Bind.I64(7), Bind.I64(3)], 10)?
+        .render(.Postgres)?
+    assert asc.sql ==
+        r#"SELECT "id", "created_at" FROM "users" WHERE ("created_at", "id") > ($1, $2) ORDER BY "created_at" ASC, "id" ASC LIMIT 10"#
+    let desc = Select.new(row2(id, created))
+        .from_table("users")
+        .seek([SeekKey.desc(created), SeekKey.desc(id)], [Bind.I64(7), Bind.I64(3)], 10)?
+        .render(.Postgres)?
+    assert desc.sql ==
+        r#"SELECT "id", "created_at" FROM "users" WHERE ("created_at", "id") < ($1, $2) ORDER BY "created_at" DESC, "id" DESC LIMIT 10"#
+    assert desc.binds == [Bind.I64(7), Bind.I64(3)]
+}
+
+test "mixed directions expand lexicographically" {
+    let created = column<i64>("created_at")
+    let id = column<i64>("id")
+    let page = Select.new(row2(created, id))
+        .from_table("users")
+        .r#where(compare(column<i64>("tenant"), .Eq, Bind.I64(4)))
+        .seek([SeekKey.asc(created), SeekKey.desc(id)], [Bind.I64(4000), Bind.U64(11)], 10)?
+    let s = page.render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "created_at", "id" FROM "users" WHERE ("tenant" = $1) AND (("created_at" > $2) OR (("created_at" = $3) AND ("id" < $4))) ORDER BY "created_at" ASC, "id" DESC LIMIT 10"#
+    assert s.binds == [Bind.I64(4), Bind.I64(4000), Bind.I64(4000), Bind.U64(11)]
+}
+
+test "three keys repeat the cursor prefix once per branch" {
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("events")
+        .seek(
+            [SeekKey.asc(column<i64>("a")), SeekKey.desc(column<i64>("b")), SeekKey.asc(column<i64>("c"))],
+            [Bind.I64(1), Bind.I64(2), Bind.I64(3)],
+            3
+        )?
+    let s = page.render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "id" FROM "events" WHERE ("a" > $1) OR (("a" = $2) AND ("b" < $3)) OR (("a" = $4) AND ("b" = $5) AND ("c" > $6)) ORDER BY "a" ASC, "b" DESC, "c" ASC LIMIT 3"#
+    assert s.binds == [Bind.I64(1), Bind.I64(1), Bind.I64(2), Bind.I64(1), Bind.I64(2), Bind.I64(3)]
+}
+
+test "a key may be an expression that is not projected" {
+    let key = Fragment.ident("users.created_at")
+    let page = Select.new(row1(column<str>("email")))
+        .from_table("users")
+        .seek([SeekKey.by(key, .Asc)], [Bind.Text("x")], 2)?
+    let s = page.render(.Sqlite)?
+    assert s.sql ==
+        r#"SELECT "email" FROM "users" WHERE "users"."created_at" > ?1 ORDER BY "users"."created_at" ASC LIMIT 2"#
+}
+
+test "a cursor must carry one value per key" {
+    let keys: Vec<SeekKey> = [SeekKey.asc(column<i64>("a")), SeekKey.asc(column<i64>("b"))]
+    let short: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek(keys, [Bind.I64(1)], 10)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert short == .Some(Error.CursorLengthMismatch { keys: 2, values: 1 })
+    let long: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek([SeekKey.asc(column<i64>("a"))], [Bind.I64(1), Bind.I64(2)], 10)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert long == .Some(Error.CursorLengthMismatch { keys: 1, values: 2 })
+}
+
+test "a null cursor value is refused, not silently dropped" {
+    let nulled: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek(
+            [SeekKey.asc(column<i64>("a")), SeekKey.asc(column<i64>("b"))],
+            [Bind.I64(1), Bind.Null],
+            10
+        )?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert nulled == .Some(Error.NullCursorValue { index: 1 })
+}
+
+test "seek requires its own ordering and cannot combine with offset" {
+    let base = Select.new(row1(column<i64>("id"))).from_table("users")
+    let empty = try base.clone().seek([], [], 10)
+    assert empty.err() == .Some(Error.MissingSeekKeys)
+    let mixed = try base.offset(5).seek([SeekKey.asc(column<i64>("id"))], [], 10)
+    assert mixed.err() == .Some(Error.ConflictingPagination)
+}

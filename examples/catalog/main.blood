@@ -7,11 +7,18 @@ pub struct Notice {
     pub detail: Option<str>
 }
 
-pub fn find(id: i64) -> Notice needs { sql.Db } fails { sql.Error } {
-    sql.query_one<Notice>("SELECT id, title, detail FROM notices WHERE id = $1", [sql.int(id)])?
+pub fn find(id: i64) -> Notice needs { sql.Db } fails { sql.Error, bf_select.Error, std.Overflow } {
+    let key = bf_select.column<i64>("id")
+    let stmt = bf_select.Select.new(bf_select.row3(
+        key.clone(), bf_select.column<str>("title"), bf_select.column<str>("detail").nulled()
+    )).from_table("notices")
+        .r#where(bf_select.compare(key, .Eq, .I64(id)))
+        .render(.Postgres)?
+    let params = bloodflow.sql_driver.select_params(stmt)?
+    sql.query_one<Notice>(stmt.sql, params.view_of())?
 }
 
-pub fn main() fails { sql.Error, std.sys.IoError, NotFound, bf_mutations.BuildError } {
+pub fn main() fails { sql.Error, std.sys.IoError, NotFound, bf_mutations.BuildError, bf_select.Error, std.Overflow } {
     provide { std.sys.Host } {
         let url = std.os.env("BLOODFLOW_TEST_URL")?
         let pool = sql.pg.Pool.open_url(url)?

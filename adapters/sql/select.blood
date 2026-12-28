@@ -1,0 +1,28 @@
+namespace bloodflow.sql_driver
+
+/// Dynamic SELECT values. Refuse unsigned values outside signed SQL integer range.
+pub fn select_params(stmt: bf_select.Statement) -> Vec<sql.Val> fails { std.Overflow } {
+    let params = Vec.with_capacity<sql.Val>(stmt.binds.len())
+    for b in stmt.binds {
+        let value: sql.Val = match b {
+            .Null => .Null,
+            .Bool(v) => .Bool(v),
+            .I64(v) => .Int(v),
+            .U64(v) => {
+                if v > 9223372036854775807 { fail std.Overflow {} }
+                .Int(v.to_i64())
+            }
+            .F64(v) => .Real(v),
+            .Text(v) => .Text(v.clone()),
+            .Bytes(v) => .Bytes(v.clone()),
+        }
+        params.push(value)
+    }
+    params
+}
+
+test "unsigned SELECT binds never wrap into negative integers" {
+    let stmt = bf_select.Statement { sql: "SELECT ?1", binds: [.U64(9223372036854775808)] }
+    let invalid = try select_params(stmt)
+    assert invalid.is_err()
+}

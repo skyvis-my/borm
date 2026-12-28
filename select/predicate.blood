@@ -1,0 +1,106 @@
+namespace bf_select
+
+/// A comparison operator, taken from an allowlist rather than a caller's string.
+@derive(Copy, Eq, Show)
+pub enum CompareOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fn CompareOp.text(op: CompareOp) -> str {
+    match op {
+        .Eq => "="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+    }
+}
+
+/// `left op right`, for join keys and keyset comparisons.
+priv fn compare_fragments(move left: Fragment, op: str, move right: Fragment) -> Fragment {
+    left.append(Fragment.sql(" $op ")).append(right)
+}
+
+/// `left op $n`, where the value becomes a parameter.
+pub fn compare<T>(p: Projection<T>, op: CompareOp, move b: Bind) -> Fragment {
+    compare_fragments(p.fragment(), op.text(), Fragment.param(b))
+}
+
+/// `left = right` between two identically typed projected values — the join-key predicate.
+pub fn equal<T>(a: Projection<T>, b: Projection<T>) -> Fragment {
+    compare_fragments(a.fragment(), "=", b.fragment())
+}
+
+/// `expr IS NULL`.
+pub fn is_null<T>(p: Projection<T>) -> Fragment {
+    p.fragment().append(Fragment.sql(" IS NULL"))
+}
+
+/// `expr IS NOT NULL`.
+pub fn is_not_null<T>(p: Projection<T>) -> Fragment {
+    p.fragment().append(Fragment.sql(" IS NOT NULL"))
+}
+
+/// `expr IN (…)`, one parameter per value. An empty list is `1 = 0`, which matches nothing, rather
+/// than a filter that vanishes.
+pub fn in_values<T>(p: Projection<T>, values: Vec<Bind>) -> Fragment {
+    if values.is_empty() { return Fragment.sql("1 = 0") }
+    let parts: Vec<Fragment> = []
+    for b in values {
+        parts.push(Fragment.param(b.clone()))
+    }
+    p.fragment().append(Fragment.sql(" IN (")).append(join_fragments(", ", parts)).append(Fragment.sql(")"))
+}
+
+/// `expr IN (SELECT …)`.
+pub fn in_query<T>(p: Projection<T>, q: Query) -> Fragment {
+    p.fragment().append(Fragment.sql(" IN ")).append(Fragment.scalar(q.clone()))
+}
+
+/// `expr NOT IN (SELECT …)`.
+pub fn not_in_query<T>(p: Projection<T>, q: Query) -> Fragment {
+    p.fragment().append(Fragment.sql(" NOT IN ")).append(Fragment.scalar(q.clone()))
+}
+
+/// Every part must hold. No parts means no condition at all, which is what a dropped dynamic filter
+/// should leave behind.
+pub fn all_of(parts: Vec<Fragment>) -> Fragment {
+    conjunct(parts, " AND ")
+}
+
+/// At least one part must hold. No parts matches nothing, so this is `1 = 0`.
+pub fn any_of(parts: Vec<Fragment>) -> Fragment {
+    let kept: Vec<Fragment> = []
+    for p in parts {
+        if !p.is_empty() { kept.push(p.clone()) }
+    }
+    if kept.is_empty() { return Fragment.sql("1 = 0") }
+    if kept.len() == 1 { return kept[0].clone() }
+    join_fragments(" OR ", kept.map { p => parenthesized(p.clone()) })
+}
+
+/// `NOT (…)`. Negating no condition is still no condition.
+pub fn negate(move p: Fragment) -> Fragment {
+    if p.is_empty() { return p }
+    Fragment.sql("NOT ").append(parenthesized(p))
+}
+
+/// Keep a filter only when it applies — a dynamic filter that is absent contributes nothing.
+pub fn only_if(cond: bool, p: Fragment) -> Fragment {
+    if cond { p.clone() } else { Fragment.empty() }
+}
+
+priv fn conjunct(parts: Vec<Fragment>, sep: str) -> Fragment {
+    let kept: Vec<Fragment> = []
+    for p in parts {
+        if !p.is_empty() { kept.push(p.clone()) }
+    }
+    if kept.len() <= 1 { return join_fragments(sep, kept) }
+    join_fragments(sep, kept.map { p => parenthesized(p.clone()) })
+}

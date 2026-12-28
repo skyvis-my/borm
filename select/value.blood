@@ -1,0 +1,93 @@
+namespace bf_select
+
+/// Database family a statement is rendered for. It selects the placeholder syntax and the
+/// dialect-specific clauses a query may use.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Postgres
+    Sqlite
+}
+
+/// One query parameter, held beside the SQL text instead of written into it.
+@derive(Eq, Show)
+pub enum Bind {
+    /// SQL `NULL`.
+    Null
+    /// Boolean.
+    Bool(bool)
+    /// Signed 64-bit integer.
+    I64(i64)
+    /// Unsigned 64-bit integer, for drivers and columns that need it.
+    U64(u64)
+    /// Floating point.
+    F64(f64)
+    /// Text.
+    Text(str)
+    /// Bytes, for `bytea`, BLOB and similar.
+    Bytes(Vec<u8>)
+}
+
+/// Whether a projected value can come back `NULL`.
+@derive(Copy, Eq, Show)
+pub enum Nullability {
+    NotNull
+    Nullable
+}
+
+/// A rendered query: SQL text with numbered placeholders plus its parameters in SQL order.
+@derive(Eq, Show)
+pub struct Statement {
+    /// SQL with `$1`, `$2`, … on Postgres or `?1`, `?2`, … on SQLite.
+    pub sql: str
+    /// Parameters, ordered by placeholder number. Position `i` fills placeholder `i + 1`.
+    pub binds: Vec<Bind> = []
+}
+
+/// A construction or rendering problem. Rendering never guesses: it fails with the offending text.
+@derive(Eq, Show)
+pub enum Error {
+    /// A name is not a plain identifier, or a dotted path of them.
+    BadIdentifier { name: str }
+    /// A select list has no projected value.
+    EmptySelectList
+    MissingSeekKeys
+    ConflictingPagination
+    /// `Fragment.from_sql` saw a different number of `?` markers and values.
+    BindCountMismatch { params: u64, binds: u64 }
+    /// A keyset cursor has one value per key column, and both must be present.
+    CursorLengthMismatch { keys: u64, values: u64 }
+    /// Keyset comparison against `NULL` never matches, so a cursor value may not be one.
+    NullCursorValue { index: u64 }
+    /// The clause exists in this dialect only.
+    UnsupportedClause { clause: str, dialect: Dialect }
+    /// A `JOIN` was added with no table to join against.
+    JoinWithoutFrom
+    /// Only a `CROSS JOIN` may omit its condition.
+    MissingJoinCondition { kind: JoinKind }
+    /// `CROSS JOIN` takes no condition; use one of the other kinds.
+    CrossJoinOnClause
+    /// The chain would change meaning under SQL operator precedence. Nest the operands as
+    /// subqueries or common table expressions instead.
+    MixedSetPrecedence { earlier: SetKind, later: SetKind }
+}
+
+/// True for a bare identifier, or dot-separated bare identifiers such as `public.users.id`.
+pub fn is_identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    for part in name.split(".") {
+        if !ident_part(part) { return false }
+    }
+    true
+}
+
+priv fn ident_part(part: str) -> bool {
+    if part.is_empty() { return false }
+    let head = part.byte(0)
+    if !(head == '_' || (head >= 'a' && head <= 'z') || (head >= 'A' && head <= 'Z')) { return false }
+    for i in 1..part.len() {
+        let c = part.byte(i)
+        let ok = c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !ok { return false }
+    }
+    true
+}

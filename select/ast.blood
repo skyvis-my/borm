@@ -1,0 +1,138 @@
+namespace bf_select
+
+/// What a `FROM` or join names: a table, a derived subquery, or SQL this package does not model.
+pub enum Source {
+    /// A table or view, optionally aliased.
+    Table { name: str, alias: Option<str> = .None }
+    /// A subquery. Both databases require an alias here.
+    Derived { query: Query, alias: str }
+    /// Literal SQL, for table functions such as `generate_series(…)` or `json_each(…)`.
+    Expr { fragment: Fragment }
+}
+
+/// A named table.
+pub fn Source.table(name: str) -> Source {
+    .Table { name: name.clone() }
+}
+
+/// A named table under an alias.
+pub fn Source.aliased(name: str, alias: str) -> Source {
+    .Table { name: name.clone(), alias: .Some(alias.clone()) }
+}
+
+/// A subquery in the `FROM` list.
+pub fn Source.derived(move q: Query, alias: str) -> Source {
+    .Derived { query: q, alias: alias.clone() }
+}
+
+/// Raw table SQL.
+pub fn Source.expr(move fragment: Fragment) -> Source {
+    .Expr { fragment }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    Inner
+    Left
+    Right
+    Full
+    Cross
+}
+
+pub struct Join {
+    pub kind: JoinKind
+    pub source: Source
+    /// The `ON` predicate. Only `Cross` may omit it.
+    pub on: Option<Fragment> = .None
+}
+
+/// A `WITH` entry.
+pub struct Cte {
+    pub name: str
+    pub query: Query
+    /// Column aliases: `WITH t (a, b) AS (…)`.
+    pub columns: Vec<str> = []
+    /// `WITH RECURSIVE`, which the database requires for a self-referencing common table
+    /// expression regardless of whether the caller knows the query recurses.
+    pub recursive: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum OrderDir {
+    Asc
+    Desc
+}
+
+@derive(Copy, Eq, Show)
+pub enum NullsOrder {
+    First
+    Last
+}
+
+/// One `ORDER BY` entry.
+pub struct Order {
+    pub expr: Fragment
+    pub dir: OrderDir = .Asc
+    /// `NULLS FIRST` / `NULLS LAST`.
+    pub nulls: Option<NullsOrder> = .None
+}
+
+/// Order a projected value ascending.
+pub fn Order.asc<T>(p: Projection<T>) -> Order {
+    Order { expr: p.slot.expr.clone() }
+}
+
+/// Order a projected value descending.
+pub fn Order.desc<T>(p: Projection<T>) -> Order {
+    Order { expr: p.slot.expr.clone(), dir: .Desc }
+}
+
+/// Order an arbitrary expression, such as an ordinal: `ORDER BY 2 DESC`.
+pub fn Order.by(move expr: Fragment, dir: OrderDir) -> Order {
+    Order { expr, dir }
+}
+
+/// Where `NULL` sorts.
+pub fn Order.nulls(move o: Order, n: NullsOrder) -> Order {
+    Order { nulls: .Some(n), ..o }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SetKind {
+    Union
+    Intersect
+    Except
+}
+
+/// One set operation applied to the query so far and `rhs`, left-associatively.
+pub struct SetLink {
+    pub kind: SetKind
+    /// `ALL` keeps duplicate rows.
+    pub all: bool = false
+    pub rhs: Query
+}
+
+/// A query, without a row type: what a subquery, a common table expression or a set operand holds.
+/// Build one with `Select` and `Select.into_query`.
+pub struct Query {
+    /// `WITH` entries, in the order they were added.
+    pub ctes: Vec<Cte> = []
+    /// The select list.
+    pub projections: Vec<Slot> = []
+    /// `FROM` items; more than one is a comma join.
+    pub from: Vec<Source> = []
+    pub joins: Vec<Join> = []
+    /// `WHERE`, already combined from every filter the caller added.
+    pub filter: Option<Fragment> = .None
+    pub group_by: Vec<Fragment> = []
+    pub having: Option<Fragment> = .None
+    pub order_by: Vec<Order> = []
+    /// Written into the SQL as a literal: the clause shape stays stable for prepared statements and
+    /// a page size is a build-time choice, not row data.
+    pub limit: Option<u64> = .None
+    pub offset: Option<u64> = .None
+    pub distinct: bool = false
+    /// Postgres `DISTINCT ON (…)`.
+    pub distinct_on: Vec<Fragment> = []
+    pub set_ops: Vec<SetLink> = []
+}

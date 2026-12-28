@@ -1,0 +1,273 @@
+namespace bf_select
+
+/// Render `q` for `dialect`: parameters become numbered placeholders and land in `binds` in SQL
+/// order.
+pub fn Query.render(q: Query, dialect: Dialect) -> Statement fails { Error } {
+    let c = Ctx { dialect, out: std.bytes.Bytes.new() }
+    c.query(q)?
+    c.finish()
+}
+
+/// Render one expression on its own, for a typed SQL escape hatch.
+pub fn Fragment.render(f: Fragment, dialect: Dialect) -> Statement fails { Error } {
+    let c = Ctx { dialect, out: std.bytes.Bytes.new() }
+    c.fragment(f)?
+    c.finish()
+}
+
+/// Rendering state: the text being assembled, and the parameters in the order they were emitted.
+priv struct Ctx {
+    dialect: Dialect
+    out: std.bytes.Bytes
+    binds: Vec<Bind> = []
+}
+
+priv fn Ctx.finish(move c: Ctx) -> Statement {
+    let binds = c.binds
+    Statement { sql: c.out.into_str_lossy(), binds }
+}
+
+priv fn Ctx.text(mut c: Ctx, s: str) {
+    c.out.push_str(s)
+}
+
+/// Emit one parameter as `$n` on Postgres or `?n` on SQLite, and record its value.
+priv fn Ctx.bind(mut c: Ctx, move b: Bind) {
+    c.text(if c.dialect is .Postgres { "$" } else { "?" })
+    c.out.push_u64(c.binds.len() + 1)
+    c.binds.push(b)
+}
+
+/// Validate and quote a dotted identifier. Every part is double-quoted, so letter case and reserved
+/// words survive exactly as written.
+priv fn Ctx.ident(mut c: Ctx, name: str) fails { Error } {
+    if !is_identifier(name) { fail Error.BadIdentifier { name: name.clone() } }
+    let head = true
+    for part in name.split(".") {
+        if !head { c.text(".") }
+        c.text("\"")
+        c.text(part)
+        c.text("\"")
+        head = false
+    }
+}
+
+priv fn Ctx.fragment(mut c: Ctx, f: Fragment) fails { Error } {
+    for ch in f.chunks {
+        match ch {
+            .Sql { text } => c.text(text)
+            .Ident { name } => c.ident(name)?
+            .Param { bind } => c.bind(bind.clone())
+            .Subquery { query, lead } => {
+                c.text(lead)
+                c.text("(")
+                c.query(query)?
+                c.text(")")
+            }
+        }
+    }
+}
+
+priv fn Ctx.query(mut c: Ctx, q: Query) fails { Error } {
+    c.ctes(q)?
+    if q.projections.is_empty() { fail Error.EmptySelectList }
+    if !q.joins.is_empty() && q.from.is_empty() { fail Error.JoinWithoutFrom }
+    c.core(q)?
+    let prev: Option<SetKind> = .None
+    for link in q.set_ops {
+        if prev is .Some(before) {
+            if set_precedence(link.kind) > set_precedence(before) {
+                fail Error.MixedSetPrecedence { earlier: before, later: link.kind }
+            }
+        }
+        c.text(" ")
+        c.text(set_keyword(link.kind))
+        if link.all { c.text(" ALL") }
+        if c.dialect is .Sqlite {
+            if link.all && !(link.kind is .Union) {
+                fail Error.UnsupportedClause { clause: "INTERSECT ALL / EXCEPT ALL", dialect: c.dialect }
+            }
+            // SQLite requires a simple SELECT here. Nest the operand to isolate its LIMIT and ORDER BY.
+            c.text(" SELECT * FROM (")
+        } else {
+            c.text(" (")
+        }
+        c.query(link.rhs)?
+        c.text(")")
+        prev = .Some(link.kind)
+    }
+    c.tail(q)?
+}
+
+priv fn Ctx.ctes(mut c: Ctx, q: Query) fails { Error } {
+    if q.ctes.is_empty() { return }
+    c.text("WITH ")
+    for cte in q.ctes {
+        if cte.recursive {
+            c.text("RECURSIVE ")
+            break
+        }
+    }
+    let head = true
+    for cte in q.ctes {
+        if !head { c.text(", ") }
+        c.ident(cte.name)?
+        if !cte.columns.is_empty() {
+            c.text(" (")
+            let first = true
+            for col in cte.columns {
+                if !first { c.text(", ") }
+                c.ident(col)?
+                first = false
+            }
+            c.text(")")
+        }
+        c.text(" AS (")
+        c.query(cte.query)?
+        c.text(")")
+        head = false
+    }
+    c.text(" ")
+}
+
+/// `SELECT` through `HAVING`: one operand of a possible set operation.
+priv fn Ctx.core(mut c: Ctx, q: Query) fails { Error } {
+    c.text("SELECT ")
+    if !q.distinct_on.is_empty() {
+        if c.dialect is .Sqlite {
+            fail Error.UnsupportedClause { clause: "DISTINCT ON", dialect: c.dialect }
+        }
+        c.text("DISTINCT ON (")
+        let outer = true
+        for expr in q.distinct_on {
+            if !outer { c.text(", ") }
+            c.fragment(expr)?
+            outer = false
+        }
+        c.text(") ")
+    } else if q.distinct {
+        c.text("DISTINCT ")
+    }
+    let head = true
+    for slot in q.projections {
+        if !head { c.text(", ") }
+        c.fragment(slot.expr)?
+        if slot.alias is .Some(alias) {
+            c.text(" AS ")
+            c.ident(alias)?
+        }
+        head = false
+    }
+    if !q.from.is_empty() {
+        c.text(" FROM ")
+        let first = true
+        for source in q.from {
+            if !first { c.text(", ") }
+            c.source(source)?
+            first = false
+        }
+    }
+    for j in q.joins {
+        if j.kind is .Cross {
+            if j.on is .Some(_) { fail Error.CrossJoinOnClause }
+            c.text(" CROSS JOIN ")
+            c.source(j.source)?
+        } else {
+            if j.on is .None { fail Error.MissingJoinCondition { kind: j.kind } }
+            c.text(" ")
+            c.text(join_keyword(j.kind))
+            c.text(" ")
+            c.source(j.source)?
+            if j.on is .Some(on) {
+                c.text(" ON ")
+                c.fragment(on)?
+            }
+        }
+    }
+    if q.filter is .Some(filter) {
+        c.text(" WHERE ")
+        c.fragment(filter)?
+    }
+    if !q.group_by.is_empty() {
+        c.text(" GROUP BY ")
+        let first = true
+        for expr in q.group_by {
+            if !first { c.text(", ") }
+            c.fragment(expr)?
+            first = false
+        }
+    }
+    if q.having is .Some(having) {
+        c.text(" HAVING ")
+        c.fragment(having)?
+    }
+}
+
+priv fn Ctx.source(mut c: Ctx, source: Source) fails { Error } {
+    match source {
+        .Table { name, alias } => {
+            c.ident(name)?
+            if alias is .Some(a) {
+                c.text(" AS ")
+                c.ident(a)?
+            }
+        }
+        .Derived { query, alias } => {
+            c.text("(")
+            c.query(query)?
+            c.text(") AS ")
+            c.ident(alias)?
+        }
+        .Expr { fragment } => c.fragment(fragment)?
+    }
+}
+
+/// `ORDER BY`, `LIMIT` and `OFFSET`, which follow the whole set operation.
+priv fn Ctx.tail(mut c: Ctx, q: Query) fails { Error } {
+    if !q.order_by.is_empty() {
+        c.text(" ORDER BY ")
+        let head = true
+        for o in q.order_by {
+            if !head { c.text(", ") }
+            c.fragment(o.expr)?
+            c.text(if o.dir is .Asc { " ASC" } else { " DESC" })
+            if o.nulls is .Some(nulls) {
+                c.text(if nulls is .First { " NULLS FIRST" } else { " NULLS LAST" })
+            }
+            head = false
+        }
+    }
+    if q.limit is .Some(n) {
+        c.text(" LIMIT ")
+        c.out.push_u64(n)
+    } else if q.offset is .Some(_) {
+        // Both databases need a LIMIT before OFFSET; ALL and -1 mean "no ceiling".
+        if c.dialect is .Postgres { c.text(" LIMIT ALL") } else { c.text(" LIMIT -1") }
+    }
+    if q.offset is .Some(n) {
+        c.text(" OFFSET ")
+        c.out.push_u64(n)
+    }
+}
+
+priv fn set_precedence(kind: SetKind) -> u64 {
+    if kind is .Intersect { 2 } else { 1 }
+}
+
+priv fn set_keyword(kind: SetKind) -> str {
+    match kind {
+        .Union => "UNION"
+        .Intersect => "INTERSECT"
+        .Except => "EXCEPT"
+    }
+}
+
+priv fn join_keyword(kind: JoinKind) -> str {
+    match kind {
+        .Inner => "INNER JOIN"
+        .Left => "LEFT JOIN"
+        .Right => "RIGHT JOIN"
+        .Full => "FULL JOIN"
+        .Cross => "CROSS JOIN"
+    }
+}

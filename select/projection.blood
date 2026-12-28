@@ -1,0 +1,150 @@
+namespace bf_select
+
+/// A projected value with the SQL that produces it: the untyped part of a `Projection`.
+pub struct Slot {
+    pub expr: Fragment
+    /// The output column name.
+    pub alias: Option<str> = .None
+    /// Whether this value can come back `NULL`.
+    pub nullability: Nullability = .NotNull
+}
+
+/// One typed projected value. `T` is the type the caller decodes: `nulled` and the aggregate
+/// helpers move it to `Option<T>`, so a left join or an empty group cannot be read as a
+/// non-nullable value by accident.
+pub struct Projection<T> {
+    pub slot: Slot
+}
+
+/// A select list whose row shape `Row` is known at compile time. `row1` … `row4` build one from
+/// typed projections; a single projection gives `Row` itself, and several give a tuple.
+pub struct Projections<Row> {
+    pub slots: Vec<Slot> = []
+}
+
+/// A column, named directly or as a path: `column<i64>("id")`, `column<i64>("users.id")`.
+pub fn column<T>(name: str) -> Projection<T> {
+    Projection<T> { slot: Slot { expr: Fragment.ident(name) } }
+}
+
+/// A qualified column: `qualified<i64>("u", "id")` is `"u"."id"`.
+pub fn qualified<T>(table: str, name: str) -> Projection<T> {
+    Projection<T> {
+        slot: Slot { expr: dotted(table, name) }
+    }
+}
+
+priv fn dotted(table: str, name: str) -> Fragment {
+    Fragment.empty()
+        .append(Fragment.ident(table))
+        .append(Fragment.sql("."))
+        .append(Fragment.ident(name))
+}
+
+/// An expression whose result type the caller asserts.
+pub fn as_projection<T>(move slot: Slot) -> Projection<T> {
+    Projection<T> { slot }
+}
+
+/// A raw expression whose result type the caller asserts.
+pub fn expr<T>(move fragment: Fragment) -> Projection<T> {
+    Projection<T> { slot: Slot { expr: fragment } }
+}
+
+/// Name the output column.
+pub fn Projection.aliased<T>(move p: Projection<T>, alias: str) -> Projection<T> {
+    p.slot.alias = .Some(alias.clone())
+    p
+}
+
+/// Widen to a nullable value, as the unmatched side of an outer join does.
+pub fn Projection.nulled<T>(move p: Projection<T>) -> Projection<Option<T>> {
+    p.slot.nullability = .Nullable
+    Projection<Option<T>> { slot: p.slot }
+}
+
+/// The expression, without its alias or nullability.
+pub fn Projection.fragment<T>(p: Projection<T>) -> Fragment {
+    p.slot.expr.clone()
+}
+
+pub fn Projection.is_nullable<T>(p: Projection<T>) -> bool {
+    p.slot.nullability is .Nullable
+}
+
+/// A select list of one projected value.
+pub fn row1<A>(a: Projection<A>) -> Projections<A> {
+    Projections<A> { slots: [a.slot.clone()] }
+}
+
+/// A select list of two, whose row is the pair `(A, B)`.
+pub fn row2<A, B>(a: Projection<A>, b: Projection<B>) -> Projections<(A, B)> {
+    Projections<(A, B)> { slots: [a.slot.clone(), b.slot.clone()] }
+}
+
+/// A select list of three, whose row is the triple `(A, B, C)`.
+pub fn row3<A, B, C>(a: Projection<A>, b: Projection<B>, c: Projection<C>) -> Projections<(A, B, C)> {
+    Projections<(A, B, C)> { slots: [a.slot.clone(), b.slot.clone(), c.slot.clone()] }
+}
+
+/// A select list of four, whose row is `(A, B, C, D)`.
+pub fn row4<A, B, C, D>(
+    a: Projection<A>,
+    b: Projection<B>,
+    c: Projection<C>,
+    d: Projection<D>
+) -> Projections<(A, B, C, D)> {
+    Projections<(A, B, C, D)> {
+        slots: [a.slot.clone(), b.slot.clone(), c.slot.clone(), d.slot.clone()]
+    }
+}
+
+/// `COUNT(*)`, which is always present.
+pub fn count_star() -> Projection<i64> {
+    Projection<i64> { slot: Slot { expr: Fragment.sql("COUNT(*)") } }
+}
+
+/// `COUNT(expr)`, which counts non-`NULL` values and is still always present.
+pub fn count<T>(p: Projection<T>) -> Projection<i64> {
+    Projection<i64> { slot: Slot { expr: wrap("COUNT(", p.slot.expr, ")") } }
+}
+
+/// `COUNT(DISTINCT expr)`.
+pub fn count_distinct<T>(p: Projection<T>) -> Projection<i64> {
+    Projection<i64> { slot: Slot { expr: wrap("COUNT(DISTINCT ", p.slot.expr, ")") } }
+}
+
+/// `SUM(expr)`: `NULL` when the group is empty or every value is `NULL`.
+pub fn sum<T>(p: Projection<T>) -> Projection<Option<T>> {
+    aggregate(wrap("SUM(", p.slot.expr, ")"))
+}
+
+/// `AVG(expr)`, which the databases return as a wider numeric type.
+pub fn avg<T>(p: Projection<T>) -> Projection<Option<f64>> {
+    aggregate(wrap("AVG(", p.slot.expr, ")"))
+}
+
+/// `MIN(expr)`.
+pub fn min<T>(p: Projection<T>) -> Projection<Option<T>> {
+    aggregate(wrap("MIN(", p.slot.expr, ")"))
+}
+
+/// `MAX(expr)`.
+pub fn max<T>(p: Projection<T>) -> Projection<Option<T>> {
+    aggregate(wrap("MAX(", p.slot.expr, ")"))
+}
+
+priv fn aggregate<T>(move expr: Fragment) -> Projection<Option<T>> {
+    Projection<Option<T>> { slot: Slot { expr, nullability: .Nullable } }
+}
+
+/// `open` + `inner` + `close`, keeping `inner` chunks, and therefore its parameters, in place.
+priv fn wrap(open: str, inner: Fragment, close: str) -> Fragment {
+    let out = Fragment.empty()
+    out.chunks.push(.Sql { text: open.clone() })
+    for ch in inner.chunks {
+        out.chunks.push(ch.clone())
+    }
+    out.chunks.push(.Sql { text: close.clone() })
+    out
+}

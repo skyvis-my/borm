@@ -1,0 +1,108 @@
+namespace bf_select
+
+test "a column is quoted, dotted paths stay separate" {
+    let a = Select.new(row1(column<i64>("id"))).from_table("users").render(.Postgres)?
+    assert a.sql == r#"SELECT "id" FROM "users""#
+    let b = Select.new(row1(column<i64>("public.users.id"))).from_table("users").render(.Sqlite)?
+    assert b.sql == r#"SELECT "public"."users"."id" FROM "users""#
+    let c = Select.new(row1(qualified<i64>("u", "id"))).from_aliased("users", "u").render(.Postgres)?
+    assert c.sql == r#"SELECT "u"."id" FROM "users" AS "u""#
+}
+
+test "an alias names the output column" {
+    let p = column<i64>("id").aliased("user_id")
+    let s = Select.new(row1(p)).from_table("users").render(.Postgres)?
+    assert s.sql == r#"SELECT "id" AS "user_id" FROM "users""#
+    assert s.binds.is_empty()
+}
+
+test "an alias that is not an identifier is refused" {
+    let bad = Select.new(row1(column<i64>("id").aliased("id; DROP TABLE x"))).from_table("users")
+    assert render_failure(bad, .Postgres)? == "id; DROP TABLE x"
+}
+
+test "the row shape follows the projections" {
+    let typed: Select<(i64, str, i64)> =
+        Select.new(row3(column<i64>("id"), column<str>("email"), count_star()))
+    let agg: Select<(i64, Option<i64>, Option<f64>, Option<str>)> = Select.new(
+        row4(count_star(), sum(column<i64>("score")), avg(column<i64>("score")), min(column<str>("name"))))
+    let outer: Select<Option<i64>> = Select.new(row1(column<i64>("b_id").nulled()))
+    assert agg.from_table("t").render(.Postgres)?.sql ==
+        r#"SELECT COUNT(*), SUM("score"), AVG("score"), MIN("name") FROM "t""#
+    assert typed.from_table("a").star(.None).render(.Sqlite)?.sql ==
+        r#"SELECT "id", "email", COUNT(*), * FROM "a""#
+    assert outer.from_table("x").render(.Postgres)?.sql == r#"SELECT "b_id" FROM "x""#
+}
+
+test "a star with a table qualifier is one identifier and a literal" {
+    let all: Select<str> = Select.dynamic([])
+    let s = all.from_aliased("users", "u").star(.Some("u")).render(.Postgres)?
+    assert s.sql == r#"SELECT "u".* FROM "users" AS "u""#
+}
+
+test "nulled keeps the SQL and widens the type" {
+    let raw = column<i64>("deleted_id")
+    let nulled = raw.clone().nulled()
+    assert raw.fragment().render(.Postgres)?.sql == nulled.fragment().render(.Postgres)?.sql
+    assert !raw.is_nullable()
+    assert nulled.is_nullable()
+    assert nulled.slot.alias is .None
+}
+
+test "aggregates keep or widen nullability" {
+    let score = column<i64>("score")
+    assert !count_star().is_nullable()
+    assert !count(score.clone()).is_nullable()
+    assert !count_distinct(score.clone()).is_nullable()
+    assert sum(score.clone()).is_nullable()
+    assert avg(score.clone()).is_nullable()
+    assert min(score.clone()).is_nullable()
+    assert max(score).is_nullable()
+    let s = Select.new(row1(count_distinct(column<str>("kind")))).from_table("t").render(.Sqlite)?
+    assert s.sql == r#"SELECT COUNT(DISTINCT "kind") FROM "t""#
+}
+
+test "parameters inside an aggregate keep their position" {
+    let scaled = expr<f64>(Fragment.sql("score * ").append(Fragment.param(Bind.F64(2.0))))
+    let s = Select.new(row2(count(scaled.clone()), sum(scaled)))
+        .from_table("runs")
+        .render(.Postgres)?
+    assert s.sql == r#"SELECT COUNT(score * $1), SUM(score * $2) FROM "runs""#
+    assert s.binds == [Bind.F64(2.0), Bind.F64(2.0)]
+}
+
+test "a dynamic select list renders like a typed one" {
+    let slots: Vec<Slot> = [column<i64>("id").slot.clone(), count_star().slot.clone()]
+    let dyn: Select<(i64, i64)> = Select.dynamic(slots)
+    let s = dyn.from_table("t").render(.Postgres)?
+    assert s.sql == r#"SELECT "id", COUNT(*) FROM "t""#
+}
+
+test "a projected value can be grouped and ordered on" {
+    let p = column<i64>("score")
+    let s = Select.new(row1(p.clone()))
+        .from_table("t")
+        .group(p.clone())
+        .order(Order.desc(p).nulls(.Last))
+        .render(.Postgres)?
+    assert s.sql == r#"SELECT "score" FROM "t" GROUP BY "score" ORDER BY "score" DESC NULLS LAST"#
+}
+
+test "an ordinal order by is a raw expression" {
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .order(Order.by(Fragment.sql("2"), .Desc))
+        .render(.Sqlite)?
+    assert s.sql == r#"SELECT "id" FROM "t" ORDER BY 2 DESC"#
+}
+
+/// The name a `BadIdentifier` refused, or an empty string if the query rendered.
+priv fn render_failure<Row>(s: Select<Row>, dialect: Dialect) -> str fails { Error } {
+    try {
+        s.render(dialect)?
+        ""
+    } catch {
+        Error.BadIdentifier { name } => name.clone()
+        _ => ?
+    }
+}

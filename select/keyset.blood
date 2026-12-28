@@ -1,0 +1,114 @@
+namespace bf_select
+
+/// One keyset ordering column: the expression and the direction it is compared in.
+pub struct SeekKey {
+    pub expr: Fragment
+    pub dir: OrderDir = .Asc
+}
+
+/// Order ascending, and seek past values below the cursor.
+pub fn SeekKey.asc<T>(p: Projection<T>) -> SeekKey {
+    SeekKey { expr: p.fragment() }
+}
+
+/// Order descending, and seek past values above the cursor.
+pub fn SeekKey.desc<T>(p: Projection<T>) -> SeekKey {
+    SeekKey { expr: p.fragment(), dir: .Desc }
+}
+
+/// Seek on an expression that is not in the select list.
+pub fn SeekKey.by(move expr: Fragment, dir: OrderDir) -> SeekKey {
+    SeekKey { expr, dir }
+}
+
+/// Keyset, or "seek", pagination: the page after `cursor`, ordered by `keys`.
+///
+/// An empty `cursor` is the first page: the ordering and the limit are applied, and no comparison
+/// is added.
+///
+/// Adds one `ORDER BY` entry per key, combines the cursor comparison into `WHERE`, and sets `LIMIT`
+/// to `page_size`. Cursor values become parameters. A `NULL` cursor value fails: a keyset
+/// comparison against `NULL` matches nothing, so it would silently end the walk.
+///
+/// Repeated keyset pages neither skip nor repeat rows the way `OFFSET` does when rows appear ahead
+/// of the cursor, and each comparison stays index-friendly.
+pub fn Select.seek<Row>(
+    move s: Select<Row>,
+    keys: Vec<SeekKey>,
+    cursor: Vec<Bind>,
+    page_size: u64
+) -> Select<Row> fails { Error } {
+    if keys.is_empty() { fail Error.MissingSeekKeys }
+    if !s.query.order_by.is_empty() || s.query.offset.is_some() { fail Error.ConflictingPagination }
+    if !cursor.is_empty() && keys.len() != cursor.len() {
+        fail Error.CursorLengthMismatch { keys: keys.len(), values: cursor.len() }
+    }
+    for i in 0..cursor.len() {
+        if cursor[i] is .Null { fail Error.NullCursorValue { index: i } }
+    }
+    if !cursor.is_empty() {
+        let predicate = seek_predicate(keys, cursor)
+        s.query.filter = conjoin(s.query.filter, predicate)
+    }
+    for k in keys {
+        s.query.order_by.push(Order { expr: k.expr.clone(), dir: k.dir })
+    }
+    s.query.limit = .Some(page_size)
+    s
+}
+
+priv fn seek_predicate(keys: Vec<SeekKey>, cursor: Vec<Bind>) -> Fragment {
+    if keys.len() == 1 {
+        return keys[0]
+            .expr
+            .clone()
+            .append(Fragment.sql(" ${dir_op(keys[0].dir)} "))
+            .append(Fragment.param(cursor[0].clone()))
+    }
+    if same_direction(keys) {
+        let columns: Vec<Fragment> = []
+        for k in keys {
+            columns.push(k.expr.clone())
+        }
+        let values: Vec<Fragment> = []
+        for b in cursor {
+            values.push(Fragment.param(b.clone()))
+        }
+        return Fragment.sql("(")
+            .append(join_fragments(", ", columns))
+            .append(Fragment.sql(") ${dir_op(keys[0].dir)} ("))
+            .append(join_fragments(", ", values))
+            .append(Fragment.sql(")"))
+    }
+    let branches: Vec<Fragment> = []
+    for i in 0..keys.len() {
+        let conjuncts: Vec<Fragment> = []
+        for j in 0..i {
+            conjuncts.push(cursor_equal(keys[j].expr.clone(), cursor[j].clone()))
+        }
+        conjuncts.push(cursor_compare(keys[i].expr.clone(), dir_op(keys[i].dir), cursor[i].clone()))
+        branches.push(all_of(conjuncts))
+    }
+    any_of(branches)
+}
+
+priv fn cursor_equal(move left: Fragment, move value: Bind) -> Fragment {
+    cursor_compare(left, "=", value)
+}
+
+priv fn cursor_compare(move left: Fragment, op: str, move value: Bind) -> Fragment {
+    left.append(Fragment.sql(" $op ")).append(Fragment.param(value))
+}
+
+priv fn dir_op(dir: OrderDir) -> str {
+    if dir is .Asc { ">" } else { "<" }
+}
+
+priv fn same_direction(keys: Vec<SeekKey>) -> bool {
+    if keys.len() <= 1 { return true }
+    let first = keys[0].dir
+    for k in keys {
+        if k.dir != first { return false }
+    }
+    true
+}

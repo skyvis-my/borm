@@ -1,0 +1,155 @@
+namespace bf_select
+
+/// One piece of expression SQL. Parameters and subqueries stay separate from literal text so a
+/// renderer can number placeholders in emission order.
+pub enum Chunk {
+    /// Literal SQL. Holds no placeholder: a parameter is a `Param` chunk.
+    Sql { text: str }
+    /// An identifier, validated and quoted when the statement is rendered.
+    Ident { name: str }
+    /// One query parameter.
+    Param { bind: Bind }
+    /// A parenthesised subquery, with the SQL that introduces it, such as `EXISTS `.
+    Subquery { query: Query, lead: str = "" }
+}
+
+/// A reusable piece of SQL plus its parameters — the unit a query accepts from the expressions
+/// layer, and what its clauses hold. Order is the order parameters appear in the SQL.
+pub struct Fragment {
+    pub chunks: Vec<Chunk> = []
+}
+
+/// Literal SQL, written verbatim into the statement. The escape hatch for syntax this package does
+/// not model; it must not contain a placeholder.
+pub fn Fragment.sql(text: str) -> Fragment {
+    Fragment { chunks: [.Sql { text: text.clone() }] }
+}
+
+/// One identifier, as a bare name or a dot-separated path such as `public.users.id`.
+pub fn Fragment.ident(name: str) -> Fragment {
+    Fragment { chunks: [.Ident { name: name.clone() }] }
+}
+
+/// One parameter.
+pub fn Fragment.param(move bind: Bind) -> Fragment {
+    Fragment { chunks: [.Param { bind }] }
+}
+
+/// A fragment with no SQL and no parameters.
+pub fn Fragment.empty() -> Fragment { Fragment {} }
+
+/// A fragment holding one chunk.
+pub fn Fragment.of(move chunk: Chunk) -> Fragment {
+    Fragment { chunks: [chunk] }
+}
+
+/// A scalar subquery: `(SELECT …)`.
+pub fn Fragment.scalar(move q: Query) -> Fragment {
+    Fragment { chunks: [.Subquery { query: q }] }
+}
+
+/// `EXISTS (SELECT …)`.
+pub fn Fragment.exists(move q: Query) -> Fragment {
+    Fragment { chunks: [.Subquery { query: q, lead: "EXISTS " }] }
+}
+
+/// `NOT EXISTS (SELECT …)`, which `negate` would otherwise spell as `NOT (EXISTS …)`.
+pub fn Fragment.not_exists(move q: Query) -> Fragment {
+    Fragment { chunks: [.Subquery { query: q, lead: "NOT EXISTS " }] }
+}
+
+pub fn Fragment.is_empty(f: Fragment) -> bool { f.chunks.is_empty() }
+
+/// How many parameters the fragment carries.
+pub fn Fragment.param_count(f: Fragment) -> u64 {
+    let n = 0
+    for ch in f.chunks {
+        if ch is .Param { n += 1 }
+    }
+    n
+}
+
+/// `f` followed by `other`.
+pub fn Fragment.append(move f: Fragment, other: Fragment) -> Fragment {
+    for ch in other.chunks {
+        f.chunks.push(ch.clone())
+    }
+    f
+}
+
+/// `parts`, with `sep` between each two. Empty parts are skipped, so an absent dynamic filter
+/// cannot leave a dangling separator.
+pub fn join_fragments(sep: str, parts: Vec<Fragment>) -> Fragment {
+    let out = Fragment.empty()
+    for p in parts {
+        if p.is_empty() { continue }
+        if !out.chunks.is_empty() { out.chunks.push(.Sql { text: sep.clone() }) }
+        for ch in p.chunks {
+            out.chunks.push(ch.clone())
+        }
+    }
+    out
+}
+
+/// `sql` with each `?` marker replaced, in order, by the next bind. Write a literal question mark
+/// as `??`.
+///
+/// This is the interop path for a predicate that arrives as a SQL string plus a bind list. The
+/// markers are unnumbered on purpose: numbering is the renderer's job, because the same fragment
+/// can land at different positions in different statements.
+pub fn Fragment.from_sql(sql: str, move binds: Vec<Bind>) -> Fragment fails { Error } {
+    let out = Fragment.empty()
+    let next: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < sql.len() {
+        if sql.byte(i) != '?' {
+            i += 1
+            continue
+        }
+        if start < i { out.push_text(sql[start..i].clone()) }
+        if i + 1 < sql.len() && sql.byte(i + 1) == '?' {
+            out.chunks.push(.Sql { text: "?" })
+            i += 2
+            start = i
+            continue
+        }
+        if next >= binds.len() { fail marker_error(sql, binds.len()) }
+        out.chunks.push(.Param { bind: binds[next].clone() })
+        next += 1
+        i += 1
+        start = i
+    }
+    if start < sql.len() { out.push_text(sql[start..].clone()) }
+    if next != binds.len() { fail marker_error(sql, binds.len()) }
+    out
+}
+
+priv fn marker_error(sql: str, binds: u64) -> Error {
+    Error.BindCountMismatch { params: count_markers(sql), binds }
+}
+
+/// How many unescaped `?` markers `sql` holds.
+priv fn count_markers(sql: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < sql.len() {
+        if sql.byte(i) != '?' {
+            i += 1
+            continue
+        }
+        if i + 1 < sql.len() && sql.byte(i + 1) == '?' {
+            i += 2
+        } else {
+            n += 1
+            i += 1
+        }
+    }
+    n
+}
+
+/// Append literal text, ignoring an empty run.
+priv fn Fragment.push_text(mut f: Fragment, move text: str) {
+    if text.is_empty() { return }
+    f.chunks.push(.Sql { text })
+}
