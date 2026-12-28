@@ -33,7 +33,7 @@ pages.forEach((p,i)=>{
  entries.push(entry);
  for(const el of p.children){
   if(el.tagName==='H2'){
-   el.id=p.id+'--'+el.textContent.toLowerCase().replace(/[^a-z0-9]+/g,'-');
+   el.id ||= p.id+'--'+el.textContent.toLowerCase().replace(/[^a-z0-9]+/g,'-');
    entry={title,heading:el.textContent,hash:'#'+el.id,text:''};entries.push(entry);
    const anchor=link(entry.hash,'#');anchor.setAttribute('aria-label','Link to '+entry.heading);el.append(anchor)
   }else entry.text+=' '+el.textContent;
@@ -41,7 +41,7 @@ pages.forEach((p,i)=>{
 });
 entries.unshift({title:'Quickstart',heading:'Run Blood in your browser',hash:'#playground',text:'Blood code compiler SQL editor SQLite WebAssembly playground WASM demo projects'});
 // Keep the guide plain text and mark identifiers without inserting guide HTML.
-for(const p of all('article p')){
+for(const p of all('article:not(.reference) p')){
  const tokens=p.textContent.split(/(\b(?:make [a-z][\w-]*|[a-z][\w-]*\/[\w./-]*[\w]|[A-Za-z_]\w*(?:\.\w+)+|bf_\w+)\b|--[a-z][\w-]*)/g);
  p.replaceChildren(...tokens.map((text,i)=>{
   if(i%2===0)return text;
@@ -49,7 +49,6 @@ for(const p of all('article p')){
  }))
 }
 first.querySelector('p').after($('#demo').content.cloneNode(true));
-for(const el of all('.sample code'))el.innerHTML=highlight(el.textContent,el.closest('.sample').querySelector('.cap').firstChild.textContent);
 function menu(open){$('#sidebar').classList.toggle('open',open);$('#menu').setAttribute('aria-expanded',open);if(open)$('#sidebar [aria-current]').focus()}
 $('#menu').onclick=()=>menu(!$('#sidebar').classList.contains('open'));
 let active;
@@ -63,16 +62,25 @@ function show(){
  if(['benchmarks','toolkit','start','workloads','method'].includes(hash)){location.replace('overview.html#'+hash);return}
  if(hash==='content'&&active){window.scrollTo(0,0);$('#content').focus();return}
  const p=pages.find(p=>p.id===hash.split('--')[0])||first,i=pages.indexOf(p);
+ if(!p.dataset.highlighted){
+  for(const el of p.querySelectorAll('.sample code')){
+   el.innerHTML=highlight(el.textContent,el.closest('.sample').querySelector('.cap').firstChild.textContent);
+  }
+  p.dataset.highlighted='true';
+ }
  active=p;pages.forEach(a=>a.hidden=a!==p);
  guides.forEach((a,j)=>{if(i===j)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
  document.title=guides[i].textContent+' · Borm Docs';
  let h=guides[i];while(h&&h.tagName!=='H3')h=h.previousElementSibling;
  $('#category').textContent=h?.textContent||'Guides';
- $('#toc').replaceChildren(...Array.from(p.querySelectorAll('h2'),h=>link('#'+h.id,h.firstChild.textContent)));
+ $('#toc').replaceChildren(...Array.from(p.querySelectorAll('h2'),h=>link('#'+h.id,h.textContent.replace(/#$/, ''))));
  const pager=$('.pager');pager.replaceChildren();
  if(i)pager.append(link(guides[i-1].hash,'← '+guides[i-1].textContent));
  if(i+1<pages.length)pager.append(link(guides[i+1].hash,guides[i+1].textContent+' →'));
  menu(false);
+ const rail=$('#sidebar'), item=guides[i];
+ if(item.offsetTop<rail.scrollTop || item.offsetTop+item.offsetHeight>rail.scrollTop+rail.clientHeight)
+  rail.scrollTop=item.offsetTop-rail.clientHeight/2;
  const target=document.getElementById(hash);
  if(target&&target!==p&&p.contains(target))target.scrollIntoView();else window.scrollTo(0,0);
  currentHeading()
@@ -81,7 +89,7 @@ window.addEventListener('hashchange',show);window.addEventListener('scroll',curr
 const search=$('#search'),results=$('#matches'),modal=$('dialog');
 function matches(){
  const q=search.value.trim(),list=q?rankDocs(q,entries):entries.filter(e=>!e.heading);
- results.replaceChildren(...list.slice(0,18).map(e=>link(e.hash,e.title+(e.heading?'  /  '+e.heading:''))));
+ results.replaceChildren(...(q ? list.slice(0,18) : list).map(e=>link(e.hash,e.title+(e.heading?'  /  '+e.heading:''))));
  $('#found').textContent=results.childElementCount+' matches';
  if(!results.childElementCount)results.textContent='No matching guides'
 }

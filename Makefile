@@ -182,7 +182,8 @@ parity-tests: toolchain
 site: toolchain
 	mkdir -p build/site
 	blood build flow_site.main -o build/flow-site
-	./build/flow-site >build/site/guides.html
+	./build/flow-site >build/guide-shell.html
+	python3 site/reference.py <build/guide-shell.html >build/site/guides.html
 	cp site/home.html build/site/index.html
 	cp site/home.css site/home.js build/site/
 	./build/flow-site overview >build/site/overview.html

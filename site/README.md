@@ -1,6 +1,6 @@
 # Building the website
 
-Run `make site` from the checkout root with Blood 0.0.25 and `wasm-ld` on PATH.
+Run `make site` from the checkout root with Python 3.9+, Pandoc 3.8+, Blood 0.0.25 and `wasm-ld` on PATH.
 Serve `build/site/` over HTTP. Open the root for the homepage, `guides.html` for the [guides](guide.txt) and
 the Blood and SQL editors, or `overview.html` for the animated overview and benchmarks.
 The older `docs/` URLs redirect to the corresponding guide.
@@ -24,3 +24,12 @@ Verify the headline figures when replacing the reports.
 GitHub Pages serves [Borm](https://skyvis-my.github.io/borm/) from the root of
 the `gh-pages` branch of [skyvis-my/borm](https://github.com/skyvis-my/borm).
 Publish only the static output of a clean `make site` build and `.nojekyll`.
+
+## Update the docs
+
+Edit [guide.txt](guide.txt) for tutorials. For reference pages, edit the package
+README or Markdown guide listed in [reference.py](reference.py). The build
+renders these files with Pandoc, checks internal links and adds the references
+to the same search index and navigation as the tutorials. Keep existing slugs
+stable when changing titles. Add a related link from the relevant tutorial
+when registering a page. Run `make site` and check the resulting deep link.
