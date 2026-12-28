@@ -1,5 +1,5 @@
 .PHONY: check native compat
-check: native oracle
+check: native oracle catalog
 	tools/negative
 
 native:
@@ -12,7 +12,14 @@ native:
 
 compat:
 	tools/compat
+	tools/compat-catalog
 
 .PHONY: oracle
 oracle:
 	tools/with-postgres python3 tools/oracle.py
+
+.PHONY: catalog
+catalog:
+	mkdir -p build
+	blood build catalog.main -o build/catalog
+	tools/with-postgres --tcp tools/catalog

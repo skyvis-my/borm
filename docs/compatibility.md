@@ -47,3 +47,11 @@ and PostgreSQL index spelling. The behavior probes run both variants.
 - [Blood](https://github.com/anomalyco/blood) and [workers-rs](https://github.com/cloudflare/workers-rs) inform native capability boundaries and the asynchronous host interface.
 - [sqlc](https://github.com/sqlc-dev/sqlc), [SQLx](https://github.com/launchbadge/sqlx) and [Diesel](https://github.com/diesel-rs/diesel) inform ahead-of-time query generation, offline checks and typed projections.
 - [Kysely](https://github.com/kysely-org/kysely) motivates explicit SQL escape hatches. [Atlas](https://github.com/ariga/atlas) separates schema comparison from versioned execution. [pgx](https://github.com/jackc/pgx) distinguishes physical connections from pools.
+
+## PostgreSQL compiler probe
+
+On macOS arm64 with PostgreSQL 14.25, both Blood 0.0.23 and 0.0.25
+resolved their corresponding six first-party dependencies, checked and linted
+the same source, built the native catalog example and returned the expected row
+over a local SCRAM-authenticated connection. This exercises `@derive(sql.Row,
+std.Json)`, nullable decoding and the pool. It measures no latency overhead.
