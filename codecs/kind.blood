@@ -1,0 +1,395 @@
+namespace bf_codecs
+
+/// How one value is carried on the wire.
+///
+/// PostgreSQL's extended query protocol picks a format per parameter and per result column:
+/// `Text` (the human-readable representation) or `Binary` (the type's internal send/receive
+/// layout). Codecs here accept both wherever the layout is defined and report [`Why.Format`]
+/// precisely where they do not.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Format {
+    Text
+    Binary
+}
+
+/// `0` for text and `1` for binary: the value the protocol puts in `Parse`/`Bind`.
+pub fn Format.wire(f: Format) -> i16 {
+    match f {
+        Format.Text => 0
+        Format.Binary => 1
+    }
+}
+
+/// Read a wire format back, refusing anything but `0` and `1`.
+pub fn Format.of_wire(v: i16) -> Option<Format> {
+    match v {
+        0 => .Some(Format.Text)
+        1 => .Some(Format.Binary)
+        _ => .None
+    }
+}
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        Format.Text => "text"
+        Format.Binary => "binary"
+    }
+}
+
+/// The logical type a codec reads or writes.
+///
+/// A `Kind` is what a [`Spec`] expects at one position; [`Kind.accepts`] maps it to the
+/// PostgreSQL type OIDs these codecs can read.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    /// Read the payload as-is: any OID, any format, `NULL` allowed.
+    Any
+    Bool
+    Int16
+    Int32
+    Int64
+    /// `oid`, and the other unsigned 32-bit identifier types.
+    Oid
+    Float32
+    Float64
+    /// `numeric`: an exact decimal in [`decimal.Decimal`] range.
+    Numeric
+    /// `text`, `varchar`, `bpchar`, `name`, `unknown`.
+    Text
+    /// `bytea`.
+    Blob
+    Uuid
+    Date
+    /// `timestamp without time zone`.
+    Timestamp
+    /// `timestamp with time zone`.
+    Timestamptz
+    /// `time without time zone`.
+    Time
+    /// `time with time zone`.
+    Timetz
+    Interval
+    /// `json`: its binary layout is the text, so `Binary` carries the caller's own spacing.
+    Json
+    /// `jsonb`: the text in `Text`, a version byte and the normalised text in `Binary`.
+    Jsonb
+    /// A user-defined enum label. Pair it with `Spec.oid` to pin the concrete type.
+    Enum
+    /// An array of any other kind, including a multidimensional one.
+    Array
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        Kind.Any => "any"
+        Kind.Bool => "bool"
+        Kind.Int16 => "int2"
+        Kind.Int32 => "int4"
+        Kind.Int64 => "int8"
+        Kind.Oid => "oid"
+        Kind.Float32 => "float4"
+        Kind.Float64 => "float8"
+        Kind.Numeric => "numeric"
+        Kind.Text => "text"
+        Kind.Blob => "bytea"
+        Kind.Uuid => "uuid"
+        Kind.Date => "date"
+        Kind.Timestamp => "timestamp"
+        Kind.Timestamptz => "timestamptz"
+        Kind.Time => "time"
+        Kind.Timetz => "timetz"
+        Kind.Interval => "interval"
+        Kind.Json => "json"
+        Kind.Jsonb => "jsonb"
+        Kind.Enum => "enum"
+        Kind.Array => "array"
+    }
+}
+
+/// Whether a result column of this kind can be read here in `Binary` format.
+///
+/// Every kind has a layout measured against PostgreSQL 17, 18 and 19, including `json`, whose
+/// binary payload is the stored text, and `jsonb`, whose binary payload is a version byte and the
+/// normalised text. A kind whose binary layout was not measured has to be added here answering
+/// `false`, so the driver falls back to text instead of decoding the wrong bytes.
+pub fn Kind.reads_binary(k: Kind) -> bool {
+    match k {
+        Kind.Any => true
+        Kind.Json => true
+        Kind.Jsonb => true
+        Kind.Enum => true
+        Kind.Array => true
+        _ => true
+    }
+}
+
+/// Whether a parameter of this kind can be sent here in `Binary` format.
+///
+/// `false` would mean the text layout is used instead, which PostgreSQL accepts for every type, and
+/// asking for binary anyway would report [`Why.Format`] rather than write wrong bytes. Nothing here
+/// needs that fallback: `json` sends its text and `jsonb` prefixes the version byte, which is what
+/// `jsonb_send` puts on the wire.
+pub fn Kind.sends_binary(k: Kind) -> bool {
+    match k {
+        Kind.Any => true
+        Kind.Json => true
+        Kind.Jsonb => true
+        _ => true
+    }
+}
+
+/// The OID a value of this kind carries when the caller does not name one.
+pub fn Kind.oid(k: Kind) -> Option<u32> {
+    match k {
+        Kind.Bool => .Some(OID_BOOL)
+        Kind.Int16 => .Some(OID_INT2)
+        Kind.Int32 => .Some(OID_INT4)
+        Kind.Int64 => .Some(OID_INT8)
+        Kind.Oid => .Some(OID_OID)
+        Kind.Float32 => .Some(OID_FLOAT4)
+        Kind.Float64 => .Some(OID_FLOAT8)
+        Kind.Numeric => .Some(OID_NUMERIC)
+        Kind.Text => .Some(OID_TEXT)
+        Kind.Blob => .Some(OID_BYTEA)
+        Kind.Uuid => .Some(OID_UUID)
+        Kind.Date => .Some(OID_DATE)
+        Kind.Timestamp => .Some(OID_TIMESTAMP)
+        Kind.Timestamptz => .Some(OID_TIMESTAMPTZ)
+        Kind.Time => .Some(OID_TIME)
+        Kind.Timetz => .Some(OID_TIMETZ)
+        Kind.Interval => .Some(OID_INTERVAL)
+        Kind.Json => .Some(OID_JSON)
+        Kind.Jsonb => .Some(OID_JSONB)
+        _ => .None
+    }
+}
+
+/// The kind a built-in OID names, or `.None` for a type these codecs do not name.
+pub fn oid_kind(oid: u32) -> Option<Kind> {
+    match oid {
+        OID_BOOL => .Some(Kind.Bool)
+        OID_INT2 => .Some(Kind.Int16)
+        OID_INT4 => .Some(Kind.Int32)
+        OID_INT8 => .Some(Kind.Int64)
+        OID_OID | OID_XID | OID_CID => .Some(Kind.Oid)
+        OID_FLOAT4 => .Some(Kind.Float32)
+        OID_FLOAT8 => .Some(Kind.Float64)
+        OID_NUMERIC => .Some(Kind.Numeric)
+        OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_UNKNOWN => .Some(Kind.Text)
+        OID_BYTEA => .Some(Kind.Blob)
+        OID_UUID => .Some(Kind.Uuid)
+        OID_DATE => .Some(Kind.Date)
+        OID_TIMESTAMP => .Some(Kind.Timestamp)
+        OID_TIMESTAMPTZ => .Some(Kind.Timestamptz)
+        OID_TIME => .Some(Kind.Time)
+        OID_TIMETZ => .Some(Kind.Timetz)
+        OID_INTERVAL => .Some(Kind.Interval)
+        OID_JSON => .Some(Kind.Json)
+        OID_JSONB => .Some(Kind.Jsonb)
+        _ => .None
+    }
+}
+
+/// The element OID behind a known array OID.
+pub fn array_elem(oid: u32) -> Option<u32> {
+    match oid {
+        OID_BOOL_ARRAY => .Some(OID_BOOL)
+        OID_BYTEA_ARRAY => .Some(OID_BYTEA)
+        OID_NAME_ARRAY => .Some(OID_NAME)
+        OID_INT2_ARRAY => .Some(OID_INT2)
+        OID_INT4_ARRAY => .Some(OID_INT4)
+        OID_INT8_ARRAY => .Some(OID_INT8)
+        OID_OID_ARRAY => .Some(OID_OID)
+        OID_TEXT_ARRAY => .Some(OID_TEXT)
+        OID_VARCHAR_ARRAY => .Some(OID_VARCHAR)
+        OID_BPCHAR_ARRAY => .Some(OID_BPCHAR)
+        OID_FLOAT4_ARRAY => .Some(OID_FLOAT4)
+        OID_FLOAT8_ARRAY => .Some(OID_FLOAT8)
+        OID_NUMERIC_ARRAY => .Some(OID_NUMERIC)
+        OID_UUID_ARRAY => .Some(OID_UUID)
+        OID_DATE_ARRAY => .Some(OID_DATE)
+        OID_TIME_ARRAY => .Some(OID_TIME)
+        OID_TIMESTAMP_ARRAY => .Some(OID_TIMESTAMP)
+        OID_TIMESTAMPTZ_ARRAY => .Some(OID_TIMESTAMPTZ)
+        OID_INTERVAL_ARRAY => .Some(OID_INTERVAL)
+        OID_JSON_ARRAY => .Some(OID_JSON)
+        OID_JSONB_ARRAY => .Some(OID_JSONB)
+        _ => .None
+    }
+}
+
+/// The array OID for a known element OID.
+pub fn elem_array(oid: u32) -> Option<u32> {
+    match oid {
+        OID_BOOL => .Some(OID_BOOL_ARRAY)
+        OID_BYTEA => .Some(OID_BYTEA_ARRAY)
+        OID_NAME => .Some(OID_NAME_ARRAY)
+        OID_INT2 => .Some(OID_INT2_ARRAY)
+        OID_INT4 => .Some(OID_INT4_ARRAY)
+        OID_INT8 => .Some(OID_INT8_ARRAY)
+        OID_OID => .Some(OID_OID_ARRAY)
+        OID_TEXT => .Some(OID_TEXT_ARRAY)
+        OID_VARCHAR => .Some(OID_VARCHAR_ARRAY)
+        OID_BPCHAR => .Some(OID_BPCHAR_ARRAY)
+        OID_FLOAT4 => .Some(OID_FLOAT4_ARRAY)
+        OID_FLOAT8 => .Some(OID_FLOAT8_ARRAY)
+        OID_NUMERIC => .Some(OID_NUMERIC_ARRAY)
+        OID_UUID => .Some(OID_UUID_ARRAY)
+        OID_DATE => .Some(OID_DATE_ARRAY)
+        OID_TIME => .Some(OID_TIME_ARRAY)
+        OID_TIMESTAMP => .Some(OID_TIMESTAMP_ARRAY)
+        OID_TIMESTAMPTZ => .Some(OID_TIMESTAMPTZ_ARRAY)
+        OID_INTERVAL => .Some(OID_INTERVAL_ARRAY)
+        OID_JSON => .Some(OID_JSON_ARRAY)
+        OID_JSONB => .Some(OID_JSONB_ARRAY)
+        _ => .None
+    }
+}
+
+/// Whether a cell with this OID carries the type `k` names.
+///
+/// [`Kind.Any`] takes anything, and an array kind takes any array: the element OID is checked
+/// where the array is read, so a plan can say "array here" without naming the element.
+pub fn Kind.accepts(k: Kind, oid: u32) -> bool {
+    match k {
+        Kind.Any => true
+        Kind.Array => array_elem(oid).is_some() || oid >= OID_FIRST_USER_TYPE
+        Kind.Enum => oid >= OID_FIRST_USER_TYPE
+        Kind.Text => oid is OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_UNKNOWN
+        Kind.Oid => oid is OID_OID | OID_XID | OID_CID
+        _ => match oid_kind(oid) {
+            .Some(got) => got == k
+            .None => false
+        }
+    }
+}
+
+/// The name PostgreSQL gives an OID, or `""` when it is one these codecs do not name.
+pub fn oid_name(oid: u32) -> str {
+    match oid {
+        OID_BOOL => "bool"
+        OID_BYTEA => "bytea"
+        OID_NAME => "name"
+        OID_INT8 => "int8"
+        OID_INT2 => "int2"
+        OID_INT4 => "int4"
+        OID_TEXT => "text"
+        OID_OID => "oid"
+        OID_XID => "xid"
+        OID_CID => "cid"
+        OID_JSON => "json"
+        OID_XML => "xml"
+        OID_INET => "inet"
+        OID_CIDR => "cidr"
+        OID_MACADDR => "macaddr"
+        OID_MONEY => "money"
+        OID_FLOAT4 => "float4"
+        OID_FLOAT8 => "float8"
+        OID_UNKNOWN => "unknown"
+        OID_BPCHAR => "bpchar"
+        OID_VARCHAR => "varchar"
+        OID_DATE => "date"
+        OID_TIME => "time"
+        OID_TIMESTAMP => "timestamp"
+        OID_TIMESTAMPTZ => "timestamptz"
+        OID_INTERVAL => "interval"
+        OID_TIMETZ => "timetz"
+        OID_NUMERIC => "numeric"
+        OID_UUID => "uuid"
+        OID_JSONB => "jsonb"
+        OID_RECORD => "record"
+        OID_BOOL_ARRAY => "_bool"
+        OID_BYTEA_ARRAY => "_bytea"
+        OID_NAME_ARRAY => "_name"
+        OID_INT2_ARRAY => "_int2"
+        OID_INT4_ARRAY => "_int4"
+        OID_INT8_ARRAY => "_int8"
+        OID_OID_ARRAY => "_oid"
+        OID_TEXT_ARRAY => "_text"
+        OID_VARCHAR_ARRAY => "_varchar"
+        OID_BPCHAR_ARRAY => "_bpchar"
+        OID_FLOAT4_ARRAY => "_float4"
+        OID_FLOAT8_ARRAY => "_float8"
+        OID_NUMERIC_ARRAY => "_numeric"
+        OID_UUID_ARRAY => "_uuid"
+        OID_DATE_ARRAY => "_date"
+        OID_TIME_ARRAY => "_time"
+        OID_TIMESTAMP_ARRAY => "_timestamp"
+        OID_TIMESTAMPTZ_ARRAY => "_timestamptz"
+        OID_INTERVAL_ARRAY => "_interval"
+        OID_TIMETZ_ARRAY => "_timetz"
+        OID_JSON_ARRAY => "_json"
+        OID_JSONB_ARRAY => "_jsonb"
+        _ => ""
+    }
+}
+
+/// How to say an OID in a diagnostic: `int4 (23)`, or just the number when it is unnamed.
+pub fn oid_label(oid: u32) -> str {
+    let name = oid_name(oid)
+    if name.is_empty() {
+        "$oid"
+    } else {
+        "$name ($oid)"
+    }
+}
+
+pub const OID_BOOL: u32 = 16
+pub const OID_BYTEA: u32 = 17
+pub const OID_NAME: u32 = 19
+pub const OID_INT8: u32 = 20
+pub const OID_INT2: u32 = 21
+pub const OID_INT4: u32 = 23
+pub const OID_TEXT: u32 = 25
+pub const OID_OID: u32 = 26
+pub const OID_XID: u32 = 28
+pub const OID_CID: u32 = 29
+pub const OID_JSON: u32 = 114
+pub const OID_XML: u32 = 142
+pub const OID_FLOAT4: u32 = 700
+pub const OID_FLOAT8: u32 = 701
+pub const OID_UNKNOWN: u32 = 705
+pub const OID_CIDR: u32 = 650
+pub const OID_MONEY: u32 = 790
+pub const OID_INET: u32 = 869
+pub const OID_MACADDR: u32 = 829
+pub const OID_BPCHAR: u32 = 1042
+pub const OID_VARCHAR: u32 = 1043
+pub const OID_DATE: u32 = 1082
+pub const OID_TIME: u32 = 1083
+pub const OID_TIMESTAMP: u32 = 1114
+pub const OID_TIMESTAMPTZ: u32 = 1184
+pub const OID_INTERVAL: u32 = 1186
+pub const OID_TIMETZ: u32 = 1266
+pub const OID_NUMERIC: u32 = 1700
+pub const OID_UUID: u32 = 2950
+pub const OID_JSONB: u32 = 3802
+pub const OID_RECORD: u32 = 2249
+pub const OID_BOOL_ARRAY: u32 = 1000
+pub const OID_BYTEA_ARRAY: u32 = 1001
+pub const OID_NAME_ARRAY: u32 = 1003
+pub const OID_INT2_ARRAY: u32 = 1005
+pub const OID_INT4_ARRAY: u32 = 1007
+pub const OID_TEXT_ARRAY: u32 = 1009
+pub const OID_VARCHAR_ARRAY: u32 = 1015
+pub const OID_BPCHAR_ARRAY: u32 = 1014
+pub const OID_INT8_ARRAY: u32 = 1016
+pub const OID_FLOAT4_ARRAY: u32 = 1021
+pub const OID_FLOAT8_ARRAY: u32 = 1022
+pub const OID_OID_ARRAY: u32 = 1028
+pub const OID_MACADDR_ARRAY: u32 = 1040
+pub const OID_INET_ARRAY: u32 = 1041
+pub const OID_DATE_ARRAY: u32 = 1182
+pub const OID_TIME_ARRAY: u32 = 1183
+pub const OID_TIMESTAMP_ARRAY: u32 = 1115
+pub const OID_TIMESTAMPTZ_ARRAY: u32 = 1185
+pub const OID_INTERVAL_ARRAY: u32 = 1187
+pub const OID_NUMERIC_ARRAY: u32 = 1231
+pub const OID_TIMETZ_ARRAY: u32 = 1270
+pub const OID_JSON_ARRAY: u32 = 199
+pub const OID_UUID_ARRAY: u32 = 2951
+pub const OID_JSONB_ARRAY: u32 = 3807
+
+/// OIDs at or above this come from `CREATE TYPE`, so an enum or domain can carry any of them.
+/// A plan pins the exact value in [`Spec.oid`] when it matters.
+pub const OID_FIRST_USER_TYPE: u32 = 16384

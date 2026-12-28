@@ -1,0 +1,135 @@
+namespace bf_codecs
+
+test "num text keeps the scale the server printed" {
+    assert numeric_text(bytes_of("1.10"), Format.Text)? == "1.10"
+    assert numeric_text(bytes_of("0.00"), Format.Text)? == "0.00"
+    assert numeric_text(bytes_of("-0.000001"), Format.Text)? == "-0.000001"
+    assert numeric_text(bytes_of("123456789012345678901234567890.12345"), Format.Text)? == "123456789012345678901234567890.12345"
+    assert numeric_text(bytes_of("NaN"), Format.Text)? == "NaN"
+    assert numeric_text(bytes_of("Infinity"), Format.Text)? == "Infinity"
+    assert numeric_text(bytes_of("-Infinity"), Format.Text)? == "-Infinity"
+}
+
+test "num binary header builds the text" {
+    assert numeric_text([0, 1, 0, 0, 0, 0, 0, 1, 0, 1], Format.Binary)? == "1.0"
+    assert numeric_text([0, 1, 0xFF, 0xFF, 0, 0, 0, 1, 0x03, 0xE8], Format.Binary)? == "0.1"
+    assert numeric_text([0, 1, 0, 0, 0, 0, 0, 0, 0, 1], Format.Binary)? == "1"
+    assert numeric_text([0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0x03, 0xE8], Format.Binary)? == "1.1"
+    assert numeric_text([0, 2, 0, 0, 0x40, 0, 0, 1, 0, 1, 0x13, 0x88], Format.Binary)? == "-1.5"
+    assert numeric_text([0, 1, 0, 1, 0, 0, 0, 0, 0, 100], Format.Binary)? == "1000000"
+    assert numeric_text([0, 3, 0, 1, 0, 0, 0, 1, 0x04, 0xD2, 0x16, 0x2E, 0x23, 0x28], Format.Binary)? == "12345678.9"
+    assert numeric_text([0, 1, 0, 0, 0, 0, 0, 2, 0, 5], Format.Binary)? == "5.00"
+    assert numeric_text([0, 1, 0xFF, 0xFE, 0, 0, 0, 6, 0, 100], Format.Binary)? == "0.000001"
+    assert numeric_text([0, 0, 0, 0, 0, 0, 0, 0], Format.Binary)? == "0"
+    assert numeric_text([0, 0, 0, 0, 0, 0, 0, 2], Format.Binary)? == "0.00"
+}
+
+test "num binary specials read as the text a server prints" {
+    assert numeric_text([0, 0, 0, 0, 0xC0, 0, 0, 0], Format.Binary)? == "NaN"
+    assert numeric_text([0, 0, 0, 0, 0xD0, 0, 0, 0], Format.Binary)? == "Infinity"
+    assert numeric_text([0, 0, 0, 0, 0xF0, 0, 0, 0], Format.Binary)? == "-Infinity"
+    assert numeric_text([0, 0, 0, 0, 0xC0, 0, 0, 4], Format.Binary)? == "NaN"
+}
+
+test "num binary rejects what numeric_send never writes" {
+    assert code_of(try numeric_text([0, 1, 0, 0], Format.Binary)) == "truncated"
+    assert code_of(try numeric_text([0, 1, 0, 0, 0, 0, 0, 1], Format.Binary)) == "truncated"
+    assert code_of(try numeric_text([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], Format.Binary)) == "trailing_bytes"
+    assert code_of(try numeric_text([0, 2, 0, 0, 0, 0, 0, 1, 0, 1], Format.Binary)) == "truncated"
+    assert why_of(try numeric_text([0, 2, 0, 0, 0, 0, 0, 1, 0, 1], Format.Binary)).offset == 8
+    assert code_of(try numeric_text([0, 1, 0, 0, 0x12, 0x34, 0, 1, 0, 1], Format.Binary)) == "invalid_text"
+    assert why_of(try numeric_text([0, 1, 0, 0, 0x12, 0x34, 0, 1, 0, 1], Format.Binary)).offset == 4
+    assert code_of(try numeric_text([0, 1, 0, 0, 0, 0, 0, 1, 0x27, 0x10], Format.Binary)) == "invalid_text"
+    assert why_of(try numeric_text([0, 1, 0, 0, 0, 0, 0, 1, 0x27, 0x10], Format.Binary)).offset == 8
+    assert code_of(try numeric_text([0, 3, 0, 0, 0, 0, 0, 1, 0, 1, 0, 2, 0, 3], Format.Binary)) == "bounds_mismatch"
+    assert numeric_text([0, 1, 0, 2, 0, 0, 0, 0, 0, 1], Format.Binary)? == "100000000"
+    assert code_of(try numeric_text([0, 1, 0, 0, 0, 0, 0x27, 0x10, 0, 1], Format.Binary)) == "scale_out_of_range"
+}
+
+test "num decimal reads exact values" {
+    assert decimal.Decimal.to_str(numeric(bytes_of("1.5"), Format.Text)?) == "1.5"
+    assert decimal.Decimal.to_str(numeric(bytes_of("-0.001"), Format.Text)?) == "-0.001"
+    assert decimal.Decimal.to_str(numeric([0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0x03, 0xE8], Format.Binary)?) == "1.1"
+    assert decimal.Decimal.is_zero(numeric(bytes_of("0"), Format.Text)?)
+    let big = numeric(bytes_of("12345678901234567890123456789"), Format.Text)?
+    assert decimal.Decimal.to_str(big) == "12345678901234567890123456789"
+    let scale = numeric(bytes_of("1.10"), Format.Text)?
+    assert decimal.Decimal.to_str(scale) == "1.10"
+}
+
+test "num decimal says which limit it crossed" {
+    assert code_of(try numeric(bytes_of("0.123456789012345678901234567890"), Format.Text)) == "scale_out_of_range"
+    assert why_of(try numeric(bytes_of("0.123456789012345678901234567890"), Format.Text)).want == 28
+    assert why_of(try numeric(bytes_of("0.123456789012345678901234567890"), Format.Text)).got == 30
+    assert code_of(try numeric(bytes_of("1234567890123456789012345678901234567890"), Format.Text)) == "too_many_digits"
+    assert why_of(try numeric(bytes_of("1234567890123456789012345678901234567890"), Format.Text)).want == 39
+    assert code_of(try numeric(bytes_of("NaN"), Format.Text)) == "infinite_value"
+    assert code_of(try numeric(bytes_of("-Infinity"), Format.Text)) == "infinite_value"
+    assert why_of(try numeric(bytes_of("nan"), Format.Text)).kind == Kind.Numeric
+    assert code_of(try numeric_text(bytes_of("1e5"), Format.Text)) == "invalid_text"
+    assert decimal.Decimal.to_str(numeric(bytes_of("+1"), Format.Text)?) == "1"
+    assert code_of(try numeric(bytes_of("1.2.3"), Format.Text)) == "invalid_text"
+    assert code_of(try numeric(bytes_of("-"), Format.Text)) == "invalid_text"
+    assert code_of(try numeric(bytes_of(""), Format.Text)) == "truncated"
+}
+
+test "num decimal text keeps what it was given" {
+    assert Bad.message(why_of(try numeric(bytes_of("0.123456789012345678901234567890"), Format.Text))) == "value: 30 fractional digits, 28 kept at most"
+    let t = numeric_text(bytes_of("1.10"), Format.Text)?
+    let enc = std.bytes.Bytes.new()
+    write_numeric_text(mut enc, t, Format.Binary)?
+    assert numeric_text(enc.view_of(), Format.Binary)? == "1.10"
+}
+
+test "num writes binary that reads back" {
+    let d = decimal.Decimal.parse_exact("-1.100") ?? decimal.Decimal.zero()
+    let b = std.bytes.Bytes.new()
+    write_numeric(mut b, d, Format.Binary)?
+    assert numeric_text(b.view_of(), Format.Binary)? == "-1.100"
+    let t = std.bytes.Bytes.new()
+    write_numeric(mut t, d, Format.Text)?
+    assert numeric(t.view_of(), Format.Text)? == d
+    let z = std.bytes.Bytes.new()
+    write_numeric(mut z, decimal.Decimal.zero(), Format.Binary)?
+    assert numeric_text(z.view_of(), Format.Binary)? == "0"
+}
+
+test "num writes exact text with its scale" {
+    let a = std.bytes.Bytes.new()
+    write_numeric_text(mut a, "1.100", Format.Binary)?
+    assert a.into_vec() == [0, 2, 0, 0, 0, 0, 0, 3, 0, 1, 0x03, 0xE8]
+    let b = std.bytes.Bytes.new()
+    write_numeric_text(mut b, "-0.000001", Format.Binary)?
+    assert numeric_text(b.view_of(), Format.Binary)? == "-0.000001"
+    let c = std.bytes.Bytes.new()
+    write_numeric_text(mut c, "0", Format.Binary)?
+    assert c.into_vec() == [0, 0, 0, 0, 0, 0, 0, 0]
+    let d = std.bytes.Bytes.new()
+    write_numeric_text(mut d, "NaN", Format.Binary)?
+    assert d.into_vec() == [0, 0, 0, 0, 0xC0, 0, 0, 0]
+    let e = std.bytes.Bytes.new()
+    write_numeric_text(mut e, "Infinity", Format.Binary)?
+    assert numeric_text(e.view_of(), Format.Binary)? == "Infinity"
+    let f = std.bytes.Bytes.new()
+    write_numeric_text(mut f, "1000000", Format.Binary)?
+    assert f.into_vec() == [0, 1, 0, 1, 0, 0, 0, 0, 0, 100]
+    let g = std.bytes.Bytes.new()
+    write_numeric_text(mut g, "1.10", Format.Text)?
+    assert g.into_str_lossy() == "1.10"
+}
+
+test "num write refuses malformed text" {
+    assert code_of(try write_numeric_text(mut std.bytes.Bytes.new(), "1.2.3", Format.Text)) == "invalid_text"
+    assert code_of(try write_numeric_text(mut std.bytes.Bytes.new(), "", Format.Binary)) == "truncated"
+    assert code_of(try write_numeric_text(mut std.bytes.Bytes.new(), "-", Format.Binary)) == "invalid_text"
+    assert code_of(try write_numeric_text(mut std.bytes.Bytes.new(), "x", Format.Binary)) == "invalid_text"
+    assert code_of(try write_numeric_text(mut std.bytes.Bytes.new(), "1.", Format.Binary)) == "invalid_text"
+    assert code_of(try write_numeric_text(mut std.bytes.Bytes.new(), ".5", Format.Binary)) == "invalid_text"
+    assert code_of(try write_numeric_scale(mut std.bytes.Bytes.new(), "1.1000", Format.Binary, 2)) == "scale_out_of_range"
+    let k = std.bytes.Bytes.new()
+    write_numeric_scale(mut k, "1.1", Format.Binary, 3)?
+    assert numeric_text(k.view_of(), Format.Binary)? == "1.100"
+    let m = std.bytes.Bytes.new()
+    write_numeric_scale(mut m, "1.1", Format.Text, 3)?
+    assert m.into_str_lossy() == "1.1"
+}

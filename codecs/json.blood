@@ -1,0 +1,625 @@
+namespace bf_codecs
+
+/// A JSON value, keeping exactly what the server printed.
+///
+/// Numbers hold their text rather than a float: `jsonb` stores a `numeric`, so `0.10` has to come
+/// back as `0.10` and `1e3` comes back already expanded as `1000`. Strings hold their decoded text,
+/// so `"a\\u00e9b"` arrives as the characters it names.
+@derive(std.Eq)
+pub enum Json {
+    Null
+    Bool(bool)
+    /// The number as the server wrote it.
+    Number(str)
+    String(str)
+    Array(Vec<Json>)
+    Object(Vec<Pair>)
+}
+
+/// One `key: value` pair of a JSON object, in document order.
+@derive(std.Eq)
+pub struct Pair {
+    pub key: str
+    pub value: Json
+}
+
+/// The deepest document accepted. `jsonb` itself nests without limit, but a decoder must not run
+/// out of stack on a payload a hostile server or a corrupted frame hands it.
+pub const JSON_MAX_DEPTH: u64 = 128
+
+/// `json`, decoded.
+///
+/// `json` stores the input text verbatim, so the payload may be `[1,  2]` with the caller's
+/// spacing, and it may repeat an object key, which `jsonb` cannot. The text is parsed to prove it
+/// is JSON and kept for the caller to forward.
+pub fn read_json(src: [u8], fmt: Format) -> Json fails { Bad } {
+    let text = text_of(src, fmt)?
+    json_parse(text, true, .Json, 0)?
+}
+
+/// `jsonb`, decoded.
+///
+/// Binary `jsonb` is a one-byte version marker, `1`, followed by the JSON text — the same layout
+/// PostgreSQL 17, 18 and 19 send — and text format is the text alone. `jsonb_out` prints with
+/// `"key": value` spacing, keeps a `numeric`'s scale and collapses duplicate keys, so a repeat here
+/// is reported rather than silently chosen.
+pub fn read_jsonb(src: [u8], fmt: Format) -> Json fails { Bad } {
+    match fmt {
+        Format.Text => json_parse(text_of(src, fmt)?, false, .Jsonb, 0)?
+        Format.Binary => {
+            if src.len < 1 {
+                fail Bad { why: .Short, kind: .Jsonb, format: fmt, want: 1, got: src.len }
+            }
+            if src[0] != JMB_VERSION {
+                fail Bad { why: .Lexical, kind: .Jsonb, format: fmt, offset: 0, len: 1, want: JMB_VERSION.to_u64(), got: src[0].to_u64(), note: "unknown jsonb version" }
+            }
+            json_parse(text_of(src[1..src.len], fmt)?, false, .Jsonb, 1)?
+        }
+    }
+}
+
+/// The version byte a binary `jsonb` payload starts with.
+priv const JMB_VERSION: u8 = 1
+
+/// Lower-case hex digits, for the `\u00XX` escapes `jsonb_out` emits.
+priv const HEX: str = "0123456789abcdef"
+
+/// `json` or `jsonb` as validated text, without building a tree.
+///
+/// For `json` this is the payload as stored, spacing and duplicate keys included. For `jsonb`
+/// binary the version byte is dropped. Use this when the document is forwarded or parsed by
+/// another library and only needs to be proven to be JSON.
+pub fn read_json_text(src: [u8], fmt: Format, kind: Kind) -> str fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            if kind == Kind.Jsonb {
+                let v = read_jsonb(src, fmt)?
+                Json.text(v)?
+            } else {
+                let t = text_of(src, fmt)?
+                json_parse(t, true, .Json, 0)?
+                t
+            }
+        }
+        Format.Text => {
+            let t = text_of(src, fmt)?
+            json_parse(t, kind != Kind.Jsonb, kind, 0)?
+            t
+        }
+    }
+}
+
+/// Append a `json` or `jsonb` parameter in `fmt`.
+///
+/// `json` has no separate binary layout: its send function emits the text, so both formats carry
+/// the same bytes. `jsonb` binary adds the version byte.
+pub fn write_json(mut out: std.bytes.Bytes, v: Json, kind: Kind, fmt: Format) fails { Bad } {
+    if kind == Kind.Jsonb && fmt == Format.Binary {
+        out.push_byte(JMB_VERSION)
+    }
+    push_json(mut out, v)?
+}
+
+/// Append already-written JSON text as a `json` or `jsonb` parameter.
+///
+/// The text is validated before it goes out, so a malformed document reports [`Why.Json`] at the
+/// caller instead of failing at the server.
+pub fn write_json_text(mut out: std.bytes.Bytes, text: str, kind: Kind, fmt: Format) fails { Bad } {
+    if kind == Kind.Jsonb && fmt == Format.Binary {
+        out.push_byte(JMB_VERSION)
+    }
+    json_parse(text, kind != Kind.Jsonb, kind, 0)?
+    out.push_str(text)
+}
+
+/// The canonical text of `v`: no optional whitespace, the escapes a server prints.
+pub fn Json.text(v: Json) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, v)?
+    out.into_str_lossy()
+}
+
+pub fn Json.is_null(v: Json) -> bool {
+    match v {
+        Json.Null => true
+        _ => false
+    }
+}
+
+pub fn Json.is_object(v: Json) -> bool {
+    match v {
+        Json.Object(_) => true
+        _ => false
+    }
+}
+
+pub fn Json.is_array(v: Json) -> bool {
+    match v {
+        Json.Array(_) => true
+        _ => false
+    }
+}
+
+/// The value `key` holds, `.None` when the document is not an object or has no such member.
+pub fn Json.member(v: Json, key: str) -> Option<view Json> {
+    match v {
+        Json.Object(pairs) => {
+            for p in pairs {
+                if p.key == key {
+                    return .Some(p.value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+
+/// The items of an array, `.None` for anything else.
+pub fn Json.items(v: Json) -> Option<view Vec<Json>> {
+    match v {
+        Json.Array(xs) => .Some(xs)
+        _ => .None
+    }
+}
+
+/// The members of an object in document order, `.None` for anything else.
+pub fn Json.pairs(v: Json) -> Option<view Vec<Pair>> {
+    match v {
+        Json.Object(ps) => .Some(ps)
+        _ => .None
+    }
+}
+
+/// A `boolean` as `bool`.
+pub fn Json.as_bool(v: Json) -> bool fails { Bad } {
+    match v {
+        Json.Bool(b) => b
+        _ => fail Bad { why: .Json, kind: .Json, note: "not a boolean" }
+    }
+}
+
+/// A `string` as text.
+pub fn Json.as_str(v: Json) -> str fails { Bad } {
+    match v {
+        Json.String(s) => s.clone()
+        _ => fail Bad { why: .Json, kind: .Json, note: "not a string" }
+    }
+}
+
+/// A number as the text the server printed.
+pub fn Json.as_number(v: Json) -> str fails { Bad } {
+    match v {
+        Json.Number(s) => s.clone()
+        _ => fail Bad { why: .Json, kind: .Json, note: "not a number" }
+    }
+}
+
+/// A number as an exact [`decimal.Decimal`].
+pub fn Json.as_decimal(v: Json) -> decimal.Decimal fails { Bad } {
+    match v {
+        Json.Number(s) => dec_from(s, .Text)?
+        _ => fail Bad { why: .Json, kind: .Json, note: "not a number" }
+    }
+}
+
+/// A new object, from its members in order.
+pub fn Json.object(move pairs: Vec<Pair>) -> Json {
+    Json.Object(pairs)
+}
+
+/// A new array, from its items.
+pub fn Json.array(move items: Vec<Json>) -> Json {
+    Json.Array(items)
+}
+
+/// A new string.
+pub fn Json.string(move s: str) -> Json {
+    Json.String(s)
+}
+
+/// A new number from the exact text to send.
+pub fn Json.number(move s: str) -> Json fails { Bad } {
+    check_num(s)?
+    Json.Number(s)
+}
+
+/// A pair, for [`Json.object`].
+pub fn Pair.new(move key: str, move value: Json) -> Pair {
+    Pair { key: key, value: value }
+}
+
+/// A number literal has to be one: `-1.5e3` yes, `1.` or `01` no.
+priv fn check_num(s: str) fails { Bad } {
+    json_scan_num(s, 0)?
+}
+
+/// The parser cursor: a byte offset into the document, so every fault reports `offset`.
+priv struct Ctx {
+    pub src: str
+    pub at: u64
+    pub depth: u64
+    pub dup: bool
+    pub kind: Kind
+    pub base: u64
+}
+
+/// Parse a whole JSON document, refusing trailing content.
+priv fn json_parse(text: str, dup: bool, kind: Kind, base: u64) -> Json fails { Bad } {
+    let c = Ctx { src: text.clone(), at: 0, depth: 0, dup: dup, kind: kind, base: base }
+    skip_ws(mut c)
+    let v = json_value(mut c)?
+    skip_ws(mut c)
+    if c.at < text.len() {
+        fail Bad { why: .Json, kind: kind, format: .Text, offset: base + c.at, note: "trailing text after the document" }
+    }
+    v
+}
+
+priv fn json_value(mut c: Ctx) -> Json fails { Bad } {
+    c.depth += 1
+    if c.depth > JSON_MAX_DEPTH {
+        fail Bad { why: .Depth, kind: c.kind, format: .Text, offset: c.base + c.at, want: JSON_MAX_DEPTH, got: c.depth, note: "nesting" }
+    }
+    let b = peek(c)?
+    let out: Json = {
+        if b == '{' { json_object(mut c)? }
+        else if b == '[' { json_array(mut c)? }
+        else if b == '"' { Json.String(json_string(mut c)?) }
+        else if b == 't' { want_word(mut c, "true")?; Json.Bool(true) }
+        else if b == 'f' { want_word(mut c, "false")?; Json.Bool(false) }
+        else if b == 'n' { want_word(mut c, "null")?; Json.Null }
+        else { Json.Number(json_number(mut c)?) }
+    }
+    c.depth -= 1
+    out
+}
+
+priv fn json_object(mut c: Ctx) -> Json fails { Bad } {
+    let pairs = Vec.new<Pair>()
+    eat(mut c, '{')?
+    skip_ws(mut c)
+    if peek(c)? == '}' {
+        c.at += 1
+        return Json.Object(pairs)
+    }
+    let done: bool = false
+    while !done {
+        skip_ws(mut c)
+        if peek(c)? != '"' {
+            fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "an object key" }
+        }
+        let key = json_string(mut c)?
+        let dup: Option<u64> = .None
+        for p in pairs.view_of() {
+            if p.key == key {
+                dup = .Some(pairs.len())
+            }
+        }
+        if !c.dup && dup.is_some() {
+            fail Bad { why: .Key, kind: c.kind, format: .Text, offset: c.base + c.at, len: key.len(), want: pairs.len(), got: dup ?? 0, note: "the key appears twice" }
+        }
+        skip_ws(mut c)
+        eat(mut c, ':')?
+        skip_ws(mut c)
+        let v = json_value(mut c)?
+        pairs.push(Pair { key: key, value: v })
+        skip_ws(mut c)
+        let b = peek(c)?
+        if b == ',' {
+            c.at += 1
+            continue
+        }
+        if b == '}' {
+            c.at += 1
+            done = true
+            continue
+        }
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "expected , or }" }
+    }
+    Json.Object(pairs)
+}
+
+priv fn json_array(mut c: Ctx) -> Json fails { Bad } {
+    let items = Vec.new<Json>()
+    eat(mut c, '[')?
+    skip_ws(mut c)
+    if peek(c)? == ']' {
+        c.at += 1
+        return Json.Array(items)
+    }
+    let done: bool = false
+    while !done {
+        skip_ws(mut c)
+        items.push(json_value(mut c)?)
+        skip_ws(mut c)
+        let b = peek(c)?
+        if b == ',' {
+            c.at += 1
+            continue
+        }
+        if b == ']' {
+            c.at += 1
+            done = true
+            continue
+        }
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "expected , or ]" }
+    }
+    Json.Array(items)
+}
+
+/// A string, with `\uXXXX` decoded and a surrogate pair joined.
+priv fn json_string(mut c: Ctx) -> str fails { Bad } {
+    eat(mut c, '"')?
+    let out = std.bytes.Bytes.new()
+    let done: bool = false
+    while !done {
+        if c.at >= c.src.len() {
+            fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, note: "an unterminated string" }
+        }
+        let b = c.src.byte(c.at)
+        if b == '"' {
+            c.at += 1
+            done = true
+            continue
+        }
+        if b == '\\' {
+            c.at += 1
+            let e = peek(c)?
+            c.at += 1
+            match e {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                'b' => out.push_byte(0x08)
+                'f' => out.push_byte(0x0C)
+                '"' => out.push_byte('"')
+                '/' => out.push_byte('/')
+                '\\' => out.push_byte('\\')
+                'u' => json_escape(mut out, mut c)?
+                _ => fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at - 1, len: 2, note: "an unknown escape" }
+            }
+            continue
+        }
+        if b < 0x20 {
+            fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "a control character in a string" }
+        }
+        out.push_byte(b)
+        c.at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// `\uXXXX`, joining a low surrogate onto the high one that precedes it.
+priv fn json_escape(mut out: std.bytes.Bytes, mut c: Ctx) fails { Bad } {
+    let hi = hex4(mut c)?
+    if hi >= 0xD800 && hi <= 0xDBFF {
+        if c.at + 1 < c.src.len() && c.src.byte(c.at) == '\\' && c.src.byte(c.at + 1) == 'u' {
+            let keep = c.at
+            c.at += 2
+            let lo = hex4(mut c)?
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                push_char(mut out, cp)?
+                return
+            }
+            c.at = keep
+        }
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at - 4, len: 6, note: "a high surrogate with no low half" }
+    }
+    if hi >= 0xDC00 && hi <= 0xDFFF {
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at - 4, len: 6, note: "a lone low surrogate" }
+    }
+    push_char(mut out, hi)?
+}
+
+/// Four hex digits, as a code point.
+priv fn hex4(mut c: Ctx) -> u64 fails { Bad } {
+    if c.at + 4 > c.src.len() {
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, note: "a short \\u escape" }
+    }
+    let v: u64 = 0
+    for i in 0..4 {
+        let d = hex_digit(c.src.byte(c.at + i))?
+        v = v * 16 + d
+    }
+    c.at += 4
+    v
+}
+
+priv fn hex_digit(b: u8) -> u64 fails { Bad } {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_u64() + 10
+    } else {
+        fail Bad { why: .Json, kind: .Json, format: .Text, note: "not a hex digit" }
+    }
+}
+
+/// Append a code point as UTF-8.
+priv fn push_char(mut out: std.bytes.Bytes, cp: u64) fails { Bad } {
+    if cp > 0x10FFFF {
+        fail Bad { why: .Json, kind: .Json, format: .Text, got: cp, want: 0x10FFFF, note: "past the last code point" }
+    }
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte(0xC0 | (cp >> 6).to_u8())
+        out.push_byte(0x80 | (cp & 0x3F).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte(0xE0 | (cp >> 12).to_u8())
+        out.push_byte(0x80 | ((cp >> 6) & 0x3F).to_u8())
+        out.push_byte(0x80 | (cp & 0x3F).to_u8())
+    } else {
+        out.push_byte(0xF0 | (cp >> 18).to_u8())
+        out.push_byte(0x80 | ((cp >> 12) & 0x3F).to_u8())
+        out.push_byte(0x80 | ((cp >> 6) & 0x3F).to_u8())
+        out.push_byte(0x80 | (cp & 0x3F).to_u8())
+    }
+}
+
+/// A number literal, kept exactly as written.
+priv fn json_number(mut c: Ctx) -> str fails { Bad } {
+    let from = c.at
+    if peek(c)? == '-' {
+        c.at += 1
+    }
+    let b = peek(c)?
+    if b == '0' {
+        c.at += 1
+        if c.at < c.src.len() && c.src.byte(c.at) >= '0' && c.src.byte(c.at) <= '9' {
+            fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "a leading zero" }
+        }
+    } else if b >= '1' && b <= '9' {
+        while c.at < c.src.len() && is_digit(c.src.byte(c.at)) {
+            c.at += 1
+        }
+    } else {
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "a value" }
+    }
+    if c.at < c.src.len() && c.src.byte(c.at) == '.' {
+        c.at += 1
+        if c.at >= c.src.len() || !is_digit(c.src.byte(c.at)) {
+            fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "a digit after the point" }
+        }
+        while c.at < c.src.len() && is_digit(c.src.byte(c.at)) {
+            c.at += 1
+        }
+    }
+    if c.at < c.src.len() && (c.src.byte(c.at) == 'e' || c.src.byte(c.at) == 'E') {
+        c.at += 1
+        if c.at < c.src.len() && (c.src.byte(c.at) == '+' || c.src.byte(c.at) == '-') {
+            c.at += 1
+        }
+        if c.at >= c.src.len() || !is_digit(c.src.byte(c.at)) {
+            fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, note: "an exponent digit" }
+        }
+        while c.at < c.src.len() && is_digit(c.src.byte(c.at)) {
+            c.at += 1
+        }
+    }
+    c.src[from..c.at].clone()
+}
+
+/// Validate a number literal without keeping the tree.
+priv fn json_scan_num(s: str, base: u64) fails { Bad } {
+    let c = Ctx { src: s.clone(), at: base, depth: 0, dup: true, kind: .Json, base: base }
+    json_number(mut c)?
+    if c.at < s.len() {
+        fail Bad { why: .Json, kind: .Json, format: .Text, offset: c.at, len: s.len() - c.at, note: "trailing text after a number" }
+    }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn peek(c: Ctx) -> u8 fails { Bad } {
+    if c.at >= c.src.len() {
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, note: "the document ended early" }
+    }
+    c.src.byte(c.at)
+}
+
+priv fn eat(mut c: Ctx, want: u8) fails { Bad } {
+    let b = peek(c)?
+    if b != want {
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: 1, want: want.to_u64(), got: b.to_u64(), note: "a character" }
+    }
+    c.at += 1
+}
+
+priv fn want_word(mut c: Ctx, word: str) fails { Bad } {
+    if c.src.len() - c.at < word.len() {
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, want: word.len(), got: c.src.len() - c.at, note: "a short literal" }
+    }
+    let cut = c.src[c.at..c.at + word.len()].clone()
+    if cut != word {
+        fail Bad { why: .Json, kind: c.kind, format: .Text, offset: c.base + c.at, len: word.len(), note: "expected $word, found $cut" }
+    }
+    c.at += word.len()
+}
+
+priv fn skip_ws(mut c: Ctx) {
+    while c.at < c.src.len() {
+        let b = c.src.byte(c.at)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return
+        }
+        c.at += 1
+    }
+}
+
+/// Write a document with no optional whitespace.
+priv fn push_json(mut out: std.bytes.Bytes, v: Json) fails { Bad } {
+    match v {
+        Json.Null => out.push_str("null")
+        Json.Bool(b) => out.push_str(if b { "true" } else { "false" })
+        Json.Number(s) => {
+            json_scan_num(s, 0)?
+            out.push_str(s)
+        }
+        Json.String(s) => push_json_str(mut out, s)
+        Json.Array(xs) => {
+            out.push_byte('[')
+            let first: bool = true
+            for x in xs {
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                push_json(mut out, x)?
+            }
+            out.push_byte(']')
+        }
+        Json.Object(pairs) => {
+            out.push_byte('{')
+            let first: bool = true
+            for p in pairs {
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                push_json_str(mut out, p.key)
+                out.push_byte(':')
+                push_json(mut out, p.value)?
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// A JSON string, escaped the way a server prints one: `\b \t \n \f \r`, other controls as
+/// `\u00XX`, and everything from `0x80` up left as the UTF-8 bytes it already is.
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x08 {
+            out.push_str("\\b")
+        } else if b == 0x0C {
+            out.push_str("\\f")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(HEX.byte((b >> 4).to_u64()))
+            out.push_byte(HEX.byte((b & 0xF).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}

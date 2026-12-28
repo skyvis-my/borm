@@ -1,0 +1,472 @@
+namespace bf_codecs
+
+/// `bool`.
+///
+/// Text is one character, `t` or `f`. The server's own input also takes `true`, `yes`, `on`, `1`
+/// and their negatives, but a `DataRow` only ever carries the one-character form, so anything
+/// longer reports [`Why.Lexical`] rather than guessing.
+pub fn read_bool(src: [u8], fmt: Format) -> bool fails { Bad } {
+    width(src, .Bool, fmt, 1)?
+    match fmt {
+        Format.Text => match src[0] {
+            't' => true
+            'f' => false
+            _ => fail bad_lexical(.Bool, fmt, 0, src.len, "expected t or f")
+        }
+        Format.Binary => match src[0] {
+            0 => false
+            1 => true
+            _ => fail bad_lexical(.Bool, fmt, 0, 1, "expected 0 or 1")
+        }
+    }
+}
+
+/// Append one `bool` in `fmt`: `t`/`f`, or a single 0/1 byte.
+pub fn write_bool(mut out: std.bytes.Bytes, v: bool, fmt: Format) {
+    match fmt {
+        Format.Text => out.push_byte(if v { 't' } else { 'f' })
+        Format.Binary => out.push_byte(if v { 1 } else { 0 })
+    }
+}
+
+/// `int2`: two bytes big-endian.
+pub fn read_i16(src: [u8], fmt: Format) -> i16 fails { Bad } {
+    int_text(src, fmt, .Int16, 2, std.i16.MIN.to_i64(), std.i16.MAX.to_i64())?.to_i16()
+}
+
+/// `int4`: four bytes big-endian.
+pub fn read_i32(src: [u8], fmt: Format) -> i32 fails { Bad } {
+    int_text(src, fmt, .Int32, 4, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+}
+
+/// `int8`, and every identifier this package hands back: eight bytes big-endian.
+pub fn read_i64(src: [u8], fmt: Format) -> i64 fails { Bad } {
+    int_text(src, fmt, .Int64, 8, std.i64.MIN, std.i64.MAX)?
+}
+
+/// `oid`, `xid`, `cid`: an unsigned 32-bit identifier, with no sign bit to lose.
+pub fn read_oid(src: [u8], fmt: Format) -> u32 fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            width(src, .Oid, fmt, 4)?
+            pack(src, 0, 4).to_u32()
+        }
+        Format.Text => {
+            let s = text_of(src, fmt)?
+            let n: Option<u64> = try std.num.parse_u64(s)
+            match n {
+                .Some(v) => {
+                    if v > std.u32.MAX.to_u64() {
+                        fail Bad { why: .Range, kind: .Oid, format: fmt, offset: 0, len: src.len, want: std.u32.MAX.to_u64(), got: v }
+                    }
+                    v.to_u32()
+                }
+                .None => fail bad_lexical(.Oid, fmt, 0, src.len, "not an unsigned integer")
+            }
+        }
+    }
+}
+
+/// Append an `int2` in `fmt`: two big-endian bytes, or decimal text.
+pub fn write_i16(mut out: std.bytes.Bytes, v: i16, fmt: Format) {
+    put_int(mut out, v.to_i64(), 2, fmt)
+}
+
+/// Append an `int4` in `fmt`.
+pub fn write_i32(mut out: std.bytes.Bytes, v: i32, fmt: Format) {
+    put_int(mut out, v.to_i64(), 4, fmt)
+}
+
+/// Append an `int8` in `fmt`.
+pub fn write_i64(mut out: std.bytes.Bytes, v: i64, fmt: Format) {
+    put_int(mut out, v, 8, fmt)
+}
+
+/// Append an `oid`, `xid` or `cid`. Unsigned, so the high bit stays part of the value.
+pub fn write_oid(mut out: std.bytes.Bytes, v: u32, fmt: Format) {
+    match fmt {
+        Format.Text => out.push_u64(v.to_u64())
+        Format.Binary => out.push_u32_be(v)
+    }
+}
+
+/// Append a signed integer as the type `kind` names, refusing one that does not fit.
+///
+/// This is what lets an `i64` in the caller's code become an `int2` or `int4` parameter without a
+/// silent truncation: outside the target's range it reports [`Why.Range`] instead of sending the low
+/// bytes, which the server would accept as a different number.
+pub fn write_int(mut out: std.bytes.Bytes, v: i64, kind: Kind, fmt: Format) fails { Bad } {
+    match kind {
+        Kind.Int16 => {
+            if v < std.i16.MIN.to_i64() || v > std.i16.MAX.to_i64() {
+                fail bad_range(kind, fmt)
+            }
+            put_int(mut out, v, 2, fmt)
+        }
+        Kind.Int32 => {
+            if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+                fail bad_range(kind, fmt)
+            }
+            put_int(mut out, v, 4, fmt)
+        }
+        Kind.Int64 => put_int(mut out, v, 8, fmt)
+        Kind.Oid => {
+            if v < 0 || v > std.u32.MAX.to_i64() {
+                fail bad_range(kind, fmt)
+            }
+            write_oid(mut out, v.to_u32(), fmt)
+        }
+        _ => fail Bad { why: .Kind, kind: kind, format: fmt, note: "not an integer kind" }
+    }
+}
+
+/// `v` as `bytes` big-endian bytes in binary, or as decimal text.
+///
+/// The conversion wraps, which is what is wanted: two's complement is exactly the layout
+/// `int2send`/`int8send` write, so `-1` in four bytes is `ff ff ff ff`.
+priv fn put_int(mut out: std.bytes.Bytes, v: i64, bytes: u64, fmt: Format) {
+    match fmt {
+        Format.Text => out.push_i64(v)
+        Format.Binary => {
+            let u = v.to_u64()
+            let i: u64 = bytes
+            while i > 0 {
+                i = i - 1
+                out.push_byte((u >> (i * 8)).to_u8())
+            }
+        }
+    }
+}
+
+/// `float4`: four IEEE-754 bytes, big-endian.
+pub fn read_f32(src: [u8], fmt: Format) -> f32 fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            width(src, .Float32, fmt, 4)?
+            std.f32.from_bits(pack(src, 0, 4).to_u32())
+        }
+        Format.Text => {
+            let v = read_f64(src, Format.Text)?
+            if !std.f64.is_infinite(v) && (v > std.f32.MAX.to_f64() || v < (0.0 - std.f32.MAX.to_f64())) {
+                fail Bad { why: .Range, kind: .Float32, format: fmt, offset: 0, len: src.len, note: "outside float4 range" }
+            }
+            v.to_f32()
+        }
+    }
+}
+
+/// `float8`: eight IEEE-754 bytes, big-endian.
+///
+/// Text takes the three non-finite spellings (`NaN`, `[+-]Infinity`, and the `[+-]Inf` short form)
+/// case-insensitively, and everything else through the shortest round-trip decimal parser. The
+/// server's `1.#INF00` legacy spelling is not accepted; see the README.
+pub fn read_f64(src: [u8], fmt: Format) -> f64 fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            width(src, .Float64, fmt, 8)?
+            std.f64.from_bits(pack(src, 0, 8))
+        }
+        Format.Text => {
+            let s = text_of(src, fmt)?
+            if eq_ci(s, "NaN") {
+                return std.f64.NAN
+            }
+            if eq_ci(s, "Infinity") || eq_ci(s, "Inf") {
+                return std.f64.INFINITY
+            }
+            if eq_ci(s, "-Infinity") || eq_ci(s, "-Inf") {
+                return std.f64.NEG_INFINITY
+            }
+            let v: Option<f64> = try std.num.parse_f64(s)
+            match v {
+                .Some(v) => v
+                .None => fail bad_lexical(.Float64, fmt, 0, src.len, "not a float8")
+            }
+        }
+    }
+}
+
+/// Append a `float8` in `fmt`.
+///
+/// Text uses the shortest form that reads back exactly, with the server's own spellings for the
+/// non-finite values. `float8in` takes that set, and a caller that needs the exact digits a server
+/// printed should keep the text payload instead of decoding and re-encoding.
+pub fn write_f64(mut out: std.bytes.Bytes, v: f64, fmt: Format) {
+    match fmt {
+        Format.Text => {
+            if std.f64.is_nan(v) {
+                out.push_str("NaN")
+            } else if v == std.f64.INFINITY {
+                out.push_str("Infinity")
+            } else if v == std.f64.NEG_INFINITY {
+                out.push_str("-Infinity")
+            } else {
+                out.push_str(std.text.show(v))
+            }
+        }
+        Format.Binary => out.push_u64_be(std.f64.to_bits(v))
+    }
+}
+
+/// Append a `float4` in `fmt`.
+pub fn write_f32(mut out: std.bytes.Bytes, v: f32, fmt: Format) {
+    match fmt {
+        Format.Text => write_f64(mut out, v.to_f64(), Format.Text)
+        Format.Binary => out.push_u32_be(std.f32.to_bits(v))
+    }
+}
+
+/// `bytea`.
+///
+/// Binary is the bytes themselves. Text is either the hex form — `\x` then lower-case hex, what
+/// `bytea_output = hex` sends — or the older escape form, which this reads as well.
+pub fn read_blob(src: [u8], fmt: Format) -> Vec<u8> fails { Bad } {
+    match fmt {
+        Format.Binary => bytes_vec(src)
+        Format.Text => {
+            if src.len >= 2 && src[0] == '\\' && src[1] == 'x' {
+                blob_hex(src)?
+            } else {
+                blob_escape(src)?
+            }
+        }
+    }
+}
+
+/// Append a `bytea` in `fmt`. Text uses the hex form, which is what a modern server prints.
+pub fn write_blob(mut out: std.bytes.Bytes, bs: [u8], fmt: Format) {
+    match fmt {
+        Format.Binary => out.push_bytes(bs)
+        Format.Text => {
+            out.push_str("\\x")
+            out.push_str(std.enc.hex_str(bs))
+        }
+    }
+}
+
+/// The hex form, with the offset of the digit that is not one.
+priv fn blob_hex(src: [u8]) -> Vec<u8> fails { Bad } {
+    let hex = src[2..src.len]
+    if hex.len % 2 != 0 {
+        fail Bad { why: .Lexical, kind: .Blob, format: .Text, offset: 2 + hex.len, len: 1, note: "odd number of hex digits" }
+    }
+    let out = Vec.with_capacity<u8>(hex.len / 2)
+    let i: u64 = 0
+    while i < hex.len {
+        let hi = match std.enc.hex_nibble(hex[i]) {
+            .Some(n) => n.to_u64()
+            .None => fail Bad { why: .Lexical, kind: .Blob, format: .Text, offset: 2 + i, len: 1, note: "not a hex digit" }
+        }
+        let lo = match std.enc.hex_nibble(hex[i + 1]) {
+            .Some(n) => n.to_u64()
+            .None => fail Bad { why: .Lexical, kind: .Blob, format: .Text, offset: 2 + i + 1, len: 1, note: "not a hex digit" }
+        }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+/// The escape form: `\\`, and `\NNN` for any byte the server chose to escape.
+priv fn blob_escape(src: [u8]) -> Vec<u8> fails { Bad } {
+    let out = Vec.with_capacity<u8>(src.len)
+    let i: u64 = 0
+    while i < src.len {
+        if src[i] != '\\' {
+            out.push(src[i])
+            i += 1
+            continue
+        }
+        if i + 1 >= src.len {
+            fail Bad { why: .Lexical, kind: .Blob, format: .Text, offset: i, len: 1, note: "trailing backslash" }
+        }
+        if src[i + 1] == '\\' {
+            out.push('\\')
+            i += 2
+            continue
+        }
+        if i + 3 >= src.len {
+            fail Bad { why: .Lexical, kind: .Blob, format: .Text, offset: i, len: src.len - i, note: "truncated octal escape" }
+        }
+        let v = (oct(src[i + 1], i + 1)? << 6) | (oct(src[i + 2], i + 2)? << 3) | oct(src[i + 3], i + 3)?
+        if v > 255 {
+            fail Bad { why: .Lexical, kind: .Blob, format: .Text, offset: i, len: 4, want: 255, got: v, note: "octal escape above \\377" }
+        }
+        out.push(v.to_u8())
+        i += 4
+    }
+    out
+}
+
+priv fn oct(b: u8, at: u64) -> u64 fails { Bad } {
+    if b < '0' || b > '7' {
+        fail Bad { why: .Lexical, kind: .Blob, format: .Text, offset: at, len: 1, note: "not an octal digit" }
+    }
+    (b - '0').to_u64()
+}
+
+/// One integer reader for the three widths: the layout differs, the range check does not.
+priv fn int_text(src: [u8], fmt: Format, kind: Kind, bytes: u64, lo: i64, hi: i64) -> i64 fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            width(src, kind, fmt, bytes)?
+            int_bin(src, kind, fmt)
+        }
+        Format.Text => {
+            let s = text_of(src, fmt)?
+            let v: Option<i64> = try std.num.parse_i64(s)
+            if v.is_none() && !digits_only(src) {
+                fail bad_lexical(kind, fmt, 0, src.len, "not an integer")
+            }
+            let v = v ?? fail Bad { why: .Range, kind: kind, format: fmt, offset: 0, len: src.len, want: hi.to_u64(), note: "outside the integer range" }
+            if v < lo || v > hi {
+                fail Bad { why: .Range, kind: kind, format: fmt, offset: 0, len: src.len, want: hi.to_u64(), got: v.to_u64() }
+            }
+            v
+        }
+    }
+}
+
+priv fn int_bin(src: [u8], kind: Kind, fmt: Format) -> i64 {
+    match kind {
+        Kind.Int16 => {
+            let v = ((src[0].to_u16() << 8) | src[1].to_u16()).to_i16()
+            v.to_i64()
+        }
+        Kind.Int32 => pack(src, 0, 4).to_i32().to_i64()
+        _ => pack(src, 0, 8).to_i64()
+    }
+}
+
+priv fn bad_range(kind: Kind, fmt: Format) -> Bad {
+    Bad { why: .Range, kind: kind, format: fmt, note: "outside the integer range" }
+}
+
+priv fn bad_lexical(kind: Kind, fmt: Format, offset: u64, len: u64, note: str) -> Bad {
+    Bad { why: .Lexical, kind: kind, format: fmt, offset: offset, len: len, note: note.clone() }
+}
+
+priv fn width(src: [u8], kind: Kind, fmt: Format, want: u64) -> bool fails { Bad } {
+    if src.len < want {
+        fail Bad { why: .Short, kind: kind, format: fmt, want: want, got: src.len }
+    }
+    if src.len > want {
+        fail Bad { why: .Long, kind: kind, format: fmt, want: want, got: src.len }
+    }
+    true
+}
+
+/// Big-endian unsigned bytes, up to eight.
+priv fn pack(src: [u8], from: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..from + n {
+        v = (v << 8) | src[i].to_u64()
+    }
+    v
+}
+
+/// Bytes copied out of the payload, so a `blob` does not alias the row it came from.
+priv fn bytes_vec(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len)
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn text_of(src: [u8], fmt: Format) -> str fails { Bad } {
+    let s: Option<str> = try std.text.from_utf8_slice(src)
+    match s {
+        .Some(s) => s
+        .None => fail Bad { why: .Utf8, kind: .Text, format: fmt, offset: bad_utf8(src) }
+    }
+}
+
+/// The byte at which a UTF-8 sequence breaks, so an offset points at the problem.
+/// The first byte at which the sequence stops being UTF-8, found by halving: validation reports
+/// only that something broke, and the longest valid prefix is where it broke.
+priv fn bad_utf8(src: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = src.len
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if std.bytes.is_valid_utf8_range(src, 0, mid) {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+/// An optional sign and digits: the shape `int2in`/`int8in` accepts before range is considered.
+priv fn digits_only(src: [u8]) -> bool {
+    if src.len == 0 {
+        return false
+    }
+    let from = if src[0] == '-' || src[0] == '+' { 1 } else { 0 }
+    if from >= src.len {
+        return false
+    }
+    for i in from..src.len {
+        if src[i] < '0' || src[i] > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// `text`, `varchar`, `name`, `unknown`, `json`: the payload as it arrived, proven to be UTF-8.
+///
+/// Nothing is trimmed. A `char(4)` column really does send `"ab  "`, and cutting it here would
+/// destroy a value a `text` column keeps. Use [`read_char`] when the padding is the type's.
+pub fn read_text(src: [u8], fmt: Format) -> str fails { Bad } {
+    text_of(src, fmt)?
+}
+
+/// `bpchar` or `char`: the payload without the blank padding a fixed-length type appends.
+pub fn read_char(src: [u8], fmt: Format) -> str fails { Bad } {
+    let s = text_of(src, fmt)?
+    let end = s.len()
+    let cut = end
+    while cut > 0 && s.byte(cut - 1) == ' ' {
+        cut -= 1
+    }
+    s[0..cut].clone()
+}
+
+/// Append a text parameter in `fmt`. Both formats carry the bytes themselves.
+pub fn write_text(mut out: std.bytes.Bytes, s: str, fmt: Format) {
+    match fmt {
+        Format.Text => out.push_str(s)
+        Format.Binary => out.push_str(s)
+    }
+}
+
+/// Append a `bpchar` parameter, padded to `width` with blanks the way `char(n)` stores it.
+pub fn write_char(mut out: std.bytes.Bytes, s: str, fmt: Format, width: u64) {
+    write_text(mut out, s, fmt)
+    for _ in s.len()..width {
+        out.push_byte(' ')
+    }
+}

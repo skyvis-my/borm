@@ -1,0 +1,83 @@
+namespace bf_codecs
+
+test "kind wire format codes" {
+    assert Format.wire(Format.Text) == 0
+    assert Format.wire(Format.Binary) == 1
+    assert Format.of_wire(0) == .Some(Format.Text)
+    assert Format.of_wire(1) == .Some(Format.Binary)
+    assert Format.of_wire(2).is_none()
+    assert Format.of_wire(-1).is_none()
+    assert Format.name(Format.Binary) == "binary"
+}
+
+test "kind names and default oids" {
+    assert Kind.Numeric.name() == "numeric"
+    assert Kind.Timestamp.name() == "timestamp"
+    assert Kind.oid(.Numeric) == .Some(OID_NUMERIC)
+    assert Kind.oid(.Text) == .Some(OID_TEXT)
+    assert Kind.oid(.Enum) == .None
+    assert Kind.oid(.Array) == .None
+    assert Kind.oid(.Any) == .None
+}
+
+test "kind reads and sends binary" {
+    assert Kind.reads_binary(.Json) == true
+    assert Kind.reads_binary(.Jsonb) == true
+    assert Kind.sends_binary(.Json) == true
+    assert Kind.sends_binary(.Jsonb) == true
+    assert Kind.sends_binary(.Int64) == true
+    assert Kind.reads_binary(.Array) == true
+    assert Kind.sends_binary(.Enum) == true
+}
+
+test "oid kind round trips" {
+    assert oid_kind(OID_INT8) == .Some(Kind.Int64)
+    assert oid_kind(OID_VARCHAR) == .Some(Kind.Text)
+    assert oid_kind(OID_XID) == .Some(Kind.Oid)
+    assert oid_kind(OID_TIMETZ) == .Some(Kind.Timetz)
+    assert oid_kind(OID_JSONB) == .Some(Kind.Jsonb)
+    assert oid_kind(4457).is_none()
+    assert Kind.Int64.oid() == .Some(OID_INT8)
+}
+
+test "array element oids map both ways" {
+    assert array_elem(OID_INT4_ARRAY) == .Some(OID_INT4)
+    assert array_elem(OID_NUMERIC_ARRAY) == .Some(OID_NUMERIC)
+    assert elem_array(OID_UUID) == .Some(OID_UUID_ARRAY)
+    assert elem_array(OID_TEXT) == .Some(OID_TEXT_ARRAY)
+    assert array_elem(OID_TEXT).is_none()
+    assert elem_array(4457).is_none()
+    for k in [Kind.Bool, Kind.Int16, Kind.Int32, Kind.Int64, Kind.Float32, Kind.Numeric, Kind.Uuid, Kind.Date, Kind.Jsonb] {
+        let oid = Kind.oid(k) ?? 0
+        assert elem_array(oid).is_some()
+        assert array_elem(elem_array(oid) ?? 0) == .Some(oid)
+    }
+}
+
+test "kind accepts matching oids" {
+    assert Kind.Text.accepts(OID_VARCHAR)
+    assert Kind.Text.accepts(OID_BPCHAR)
+    assert Kind.Text.accepts(OID_NAME)
+    assert Kind.Text.accepts(OID_UNKNOWN)
+    assert !Kind.Text.accepts(OID_TEXT_ARRAY)
+    assert Kind.Int64.accepts(OID_INT8)
+    assert !Kind.Int64.accepts(OID_INT4)
+    assert Kind.Int32.accepts(OID_INT4)
+    assert Kind.Oid.accepts(OID_XID)
+    assert Kind.Array.accepts(OID_INT4_ARRAY)
+    assert !Kind.Array.accepts(OID_INT4)
+    assert Kind.Enum.accepts(OID_FIRST_USER_TYPE)
+    assert !Kind.Enum.accepts(OID_INT4)
+    assert Kind.Any.accepts(4457)
+    assert Kind.Bool.accepts(OID_BOOL)
+    assert !Kind.Bool.accepts(OID_BOOL_ARRAY)
+}
+
+test "oid labels name what they know" {
+    assert oid_name(OID_INT4) == "int4"
+    assert oid_name(OID_JSONB_ARRAY) == "_jsonb"
+    assert oid_name(4457) == ""
+    assert oid_label(OID_INT4) == "int4 (23)"
+    assert oid_label(4457) == "4457"
+    assert oid_name(OID_RECORD) == "record"
+}

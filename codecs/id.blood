@@ -1,0 +1,85 @@
+namespace bf_codecs
+
+/// An integer primary key that will not mix with a plain count.
+///
+/// `Tag` names the row and is never inhabited: `pub enum OrderId { }`. Two `Id`s with different
+/// tags do not unify, so `Id<User>` cannot be passed where `Id<Order>` is expected, while `raw` and
+/// the derived comparisons keep it as cheap as an `i64`.
+@repr(transparent)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Id<Tag> {
+    /// The `bigint` value, as the server sent it.
+    pub raw: i64
+}
+
+pub fn Id.new<Tag>(raw: i64) -> Id<Tag> {
+    Id { raw: raw }
+}
+
+/// The zero identifier, which a serial column never produces but a `DEFAULT 0` can.
+pub fn Id.zero<Tag>() -> Id<Tag> {
+    Id { raw: 0 }
+}
+
+pub fn Id.is_zero<Tag>(i: Id<Tag>) -> bool {
+    i.raw == 0
+}
+
+/// The next key, refusing to wrap past the largest `bigint`.
+pub fn Id.next<Tag>(i: Id<Tag>) -> Id<Tag> fails { Bad } {
+    if i.raw == std.i64.MAX {
+        fail Bad { why: .Range, kind: .Int64, note: "no identifier past the largest bigint" }
+    }
+    Id { raw: i.raw + 1 }
+}
+
+/// The decimal text an `int8` parameter needs.
+pub fn Id.text<Tag>(i: Id<Tag>) -> str {
+    std.text.show(i.raw)
+}
+
+/// A `bigint` identifier — the usual shape of a `bigserial` key.
+pub fn Row.id<Tag>(r: Row, at: u64) -> Id<Tag> fails { Bad } {
+    Id { raw: Row.i64(r, at)? }
+}
+
+/// A `bigint` identifier that may be `NULL`, as an outer join leaves the missing side.
+pub fn Row.opt_id<Tag>(r: Row, at: u64) -> Option<Id<Tag>> fails { Bad } {
+    match Row.opt_i64(r, at)? {
+        .Some(v) => .Some(Id { raw: v })
+        .None => .None
+    }
+}
+
+/// A `uuid` primary key that will not mix with another table's.
+@repr(transparent)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Guid<Tag> {
+    /// The raw `uuid`.
+    pub raw: Uuid
+}
+
+pub fn Guid.new<Tag>(raw: Uuid) -> Guid<Tag> {
+    Guid { raw: raw }
+}
+
+pub fn Guid.parse<Tag>(text: str) -> Guid<Tag> fails { Bad } {
+    Guid { raw: Uuid.parse(text)? }
+}
+
+pub fn Guid.text<Tag>(g: Guid<Tag>) -> str {
+    Uuid.text(g.raw)
+}
+
+/// A `uuid` column read as a strong identifier.
+pub fn Row.guid<Tag>(r: Row, at: u64) -> Guid<Tag> fails { Bad } {
+    Guid { raw: Row.uuid(r, at)? }
+}
+
+/// A `uuid` identifier that may be `NULL`.
+pub fn Row.opt_guid<Tag>(r: Row, at: u64) -> Option<Guid<Tag>> fails { Bad } {
+    match Row.opt_uuid(r, at)? {
+        .Some(v) => .Some(Guid { raw: v })
+        .None => .None
+    }
+}

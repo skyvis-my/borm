@@ -1,0 +1,417 @@
+namespace bf_codecs
+
+/// The cell at a zero-based position, checked for type, with `NULL` reported as [`.None`].
+///
+/// Three faults are possible before any decoding happens, and each names the column:
+/// [`Why.NoColumn`] when `at` is past the end (`got` is how many columns there are), [`Why.Kind`]
+/// when the OID the server reported is not one `kind` covers, and [`Why.Format`] when this package
+/// has no reader for that kind in that wire format. A `NULL` is not a fault here.
+pub fn Row.may(r: Row, at: u64, kind: Kind) -> Option<view Cell> fails { Bad } {
+    let c = Row.checked(r, at, kind)?
+    if c.null {
+        .None
+    } else {
+        .Some(c)
+    }
+}
+
+/// As [`Row.may`], refusing a `NULL` with [`Why.Null`].
+pub fn Row.want(r: Row, at: u64, kind: Kind) -> view Cell fails { Bad } {
+    let c = Row.checked(r, at, kind)?
+    if c.null {
+        fail Bad {
+            why: .Null,
+            site: .Column,
+            at: at,
+            col: Row.label(r, at),
+            kind: kind,
+            oid: c.oid,
+            note: "use the opt_ reader, or Row.is_null"
+        }
+    }
+    c
+}
+
+priv fn Row.checked(r: Row, at: u64, kind: Kind) -> view Cell fails { Bad } {
+    match r.cells.get_view(at) {
+        .None => fail Bad {
+            why: .NoColumn,
+            site: .Column,
+            at: at,
+            col: Row.label(r, at),
+            kind: kind,
+            got: r.cells.len()
+        }
+        .Some(c) => {
+            if !kind.accepts(c.oid) {
+                fail Bad {
+                    why: .Kind,
+                    site: .Column,
+                    at: at,
+                    col: Row.label(r, at),
+                    kind: kind,
+                    oid: c.oid
+                }
+            }
+            if c.format == Format.Binary && !Kind.reads_binary(kind) {
+                fail Bad {
+                    why: .Format,
+                    site: .Column,
+                    at: at,
+                    col: Row.label(r, at),
+                    kind: kind,
+                    oid: c.oid,
+                    format: c.format
+                }
+            }
+            c
+        }
+    }
+}
+
+/// Decode the required cell at `at` with `of`.
+priv fn get<T>(r: Row, at: u64, kind: Kind, of: ([u8], Format) -> Result<T, Bad>) -> T fails { Bad } {
+    let c = Row.want(r, at, kind)?
+    place(of(Cell.bytes(c), c.format), r, at)?
+}
+
+/// Decode the cell at `at` with `of`, or report the hole.
+priv fn maybe<T>(r: Row, at: u64, kind: Kind, of: ([u8], Format) -> Result<T, Bad>) -> Option<T> fails { Bad } {
+    match Row.may(r, at, kind)? {
+        .Some(c) => .Some(place(of(Cell.bytes(c), c.format), r, at)?)
+        .None => .None
+    }
+}
+
+/// Unwrap a codec's result, attaching the column so a fault says where it came from.
+priv fn place<T>(move got: Result<T, Bad>, r: Row, at: u64) -> T fails { Bad } {
+    match got {
+        .Ok(v) => v
+        .Err(e) => fail Bad.attach(move e, .Column, at, Row.label(r, at))
+    }
+}
+
+/// A `bool`.
+pub fn Row.bool(r: Row, at: u64) -> bool fails { Bad } {
+    get(r, at, Kind.Bool, { s, f => try read_bool(s, f) })?
+}
+
+/// A `bool` that may be `NULL`.
+pub fn Row.opt_bool(r: Row, at: u64) -> Option<bool> fails { Bad } {
+    maybe(r, at, Kind.Bool, { s, f => try read_bool(s, f) })?
+}
+
+/// An `int2`.
+pub fn Row.i16(r: Row, at: u64) -> i16 fails { Bad } {
+    get(r, at, Kind.Int16, { s, f => try read_i16(s, f) })?
+}
+
+/// An `int2` that may be `NULL`.
+pub fn Row.opt_i16(r: Row, at: u64) -> Option<i16> fails { Bad } {
+    maybe(r, at, Kind.Int16, { s, f => try read_i16(s, f) })?
+}
+
+/// An `int4`.
+pub fn Row.i32(r: Row, at: u64) -> i32 fails { Bad } {
+    get(r, at, Kind.Int32, { s, f => try read_i32(s, f) })?
+}
+
+/// An `int4` that may be `NULL`.
+pub fn Row.opt_i32(r: Row, at: u64) -> Option<i32> fails { Bad } {
+    maybe(r, at, Kind.Int32, { s, f => try read_i32(s, f) })?
+}
+
+/// An `int8`.
+pub fn Row.i64(r: Row, at: u64) -> i64 fails { Bad } {
+    get(r, at, Kind.Int64, { s, f => try read_i64(s, f) })?
+}
+
+/// An `int8` that may be `NULL`.
+pub fn Row.opt_i64(r: Row, at: u64) -> Option<i64> fails { Bad } {
+    maybe(r, at, Kind.Int64, { s, f => try read_i64(s, f) })?
+}
+
+/// An `oid`, `xid` or `cid` value. For the OID of the column itself, which is type metadata rather
+/// than a value, use [`Row.oid`].
+pub fn Row.ident(r: Row, at: u64) -> u32 fails { Bad } {
+    get(r, at, Kind.Oid, { s, f => try read_oid(s, f) })?
+}
+
+/// An `oid` that may be `NULL`.
+pub fn Row.opt_ident(r: Row, at: u64) -> Option<u32> fails { Bad } {
+    maybe(r, at, Kind.Oid, { s, f => try read_oid(s, f) })?
+}
+
+/// A `float4`. Infinities and `NaN` come through as they are on the wire.
+pub fn Row.f32(r: Row, at: u64) -> f32 fails { Bad } {
+    get(r, at, Kind.Float32, { s, f => try read_f32(s, f) })?
+}
+
+/// A `float4` that may be `NULL`.
+pub fn Row.opt_f32(r: Row, at: u64) -> Option<f32> fails { Bad } {
+    maybe(r, at, Kind.Float32, { s, f => try read_f32(s, f) })?
+}
+
+/// A `float8`.
+pub fn Row.f64(r: Row, at: u64) -> f64 fails { Bad } {
+    get(r, at, Kind.Float64, { s, f => try read_f64(s, f) })?
+}
+
+/// A `float8` that may be `NULL`.
+pub fn Row.opt_f64(r: Row, at: u64) -> Option<f64> fails { Bad } {
+    maybe(r, at, Kind.Float64, { s, f => try read_f64(s, f) })?
+}
+
+/// A `numeric` as an exact decimal. Refuses a value [`decimal`] cannot hold, and a scale it would
+/// have to round away.
+pub fn Row.decimal(r: Row, at: u64) -> decimal.Decimal fails { Bad } {
+    get(r, at, Kind.Numeric, { s, f => try numeric(s, f) })?
+}
+
+/// A `numeric` that may be `NULL`.
+pub fn Row.opt_decimal(r: Row, at: u64) -> Option<decimal.Decimal> fails { Bad } {
+    maybe(r, at, Kind.Numeric, { s, f => try numeric(s, f) })?
+}
+
+/// A `numeric` kept as the text the server sent, which is the shape that survives a `bigint`-sized
+/// precision, `NaN` and an exact `SELECT` of a computed column.
+pub fn Row.decimal_text(r: Row, at: u64) -> str fails { Bad } {
+    get(r, at, Kind.Numeric, { s, f => try numeric_text(s, f) })?
+}
+
+/// A `numeric` text that may be `NULL`.
+pub fn Row.opt_decimal_text(r: Row, at: u64) -> Option<str> fails { Bad } {
+    maybe(r, at, Kind.Numeric, { s, f => try numeric_text(s, f) })?
+}
+
+/// A `text`, `varchar`, `bpchar`, `name` or `unknown` value, exactly as stored.
+pub fn Row.text(r: Row, at: u64) -> str fails { Bad } {
+    get(r, at, Kind.Text, { s, f => try read_text(s, f) })?
+}
+
+/// Text that may be `NULL`.
+pub fn Row.opt_text(r: Row, at: u64) -> Option<str> fails { Bad } {
+    maybe(r, at, Kind.Text, { s, f => try read_text(s, f) })?
+}
+
+/// A `name` or `bpchar`, with the padding `char` columns are stored with removed.
+///
+/// `char(4)` holding `'ab'` comes back as `'ab  '`; this is the reader that says what the value
+/// means rather than what the column occupies. [`Row.text`] keeps the spaces.
+pub fn Row.trimmed(r: Row, at: u64) -> str fails { Bad } {
+    get(r, at, Kind.Text, { s, f => try read_char(s, f) })?
+}
+
+/// A padded value that may be `NULL`.
+pub fn Row.opt_trimmed(r: Row, at: u64) -> Option<str> fails { Bad } {
+    maybe(r, at, Kind.Text, { s, f => try read_char(s, f) })?
+}
+
+/// A `bytea`, copied out so it outlives the row.
+pub fn Row.blob(r: Row, at: u64) -> Vec<u8> fails { Bad } {
+    get(r, at, Kind.Blob, { s, f => try read_blob(s, f) })?
+}
+
+/// A `bytea` that may be `NULL`.
+pub fn Row.opt_blob(r: Row, at: u64) -> Option<Vec<u8>> fails { Bad } {
+    maybe(r, at, Kind.Blob, { s, f => try read_blob(s, f) })?
+}
+
+/// A `uuid`.
+pub fn Row.uuid(r: Row, at: u64) -> Uuid fails { Bad } {
+    get(r, at, Kind.Uuid, { s, f => try read_uuid(s, f) })?
+}
+
+/// A `uuid` that may be `NULL`.
+pub fn Row.opt_uuid(r: Row, at: u64) -> Option<Uuid> fails { Bad } {
+    maybe(r, at, Kind.Uuid, { s, f => try read_uuid(s, f) })?
+}
+
+/// A `date`.
+pub fn Row.date(r: Row, at: u64) -> std.time.Date fails { Bad } {
+    get(r, at, Kind.Date, { s, f => try read_date(s, f) })?
+}
+
+/// A `date` that may be `NULL`.
+pub fn Row.opt_date(r: Row, at: u64) -> Option<std.time.Date> fails { Bad } {
+    maybe(r, at, Kind.Date, { s, f => try read_date(s, f) })?
+}
+
+/// A `time without time zone`.
+pub fn Row.time(r: Row, at: u64) -> Time fails { Bad } {
+    get(r, at, Kind.Time, { s, f => try read_time(s, f) })?
+}
+
+/// A `time` that may be `NULL`.
+pub fn Row.opt_time(r: Row, at: u64) -> Option<Time> fails { Bad } {
+    maybe(r, at, Kind.Time, { s, f => try read_time(s, f) })?
+}
+
+/// A `timestamp without time zone`.
+pub fn Row.naive(r: Row, at: u64) -> Naive fails { Bad } {
+    get(r, at, Kind.Timestamp, { s, f => try read_naive(s, f) })?
+}
+
+/// A `timestamp` that may be `NULL`.
+pub fn Row.opt_naive(r: Row, at: u64) -> Option<Naive> fails { Bad } {
+    maybe(r, at, Kind.Timestamp, { s, f => try read_naive(s, f) })?
+}
+
+/// A `timestamp with time zone` as an absolute instant.
+pub fn Row.instant(r: Row, at: u64) -> Instant fails { Bad } {
+    get(r, at, Kind.Timestamptz, { s, f => try read_instant(s, f) })?
+}
+
+/// A `timestamptz` that may be `NULL`.
+pub fn Row.opt_instant(r: Row, at: u64) -> Option<Instant> fails { Bad } {
+    maybe(r, at, Kind.Timestamptz, { s, f => try read_instant(s, f) })?
+}
+
+/// A `timestamp with time zone` keeping the offset the session printed it with.
+pub fn Row.zoned(r: Row, at: u64) -> Zoned fails { Bad } {
+    get(r, at, Kind.Timestamptz, { s, f => try read_zoned(s, f) })?
+}
+
+/// A `timestamptz` with its offset, that may be `NULL`.
+pub fn Row.opt_zoned(r: Row, at: u64) -> Option<Zoned> fails { Bad } {
+    maybe(r, at, Kind.Timestamptz, { s, f => try read_zoned(s, f) })?
+}
+
+/// A `time with time zone`.
+pub fn Row.timetz(r: Row, at: u64) -> TimeZ fails { Bad } {
+    get(r, at, Kind.Timetz, { s, f => try read_timetz(s, f) })?
+}
+
+/// A `timetz` that may be `NULL`.
+pub fn Row.opt_timetz(r: Row, at: u64) -> Option<TimeZ> fails { Bad } {
+    maybe(r, at, Kind.Timetz, { s, f => try read_timetz(s, f) })?
+}
+
+/// An `interval`.
+pub fn Row.interval(r: Row, at: u64) -> Interval fails { Bad } {
+    get(r, at, Kind.Interval, { s, f => try read_interval(s, f) })?
+}
+
+/// An `interval` that may be `NULL`.
+pub fn Row.opt_interval(r: Row, at: u64) -> Option<Interval> fails { Bad } {
+    maybe(r, at, Kind.Interval, { s, f => try read_interval(s, f) })?
+}
+
+/// A `json` value, parsed. `Binary` carries the stored text, so the caller's own spacing is what is
+/// parsed here, and the value is normalised on the way out.
+pub fn Row.json(r: Row, at: u64) -> Json fails { Bad } {
+    get(r, at, Kind.Json, { s, f => try read_json(s, f) })?
+}
+
+/// A `json` value that may be `NULL`.
+pub fn Row.opt_json(r: Row, at: u64) -> Option<Json> fails { Bad } {
+    maybe(r, at, Kind.Json, { s, f => try read_json(s, f) })?
+}
+
+/// A `jsonb` value, parsed. `Binary` is the version byte and the normalised text `jsonb_send` writes.
+pub fn Row.jsonb(r: Row, at: u64) -> Json fails { Bad } {
+    get(r, at, Kind.Jsonb, { s, f => try read_jsonb(s, f) })?
+}
+
+/// A `jsonb` value that may be `NULL`.
+pub fn Row.opt_jsonb(r: Row, at: u64) -> Option<Json> fails { Bad } {
+    maybe(r, at, Kind.Jsonb, { s, f => try read_jsonb(s, f) })?
+}
+
+/// An array whose elements `of` decodes, in either wire format.
+///
+/// The element kind is checked where it applies: binary states it in the header and reports
+/// [`Why.Element`] when the header disagrees with `elem`, and text carries no element type at all, so
+/// `elem` only names the element in errors about one. A hole stays [`.None`], which is why the items
+/// come back as `Option<T>` rather than `T`.
+pub fn Row.array<T>(r: Row, at: u64, elem: Kind, of: ([u8], Format) -> Result<T, Bad>) -> Array<T> fails { Bad } {
+    let c = Row.want(r, at, Kind.Array)?
+    place(try read_array(Cell.bytes(c), c.format, elem, of), r, at)?
+}
+
+/// An array that may be `NULL`. The array being empty and the column being `NULL` are different
+/// answers, and this is the reader that tells them apart.
+pub fn Row.opt_array<T>(r: Row, at: u64, elem: Kind, of: ([u8], Format) -> Result<T, Bad>) -> Option<Array<T>> fails { Bad } {
+    match Row.may(r, at, Kind.Array)? {
+        .Some(c) => .Some(place(try read_array(Cell.bytes(c), c.format, elem, of), r, at)?)
+        .None => .None
+    }
+}
+
+/// An `int4[]`, the common case, spelled once.
+pub fn Row.i32s(r: Row, at: u64) -> Array<i32> fails { Bad } {
+    Row.array(r, at, Kind.Int32, { s, f => try read_i32(s, f) })?
+}
+
+/// An array of `text`.
+pub fn Row.texts(r: Row, at: u64) -> Array<str> fails { Bad } {
+    Row.array(r, at, Kind.Text, { s, f => try read_text(s, f) })?
+}
+
+/// An enum label's position among the type's values, counting from `0`.
+///
+/// `labels` is the `CREATE TYPE` order. A label outside them reports [`Why.Label`] with the text,
+/// its span and how many values the type has, which is the message that says whether the schema
+/// moved under the code.
+pub fn Row.enum_index(r: Row, at: u64, labels: [str]) -> u64 fails { Bad } {
+    let c = Row.want(r, at, Kind.Enum)?
+    case_label(r, at, place(try read_text(Cell.bytes(c), c.format), r, at)?, labels)?
+}
+
+/// An enum label that may be `NULL`.
+pub fn Row.opt_enum_index(r: Row, at: u64, labels: [str]) -> Option<u64> fails { Bad } {
+    match Row.may(r, at, Kind.Enum)? {
+        .Some(c) => .Some(case_label(r, at, place(try read_text(Cell.bytes(c), c.format), r, at)?, labels)?)
+        .None => .None
+    }
+}
+
+/// The label of an enum column, without pinning its OID.
+pub fn Row.enum_label(r: Row, at: u64) -> str fails { Bad } {
+    get(r, at, Kind.Enum, { s, f => try read_text(s, f) })?
+}
+
+/// An enum label that may be `NULL`.
+pub fn Row.opt_enum_label(r: Row, at: u64) -> Option<str> fails { Bad } {
+    maybe(r, at, Kind.Enum, { s, f => try read_text(s, f) })?
+}
+
+/// The text a column carries, whatever its OID: the escape hatch for a type with no codec here.
+///
+/// [`Kind.Any`] takes any OID, so this reads `inet`, `money`, `xml` or a domain over `text` the way
+/// `psql` would print it, and leaves the interpretation to the caller. It refuses a column whose
+/// payload is binary and is not valid UTF-8 with [`Why.Utf8`].
+pub fn Row.display(r: Row, at: u64) -> str fails { Bad } {
+    get(r, at, Kind.Any, { s, f => try read_text(s, f) })?
+}
+
+/// Text for a column of any type that may be `NULL`.
+pub fn Row.opt_display(r: Row, at: u64) -> Option<str> fails { Bad } {
+    maybe(r, at, Kind.Any, { s, f => try read_text(s, f) })?
+}
+
+priv fn case_label(r: Row, at: u64, text: str, labels: [str]) -> u64 fails { Bad } {
+    match label_index(labels, text) {
+        .Some(i) => i
+        .None => fail Bad {
+            why: .Label,
+            site: .Column,
+            at: at,
+            col: Row.label(r, at),
+            kind: .Enum,
+            want: labels.len,
+            len: text.len(),
+            note: text.clone()
+        }
+    }
+}
+
+/// The position of `text` among `labels`, or [`.None`].
+priv fn label_index(labels: [str], text: str) -> Option<u64> {
+    for i in 0..labels.len {
+        if labels[i] == text {
+            return .Some(i)
+        }
+    }
+    .None
+}

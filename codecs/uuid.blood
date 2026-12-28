@@ -1,0 +1,183 @@
+namespace bf_codecs
+
+/// A `uuid`: sixteen bytes, ordered the way PostgreSQL orders them.
+///
+/// Two big-endian halves, so `@derive(Ord)` compares `hi` then `lo`, which is byte-wise and
+/// therefore agrees with `ORDER BY u` on the server.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Uuid {
+    /// Bytes 0..8, big-endian.
+    pub hi: u64 = 0
+    /// Bytes 8..16, big-endian.
+    pub lo: u64 = 0
+}
+
+/// The all-zero UUID, which PostgreSQL writes as the nil UUID and sorts first.
+pub fn Uuid.zero() -> Uuid {
+    Uuid { }
+}
+
+/// The nil UUID's canonical spelling.
+pub fn Uuid.nil_text() -> str {
+    "00000000-0000-0000-0000-000000000000"
+}
+
+/// From sixteen bytes, read big-endian.
+pub fn Uuid.from_bytes(bs: [u8; 16]) -> Uuid {
+    Uuid { hi: pack_be(bs, 0), lo: pack_be(bs, 8) }
+}
+
+/// From a payload of exactly sixteen bytes: the `uuid` binary format.
+pub fn Uuid.from_binary(bs: [u8]) -> Uuid fails { Bad } {
+    if bs.len < 16 {
+        fail Bad { why: .Short, kind: .Uuid, want: 16, got: bs.len, offset: bs.len }
+    }
+    if bs.len > 16 {
+        fail Bad { why: .Long, kind: .Uuid, want: 16, got: bs.len }
+    }
+    Uuid { hi: pack(bs, 0, 8), lo: pack(bs, 8, 8) }
+}
+
+/// A `uuid` payload in either wire format: sixteen bytes in binary, the canonical or compact
+/// hex text in text, both accepted without the caller naming the shape.
+pub fn read_uuid(src: [u8], fmt: Format) -> Uuid fails { Bad } {
+    match fmt {
+        .Binary => Uuid.from_binary(src)?
+        .Text => Uuid.parse(text_of(src, fmt))?
+    }
+}
+
+/// The `uuid` payload for `fmt`: the sixteen bytes, or the canonical lower-case spelling.
+pub fn write_uuid(mut out: std.bytes.Bytes, u: Uuid, fmt: Format) {
+    match fmt {
+        .Binary => Uuid.write_binary(u, mut out)
+        .Text => out.push_str(Uuid.text(u))
+    }
+}
+
+/// The sixteen binary bytes, appended.
+pub fn Uuid.write_binary(u: Uuid, mut out: std.bytes.Bytes) {
+    out.push_u64_be(u.hi)
+    out.push_u64_be(u.lo)
+}
+
+/// The sixteen binary bytes.
+pub fn Uuid.to_bytes(u: Uuid) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    Uuid.write_binary(u, mut out)
+    out.into_vec()
+}
+
+/// The canonical PostgreSQL spelling: lower-case hex in `8-4-4-4-12` groups.
+pub fn Uuid.text(u: Uuid) -> str {
+    let out = std.bytes.Bytes.with_capacity(36)
+    out.push_hex(u.hi >> 32, 8, .Lower)
+    out.push_byte('-')
+    out.push_hex((u.hi >> 16) & 0xffff, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(u.hi & 0xffff, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(u.lo >> 48, 4, .Lower)
+    out.push_byte('-')
+    out.push_hex(u.lo & 0x0000_ffff_ffff_ffff, 12, .Lower)
+    out.into_str_lossy()
+}
+
+/// Read a UUID from text, the way the server's `uuidin` does.
+///
+/// Accepts an optional `urn:uuid:` prefix and optional surrounding braces, hyphens anywhere
+/// between the digits, and exactly thirty-two hex digits. Anything else reports [`Why.Uuid`] with
+/// the byte offset of the offending character, or the digit count when the length is what failed.
+pub fn Uuid.parse(s: str) -> Uuid fails { Bad } {
+    let n = s.len()
+    let i: u64 = 0
+    if starts_ci(s, 0, "urn:uuid:") {
+        i = 9
+    }
+    if i < n && s.byte(i) == '{' {
+        i += 1
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let filled: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '-' {
+            i += 1
+            continue
+        }
+        if b == '}' {
+            i += 1
+            break
+        }
+        let d = match std.enc.hex_nibble(b) {
+            .Some(d) => d.to_u64()
+            .None => fail Bad { why: .Uuid, offset: i, want: 32, got: filled, note: "not a hex digit" }
+        }
+        if filled >= 32 {
+            fail Bad { why: .Uuid, offset: i, want: 32, got: filled + 1, note: "too many hex digits" }
+        }
+        if filled < 16 {
+            hi = (hi << 4) | d
+        } else {
+            lo = (lo << 4) | d
+        }
+        filled += 1
+        i += 1
+    }
+    if filled != 32 {
+        fail Bad { why: .Uuid, want: 32, got: filled, offset: i, note: "expected thirty-two hex digits" }
+    }
+    Uuid { hi: hi, lo: lo }
+}
+
+/// The RFC 4122 version nibble, or `.None` when it is zero, as in a nil or server-generated custom
+/// UUID. The high nibble of byte 6, so it survives a round trip through either format.
+pub fn Uuid.version(u: Uuid) -> Option<u8> {
+    let v = ((u.hi >> 12) & 0xf).to_u8()
+    if v == 0 {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+/// The RFC 4122 variant, from the top bits of byte 8: `0` reserved, `1` the DCE/PostgreSQL variant,
+/// `2` the Microsoft GUID variant, `3` reserved.
+pub fn Uuid.variant(u: Uuid) -> u8 {
+    match u.lo >> 62 {
+        0 => 0
+        1 => 1
+        2 => 2
+        _ => 3
+    }
+}
+
+pub fn Uuid.is_zero(u: Uuid) -> bool {
+    u.hi == 0 && u.lo == 0
+}
+
+/// `true` when the top bits say the variant PostgreSQL generates for `gen_random_uuid()`.
+pub fn Uuid.is_random(u: Uuid) -> bool {
+    Uuid.version(u) == .Some(4) && Uuid.variant(u) == 1
+}
+
+priv fn pack_be(bs: [u8], from: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..from + 8 {
+        v = (v << 8) | bs[i].to_u64()
+    }
+    v
+}
+
+priv fn starts_ci(s: str, at: u64, want: str) -> bool {
+    if s.len() < at + want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if lower(s.byte(at + i)) != lower(want.byte(i)) {
+            return false
+        }
+    }
+    true
+}

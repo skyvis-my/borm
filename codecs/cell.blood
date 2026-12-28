@@ -1,0 +1,146 @@
+namespace bf_codecs
+
+/// One value exactly as the protocol carried it, before any decoding.
+///
+/// `null` mirrors the wire's length `-1`: a `NULL` has no payload, so `raw` stays empty and the
+/// decoders report [`Why.Null`] instead of turning absent bytes into a zero value.
+pub struct Cell {
+    /// The OID the server reported for the column, or the OID pinned for a parameter.
+    pub oid: u32 = 0
+    /// How [`Cell.raw`] is laid out.
+    pub format: Format = .Text
+    /// Whether the value is `NULL`.
+    pub null: bool = false
+    /// The payload bytes, in `format`.
+    pub raw: Vec<u8> = []
+}
+
+/// A non-`NULL` text-format value.
+pub fn Cell.text(oid: u32, move raw: Vec<u8>) -> Cell {
+    Cell { oid: oid, format: .Text, null: false, raw: raw }
+}
+
+/// A non-`NULL` binary-format value.
+pub fn Cell.binary(oid: u32, move raw: Vec<u8>) -> Cell {
+    Cell { oid: oid, format: .Binary, null: false, raw: raw }
+}
+
+/// A `NULL` value, which carries no payload in either format.
+pub fn Cell.nil(oid: u32, format: Format) -> Cell {
+    Cell { oid: oid, format: format, null: true }
+}
+
+/// The payload as bytes. Empty for a `NULL`.
+pub fn Cell.bytes(c: Cell) -> [u8] {
+    c.raw
+}
+
+pub fn Cell.len(c: Cell) -> u64 {
+    c.raw.len()
+}
+
+/// The bytes of a text-format payload, for a driver that has the value as text.
+///
+/// `str` keeps no separate byte buffer, so this is the one copy a text payload needs before it can
+/// sit in a [`Cell`].
+pub fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// A text-format [`Cell`] built from a string, the shape a `DataRow` has for `text` and `json`.
+pub fn Cell.of_text(oid: u32, s: str) -> Cell {
+    Cell.text(oid, bytes_of(s))
+}
+
+/// A row of [`Cell`]s in column order, with the labels the describe message reported.
+///
+/// Positions are zero-based everywhere in this package: `Row.i64(r, 0)` is the first column, and
+/// its diagnostics say `column 0 ($1)` so the same number lines up with the SQL `$1`.
+pub struct Row {
+    /// One label per column, `""` where the driver had none. May be empty.
+    pub labels: Vec<str> = []
+    /// One cell per column, in order.
+    pub cells: Vec<Cell> = []
+}
+
+pub fn Row.new() -> Row {
+    Row { }
+}
+
+/// Reserve for a known column count, so a fetch loop does not grow two vectors per row.
+pub fn Row.with_capacity(cols: u64) -> Row {
+    Row { labels: Vec.with_capacity<str>(cols), cells: Vec.with_capacity<Cell>(cols) }
+}
+
+/// Append a labelled column. `labels` and `cells` stay the same length by construction.
+pub fn Row.push(mut r: Row, move label: str, move cell: Cell) {
+    r.labels.push(move label)
+    r.cells.push(move cell)
+}
+
+/// Append an unlabelled column.
+pub fn Row.push_cell(mut r: Row, move cell: Cell) {
+    r.cells.push(move cell)
+}
+
+pub fn Row.len(r: Row) -> u64 {
+    r.cells.len()
+}
+
+pub fn Row.is_empty(r: Row) -> bool {
+    r.cells.is_empty()
+}
+
+/// The cell at `at`, zero-based, without checking anything about it.
+pub fn Row.cell(r: Row, at: u64) -> Option<view Cell> {
+    r.cells.get_view(at)
+}
+
+/// The raw payload at `at`, empty when out of range or `NULL`.
+pub fn Row.bytes(r: Row, at: u64) -> [u8] {
+    match r.cells.get_view(at) {
+        .Some(c) => c.raw
+        .None => []
+    }
+}
+
+/// The label at `at`, `""` when out of range or never named.
+pub fn Row.label(r: Row, at: u64) -> str {
+    match r.labels.get_view(at) {
+        .Some(l) => l.to_owned()
+        .None => ""
+    }
+}
+
+/// The OID at `at`, `0` when out of range.
+pub fn Row.oid(r: Row, at: u64) -> u32 {
+    match r.cells.get_view(at) {
+        .Some(c) => c.oid
+        .None => 0
+    }
+}
+
+pub fn Row.is_null(r: Row, at: u64) -> bool {
+    match r.cells.get_view(at) {
+        .Some(c) => c.null
+        .None => true
+    }
+}
+
+/// A row assembled in one move, for a driver that already has its cells in a vector.
+pub fn Row.with_cells(move cells: Vec<Cell>) -> Row {
+    Row { cells: cells }
+}
+
+/// As above, with the labels from the describe message.
+pub fn Row.with_labels(move labels: Vec<str>, move cells: Vec<Cell>) -> Row {
+    Row { labels: labels, cells: cells }
+}
+
+/// The OID and format of `at`, for a driver that must ask before it can decode.
+pub fn Row.wire(r: Row, at: u64) -> Option<(u32, Format, bool)> {
+    match r.cells.get_view(at) {
+        .Some(c) => .Some((c.oid, c.format, c.null))
+        .None => .None
+    }
+}

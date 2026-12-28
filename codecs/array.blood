@@ -1,0 +1,662 @@
+namespace bf_codecs
+
+/// One dimension of an array: how many values it holds, and the index its first value carries.
+///
+/// PostgreSQL arrays start at 1, but a literal may state other bounds and the wire always carries
+/// them, so `lower` is kept rather than assumed.
+@derive(Copy, Eq, Show)
+pub struct Dim {
+    /// How many values the dimension holds.
+    pub len: i64
+    /// The index of its first value: `1` unless the literal said otherwise.
+    pub lower: i64
+}
+
+/// An array as the wire sends it: a shape, then its values in row-major order, `NULL`s included.
+///
+/// A multidimensional array is not an array of arrays. `{{1,2},{3,4}}` is two dimensions of two and
+/// four values, and only the shape tells the fourth value it sits at row 2, column 2.
+///
+/// A text-format array decodes its elements into a buffer the [`Array`] keeps, so its values view
+/// that buffer. A binary-format array reads them straight out of the payload it was handed, which
+/// means what it always means in this package: keep what you read from alive while you use it.
+pub struct Array<T> {
+    /// Outermost dimension first. Empty for `{}`, which the server sends with no dimensions.
+    pub dims: Vec<Dim>
+    /// The values, row-major, with a hole for each `NULL` element.
+    pub items: Vec<Option<T>>
+    priv keep: Vec<u8>
+}
+
+/// The most dimensions PostgreSQL accepts, its `MAXDIM`.
+pub const ARRAY_MAX_DIMS: u64 = 6
+
+/// An array from its shape and its decoded values.
+pub fn Array.new<T>(move dims: Vec<Dim>, move items: Vec<Option<T>>) -> Array<T> {
+    Array { dims: dims, items: items, keep: [] }
+}
+
+/// How many dimensions, `0` for `{}`.
+pub fn Array.ndim<T>(a: Array<T>) -> u64 {
+    a.dims.len()
+}
+
+/// How many values the array holds, holes included.
+pub fn Array.len<T>(a: Array<T>) -> u64 {
+    a.items.len()
+}
+
+/// Whether the array holds no values.
+pub fn Array.is_empty<T>(a: Array<T>) -> bool {
+    a.items.is_empty()
+}
+
+/// How many values are not `NULL`.
+pub fn Array.count<T>(a: Array<T>) -> u64 {
+    let out: u64 = 0
+    for x in a.items {
+        match x {
+            .Some(_) => out += 1
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The dimensions, outermost first.
+pub fn Array.dims<T>(a: Array<T>) -> [Dim] {
+    a.dims.view_of()
+}
+
+/// The values in row-major order, for `for x in Array.items(a) { match x { ... } }`.
+pub fn Array.items<T>(a: Array<T>) -> [Option<T>] {
+    a.items.view_of()
+}
+
+/// The value at a flat, row-major index: `.None` for a hole or for no such index.
+pub fn Array.peek<T>(a: Array<T>, at: u64) -> Option<view T> {
+    match a.items.get_view(at) {
+        .Some(slot) => match slot {
+            .Some(v) => .Some(v)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// The value at a position named by one index per dimension, honouring each lower bound.
+///
+/// `.None` says nothing sits there, whether the coordinates are out of range or the wrong number was
+/// given, since neither names a value.
+pub fn Array.at<T>(a: Array<T>, coords: [i64]) -> Option<view T> {
+    if coords.len != a.dims.len() {
+        return .None
+    }
+    let flat: u64 = 0
+    let stride: u64 = 1
+    let n = a.dims.len()
+    for k in 0..n {
+        let d = a.dims[n - 1 - k]
+        let i = coords[n - 1 - k]
+        if i < d.lower || i >= d.lower + d.len {
+            return .None
+        }
+        flat += (i - d.lower).to_u64() * stride
+        stride *= d.len.to_u64()
+    }
+    Array.peek(a, flat)
+}
+
+/// The buffer a text-format array read its values out of, empty for a binary one.
+pub fn Array.bytes<T>(a: Array<T>) -> [u8] {
+    a.keep.view_of()
+}
+
+/// An `array` whose elements `of` decodes.
+///
+/// `Binary` is the header `array_send` writes — `int32` dimensions, an `int32` null flag, the element
+/// OID, then per dimension a length and a lower bound — followed by one length-prefixed datum per
+/// value. `Text` is the brace form, including the quoting `array_send` emits and the explicit
+/// `[lo:hi]=` bounds a literal may carry. `elem` names the element kind, which binary states in its
+/// header and text does not, and which is what an error about an element calls it.
+pub fn read_array<T>(src: [u8], fmt: Format, elem: Kind, of: ([u8], Format) -> Result<T, Bad>) -> Array<T> fails { Bad } {
+    match fmt {
+        Format.Binary => read_array_binary(src, elem, of)?
+        Format.Text => read_array_text(src, of)?
+    }
+}
+
+priv fn read_array_binary<T>(src: [u8], elem: Kind, of: ([u8], Format) -> Result<T, Bad>) -> Array<T> fails { Bad } {
+    if src.len < 12 {
+        fail Bad { why: .Short, kind: .Array, format: Format.Binary, want: 12, got: src.len }
+    }
+    let ndims = pack(src, 0, 4).to_i32().to_i64()
+    if ndims < 0 || ndims.to_u64() > ARRAY_MAX_DIMS {
+        fail Bad { why: .Bounds, kind: .Array, format: Format.Binary, offset: 0, len: 4, want: ARRAY_MAX_DIMS, got: ndims.to_u64(), note: "dimensions" }
+    }
+    let declared = pack(src, 4, 4).to_i32()
+    if declared != 0 && declared != 1 {
+        fail Bad { why: .Bounds, kind: .Array, format: Format.Binary, offset: 4, len: 4, want: 1, got: declared.to_u64(), note: "the null flag" }
+    }
+    let oid = pack(src, 8, 4).to_u32()
+    match elem.oid() {
+        .Some(want) => {
+            if want != oid {
+                fail Bad { why: .Kind, kind: elem, format: Format.Binary, oid: oid, want: want.to_u64(), got: oid.to_u64(), note: "array element type" }
+            }
+        }
+        .None => {}
+    }
+    let head = 12 + ndims.to_u64() * 8
+    if src.len < head {
+        fail Bad { why: .Short, kind: .Array, format: Format.Binary, want: head, got: src.len }
+    }
+    let dims = Vec.new<Dim>()
+    let total: u64 = if ndims == 0 { 0 } else { 1 }
+    for d in 0..ndims.to_u64() {
+        let len = pack(src, 12 + d * 8, 4).to_i32().to_i64()
+        let lower = pack(src, 16 + d * 8, 4).to_i32().to_i64()
+        if len < 0 {
+            fail Bad { why: .Bounds, kind: .Array, format: Format.Binary, offset: 12 + d * 8, len: 4, want: 0, got: len.to_u64(), note: "a dimension length" }
+        }
+        dims.push(Dim { len: len, lower: lower })
+        let n = len.to_u64()
+        if n > 0 && total > src.len / n {
+            fail Bad { why: .Short, kind: .Array, format: Format.Binary, want: head, got: src.len, note: "values the payload cannot hold" }
+        }
+        total *= n
+    }
+    if total > (src.len - head) / 4 {
+        fail Bad { why: .Short, kind: .Array, format: Format.Binary, want: head + total * 4, got: src.len }
+    }
+    let items = Vec.new<Option<T>>()
+    let p = head
+    let holes: bool = false
+    for i in 0..total {
+        if src.len - p < 4 {
+            fail Bad { why: .Short, kind: .Array, format: Format.Binary, want: p + 4, got: src.len, elem: i }
+        }
+        let len = pack(src, p, 4).to_i32().to_i64()
+        p += 4
+        if len == -1 {
+            holes = true
+            items.push(.None)
+            continue
+        }
+        if len < 0 {
+            fail Bad { why: .Bounds, kind: .Array, format: Format.Binary, offset: p - 4, len: 4, want: 0, got: len.to_u64(), elem: i, note: "an element length" }
+        }
+        let n = len.to_u64()
+        if p + n > src.len {
+            fail Bad { why: .Short, kind: .Array, format: Format.Binary, want: p + n, got: src.len, elem: i }
+        }
+        items.push(.Some(mark(of(src[p..p + n], Format.Binary), i)?))
+        p += n
+    }
+    if holes && declared != 1 {
+        fail Bad { why: .Bounds, kind: .Array, format: Format.Binary, offset: 4, len: 4, note: "nulls the header did not declare" }
+    }
+    if !holes && declared == 1 {
+        fail Bad { why: .Bounds, kind: .Array, format: Format.Binary, offset: 4, len: 4, note: "a null flag with no null" }
+    }
+    if p != src.len {
+        fail Bad { why: .Long, kind: .Array, format: Format.Binary, offset: p, len: src.len - p }
+    }
+    Array { dims: prune(dims)?, items: items, keep: [] }
+}
+
+/// Validate an array literal in one pass, then decode the values it named.
+///
+/// Each element is copied into `out` as the bytes `of` should see — quotes removed, backslash
+/// escapes resolved — so the values view one buffer, kept by the [`Array`] that holds them.
+priv fn read_array_text<T>(src: [u8], of: ([u8], Format) -> Result<T, Bad>) -> Array<T> fails { Bad } {
+    let counts = Vec.new<i64>()
+    let frags = Vec.new<Frag>()
+    let out = std.bytes.Bytes.new()
+    let bounds = Vec.new<Bounds>()
+    let p = skip_space(src, 0)
+    while p < src.len && src[p] == '[' {
+        let b = scan_bounds(src, p)?
+        if bounds.len() >= ARRAY_MAX_DIMS || b.hi < b.lo {
+            fail Bad { why: .Bounds, kind: .Array, offset: p }
+        }
+        bounds.push(b)
+        p = b.at
+    }
+    if !bounds.is_empty() {
+        if p >= src.len || src[p] != '=' {
+            fail Bad { why: .Lexical, kind: .Array, offset: p, note: "an equals sign after the bounds" }
+        }
+        p = skip_space(src, p + 1)
+    }
+    let r = scan_level(src, p, 0, mut counts, mut frags, mut out)?
+    p = skip_space(src, r.at)
+    if p != src.len {
+        fail Bad { why: .Long, kind: .Array, format: Format.Text, offset: p, len: src.len - p, note: "text after the array" }
+    }
+    if !bounds.is_empty() && bounds.len() != counts.len() {
+        fail Bad { why: .Bounds, kind: .Array, want: bounds.len(), got: counts.len() }
+    }
+    let dims = Vec.new<Dim>()
+    for d in 0..counts.len() {
+        if !bounds.is_empty() && bounds[d].hi - bounds[d].lo + 1 != counts[d] {
+            fail Bad { why: .Bounds, kind: .Array, elem: d, note: "the stated bounds and the values" }
+        }
+        dims.push(Dim { len: counts[d], lower: if bounds.is_empty() { 1 } else { bounds[d].lo } })
+    }
+    let keep = out.into_vec()
+    let items = Vec.new<Option<T>>()
+    let body = keep.view_of()
+    for i in 0..frags.len() {
+        let f = frags[i]
+        if f.null {
+            items.push(.None)
+            continue
+        }
+        items.push(.Some(mark(of(body[f.from..f.from + f.len], Format.Text), i)?))
+    }
+    Array { dims: prune(dims)?, items: items, keep: keep }
+}
+
+/// Collapse an array that holds nothing to no dimensions, as PostgreSQL does.
+///
+/// A zero-length dimension claims a value count the items cannot match, and a server that receives
+/// `{{},{}}` stores and prints it as `{}`.
+priv fn prune(move dims: Vec<Dim>) -> Vec<Dim> fails { Bad } {
+    let total: i64 = 1
+    for d in dims {
+        if d.len > 0 && total > std.i64.MAX / d.len {
+            fail Bad { why: .Bounds, kind: .Array, want: std.i64.MAX.to_u64(), got: total.to_u64(), note: "the shape of the array" }
+        }
+        total *= d.len
+    }
+    if total == 0 {
+        let out = Vec.new<Dim>()
+        out
+    } else {
+        dims
+    }
+}
+
+/// One element's place in the buffer a text-format array is decoded into.
+@derive(Copy)
+priv struct Frag {
+    from: u64
+    len: u64
+    null: bool
+}
+
+/// A value, and where the scan went on from.
+@derive(Copy)
+priv struct Got {
+    frag: Frag
+    at: u64
+}
+
+/// A level's entry count, and where the scan went on from.
+@derive(Copy)
+priv struct Cut {
+    n: i64
+    at: u64
+}
+
+/// The bounds an explicit `[lo:hi]` stated, and where it ended.
+@derive(Copy)
+priv struct Bounds {
+    lo: i64
+    hi: i64
+    at: u64
+}
+
+/// A number, and where the scan went on from.
+@derive(Copy)
+priv struct Num {
+    v: i64
+    at: u64
+}
+
+/// Read one `{ … }` level.
+priv fn scan_level(src: [u8], at: u64, depth: u64, mut counts: Vec<i64>, mut frags: Vec<Frag>, mut out: std.bytes.Bytes) -> Cut fails { Bad } {
+    if depth >= ARRAY_MAX_DIMS {
+        fail Bad { why: .Depth, kind: .Array, format: Format.Text, offset: at, want: ARRAY_MAX_DIMS, got: depth + 1 }
+    }
+    if at >= src.len || src[at] != '{' {
+        fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: at, note: "an opening brace" }
+    }
+    // Reserve the parent dimension before visiting children.
+    let known = counts.len() > depth
+    let expect_nested = counts.len() > depth + 1
+    if !known { counts.push(0) }
+    let p = at + 1
+    let n: i64 = 0
+    let first: bool = true
+    let nested: bool = false
+    let done: bool = false
+    while !done {
+        p = skip_space(src, p)
+        if p >= src.len {
+            fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, note: "a closing brace" }
+        }
+        if src[p] == '}' {
+            if !first {
+                fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, elem: n.to_u64(), note: "a value after the comma" }
+            }
+            p += 1
+            done = true
+            continue
+        }
+        if src[p] == ',' {
+            fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, elem: n.to_u64(), note: "an empty element" }
+        }
+        if src[p] == '{' {
+            if first {
+                nested = true
+            } else if !nested {
+                fail Bad { why: .Element, kind: .Array, format: Format.Text, offset: p, elem: n.to_u64(), note: "an array among values" }
+            }
+            let r = scan_level(src, p, depth + 1, mut counts, mut frags, mut out)?
+            n += 1
+            p = r.at
+        } else {
+            if first {
+                nested = false
+            } else if nested {
+                fail Bad { why: .Element, kind: .Array, format: Format.Text, offset: p, elem: n.to_u64(), note: "a value among arrays" }
+            }
+            let g = scan_item(src, p, n.to_u64(), mut out)?
+            frags.push(g.frag)
+            n += 1
+            p = g.at
+        }
+        first = false
+        p = skip_space(src, p)
+        if p < src.len && src[p] == ',' {
+            p += 1
+            continue
+        }
+        if p < src.len && src[p] == '}' {
+            p += 1
+            done = true
+            continue
+        }
+        fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, note: "a comma or a closing brace" }
+    }
+    if known {
+        if counts[depth] != n || nested != expect_nested {
+            fail Bad { why: .Bounds, kind: .Array, format: Format.Text, want: counts[depth].to_u64(), got: n.to_u64(), elem: depth, note: "sub-arrays with matching dimensions" }
+        }
+    } else {
+        counts[depth] = n
+    }
+    Cut { n: n, at: p }
+}
+
+/// Read one value, quoted or not, and copy what `of` should decode into `out`.
+///
+/// Whitespace before a value and before a delimiter is dropped, but kept inside one: `array_in` reads
+/// `{a b}` as the single value `a b` and `{ 1 }` as `1`.
+priv fn scan_item(src: [u8], at: u64, idx: u64, mut out: std.bytes.Bytes) -> Got fails { Bad } {
+    let from = out.len()
+    if src[at] == '"' {
+        let p = at + 1
+        let done: bool = false
+        while !done {
+            if p >= src.len {
+                fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, elem: idx, note: "an unterminated quote" }
+            }
+            let b = src[p]
+            p += 1
+            if b == '"' {
+                done = true
+                continue
+            }
+            if b == '\\' {
+                if p >= src.len {
+                    fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, elem: idx, note: "an unterminated escape" }
+                }
+                out.push_byte(src[p])
+                p += 1
+                continue
+            }
+            out.push_byte(b)
+        }
+        Got { frag: Frag { from: from, len: out.len() - from, null: false }, at: p }
+    } else {
+        let p = at
+        let done: bool = false
+        while !done {
+            if p >= src.len {
+                fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, elem: idx, note: "a closing brace" }
+            }
+            let b = src[p]
+            if b == ',' || b == '}' {
+                done = true
+                continue
+            }
+            if b == '\\' {
+                if p + 1 >= src.len {
+                    fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: p, elem: idx, note: "an unterminated escape" }
+                }
+                out.push_byte(src[p + 1])
+                p += 2
+                continue
+            }
+            if is_space(b) {
+                let q = skip_space(src, p)
+                if q >= src.len || src[q] == ',' || src[q] == '}' {
+                    done = true
+                    continue
+                }
+                for k in p..q {
+                    out.push_byte(src[k])
+                }
+                p = q
+                continue
+            }
+            out.push_byte(b)
+            p += 1
+        }
+        let len = out.len() - from
+        let body = out.view_of()
+        let null = len == 4 && is_null(body[from..from + len])
+        Got { frag: Frag { from: from, len: len, null: null }, at: p }
+    }
+}
+
+/// Read one explicit PostgreSQL array dimension.
+priv fn scan_bounds(src: [u8], at: u64) -> Bounds fails { Bad } {
+    let lo = scan_int(src, at + 1)?
+    let p = skip_space(src, lo.at)
+    if p >= src.len || src[p] != ':' {
+        fail Bad { why: .Lexical, kind: .Array, offset: p, note: "a colon" }
+    }
+    let hi = scan_int(src, p + 1)?
+    p = skip_space(src, hi.at)
+    if p >= src.len || src[p] != ']' {
+        fail Bad { why: .Lexical, kind: .Array, offset: p, note: "a closing bracket" }
+    }
+    Bounds { lo: lo.v, hi: hi.v, at: skip_space(src, p + 1) }
+}
+
+/// An optionally signed integer, the only thing a bound can be.
+priv fn scan_int(src: [u8], at: u64) -> Num fails { Bad } {
+    let p = at
+    let neg = p < src.len && src[p] == '-'
+    if neg || p < src.len && src[p] == '+' {
+        p += 1
+    }
+    let digits = p
+    while p < src.len && src[p] >= '0' && src[p] <= '9' {
+        p += 1
+    }
+    if p == digits {
+        fail Bad { why: .Lexical, kind: .Array, format: Format.Text, offset: at, note: "a bound" }
+    }
+    let v: i64 = 0
+    for b in src[digits..p] {
+        v = v * 10 + (b - '0').to_i64()
+        if v > 2147483648 || (!neg && v > 2147483647) {
+            fail Bad { why: .Bounds, kind: .Array, offset: at }
+        }
+    }
+    Num { v: if neg { 0 - v } else { v }, at: p }
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == 0x09 || b == 0x0A || b == 0x0B || b == 0x0C || b == 0x0D
+}
+
+priv fn skip_space(src: [u8], at: u64) -> u64 {
+    let p = at
+    while p < src.len && is_space(src[p]) {
+        p += 1
+    }
+    p
+}
+
+/// Whether the bytes are the four letters of `NULL` in any case, the only unquoted value that means
+/// a hole.
+priv fn is_null(s: [u8]) -> bool {
+    if s.len != 4 {
+        return false
+    }
+    lower(s[0]) == 'n' && lower(s[1]) == 'u' && lower(s[2]) == 'l' && lower(s[3]) == 'l'
+}
+
+/// Note which element of an array failed, so the caller can name it.
+priv fn mark<T>(move got: Result<T, Bad>, at: u64) -> T fails { Bad } {
+    match got {
+        .Ok(v) => v
+        .Err(e) => {
+            let out = e
+            out.elem = at
+            fail out
+        }
+    }
+}
+
+/// Append an `array` parameter from payloads that are already encoded.
+///
+/// `parts` is row-major, one entry per value, `.None` for a `NULL` element. Binary frames each
+/// payload with its length — `-1` for a hole — behind the header `array_recv` reads. Text quotes what
+/// `array_send` quotes and preserves explicit lower bounds.
+pub fn write_array(mut out: std.bytes.Bytes, dims: [Dim], elem: u32, fmt: Format, parts: [Option<Vec<u8>>]) fails { Bad } {
+    let total: i64 = if dims.len == 0 { 0 } else { 1 }
+    if dims.len > ARRAY_MAX_DIMS {
+        fail Bad { why: .Bounds, kind: .Array, format: fmt, want: ARRAY_MAX_DIMS, got: dims.len, note: "dimensions" }
+    }
+    let explicit: bool = false
+    for d in dims {
+        if d.lower != 1 { explicit = true }
+        if d.lower < -2147483648 || d.lower > 2147483647 || d.len > 2147483648 - d.lower {
+            fail Bad { why: .Bounds, kind: .Array, format: fmt }
+        }
+        if d.len < 0 || d.len > 2147483647 || (d.len > 0 && total > std.i64.MAX / d.len) {
+            fail Bad { why: .Bounds, kind: .Array, format: fmt, want: 0, got: d.len.to_u64(), note: "a dimension length" }
+        }
+        total *= d.len
+    }
+    if total.to_u64() != parts.len {
+        fail Bad { why: .Bounds, kind: .Array, format: fmt, want: total.to_u64(), got: parts.len, note: "the values and the shape" }
+    }
+    match fmt {
+        Format.Binary => {
+            out.push_u32_be(dims.len.to_u32())
+            let holes: bool = false
+            for p in parts {
+                match p {
+                    .None => holes = true
+                    .Some(_) => {}
+                }
+            }
+            out.push_u32_be(if holes { 1 } else { 0 })
+            out.push_u32_be(elem)
+            for d in dims {
+                out.push_u32_be(d.len.to_i32().to_u32())
+                out.push_u32_be(d.lower.to_i32().to_u32())
+            }
+            for p in parts {
+                match p {
+                    .None => out.push_u32_be(4294967295)
+                    .Some(b) => {
+                        out.push_u32_be(b.len().to_u32())
+                        out.push_bytes(b.view_of())
+                    }
+                }
+            }
+        }
+        Format.Text => {
+            if total == 0 {
+                out.push_str("{}")
+            } else {
+                if explicit {
+                    for d in dims {
+                        let end = d.lower + d.len - 1
+                        out.push_str("[${d.lower}:${end}]")
+                    }
+                    out.push_byte('=')
+                }
+                push_level_text(mut out, dims, parts, 0, parts.len, 0)?
+            }
+        }
+    }
+}
+
+/// Write one `{ … }` level, covering `span` values from `start`.
+priv fn push_level_text(mut out: std.bytes.Bytes, dims: [Dim], parts: [Option<Vec<u8>>], start: u64, span: u64, depth: u64) fails { Bad } {
+    out.push_byte('{')
+    let count = dims[depth].len.to_u64()
+    let last = depth + 1 >= dims.len
+    let block = if last { 1 } else { span / count }
+    for i in 0..count {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let at = start + i * block
+        if last {
+            push_item_text(mut out, parts[at])
+        } else {
+            push_level_text(mut out, dims, parts, at, block, depth + 1)?
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Write one value, quoting and escaping exactly what `array_send` does.
+priv fn push_item_text(mut out: std.bytes.Bytes, part: Option<Vec<u8>>) {
+    match part {
+        .None => out.push_str("NULL")
+        .Some(b) => {
+            let s = b.view_of()
+            if need_quote(s) {
+                out.push_byte('"')
+                for c in s {
+                    if c == '"' || c == '\\' {
+                        out.push_byte('\\')
+                    }
+                    out.push_byte(c)
+                }
+                out.push_byte('"')
+            } else {
+                out.push_bytes(s)
+            }
+        }
+    }
+}
+
+/// Whether `array_send` would wrap a value in quotes: the empty string, `NULL` in any case, anything
+/// holding a brace, a comma, a quote, a backslash or whitespace, and a `-` a reader might lose.
+priv fn need_quote(s: [u8]) -> bool {
+    if s.len == 0 || is_null(s) {
+        return true
+    }
+    if s.len > 1 && s[0] == '-' && is_space(s[1]) {
+        return true
+    }
+    for b in s {
+        if b == '"' || b == '\\' || b == ',' || b == '{' || b == '}' || is_space(b) {
+            return true
+        }
+    }
+    false
+}

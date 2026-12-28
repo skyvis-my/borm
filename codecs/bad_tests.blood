@@ -1,0 +1,98 @@
+namespace bf_codecs
+
+test "bad codes are stable tokens" {
+    assert Bad.code(fault(.Short)) == "truncated"
+    assert Bad.code(fault(.NotNull)) == "not_null"
+    assert Bad.code(fault(.Utf8)) == "invalid_utf8"
+    assert Bad.code(fault(.Infinity)) == "infinite_value"
+    assert Bad.code(fault(.Key)) == "duplicate_key"
+    assert Bad.code(fault(.Unsupported)) == "unsupported"
+    let seen: u64 = 0
+    for w in [Why.Arity, Why.NoColumn, Why.Null, Why.NotNull, Why.Kind, Why.Format, Why.Short, Why.Long, Why.Utf8, Why.Lexical, Why.Range, Why.Scale, Why.Digits, Why.Uuid, Why.Date, Why.Zone, Why.Infinity, Why.Json, Why.Key, Why.Depth, Why.Label, Why.Bounds, Why.Element, Why.Unsupported] {
+        assert !Bad.code(fault(w)).is_empty()
+        seen += 1
+    }
+    assert seen == 24
+}
+
+test "bad defaults carry no position" {
+    let b = fault(.Lexical)
+    assert b.site == Site.Value
+    assert b.at == 0
+    assert b.col == ""
+    assert b.kind == Kind.Any
+    assert b.format == Format.Text
+    assert b.why == Why.Lexical
+    assert Bad.message(b) == "value: at byte 0"
+}
+
+test "bad names the column and both index bases" {
+    let b = Bad { why: .Kind, at: 3, col: "total", kind: .Numeric, oid: OID_INT4, site: .Column }
+    assert Bad.message(b) == "column 3 \"total\" ($4): expected numeric, got int4 (23)"
+}
+
+test "bad names a parameter as a dollar placeholder too" {
+    let b = Bad { why: .Format, kind: .Jsonb, format: .Binary, site: .Arg, at: 0, note: "send jsonb as text" }
+    assert Bad.message(b) == "parameter 0 ($1): no binary codec for jsonb: send jsonb as text"
+}
+
+test "bad counts bytes for a truncated payload" {
+    let b = Bad { why: .Short, kind: .Int64, format: .Binary, want: 8, got: 3, site: .Value }
+    assert Bad.message(b) == "value: payload is 3 bytes, 8 needed"
+    let at = Bad { why: .Short, kind: .Numeric, format: .Binary, want: 8, got: 2, offset: 8, site: .Value }
+    assert Bad.message(at) == "value: payload is 2 bytes, 8 needed at byte 8"
+}
+
+test "bad points into an array element" {
+    let b = Bad { why: .Element, at: 1, elem: 2, want: OID_INT4.to_u64(), got: OID_TEXT.to_u64(), site: .Element }
+    assert Bad.message(b) == "column 1, array element 2 ($2): expected int4 (23), got text (25)"
+}
+
+test "bad spans the offending bytes" {
+    let b = Bad { why: .Lexical, kind: .Bool, format: .Text, offset: 2, len: 2, site: .Value, note: "expected t or f" }
+    assert Bad.message(b) == "value: at byte 2 ..4: expected t or f"
+    let u = Bad { why: .Utf8, format: .Text, offset: 4, site: .Value }
+    assert Bad.message(u) == "value: not valid UTF-8 at byte 4"
+}
+
+test "bad reports arity, bounds and depth with numbers" {
+    let a = Bad { why: .Arity, want: 4, got: 3, site: .Arg }
+    assert Bad.message(a) == "parameter 0 ($1): expected 4 parameters, got 3"
+    let n = Bad { why: .NoColumn, at: 7, got: 4, site: .Column }
+    assert Bad.message(n) == "column 7 ($8): column 7 is out of range, 4 present"
+    let d = Bad { why: .Depth, want: 50, got: 51, site: .Value }
+    assert Bad.message(d) == "value: nested 51 levels deep, 50 is the limit"
+    let b = Bad { why: .Bounds, want: 6, got: 4, site: .Value, note: "2 dimensions" }
+    assert Bad.message(b) == "value: bounds disagree with the data: expected 6 items, got 4: 2 dimensions"
+}
+
+test "bad says what it cannot do" {
+    let s = Bad { why: .Scale, kind: .Numeric, want: 28, got: 30, site: .Value }
+    assert Bad.message(s) == "value: 30 fractional digits, 28 kept at most"
+    let g = Bad { why: .Digits, kind: .Numeric, want: 39, got: 44, site: .Value }
+    assert Bad.message(g) == "value: 44 significant digits, numeric keeps 39"
+    let i = Bad { why: .Infinity, kind: .Date, site: .Value, note: "infinity" }
+    assert Bad.message(i) == "value: date is infinity, these codecs map finite values only"
+    let z = Bad { why: .Zone, site: .Value, offset: 9, note: "named zones" }
+    assert Bad.message(z) == "value: time zone not supported at byte 9: named zones"
+    let u = Bad { why: .Unsupported, site: .Value, note: "jsonb binary send" }
+    assert Bad.message(u) == "value: unsupported: jsonb binary send"
+}
+
+test "bad places a fault a codec cannot locate" {
+    let b = fault(.Short)
+    let put = b.place(Site.Column, 5, "amount")
+    assert put.at == 5
+    assert put.col == "amount"
+    assert put.site == Site.Column
+    assert put.why == Why.Short
+    assert Bad.message(put) == "column 5 \"amount\" ($6): payload is 0 bytes, 0 needed"
+}
+
+test "bad messages are copyable and comparable" {
+    let a = Bad { why: .Null, site: .Value }
+    let b = Bad { why: .Null, site: .Value }
+    assert a == b
+    assert Bad.code(a) == "null"
+    assert a.kind != Kind.Text
+}

@@ -1,0 +1,887 @@
+namespace bf_codecs
+
+/// `2000-01-01` as a Unix day number, which is where `date` and `timestamp` count from.
+priv const PG_EPOCH_DAY: i64 = 10957
+
+/// `2000-01-01T00:00:00Z` in microseconds since the Unix epoch.
+priv const PG_EPOCH_USEC: i64 = 946684800000000
+
+priv const USEC_PER_SEC: i64 = 1000000
+priv const USEC_PER_MIN: i64 = 60000000
+priv const USEC_PER_HOUR: i64 = 3600000000
+priv const USEC_PER_DAY: i64 = 86400000000
+
+/// The largest year a `date` column holds, and the smallest on the BC side.
+priv const DATE_MAX_YEAR: i64 = 5874897
+
+/// `time [without time zone]`: microseconds after midnight.
+///
+/// Microseconds rather than [`std.time.TimeOfDay`] because that is the unit the wire carries, and a
+/// `TimeOfDay` cannot hold the `24:00:00` a `time` value is allowed to be.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Time {
+    /// Microseconds since `00:00:00`, `0` through `86400000000` inclusive.
+    pub micros: i64
+}
+
+/// `timestamp [without time zone]`: microseconds from `2000-01-01 00:00:00`, read as wall clock.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Naive {
+    /// Microseconds since `2000-01-01 00:00:00`, negative before it.
+    pub micros: i64
+}
+
+/// `timestamp with time zone`: an instant in UTC, microseconds from `2000-01-01 00:00:00Z`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Instant {
+    /// Microseconds since `2000-01-01 00:00:00 UTC`.
+    pub micros: i64
+}
+
+/// A `timestamp with time zone` and the offset its text carried.
+///
+/// Binary `timestamptz` carries no offset — only an instant — so a value read from a binary row
+/// reports `offset` `0` even though the server rendered it in the session zone.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Zoned {
+    /// The instant, in UTC.
+    pub at: Instant
+    /// Seconds east of UTC as the text stated them: `+02` is `7200`.
+    pub offset: i64
+}
+
+/// `time with time zone`: a clock reading plus the offset it was taken at.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TimeZ {
+    /// Microseconds since midnight, as the zone saw them.
+    pub micros: i64
+    /// Seconds east of UTC: `+02` is `7200`. The wire field is seconds west, so it is the negation.
+    pub offset: i64
+}
+
+/// `interval`: the three fields the wire keeps, which do not collapse into one number.
+///
+/// A month is not a fixed span of days and a day is not a fixed span of hours across a DST change,
+/// so `months` and `days` stay separate from the clock part, exactly as `interval` stores them.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Interval {
+    /// Clock time in microseconds.
+    pub micros: i64
+    /// Days.
+    pub days: i64
+    /// Whole months: `1 year 2 mons` is `14`.
+    pub months: i64
+}
+
+/// A clock reading from its fields.
+pub fn Time.of(hour: i64, minute: i64, second: i64, micro: i64) -> Time fails { Bad } {
+    check_field(hour, 0, 24, .Time, "hour")?
+    check_field(minute, 0, 59, .Time, "minute")?
+    check_field(second, 0, 59, .Time, "second")?
+    check_field(micro, 0, 999999, .Time, "microsecond")?
+    if hour == 24 && (minute != 0 || second != 0 || micro != 0) {
+        fail Bad { why: .Date, kind: .Time, note: "only 24:00:00 is allowed past midnight" }
+    }
+    Time { micros: clock_to_micros(hour, minute, second, micro) }
+}
+
+/// A clock reading from microseconds since midnight.
+pub fn Time.at(micros: i64) -> Time fails { Bad } {
+    check_clock(micros, .Time)?
+    Time { micros: micros }
+}
+
+pub fn Time.hour(t: Time) -> i64 {
+    t.micros / USEC_PER_HOUR
+}
+
+pub fn Time.minute(t: Time) -> i64 {
+    (t.micros / USEC_PER_MIN) % 60
+}
+
+pub fn Time.second(t: Time) -> i64 {
+    (t.micros / USEC_PER_SEC) % 60
+}
+
+pub fn Time.microsecond(t: Time) -> i64 {
+    t.micros % USEC_PER_SEC
+}
+
+/// `HH:MM:SS[.ffffff]`, with the fractional zeros trimmed the way `timeout` trims them.
+pub fn Time.text(t: Time) -> str {
+    let out = std.bytes.Bytes.new()
+    push_hms(mut out, t.micros)
+    out.into_str_lossy()
+}
+
+/// A wall-clock moment from a date and a clock reading.
+pub fn Naive.of(d: std.time.Date, t: Time) -> Naive {
+    Naive { micros: days_from_pg(d) * USEC_PER_DAY + t.micros }
+}
+
+/// The date part, rounding down to the earlier day for a negative timestamp.
+pub fn Naive.date(v: Naive) -> std.time.Date fails { Bad } {
+    date_from_pg_days(floor_div(v.micros, USEC_PER_DAY))?
+}
+
+/// The clock part, always within one day.
+pub fn Naive.time(v: Naive) -> Time {
+    Time { micros: floor_mod(v.micros, USEC_PER_DAY) }
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+pub fn Naive.text(v: Naive) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    push_naive_text(mut out, v)?
+    out.into_str_lossy()
+}
+
+/// An instant from a wall-clock reading taken `offset` seconds east of UTC.
+pub fn Instant.at(v: Naive, offset: i64) -> Instant {
+    Instant { micros: v.micros - offset * USEC_PER_SEC }
+}
+
+/// The same instant as a wall-clock reading at `offset`.
+pub fn Instant.naive(i: Instant, offset: i64) -> Naive {
+    Naive { micros: i.micros + offset * USEC_PER_SEC }
+}
+
+/// Microseconds since `1970-01-01T00:00:00Z`.
+pub fn Instant.epoch_micros(i: Instant) -> i64 {
+    i.micros + PG_EPOCH_USEC
+}
+
+/// From microseconds since the Unix epoch.
+pub fn Instant.from_epoch_micros(us: i64) -> Instant {
+    Instant { micros: us - PG_EPOCH_USEC }
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.ffffff]+TZ`, rendered at `offset`.
+pub fn Instant.text(i: Instant, offset: i64) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    push_instant_text(mut out, i, offset)?
+    out.into_str_lossy()
+}
+
+/// A `time with time zone` from a clock reading and an offset in seconds east of UTC.
+pub fn TimeZ.of(t: Time, offset: i64) -> TimeZ fails { Bad } {
+    check_zone(offset, .Timetz, 0)?
+    TimeZ { micros: t.micros, offset: offset }
+}
+
+pub fn TimeZ.time(z: TimeZ) -> Time {
+    Time { micros: z.micros }
+}
+
+/// `HH:MM:SS[.ffffff]+TZ`.
+pub fn TimeZ.text(z: TimeZ) -> str {
+    let out = std.bytes.Bytes.new()
+    push_hms(mut out, z.micros)
+    push_zone(mut out, z.offset)
+    out.into_str_lossy()
+}
+
+/// The wall-clock reading `z` shows at its own offset.
+pub fn Zoned.naive(z: Zoned) -> Naive {
+    Naive { micros: z.at.micros + z.offset * USEC_PER_SEC }
+}
+
+/// An interval from its three parts.
+pub fn Interval.of(months: i64, days: i64, micros: i64) -> Interval {
+    Interval { micros: micros, days: days, months: months }
+}
+
+/// An interval from years, months, days, hours, minutes, seconds and microseconds.
+pub fn Interval.build(years: i64, months: i64, days: i64, hours: i64, mins: i64, secs: i64, micro: i64) -> Interval {
+    Interval {
+        micros: hours * USEC_PER_HOUR + mins * USEC_PER_MIN + secs * USEC_PER_SEC + micro,
+        days: days,
+        months: years * 12 + months,
+    }
+}
+
+pub fn Interval.years(v: Interval) -> i64 {
+    v.months / 12
+}
+
+pub fn Interval.months_part(v: Interval) -> i64 {
+    v.months % 12
+}
+
+pub fn Interval.hours(v: Interval) -> i64 {
+    v.micros / USEC_PER_HOUR
+}
+
+pub fn Interval.minutes(v: Interval) -> i64 {
+    (v.micros / USEC_PER_MIN) % 60
+}
+
+pub fn Interval.seconds(v: Interval) -> i64 {
+    (v.micros / USEC_PER_SEC) % 60
+}
+
+pub fn Interval.microseconds(v: Interval) -> i64 {
+    v.micros % USEC_PER_SEC
+}
+
+/// `1 year 2 mons 3 days 04:05:06`, the spelling this package writes; see the README.
+pub fn Interval.text(v: Interval) -> str {
+    let out = std.bytes.Bytes.new()
+    push_interval_text(mut out, v)
+    out.into_str_lossy()
+}
+
+/// `date`: an `int4` day count from `2000-01-01`, or ISO text.
+///
+/// The two infinite dates have no [`std.time.Date`], so they report [`Why.Infinity`] rather than
+/// clamping to the first or last day, and a `BC` date reports [`Why.Date`] for the same reason.
+pub fn read_date(src: [u8], fmt: Format) -> std.time.Date fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            width(src, .Date, fmt, 4)?
+            let d = pack(src, 0, 4).to_i32().to_i64()
+            if d == std.i32.MIN.to_i64() {
+                fail Bad { why: .Infinity, kind: .Date, format: fmt, note: "negative infinity" }
+            }
+            if d == std.i32.MAX.to_i64() {
+                fail Bad { why: .Infinity, kind: .Date, format: fmt, note: "positive infinity" }
+            }
+            date_from_pg_days(d)?
+        }
+        Format.Text => date_from_text(text_of(src, fmt)?, fmt, 0)?
+    }
+}
+
+/// Append a `date` parameter in `fmt`.
+pub fn write_date(mut out: std.bytes.Bytes, d: std.time.Date, fmt: Format) {
+    match fmt {
+        Format.Binary => out.push_u32_be(days_from_pg(d).to_i32().to_u32())
+        Format.Text => out.push_str(std.time.format_date(d))
+    }
+}
+
+/// `time [without time zone]`: an `int8` microsecond count from midnight.
+pub fn read_time(src: [u8], fmt: Format) -> Time fails { Bad } {
+    match fmt {
+        Format.Binary => Time.at(finite_micros(src, fmt, .Time)?)?
+        Format.Text => time_from_text(text_of(src, fmt)?, fmt, 0)?
+    }
+}
+
+/// Append a `time` parameter in `fmt`.
+pub fn write_time(mut out: std.bytes.Bytes, t: Time, fmt: Format) {
+    match fmt {
+        Format.Binary => out.push_u64_be(t.micros.to_u64())
+        Format.Text => out.push_str(Time.text(t))
+    }
+}
+
+/// `timestamp [without time zone]`: an `int8` microsecond count from `2000-01-01 00:00:00`.
+pub fn read_naive(src: [u8], fmt: Format) -> Naive fails { Bad } {
+    match fmt {
+        Format.Binary => Naive { micros: finite_micros(src, fmt, .Timestamp)? }
+        Format.Text => naive_from_text(text_of(src, fmt)?, fmt, 0)?
+    }
+}
+
+/// Append a `timestamp` parameter in `fmt`.
+pub fn write_naive(mut out: std.bytes.Bytes, v: Naive, fmt: Format) fails { Bad } {
+    match fmt {
+        Format.Binary => out.push_u64_be(v.micros.to_u64())
+        Format.Text => push_naive_text(mut out, v)?
+    }
+}
+
+/// `timestamp with time zone`, as UTC microseconds.
+///
+/// A text payload's offset is applied and then dropped; use [`read_zoned`] to keep it. A payload
+/// with no offset is read as UTC.
+pub fn read_instant(src: [u8], fmt: Format) -> Instant fails { Bad } {
+    read_zoned(src, fmt)?.at
+}
+
+/// Append a `timestamptz` parameter in `fmt` as it reads at UTC.
+pub fn write_instant(mut out: std.bytes.Bytes, i: Instant, fmt: Format) fails { Bad } {
+    write_instant_at(mut out, i, fmt, 0)?
+}
+
+/// Append a `timestamptz` parameter in `fmt` as it reads at `offset` seconds east of UTC.
+pub fn write_instant_at(mut out: std.bytes.Bytes, i: Instant, fmt: Format, offset: i64) fails { Bad } {
+    match fmt {
+        Format.Binary => out.push_u64_be(i.micros.to_u64())
+        Format.Text => push_instant_text(mut out, i, offset)?
+    }
+}
+
+/// `timestamp with time zone` and, when the text carried one, the offset it was written at.
+pub fn read_zoned(src: [u8], fmt: Format) -> Zoned fails { Bad } {
+    match fmt {
+        Format.Binary => Zoned { at: Instant { micros: finite_micros(src, fmt, .Timestamptz)? }, offset: 0 }
+        Format.Text => zoned_from_text(text_of(src, fmt)?, fmt, 0)?
+    }
+}
+
+/// `time with time zone`: an `int8` microsecond count from midnight plus an `int4` UTC offset.
+///
+/// The wire offset is seconds **west** of UTC, while [`TimeZ.offset`] is seconds east, so the wire
+/// `-7200` and the text `+02` are both `7200` here.
+pub fn read_timetz(src: [u8], fmt: Format) -> TimeZ fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            width(src, .Timetz, fmt, 12)?
+            let micros = pack(src, 0, 8).to_i64()
+            let offset = 0 - pack(src, 8, 4).to_i32().to_i64()
+            check_clock(micros, .Timetz)?
+            check_zone(offset, .Timetz, 8)?
+            TimeZ { micros: micros, offset: offset }
+        }
+        Format.Text => timetz_from_text(text_of(src, fmt)?, fmt, 0)?
+    }
+}
+
+/// Append a `timetz` parameter in `fmt`.
+pub fn write_timetz(mut out: std.bytes.Bytes, z: TimeZ, fmt: Format) {
+    match fmt {
+        Format.Binary => {
+            out.push_u64_be(z.micros.to_u64())
+            out.push_u32_be((0 - z.offset).to_i32().to_u32())
+        }
+        Format.Text => {
+            push_hms(mut out, z.micros)
+            push_zone(mut out, z.offset)
+        }
+    }
+}
+
+/// `interval`: an `int8` microsecond count, an `int4` day count and an `int4` month count.
+pub fn read_interval(src: [u8], fmt: Format) -> Interval fails { Bad } {
+    match fmt {
+        Format.Binary => {
+            width(src, .Interval, fmt, 16)?
+            Interval {
+                micros: pack(src, 0, 8).to_i64(),
+                days: pack(src, 8, 4).to_i32().to_i64(),
+                months: pack(src, 12, 4).to_i32().to_i64(),
+            }
+        }
+        Format.Text => interval_from_text(text_of(src, fmt)?, fmt)?
+    }
+}
+
+/// Append an `interval` parameter in `fmt`.
+pub fn write_interval(mut out: std.bytes.Bytes, v: Interval, fmt: Format) {
+    match fmt {
+        Format.Binary => {
+            out.push_u64_be(v.micros.to_u64())
+            out.push_u32_be(v.days.to_i32().to_u32())
+            out.push_u32_be(v.months.to_i32().to_u32())
+        }
+        Format.Text => push_interval_text(mut out, v)
+    }
+}
+
+/// Days from `2000-01-01` to a [`std.time.Date`].
+pub fn days_from_pg(d: std.time.Date) -> i64 {
+    std.time.days_from_civil(d) - PG_EPOCH_DAY
+}
+
+/// A [`std.time.Date`] from days since `2000-01-01`.
+pub fn date_from_pg_days(d: i64) -> std.time.Date fails { Bad } {
+    let unix = d + PG_EPOCH_DAY
+    if unix < std.time.CIVIL_MIN_DAY || unix > std.time.CIVIL_MAX_DAY {
+        fail Bad { why: .Date, kind: .Date, got: d.to_u64(), note: "outside the range a Date holds" }
+    }
+    std.time.civil_from_days(unix)
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.ffffff]`, with no zone.
+priv fn push_naive_text(mut out: std.bytes.Bytes, v: Naive) fails { Bad } {
+    out.push_str(std.time.format_date(Naive.date(v)?))
+    out.push_byte(' ')
+    push_hms(mut out, Naive.time(v).micros)
+}
+
+/// A naive rendering plus `+TZ`.
+priv fn push_instant_text(mut out: std.bytes.Bytes, i: Instant, offset: i64) fails { Bad } {
+    push_naive_text(mut out, Instant.naive(i, offset))?
+    push_zone(mut out, offset)
+}
+
+/// `HH:MM:SS[.ffffff]`, with a leading `-` when the count is negative.
+priv fn push_hms(mut out: std.bytes.Bytes, micros: i64) {
+    let v = if micros < 0 { 0 - micros } else { micros }
+    if micros < 0 {
+        out.push_byte('-')
+    }
+    put_group(mut out, (v / USEC_PER_HOUR).to_u64(), 2)
+    out.push_byte(':')
+    put_group(mut out, ((v / USEC_PER_MIN) % 60).to_u64(), 2)
+    out.push_byte(':')
+    put_group(mut out, ((v / USEC_PER_SEC) % 60).to_u64(), 2)
+    let frac = v % USEC_PER_SEC
+    if frac > 0 {
+        out.push_byte('.')
+        let text = std.text.show(frac)
+        let wide = if text.len() < 6 { "${zeros(6 - text.len())}$text" } else { text }
+        let end = last_non_zero(wide)
+        out.push_str(wide[0..end])
+    }
+}
+
+/// `+HH`, `+HH:MM` or `+HH:MM:SS`, the way a zone offset is printed.
+priv fn push_zone(mut out: std.bytes.Bytes, offset: i64) {
+    let neg = offset < 0
+    let v = if neg { 0 - offset } else { offset }
+    out.push_byte(if neg { '-' } else { '+' })
+    put_group(mut out, (v / 3600).to_u64(), 2)
+    let rest = v % 3600
+    if rest != 0 {
+        out.push_byte(':')
+        put_group(mut out, (rest / 60).to_u64(), 2)
+        if rest % 60 != 0 {
+            out.push_byte(':')
+            put_group(mut out, (rest % 60).to_u64(), 2)
+        }
+    }
+}
+
+/// `1 year 2 mons 3 days 04:05:06`, dropping the fields that are zero.
+priv fn push_interval_text(mut out: std.bytes.Bytes, v: Interval) {
+    let years = v.months / 12
+    let mons = v.months % 12
+    if years != 0 {
+        push_count(mut out, years, "year", "years")
+    }
+    if mons != 0 {
+        push_count_sep(mut out, mons, "mon", "mons")
+    }
+    if v.days != 0 {
+        push_count_sep(mut out, v.days, "day", "days")
+    }
+    if out.len() > 0 {
+        out.push_byte(' ')
+    }
+    push_hms(mut out, v.micros)
+}
+
+priv fn push_count(mut out: std.bytes.Bytes, n: i64, one: str, many: str) {
+    out.push_i64(n)
+    out.push_byte(' ')
+    out.push_str(if n == 1 || n == -1 { one } else { many })
+}
+
+priv fn push_count_sep(mut out: std.bytes.Bytes, n: i64, one: str, many: str) {
+    if out.len() > 0 {
+        out.push_byte(' ')
+    }
+    push_count(mut out, n, one, many)
+}
+
+/// One past the last significant digit, so `500000` prints as `5`.
+priv fn last_non_zero(text: str) -> u64 {
+    let end = text.len()
+    while end > 1 && text.byte(end - 1) == '0' {
+        end -= 1
+    }
+    end
+}
+
+priv fn clock_to_micros(hour: i64, minute: i64, second: i64, micro: i64) -> i64 {
+    hour * USEC_PER_HOUR + minute * USEC_PER_MIN + second * USEC_PER_SEC + micro
+}
+
+/// Floor division, so a timestamp before the epoch keeps a non-negative clock part.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+priv fn floor_mod(a: i64, b: i64) -> i64 {
+    a - floor_div(a, b) * b
+}
+
+/// An eight-byte microsecond count that is not one of the two infinities.
+priv fn finite_micros(src: [u8], fmt: Format, kind: Kind) -> i64 fails { Bad } {
+    width(src, kind, fmt, 8)?
+    let v = pack(src, 0, 8).to_i64()
+    if v == std.i64.MIN {
+        fail Bad { why: .Infinity, kind: kind, format: fmt, note: "negative infinity" }
+    }
+    if v == std.i64.MAX {
+        fail Bad { why: .Infinity, kind: kind, format: fmt, note: "positive infinity" }
+    }
+    v
+}
+
+priv fn check_clock(micros: i64, kind: Kind) fails { Bad } {
+    if micros < 0 || micros > USEC_PER_DAY {
+        fail Bad { why: .Date, kind: kind, got: micros.to_u64(), want: USEC_PER_DAY.to_u64(), note: "outside one day" }
+    }
+}
+
+priv fn check_field(v: i64, lo: i64, hi: i64, kind: Kind, what: str) fails { Bad } {
+    if v < lo || v > hi {
+        fail Bad { why: .Date, kind: kind, got: v.to_u64(), want: hi.to_u64(), note: what.clone() }
+    }
+}
+
+/// An offset a server can name: under a day, since a zone is a few hours at most.
+priv fn check_zone(offset: i64, kind: Kind, at: u64) fails { Bad } {
+    let limit = USEC_PER_DAY / USEC_PER_SEC
+    if offset <= 0 - limit || offset >= limit {
+        fail Bad { why: .Zone, kind: kind, offset: at, got: offset.to_u64(), note: "offset is not within a day" }
+    }
+}
+
+@derive(Copy)
+priv struct DateParts {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+}
+
+/// `YYYY-MM-DD`, with `infinity` refused rather than clamped.
+priv fn date_from_text(s: str, fmt: Format, at: u64) -> std.time.Date fails { Bad } {
+    date_from_pg_days(pg_days_from_text(s, fmt, at)?)?
+}
+
+priv fn pg_days_from_text(s: str, fmt: Format, at: u64) -> i64 fails { Bad } {
+    let body = s.trim()
+    if eq_ci(body, "infinity") || eq_ci(body, "+infinity") {
+        fail Bad { why: .Infinity, kind: .Date, format: fmt, offset: at, note: "positive infinity" }
+    }
+    if eq_ci(body, "-infinity") {
+        fail Bad { why: .Infinity, kind: .Date, format: fmt, offset: at, note: "negative infinity" }
+    }
+    let p = date_parts(body, fmt, at)?
+    days_from_civil(p.year, p.month, p.day) - PG_EPOCH_DAY
+}
+
+priv fn date_parts(s: str, fmt: Format, at: u64) -> DateParts fails { Bad } {
+    if s.len() < 10 {
+        fail Bad { why: .Date, kind: .Date, format: fmt, offset: at, len: s.len(), note: "expected YYYY-MM-DD" }
+    }
+    if s.ends_with(" BC") || s.ends_with(" bc") {
+        fail Bad { why: .Date, kind: .Date, format: fmt, offset: at + s.len() - 3, len: 3, note: "BC dates are not mapped to a Date" }
+    }
+    let cut = if s.ends_with(" AD") || s.ends_with(" ad") { s[0..s.len() - 3] } else { s }
+    let body = cut.clone()
+    let parts = owned_split(body, "-")
+    if parts.len() != 3 {
+        fail Bad { why: .Date, kind: .Date, format: fmt, offset: at, len: body.len(), note: "expected YYYY-MM-DD" }
+    }
+    let year = num_of(parts[0], fmt, .Date, at)?
+    let month = num_of(parts[1], fmt, .Date, at + parts[0].len() + 1)?
+    let day = num_of(parts[2], fmt, .Date, at + parts[0].len() + parts[1].len() + 2)?
+    check_field(year, 1, DATE_MAX_YEAR, .Date, "year")?
+    check_field(month, 1, 12, .Date, "month")?
+    check_field(day, 1, month_days(year, month), .Date, "day of month")?
+    DateParts { year: year, month: month, day: day }
+}
+
+/// Days since `1970-01-01`, the civil algorithm `std.time` uses, needed so no constrained month
+/// type has to be built.
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn month_days(y: i64, m: i64) -> i64 {
+    let table: [i64] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if m == 2 && std.time.is_leap(y.to_i32()) {
+        29
+    } else {
+        table[(m - 1).to_u64()]
+    }
+}
+
+/// A signed run of ASCII digits, refusing anything else.
+priv fn num_of(s: str, fmt: Format, kind: Kind, at: u64) -> i64 fails { Bad } {
+    if s.is_empty() {
+        fail Bad { why: .Date, kind: kind, format: fmt, offset: at, note: "no digits" }
+    }
+    let from = if s.byte(0) == '-' || s.byte(0) == '+' { 1 } else { 0 }
+    if from >= s.len() {
+        fail Bad { why: .Date, kind: kind, format: fmt, offset: at, len: s.len(), note: "a sign with no digits" }
+    }
+    let neg = s.byte(0) == '-'
+    let v: i64 = 0
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail Bad { why: .Date, kind: kind, format: fmt, offset: at + i, len: 1, note: "not a digit" }
+        }
+        if v > 1000000000 {
+            fail Bad { why: .Date, kind: kind, format: fmt, offset: at + i, note: "field is too large" }
+        }
+        v = v * 10 + (b - '0').to_i64()
+    }
+    if neg { 0 - v } else { v }
+}
+
+/// `HH:MM:SS[.ffffff]` as microseconds, with `24:00:00` only for a bare `time`.
+priv fn clock_from_text(s: str, fmt: Format, at: u64, kind: Kind) -> i64 fails { Bad } {
+    let parts = owned_split(s, ":")
+    if parts.len() < 2 || parts.len() > 3 {
+        fail Bad { why: .Date, kind: kind, format: fmt, offset: at, len: s.len(), note: "expected HH:MM:SS" }
+    }
+    let h_at = at + parts[0].len() + 1
+    let s_at = h_at + parts[1].len() + 1
+    let hour = num_of(parts[0], fmt, kind, at)?
+    let minute = num_of(parts[1], fmt, kind, h_at)?
+    let secs: i64 = 0
+    let micro: i64 = 0
+    if parts.len() == 3 {
+        let tail = parts[2]
+        let dot = point_at(tail)
+        let whole: Option<i64> = try num_of(tail[0..dot], fmt, kind, s_at)
+        secs = whole ?? 0
+        if dot < tail.len() {
+            micro = frac_us(tail[dot + 1..tail.len()], fmt, kind, s_at + dot + 1)?
+        }
+    }
+    let hi = if kind == Kind.Time { 24 } else { 23 }
+    check_field(hour, 0, hi, kind, "hour")?
+    check_field(minute, 0, 59, kind, "minute")?
+    check_field(secs, 0, 59, kind, "second")?
+    clock_to_micros(hour, minute, secs, micro)
+}
+
+/// The fractional run of a second field, `5` meaning `500000` microseconds.
+priv fn frac_us(frac: str, fmt: Format, kind: Kind, at: u64) -> i64 fails { Bad } {
+    if frac.is_empty() {
+        return 0
+    }
+    if frac.len() > 6 {
+        fail Bad { why: .Scale, kind: kind, format: fmt, offset: at, want: 6, got: frac.len(), note: "digits past microseconds" }
+    }
+    let v = num_of(frac, fmt, kind, at)?
+    for _ in frac.len()..6 {
+        v *= 10
+    }
+    v
+}
+
+/// `HH:MM:SS[.ffffff]` alone.
+priv fn time_from_text(s: str, fmt: Format, at: u64) -> Time fails { Bad } {
+    Time.at(clock_from_text(s, fmt, at, .Time)?)?
+}
+
+/// `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+priv fn naive_from_text(s: str, fmt: Format, at: u64) -> Naive fails { Bad } {
+    let body = s.trim()
+    if eq_ci(body, "infinity") || eq_ci(body, "-infinity") || eq_ci(body, "+infinity") {
+        fail Bad { why: .Infinity, kind: .Timestamp, format: fmt, offset: at, note: "an infinite timestamp" }
+    }
+    let sp = space_at(body, 10)
+    let days = pg_days_from_text(body[0..sp], fmt, at)?
+    let clock = if sp < body.len() { clock_from_text(body[sp + 1..body.len()], fmt, at + sp + 1, .Timestamp)? } else { 0 }
+    Naive { micros: days * USEC_PER_DAY + clock }
+}
+
+/// A `timestamptz` text and its offset.
+priv fn zoned_from_text(s: str, fmt: Format, at: u64) -> Zoned fails { Bad } {
+    let body = s.trim()
+    if eq_ci(body, "infinity") || eq_ci(body, "-infinity") || eq_ci(body, "+infinity") {
+        fail Bad { why: .Infinity, kind: .Timestamptz, format: fmt, offset: at, note: "an infinite timestamp" }
+    }
+    let z = zone_at(body, 11)
+    let rest = if z >= 0 { body[0..z.to_u64()] } else { body }
+    let offset = if z >= 0 { offset_from_text(body[z.to_u64()..body.len()], fmt, .Timestamptz, at + z.to_u64())? } else { 0 }
+    let n = naive_from_text(rest, fmt, at)?
+    Zoned { at: Instant.at(n, offset), offset: offset }
+}
+
+/// `HH:MM:SS[.ffffff]+TZ`.
+priv fn timetz_from_text(s: str, fmt: Format, at: u64) -> TimeZ fails { Bad } {
+    let body = s.trim()
+    let z = zone_at(body, 6)
+    let rest = if z >= 0 { body[0..z.to_u64()] } else { body }
+    let offset = if z >= 0 { offset_from_text(body[z.to_u64()..body.len()], fmt, .Timetz, at + z.to_u64())? } else { 0 }
+    TimeZ { micros: clock_from_text(rest, fmt, at, .Timetz)?, offset: offset }
+}
+
+/// `+HH`, `+HH:MM`, `+HH:MM:SS` or `Z`, as seconds east of UTC.
+priv fn offset_from_text(s: str, fmt: Format, kind: Kind, at: u64) -> i64 fails { Bad } {
+    if s.is_empty() {
+        fail Bad { why: .Zone, kind: kind, format: fmt, offset: at, note: "an empty time zone" }
+    }
+    let c = s.byte(0)
+    if c == 'Z' || c == 'z' {
+        if s.len() != 1 {
+            fail Bad { why: .Zone, kind: kind, format: fmt, offset: at, len: s.len(), note: "expected Z" }
+        }
+        return 0
+    }
+    if c != '+' && c != '-' {
+        fail Bad { why: .Zone, kind: kind, format: fmt, offset: at, len: s.len(), note: "expected +HH[:MM[:SS]]" }
+    }
+    let tail = s[1..s.len()].clone()
+    let parts = owned_split(tail, ":")
+    if parts.len() > 3 {
+        fail Bad { why: .Zone, kind: kind, format: fmt, offset: at, len: s.len(), note: "too many time zone fields" }
+    }
+    let h = num_of(parts[0], fmt, kind, at + 1)?
+    let m = if parts.len() >= 2 { num_of(parts[1], fmt, kind, at + 2 + parts[0].len())? } else { 0 }
+    let sec = if parts.len() == 3 { num_of(parts[2], fmt, kind, at + 3 + parts[0].len() + parts[1].len())? } else { 0 }
+    check_field(h, 0, 23, kind, "zone hour")?
+    check_field(m, 0, 59, kind, "zone minute")?
+    check_field(sec, 0, 59, kind, "zone second")?
+    let off = h * 3600 + m * 60 + sec
+    check_zone(off, kind, at)?
+    if c == '-' { 0 - off } else { off }
+}
+
+/// The first byte from `from` that could start a zone suffix, `-1` when there is none.
+priv fn zone_at(s: str, from: u64) -> i64 {
+    let i = if from > s.len() { s.len() } else { from }
+    let at: u64 = i
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '+' || b == '-' || b == 'Z' || b == 'z' {
+            return at.to_i64()
+        }
+        at += 1
+    }
+    -1
+}
+
+/// The first space at or after `from`, or the length when there is none.
+priv fn space_at(s: str, from: u64) -> u64 {
+    let at = if from > s.len() { s.len() } else { from }
+    while at < s.len() {
+        if s.byte(at) == ' ' {
+            return at
+        }
+        at += 1
+    }
+    s.len()
+}
+
+/// `1 year 2 mons 3 days 04:05:06`, and the ISO 8601 form `P1Y2M3DT4H5M6S`.
+priv fn interval_from_text(s: str, fmt: Format) -> Interval fails { Bad } {
+    let body = s.trim()
+    if body.is_empty() {
+        fail Bad { why: .Date, kind: .Interval, format: fmt, note: "empty interval" }
+    }
+    if body.starts_with("P") || body.starts_with("-P") || body.starts_with("+P") {
+        return interval_from_iso(body, fmt)?
+    }
+    let out = Interval { micros: 0, days: 0, months: 0 }
+    let parts = owned_split(body, " ")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i]
+        if p.is_empty() {
+            i += 1
+            continue
+        }
+        if p.contains(":") {
+            out.micros = clock_from_text(p, fmt, 0, .Interval)?
+            i += 1
+            continue
+        }
+        if i + 1 >= parts.len() {
+            fail Bad { why: .Date, kind: .Interval, format: fmt, offset: 0, note: "a number with no unit" }
+        }
+        let n = num_of(p, fmt, .Interval, 0)?
+        let unit = parts[i + 1]
+        if eq_ci(unit, "year") || eq_ci(unit, "years") {
+            out.months += n * 12
+        } else if eq_ci(unit, "mon") || eq_ci(unit, "mons") || eq_ci(unit, "month") || eq_ci(unit, "months") {
+            out.months += n
+        } else if eq_ci(unit, "day") || eq_ci(unit, "days") {
+            out.days += n
+        } else {
+            fail Bad { why: .Date, kind: .Interval, format: fmt, offset: 0, note: "unknown interval unit" }
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn interval_from_iso(s: str, fmt: Format) -> Interval fails { Bad } {
+    let neg = s.starts_with("-")
+    let body = if neg || s.starts_with("+") { s[1..s.len()] } else { s }
+    if !body.starts_with("P") {
+        fail Bad { why: .Date, kind: .Interval, format: fmt, note: "expected an ISO 8601 interval" }
+    }
+    let hit: Option<u64> = try body.find("T")
+    let at_t = hit ?? body.len()
+    let out = Interval { micros: 0, days: 0, months: 0 }
+    iso_scan(body[1..at_t], mut out, fmt, false)?
+    if at_t < body.len() {
+        iso_scan(body[at_t + 1..body.len()], mut out, fmt, true)?
+    }
+    if neg {
+        Interval { micros: 0 - out.micros, days: 0 - out.days, months: 0 - out.months }
+    } else {
+        out
+    }
+}
+
+/// `1Y2M3D` or `4H5M6.5S`: a digit run, then the unit it belongs to.
+priv fn iso_scan(s: str, mut v: Interval, fmt: Format, is_time: bool) fails { Bad } {
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if (b >= '0' && b <= '9') || b == '.' {
+            at += 1
+            continue
+        }
+        if at == start {
+            fail Bad { why: .Date, kind: .Interval, format: fmt, offset: start, note: "a unit with no number" }
+        }
+        add_iso(mut v, s[start..at], b, fmt, is_time)?
+        start = at + 1
+        at += 1
+    }
+    if start < s.len() {
+        fail Bad { why: .Date, kind: .Interval, format: fmt, offset: start, note: "a number with no unit" }
+    }
+}
+
+priv fn add_iso(mut v: Interval, tok: str, unit: u8, fmt: Format, is_time: bool) fails { Bad } {
+    if unit == 'S' && is_time {
+        v.micros += secs_us(tok, fmt)?
+        return
+    }
+    let n = num_of(tok, fmt, .Interval, 0)?
+    if unit == 'Y' && !is_time {
+        v.months += n * 12
+    } else if unit == 'M' && !is_time {
+        v.months += n
+    } else if unit == 'D' && !is_time {
+        v.days += n
+    } else if unit == 'W' && !is_time {
+        v.days += n * 7
+    } else if unit == 'H' && is_time {
+        v.micros += n * USEC_PER_HOUR
+    } else if unit == 'M' && is_time {
+        v.micros += n * USEC_PER_MIN
+    } else {
+        fail Bad { why: .Date, kind: .Interval, format: fmt, note: "unknown ISO 8601 unit" }
+    }
+}
+
+priv fn secs_us(tok: str, fmt: Format) -> i64 fails { Bad } {
+    let dot = point_at(tok)
+    let whole = num_of(tok[0..dot], fmt, .Interval, 0)?
+    let frac = if dot < tok.len() { frac_us(tok[dot + 1..tok.len()], fmt, .Interval, 0)? } else { 0 }
+    whole * USEC_PER_SEC + frac
+}
+
+/// `split`, with each piece owned so the list outlives the string it was cut from.
+priv fn owned_split(s: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in s.split(sep) {
+        out.push(p.clone())
+    }
+    out
+}

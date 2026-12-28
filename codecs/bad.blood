@@ -1,0 +1,331 @@
+namespace bf_codecs
+
+/// Where a [`Bad`] was hit, so the same fault reads differently in a row, a bind or an array.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Site {
+    /// A result column, counted from `0`.
+    Column
+    /// A statement parameter, counted from `0` and shown as `$1`-based too.
+    Arg
+    /// One element inside an [`Array`] read from a column or parameter.
+    Element
+    /// A standalone codec call with no position.
+    Value
+}
+
+/// The fault. Pair it with the context on [`Bad`].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Why {
+    /// `want` values were required and `got` were present.
+    Arity
+    /// `at` names a position that does not exist; `got` is how many do.
+    NoColumn
+    /// The value is `NULL` and a value was asked for.
+    Null
+    /// The value is `NULL` where a plan declares `NOT NULL`.
+    NotNull
+    /// The cell carries an OID the requested kind does not cover: `kind`, `got`.
+    Kind
+    /// This kind has no codec in this wire `format`.
+    Format
+    /// The payload ended early: `want` bytes needed, `got` present, `offset` where it stopped.
+    Short
+    /// The payload did not end where the value did: `want` used, `got` present.
+    Long
+    /// Bytes that must be UTF-8 are not: `offset` is the first bad byte.
+    Utf8
+    /// Text stopped making sense: `offset`, and `len` for the offending span when one fits.
+    Lexical
+    /// A number too large or too small for the target, `offset` into its text when there is one.
+    Range
+    /// `got` fractional digits where at most `want` are kept.
+    Scale
+    /// `got` significant digits where at most `want` fit.
+    Digits
+    /// A uuid that is not 32 hex digits: `got` digits present, or `offset` at the bad one.
+    Uuid
+    /// A calendar field that cannot exist: `offset` and `note`.
+    Date
+    /// A time-zone spelling these codecs do not resolve: `offset` and `note`.
+    Zone
+    /// An infinite date or time, where only finite ones map.
+    Infinity
+    /// Malformed JSON: `offset`, with `note` naming what was expected.
+    Json
+    /// An object key repeated where uniqueness is required: `offset`, `len`.
+    Key
+    /// Nesting past `want` levels, reaching `got`.
+    Depth
+    /// An enum label outside the type's values: `offset`, `len`, `want` is how many values.
+    Label
+    /// Array bounds disagree with the elements: `want` expected, `got` present.
+    Bounds
+    /// An array element OID the codec cannot read: `want`, `got`.
+    Element
+    /// A codec this package does not provide, named in `note`.
+    Unsupported
+}
+
+@derive(std.Eq)
+/// Why a codec stopped, with everything needed to say so precisely.
+///
+/// Every field beyond `why` is context: `at` is a zero-based column or parameter index, `elem` a
+/// zero-based array element, `offset` a byte offset into the payload or text, `len` the width of
+/// the offending span, and `want`/`got` the counts or OIDs that disagreed. Unused context stays at
+/// its default, and [`Bad.message`] only prints what applies.
+pub struct Bad {
+    /// What went wrong.
+    pub why: Why
+    /// Where the value sits: a column index, or a parameter index for a bind.
+    pub at: u64 = 0
+    /// Column or parameter name when a plan supplied one, `""` otherwise.
+    pub col: str = ""
+    /// Element index, when the fault is inside an [`Array`].
+    pub elem: u64 = 0
+    /// The kind that was asked for, when a kind was named.
+    pub kind: Kind = .Any
+    /// The wire format the payload arrived in.
+    pub format: Format = .Text
+    /// The OID the cell carried, when one was examined.
+    pub oid: u32 = 0
+    pub want: u64 = 0
+    pub got: u64 = 0
+    pub offset: u64 = 0
+    pub len: u64 = 0
+    /// Free text a codec adds when numbers cannot say it: a field name, a label, a remedy.
+    pub note: str = ""
+    pub site: Site = .Value
+}
+
+/// Attach the position a standalone codec cannot know.
+pub fn Bad.place(move b: Bad, site: Site, at: u64, move col: str) -> Bad {
+    let out = b
+    out.site = site
+    out.at = at
+    out.col = col
+    out
+}
+
+/// Attach the position, but keep a site a codec already named more exactly than [`Site.Value`].
+///
+/// An element of an array knows it is an element; the row that asked for the array knows which
+/// column and which name. Both belong in the message, and only this one can supply the column.
+pub fn Bad.attach(move b: Bad, site: Site, at: u64, move col: str) -> Bad {
+    let out = b
+    if out.site == Site.Value {
+        out.site = site
+    }
+    out.at = at
+    out.col = col
+    out
+}
+
+/// A short, stable token for the fault, so a caller can branch or log without parsing text.
+pub fn Bad.code(b: Bad) -> str {
+    match b.why {
+        Why.Arity => "arity"
+        Why.NoColumn => "out_of_range"
+        Why.Null => "null"
+        Why.NotNull => "not_null"
+        Why.Kind => "kind"
+        Why.Format => "format"
+        Why.Short => "truncated"
+        Why.Long => "trailing_bytes"
+        Why.Utf8 => "invalid_utf8"
+        Why.Lexical => "invalid_text"
+        Why.Range => "out_of_number_range"
+        Why.Scale => "scale_out_of_range"
+        Why.Digits => "too_many_digits"
+        Why.Uuid => "invalid_uuid"
+        Why.Date => "invalid_date"
+        Why.Zone => "unsupported_time_zone"
+        Why.Infinity => "infinite_value"
+        Why.Json => "invalid_json"
+        Why.Key => "duplicate_key"
+        Why.Depth => "too_deep"
+        Why.Label => "unknown_label"
+        Why.Bounds => "bounds_mismatch"
+        Why.Element => "element_type"
+        Why.Unsupported => "unsupported"
+    }
+}
+
+/// One line that says what was wanted, what arrived and where.
+///
+/// `column 3 "total" ($4): expected numeric, got int4 (23)` names the position twice on purpose:
+/// zero-based for the code that asked for it, and `$`-based for the SQL that produced it.
+pub fn Bad.message(b: Bad) -> str {
+    let out = std.bytes.Bytes.new()
+    push_subject(mut out, b)
+    out.push_str(": ")
+    push_detail(mut out, b)
+    out.into_str_lossy()
+}
+
+priv fn push_subject(mut out: std.bytes.Bytes, b: Bad) {
+    match b.site {
+        Site.Column => push_at(mut out, "column", b.at)
+        Site.Arg => push_at(mut out, "parameter", b.at)
+        Site.Element => {
+            push_at(mut out, "column", b.at)
+            out.push_str(", array element ")
+            out.push_u64(b.elem)
+        }
+        Site.Value => out.push_str("value")
+    }
+    if !b.col.is_empty() {
+        out.push_str(" \"")
+        out.push_str(b.col)
+        out.push_byte('"')
+    }
+    if b.site != Site.Value {
+        out.push_str(" ($")
+        out.push_u64(b.at + 1)
+        out.push_byte(')')
+    }
+}
+
+priv fn push_at(mut out: std.bytes.Bytes, noun: str, at: u64) {
+    out.push_str(noun)
+    out.push_byte(' ')
+    out.push_u64(at)
+}
+
+priv fn Bad.noun(b: Bad) -> str {
+    if b.site == Site.Arg {
+        "parameter"
+    } else {
+        "column"
+    }
+}
+
+priv fn push_detail(mut out: std.bytes.Bytes, b: Bad) {
+    match b.why {
+        Why.Arity => {
+            out.push_str("expected ${b.want} ${b.noun()}s, got ${b.got}")
+        }
+        Why.NoColumn => {
+            out.push_str("${b.noun()} ${b.at} is out of range, ${b.got} present")
+        }
+        Why.Null => {
+            out.push_str("the value is NULL, a value was asked for")
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.NotNull => {
+            out.push_str("the value is NULL where the plan says NOT NULL")
+        }
+        Why.Kind => {
+            out.push_str("expected ${Kind.name(b.kind)}, got ${oid_label(b.oid)}")
+        }
+        Why.Format => {
+            out.push_str("no ${Format.name(b.format)} codec for ${Kind.name(b.kind)}")
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.Short => {
+            out.push_str("payload is ${b.got} bytes, ${b.want} needed")
+            if b.offset > 0 {
+                out.push_str(" at byte ${b.offset}")
+            }
+        }
+        Why.Long => {
+            out.push_str("value used ${b.want} of ${b.got} bytes")
+        }
+        Why.Utf8 => {
+            out.push_str("not valid UTF-8 at byte ${b.offset}")
+        }
+        Why.Lexical => {
+            push_span(mut out, "at byte ${b.offset}", b)
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.Range => {
+            out.push_str("outside ${Kind.name(b.kind)} range")
+            push_span(mut out, " at byte ${b.offset}", b)
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.Scale => {
+            out.push_str("${b.got} fractional digits, ${b.want} kept at most")
+        }
+        Why.Digits => {
+            out.push_str("${b.got} significant digits, ${Kind.name(b.kind)} keeps ${b.want}")
+        }
+        Why.Uuid => {
+            if b.got > 0 || b.want == 0 {
+                out.push_str("${b.got} hex digits, ${b.want} needed")
+            } else {
+                push_span(mut out, "bad hex digit at byte ${b.offset}", b)
+            }
+        }
+        Why.Date => {
+            out.push_str("impossible calendar value")
+            push_span(mut out, " at byte ${b.offset}", b)
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.Zone => {
+            out.push_str("time zone not supported")
+            push_span(mut out, " at byte ${b.offset}", b)
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.Infinity => {
+            let what = if b.note.is_empty() { "infinite" } else { b.note }
+            out.push_str("${Kind.name(b.kind)} is ${what}, these codecs map finite values only")
+        }
+        Why.Json => {
+            out.push_str("invalid JSON at byte ${b.offset}")
+            if !b.note.is_empty() {
+                out.push_str(", expected ${b.note}")
+            }
+        }
+        Why.Key => {
+            push_span(mut out, "duplicate object key at byte ${b.offset}", b)
+        }
+        Why.Depth => {
+            out.push_str("nested ${b.got} levels deep, ${b.want} is the limit")
+        }
+        Why.Label => {
+            out.push_str("not one of the type's ${b.want} labels")
+            push_span(mut out, " at byte ${b.offset}", b)
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.Bounds => {
+            out.push_str("bounds disagree with the data: expected ${b.want} items, got ${b.got}")
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+        Why.Element => {
+            out.push_str("expected ${oid_label(b.want.to_u32())}, got ${oid_label(b.got.to_u32())}")
+        }
+        Why.Unsupported => {
+            out.push_str("unsupported")
+            if !b.note.is_empty() {
+                out.push_str(": ${b.note}")
+            }
+        }
+    }
+}
+
+priv fn push_span(mut out: std.bytes.Bytes, head: str, b: Bad) {
+    out.push_str(head)
+    if b.len > 0 {
+        out.push_str(" ..${b.offset + b.len}")
+    }
+}
+
+/// Render with the position a caller already knows, for a codec that has none.
+pub fn fault(why: Why) -> Bad {
+    Bad { why: why, site: .Value }
+}

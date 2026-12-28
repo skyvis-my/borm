@@ -1,0 +1,95 @@
+namespace bf_codecs
+
+@derive(Copy)
+priv enum Customer { Example }
+
+test "typed identifiers, enum labels and SQL nulls" {
+    let r = Row.new()
+    r.push("customer", Cell.of_text(20, "42"))
+    r.push("status", Cell.of_text(17001, "ready"))
+    r.push("missing", Cell.nil(20, .Text))
+    let key = Row.id<Customer>(r, 0)?
+    assert key.raw == 42
+    assert r.enum_index(1, ["new", "ready"])? == 1
+    assert r.opt_i64(2)?.is_none()
+    assert (try r.i64(2)).is_err()
+    assert (try r.uuid(0)).is_err()
+    assert (try r.text(5)).is_err()
+    assert (try r.enum_index(1, ["other"])).is_err()
+}
+
+test "malformed values do not decode" {
+    assert (try Uuid.parse("not-a-uuid")).is_err()
+    assert (try read_jsonb([2, 49], .Binary)).is_err()
+    assert (try read_json(bytes_of("[1,]"), .Text)).is_err()
+    assert (try read_time(bytes_of("26:13:00"), .Text)).is_err()
+    let r = Row.new()
+    r.push_cell(Cell.of_text(1007, "{{1,2},{3}}"))
+    assert (try r.i32s(0)).is_err()
+}
+
+test "PostgreSQL send functions agree with text decoding" {
+    provide { std.sys.Host } {
+        let config = pg.Config.from_url(std.os.env("BF_PG_TEST_URL")?)?
+        let conn = pg.connect(config)?
+        defer conn.close()
+        let q = "SELECT n, u, t, j, a, numeric_send(n), uuid_send(u), timestamptz_send(t), jsonb_send(j), array_send(a) FROM (VALUES (12345678901234567890.012300::numeric, '123e4567-e89b-42d3-a456-426614174000'::uuid, '1970-01-01 01:00:00.123456+01'::timestamptz, '[1,null,true]'::jsonb, ARRAY[42,NULL,-5]::integer[])) v(n,u,t,j,a)"
+        let result = conn.query(q, [], 0, .Auto)?
+        let r = Row.new()
+        let oids = [1700u32, 2950, 1184, 3802, 1007]
+        for i in 0u64..5 {
+            let .Some(raw) = result.rows[0][i] else { fail pg.Error.Codec("unexpected null") }
+            r.push_cell(Cell.of_text(oids[i], std.text.from_utf8_slice(raw)?))
+        }
+        for i in 0u64..5 {
+            let .Some(raw) = result.rows[0][i+5] else { fail pg.Error.Codec("unexpected null") }
+            r.push_cell(Cell.binary(oids[i], read_blob(raw, .Text)?))
+        }
+        let out = std.bytes.Bytes.new()
+        write_array(mut out, [Dim { len: 3, lower: 1 }], 23, .Binary, [.Some([0,0,0,42]), .None, .Some([255,255,255,251])])?
+        assert out.view_of() == r.bytes(9)
+        for base in [0u64, 5] {
+            assert r.decimal_text(base)? == "12345678901234567890.012300"
+            assert r.uuid(base+1)?.text() == "123e4567-e89b-42d3-a456-426614174000"
+            assert r.instant(base+2)?.epoch_micros() == 123456
+            assert r.jsonb(base+3)?.text()? == "[1,null,true]"
+            let a = r.i32s(base+4)?
+            assert a.items.len() == 3
+            assert a.items[0] == .Some(42)
+            assert a.items[1].is_none()
+            assert a.items[2] == .Some(-5)
+        }
+    }
+}
+
+test "exact JSON numbers and rectangular arrays retain their shape" {
+    let text = "[0.0100,-42,1e3,98765432101234567899]"
+    assert read_json(bytes_of(text), .Text)?.text()? == text
+    let r = Row.new()
+    r.push_cell(Cell.of_text(1007, "{{1,2,3},{4,5,6}}"))
+    let a = r.i32s(0)?
+    assert a.ndim() == 2
+    assert a.dims[0].len == 2
+    assert a.dims[1].len == 3
+    assert a.items[5] == .Some(6)
+}
+
+test "date epoch and leap days agree with PostgreSQL" {
+    assert days_from_pg(read_date(bytes_of("2000-01-01"), .Text)?) == 0
+    assert read_naive(bytes_of("2024-02-29 12:15:00"), .Text)?.text()? == "2024-02-29 12:15:00"
+    assert (try read_date(bytes_of("2023-02-29"), .Text)).is_err()
+}
+
+test "explicit dimensions and empty binary array" {
+    let r = Row.new()
+    r.push_cell(Cell.of_text(1007, "[0:0][-2:-1]={{42,5}}"))
+    let a = r.i32s(0)?
+    assert a.dims[0].lower == 0
+    assert a.dims[1].lower == -2
+    let text = std.bytes.Bytes.new()
+    write_array(mut text, a.dims.view_of(), 23, .Text, [.Some(bytes_of("42")), .Some(bytes_of("5"))])?
+    assert text.into_str_lossy() == "[0:0][-2:-1]={{42,5}}"
+    let empty = std.bytes.Bytes.new()
+    write_array(mut empty, [], 23, .Binary, [])?
+    assert empty.into_vec() == [0,0,0,0, 0,0,0,0, 0,0,0,23]
+}

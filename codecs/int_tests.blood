@@ -1,0 +1,193 @@
+namespace bf_codecs
+
+/// Pull the [`Bad`] out of a fixture that must fail, so a value that decodes is itself a failure.
+priv fn why_of<T>(move got: Result<T, Bad>) -> Bad {
+    match got {
+        .Err(e) => e
+        .Ok(_) => Bad { why: .Unsupported, note: "decoded when it should have failed" }
+    }
+}
+
+priv fn code_of<T>(move got: Result<T, Bad>) -> str {
+    Bad.code(why_of(move got))
+}
+
+test "int bool text and binary" {
+    assert read_bool([0x74], Format.Text)? == true
+    assert read_bool([0x66], Format.Text)? == false
+    assert read_bool(bytes_of("t"), Format.Text)? == true
+    assert read_bool(bytes_of("f"), Format.Text)? == false
+    assert read_bool([0], Format.Binary)? == false
+    assert read_bool([1], Format.Binary)? == true
+}
+
+test "int bool rejects what a server never sends" {
+    assert code_of(try read_bool([], Format.Text)) == "truncated"
+    assert code_of(try read_bool([0x01], Format.Text)) == "invalid_text"
+    assert why_of(try read_bool([0x01], Format.Text)).kind == Kind.Bool
+    assert code_of(try read_bool([2], Format.Binary)) == "invalid_text"
+    assert code_of(try read_bool([0, 1], Format.Binary)) == "trailing_bytes"
+    assert why_of(try read_bool([0, 1], Format.Binary)).want == 1
+    assert why_of(try read_bool([0, 1], Format.Binary)).got == 2
+    assert code_of(try read_bool(bytes_of("true"), Format.Text)) == "trailing_bytes"
+    assert Bad.message(why_of(try read_bool(bytes_of("x"), Format.Text))) == "value: at byte 0 ..1: expected t or f"
+}
+
+test "int widths binary" {
+    assert read_i16([0xFF, 0xFE], Format.Binary)? == -2
+    assert read_i16([0x7F, 0xFF], Format.Binary)? == 32767
+    assert read_i32([0xFF, 0xFF, 0xFF, 0xFF], Format.Binary)? == -1
+    assert read_i32([0x80, 0x00, 0x00, 0x00], Format.Binary)? == -2147483648
+    assert read_i64([0x80, 0, 0, 0, 0, 0, 0, 0], Format.Binary)? == std.i64.MIN
+    assert read_i64([0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], Format.Binary)? == std.i64.MAX
+    assert read_oid([0xFF, 0xFF, 0xFF, 0xFF], Format.Binary)? == std.u32.MAX
+    assert read_oid([0, 0, 0, 1], Format.Binary)? == 1
+}
+
+test "int widths text" {
+    assert read_i16(bytes_of("-32768"), Format.Text)? == -32768
+    assert read_i32(bytes_of("+7"), Format.Text)? == 7
+    assert read_i64(bytes_of("0"), Format.Text)? == 0
+    assert read_i64(bytes_of("-9223372036854775808"), Format.Text)? == std.i64.MIN
+    assert read_oid(bytes_of("4294967295"), Format.Text)? == std.u32.MAX
+    assert read_i64(bytes_of("0000000001"), Format.Text)? == 1
+}
+
+test "int text range and shape errors" {
+    assert code_of(try read_i16(bytes_of("32768"), Format.Text)) == "out_of_number_range"
+    assert why_of(try read_i16(bytes_of("32768"), Format.Text)).kind == Kind.Int16
+    assert code_of(try read_i32(bytes_of("2147483648"), Format.Text)) == "out_of_number_range"
+    assert code_of(try read_i64(bytes_of("9223372036854775808"), Format.Text)) == "out_of_number_range"
+    assert code_of(try read_i64(bytes_of("123456789012345678901234567890"), Format.Text)) == "out_of_number_range"
+    assert code_of(try read_i16(bytes_of("1x"), Format.Text)) == "invalid_text"
+    assert code_of(try read_i16(bytes_of(""), Format.Text)) == "invalid_text"
+    assert code_of(try read_i16(bytes_of("-"), Format.Text)) == "invalid_text"
+    assert code_of(try read_i16(bytes_of(" 1"), Format.Text)) == "invalid_text"
+    assert code_of(try read_i16(bytes_of("1_0"), Format.Text)) == "invalid_text"
+    assert why_of(try read_i16(bytes_of("1x"), Format.Text)).offset == 0
+    assert code_of(try read_oid(bytes_of("4294967296"), Format.Text)) == "out_of_number_range"
+    assert code_of(try read_oid(bytes_of("-1"), Format.Text)) == "invalid_text"
+}
+
+test "int binary width errors" {
+    assert code_of(try read_i16([0x00], Format.Binary)) == "truncated"
+    assert code_of(try read_i32([0, 0, 0], Format.Binary)) == "truncated"
+    assert code_of(try read_i64([0, 0, 0, 0, 0, 0, 0], Format.Binary)) == "truncated"
+    assert code_of(try read_i32([0, 0, 0, 0, 0], Format.Binary)) == "trailing_bytes"
+    assert code_of(try read_i64([0, 0, 0, 0, 0, 0, 0, 0, 0], Format.Binary)) == "trailing_bytes"
+    assert why_of(try read_i16([0x00], Format.Binary)).want == 2
+    assert why_of(try read_i16([0x00], Format.Binary)).got == 1
+}
+
+test "int writes both formats" {
+    let t = std.bytes.Bytes.new()
+    write_bool(mut t, true, Format.Text)
+    write_bool(mut t, false, Format.Text)
+    assert t.into_str_lossy() == "tf"
+    let b = std.bytes.Bytes.new()
+    write_bool(mut b, true, Format.Binary)
+    b.push_u16_be(0x0102)
+    assert b.into_vec() == [1, 1, 2]
+}
+
+test "int float binary is ieee754 big-endian" {
+    assert read_f32([0x3F, 0xC0, 0, 0], Format.Binary)? == 1.5
+    assert read_f64([0x3F, 0xF8, 0, 0, 0, 0, 0, 0], Format.Binary)? == 1.5
+    let nan = read_f64([0x7F, 0xF8, 0, 0, 0, 0, 0, 0], Format.Binary)?
+    assert std.f64.is_nan(nan)
+    assert read_f64([0xFF, 0xF0, 0, 0, 0, 0, 0, 0], Format.Binary)? == std.f64.NEG_INFINITY
+    assert code_of(try read_f32([0, 0, 0], Format.Binary)) == "truncated"
+    assert code_of(try read_f64([0, 0, 0, 0, 0, 0, 0], Format.Binary)) == "truncated"
+    assert why_of(try read_f64([0, 0, 0, 0, 0, 0, 0], Format.Binary)).kind == Kind.Float64
+}
+
+test "int float text takes the server spellings" {
+    assert read_f64(bytes_of("1.5"), Format.Text)? == 1.5
+    let nan = read_f64(bytes_of("NaN"), Format.Text)?
+    assert std.f64.is_nan(nan)
+    assert read_f64(bytes_of("Infinity"), Format.Text)? == std.f64.INFINITY
+    assert read_f64(bytes_of("-Inf"), Format.Text)? == std.f64.NEG_INFINITY
+    let odd = read_f64(bytes_of("nan"), Format.Text)?
+    assert std.f64.is_nan(odd)
+    assert read_f64(bytes_of("1e+20"), Format.Text)? == 100000000000000000000.0
+    assert read_f32(bytes_of("-1.5"), Format.Text)? == -1.5
+    assert code_of(try read_f64(bytes_of("1.#INF00"), Format.Text)) == "invalid_text"
+    assert code_of(try read_f64(bytes_of("0x1f"), Format.Text)) == "invalid_text"
+    assert code_of(try read_f64(bytes_of(""), Format.Text)) == "invalid_text"
+    assert code_of(try read_f32(bytes_of("1e40"), Format.Text)) == "out_of_number_range"
+    assert read_f64(bytes_of("1e-400"), Format.Text)? == 0.0
+}
+
+test "int float writes round trip" {
+    let out = std.bytes.Bytes.new()
+    write_f64(mut out, 1.5, Format.Binary)
+    assert out.into_vec() == [0x3F, 0xF8, 0, 0, 0, 0, 0, 0]
+    let txt = std.bytes.Bytes.new()
+    write_f64(mut txt, std.f64.NEG_INFINITY, Format.Text)
+    txt.push_byte(' ')
+    write_f64(mut txt, std.f64.NAN, Format.Text)
+    assert txt.into_str_lossy() == "-Infinity NaN"
+    let bits = std.bytes.Bytes.new()
+    write_f32(mut bits, 1.5, Format.Binary)
+    assert read_f32(bits.view_of(), Format.Binary)? == 1.5
+    let back = read_f64(bytes_of("3.141592653589793"), Format.Text)?
+    let again = std.bytes.Bytes.new()
+    write_f64(mut again, back, Format.Binary)
+    assert read_f64(again.view_of(), Format.Binary)? == back
+    let wide = std.bytes.Bytes.new()
+    write_f64(mut wide, 100000000000000000000.0, Format.Text)
+    assert read_f64(wide.view_of(), Format.Text)? == 100000000000000000000.0
+}
+
+test "int blob binary is the bytes" {
+    assert read_blob([0, 1, 255], Format.Binary)? == [0, 1, 255]
+    assert read_blob([], Format.Binary)? == []
+    assert read_blob([0, 1, 255], Format.Binary)?.len() == 3
+}
+
+test "int blob text takes hex and escape" {
+    assert read_blob(bytes_of("\\x00ff41"), Format.Text)? == [0, 255, 0x41]
+    assert read_blob(bytes_of("\\x"), Format.Text)? == []
+    assert read_blob(bytes_of("\\xAB"), Format.Text)? == [0xAB]
+    assert read_blob(bytes_of("A"), Format.Text)? == [0x41]
+    assert read_blob(bytes_of("\\101"), Format.Text)? == [0x41]
+    assert read_blob(bytes_of("\\\\A"), Format.Text)? == [0x5C, 0x41]
+    assert read_blob(bytes_of("a\\\\b"), Format.Text)? == [0x61, 0x5C, 0x62]
+    assert read_blob(bytes_of("\\000"), Format.Text)? == [0]
+    assert read_blob(bytes_of("\\377"), Format.Text)? == [255]
+}
+
+test "int blob text errors point at the byte" {
+    assert code_of(try read_blob(bytes_of("\\x0"), Format.Text)) == "invalid_text"
+    assert why_of(try read_blob(bytes_of("\\x0"), Format.Text)).offset == 3
+    assert code_of(try read_blob(bytes_of("\\xzz"), Format.Text)) == "invalid_text"
+    assert why_of(try read_blob(bytes_of("\\xzz"), Format.Text)).offset == 2
+    assert code_of(try read_blob(bytes_of("a\\"), Format.Text)) == "invalid_text"
+    assert code_of(try read_blob(bytes_of("a\\1"), Format.Text)) == "invalid_text"
+    assert code_of(try read_blob(bytes_of("\\400"), Format.Text)) == "invalid_text"
+    assert code_of(try read_blob(bytes_of("\\8"), Format.Text)) == "invalid_text"
+    assert why_of(try read_blob(bytes_of("\\400"), Format.Text)).offset == 0
+    assert why_of(try read_blob(bytes_of("\\xzz"), Format.Text)).kind == Kind.Blob
+}
+
+test "int blob writes the hex form" {
+    let out = std.bytes.Bytes.new()
+    write_blob(mut out, [0, 255, 0x41], Format.Text)
+    assert out.into_str_lossy() == "\\x00ff41"
+    let raw = std.bytes.Bytes.new()
+    write_blob(mut raw, [0, 1], Format.Binary)
+    assert read_blob(raw.view_of(), Format.Binary)? == [0, 1]
+    let empty = std.bytes.Bytes.new()
+    write_blob(mut empty, [], Format.Text)
+    assert empty.into_str_lossy() == "\\x"
+}
+
+test "int text payloads validate utf8" {
+    assert text_of([0x61, 0xC3, 0xA9], Format.Text)? == "aé"
+    assert text_of(bytes_of("héllo"), Format.Binary)? == "héllo"
+    assert code_of(try text_of([0x61, 0xFF, 0x62], Format.Binary)) == "invalid_utf8"
+    assert why_of(try text_of([0x61, 0xFF, 0x62], Format.Binary)).offset == 1
+    assert code_of(try text_of([0x61, 0xC3], Format.Text)) == "invalid_utf8"
+    assert text_of([0x61, 0x00], Format.Binary)?.len() == 2
+    assert text_of([], Format.Text)? == ""
+}

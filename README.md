@@ -158,3 +158,8 @@ database. Run `make cli-check` in the checkout to test both workflows.
 Use the scope from the transaction handle for every statement in the unit of
 work. Returning commits the outer transaction and failure triggers rollback.
 D1 uses [batch submission](transactions/d1.blood) and has no interactive scope.
+
+## PostgreSQL value decoding
+
+Use [bf_codecs](codecs/README.md) for validated positional decoding, typed IDs,
+exact numeric text, UUIDs, dates, timestamps, binary values, JSON and arrays.

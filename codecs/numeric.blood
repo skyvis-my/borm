@@ -1,0 +1,397 @@
+namespace bf_codecs
+
+/// `numeric`, read as the exact text the server means.
+///
+/// Text format is the payload itself: `numericout` already prints the shortest decimal that keeps
+/// the declared scale, so `1.10` stays `1.10`. Binary format is the base-`10000` digit array in
+/// `numeric`'s wire layout, rebuilt into that same text. Either way the value never passes through
+/// a float, and the scale survives a round trip.
+///
+/// Text has to be an expansion: `numericin` also takes exponent spellings such as `1e5`, which
+/// `numericout` never prints, and this package refuses them instead of guessing a scale.
+pub fn numeric_text(src: [u8], fmt: Format) -> str fails { Bad } {
+    match fmt {
+        Format.Text => {
+            let s = text_of(src, Format.Text)?
+            if is_num_special(s) {
+                return s
+            }
+            check_dec(s, Format.Text, 0)?
+            s
+        }
+        Format.Binary => numeric_digits(src)?
+    }
+}
+
+/// The three `numeric` values that are text and not a decimal expansion.
+priv fn is_num_special(s: str) -> bool {
+    eq_ci(s, "NaN") || eq_ci(s, "Infinity") || eq_ci(s, "-Infinity")
+}
+
+/// `numeric`, as a [`decimal.Decimal`].
+///
+/// The exact value, up to what a 128-bit mantissa and 28 fractional digits hold. A `numeric` wider
+/// than that reports [`Why.Scale`] or [`Why.Digits`] instead of rounding, and `NaN` or an infinity
+/// reports [`Why.Infinity`] because a `Decimal` has no such value. Use [`numeric_text`] when the
+/// full range has to survive.
+pub fn numeric(src: [u8], fmt: Format) -> decimal.Decimal fails { Bad } {
+    let s = numeric_text(src, fmt)?
+    if eq_ci(s, "NaN") {
+        fail Bad { why: .Infinity, kind: .Numeric, format: fmt, note: "NaN" }
+    }
+    if eq_ci(s, "Infinity") {
+        fail Bad { why: .Infinity, kind: .Numeric, format: fmt, note: "positive infinity" }
+    }
+    if eq_ci(s, "-Infinity") {
+        fail Bad { why: .Infinity, kind: .Numeric, format: fmt, note: "negative infinity" }
+    }
+    dec_from(s, fmt)?
+}
+
+/// Append a `numeric` parameter in `fmt`.
+///
+/// The `dscale` a binary `numeric` carries is the [`decimal.Decimal`]'s own scale, which
+/// `parse_exact` keeps, so `-1.100` goes out at scale 3 and reads back with its zeros.
+pub fn write_numeric(mut out: std.bytes.Bytes, v: decimal.Decimal, fmt: Format) fails { Bad } {
+    match fmt {
+        Format.Text => out.push_str(decimal.Decimal.to_str(v))
+        Format.Binary => numeric_binary(mut out, decimal.Decimal.to_str(v), decimal.Decimal.scale(v).to_u64())?
+    }
+}
+
+/// Append exact `numeric` text in `fmt`, keeping every trailing zero the caller wrote.
+///
+/// This is how to send a `numeric(10,2)` value whose scale the server must see: a
+/// [`decimal.Decimal`] normalizes, so `1.10` would otherwise arrive as `1.1`.
+pub fn write_numeric_text(mut out: std.bytes.Bytes, text: str, fmt: Format) fails { Bad } {
+    write_numeric_scale(mut out, text, fmt, frac_len(text))?
+}
+
+/// Append exact `numeric` text in `fmt` with a stated `dscale`.
+///
+/// Binary `numeric` carries its scale separately from its digits, so `numeric(10,2)` needs
+/// `1.10` on the wire even when the caller holds `1.1`. Text format ignores `dscale`: the server
+/// applies the column's typmod itself after parsing.
+pub fn write_numeric_scale(mut out: std.bytes.Bytes, text: str, fmt: Format, dscale: u64) fails { Bad } {
+    match fmt {
+        Format.Text => {
+            check_dec(text, Format.Text, dscale)?
+            out.push_str(text)
+        }
+        Format.Binary => numeric_binary(mut out, text, dscale)?,
+    }
+}
+
+/// `numeric`'s wire sign codes, as the extended protocol sends them in the `int16` sign field.
+priv const NUM_POS: u64 = 0x0000
+priv const NUM_NEG: u64 = 0x4000
+priv const NUM_NAN: u64 = 0xC000
+priv const NUM_PINF: u64 = 0xD000
+priv const NUM_NINF: u64 = 0xF000
+
+/// The largest `dscale` a server will print, and the widest mantissa a `Decimal` holds.
+priv const NUM_MAX_SCALE: u64 = 1000
+priv const DEC_MAX_SCALE: u64 = 28
+priv const DEC_MAX_DIGITS: u64 = 39
+
+/// Rebuild decimal text from `ndigits, weight, sign, dscale` followed by `ndigits` base-`10000`
+/// `int16`s.
+priv fn numeric_digits(src: [u8]) -> str fails { Bad } {
+    if src.len < 8 {
+        fail Bad { why: .Short, kind: .Numeric, format: .Binary, want: 8, got: src.len }
+    }
+    let ndigits = pack(src, 0, 2)
+    let weight = pack(src, 2, 2).to_i16().to_i64()
+    let sign = pack(src, 4, 2)
+    let dscale = pack(src, 6, 2)
+    let want = 8 + ndigits * 2
+    if src.len < want {
+        fail Bad { why: .Short, kind: .Numeric, format: .Binary, want: want, got: src.len, offset: 8 }
+    }
+    if src.len > want {
+        fail Bad { why: .Long, kind: .Numeric, format: .Binary, want: want, got: src.len }
+    }
+    match sign {
+        NUM_NAN => return "NaN"
+        NUM_PINF => return "Infinity"
+        NUM_NINF => return "-Infinity"
+        NUM_POS => { }
+        NUM_NEG => { }
+        _ => fail Bad { why: .Lexical, kind: .Numeric, format: .Binary, offset: 4, len: 2, want: NUM_NAN, got: sign, note: "unknown numeric sign" }
+    }
+    if dscale > NUM_MAX_SCALE {
+        fail Bad { why: .Scale, kind: .Numeric, format: .Binary, want: NUM_MAX_SCALE, got: dscale }
+    }
+    let used = weight + 1 + ((dscale + 3) / 4).to_i64()
+    if weight >= 0 && ndigits.to_i64() > used {
+        fail Bad { why: .Bounds, kind: .Numeric, format: .Binary, want: used.to_u64(), got: ndigits, note: "digits past the declared scale" }
+    }
+    for i in 0..ndigits {
+        if pack(src, 8 + i * 2, 2) > 9999 {
+            fail Bad { why: .Lexical, kind: .Numeric, format: .Binary, offset: 8 + i * 2, len: 2, want: 9999, got: pack(src, 8 + i * 2, 2), note: "a base-10000 digit above 9999" }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + ndigits * 4 + dscale)
+    if sign == NUM_NEG {
+        out.push_byte('-')
+    }
+    if weight < 0 {
+        out.push_byte('0')
+    } else {
+        for i in 0..=weight {
+            let d = group_at(src, ndigits, i)
+            if i == 0 {
+                out.push_str(std.text.show(d))
+            } else {
+                put_group(mut out, d, 4)
+            }
+        }
+    }
+    if dscale > 0 {
+        out.push_byte('.')
+        let filled: u64 = 0
+        while filled < dscale {
+            let d = group_at(src, ndigits, weight + 1 + (filled / 4).to_i64())
+            let take = if dscale - filled >= 4 { 4 } else { dscale - filled }
+            put_group_part(mut out, d, take)
+            filled += take
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// `v` as exactly `width` decimal digits, zero-padded on the left.
+priv fn put_group(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let text = std.text.show(v)
+    for _ in text.len()..width {
+        out.push_byte('0')
+    }
+    out.push_str(text)
+}
+
+/// The leading `take` digits of the four-digit group `v`, which is how a `dscale` cuts a group.
+priv fn put_group_part(mut out: std.bytes.Bytes, v: u64, take: u64) {
+    let text = std.text.show(v)
+    let pad = if text.len() < 4 { "0" } else { "" }
+    let _ = pad
+    let full = "$v"
+    let wide = if full.len() < 4 { "${zeros(4 - full.len())}$full" } else { full }
+    out.push_str(wide[0..take])
+}
+
+/// The base-`10000` group at index `i` in the wire digit array, `0` for a gap or a missing index.
+priv fn group_at(src: [u8], ndigits: u64, i: i64) -> u64 {
+    if i < 0 || i.to_u64() >= ndigits {
+        return 0
+    }
+    pack(src, 8 + i.to_u64() * 2, 2)
+}
+
+/// Write decimal text into the binary layout.
+priv fn numeric_binary(mut out: std.bytes.Bytes, text: str, dscale: u64) fails { Bad } {
+    if eq_ci(text, "NaN") {
+        out.push_u16_be(0)
+        out.push_u16_be(0)
+        out.push_u16_be(NUM_NAN.to_u16())
+        out.push_u16_be(0)
+        return
+    }
+    if eq_ci(text, "Infinity") {
+        out.push_u16_be(0)
+        out.push_u16_be(0)
+        out.push_u16_be(NUM_PINF.to_u16())
+        out.push_u16_be(0)
+        return
+    }
+    if eq_ci(text, "-Infinity") {
+        out.push_u16_be(0)
+        out.push_u16_be(0)
+        out.push_u16_be(NUM_NINF.to_u16())
+        out.push_u16_be(0)
+        return
+    }
+    check_dec(text, .Binary, dscale)?
+    let neg = text.byte(0) == '-'
+    let body = if neg || text.byte(0) == '+' { text[1..text.len()] } else { text }
+    let dot = point_at(body)
+    let ip = body[0..dot]
+    let fp = if dot < body.len() { body[dot + 1..body.len()] } else { "" }
+    let groups = dec_groups(ip, fp, dscale)?
+    let int_groups = (ip.len() + 3) / 4
+    let front = trim_front(groups)
+    let dropped = groups.len() - front.len()
+    let kept = trim_back(front)
+    if kept.len() == 0 {
+        out.push_u16_be(0)
+        out.push_u16_be(0)
+        out.push_u16_be(if neg { NUM_NEG.to_u16() } else { NUM_POS.to_u16() })
+        out.push_u16_be(dscale.to_u16())
+        return
+    }
+    let weight: i64 = int_groups.to_i64() - 1 - dropped.to_i64()
+    out.push_u16_be(kept.len().to_u16())
+    out.push_u16_be(weight.to_i16().to_u16())
+    out.push_u16_be(if neg { NUM_NEG.to_u16() } else { NUM_POS.to_u16() })
+    out.push_u16_be(dscale.to_u16())
+    for g in kept {
+        out.push_u16_be(g.to_u16())
+    }
+}
+
+/// Split the integer and fraction digit runs into base-`10000` groups, most significant first.
+///
+/// The integer run is padded on the left so its first group may hold one to three digits; the
+/// fraction run is padded on the right out to `dscale`, which is what makes `1.1` at scale `4`
+/// produce the group `[1000]` a server expects.
+priv fn dec_groups(ip: str, fp: str, dscale: u64) -> Vec<u64> fails { Bad } {
+    if fp.len() > dscale {
+        fail Bad { why: .Scale, kind: .Numeric, format: .Binary, want: dscale, got: fp.len(), note: "more digits than the scale keeps" }
+    }
+    let out = Vec.new<u64>()
+    let pad = (4 - ip.len() % 4) % 4
+    let itext = "${zeros(pad)}$ip"
+    let g: u64 = 0
+    while g + 4 <= itext.len() {
+        out.push(run(itext, g, g + 4))
+        g += 4
+    }
+    let need = ((dscale + 3) / 4) * 4
+    let extra = if need > fp.len() { need - fp.len() } else { 0 }
+    let ftext = "${fp}${zeros(extra)}"
+    let h: u64 = 0
+    while h + 4 <= ftext.len() {
+        out.push(run(ftext, h, h + 4))
+        h += 4
+    }
+    out
+}
+
+/// `n` zeros, to line a digit run up with a base-`10000` boundary.
+priv fn zeros(n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        s.push("0")
+    }
+    s
+}
+
+/// The decimal value of `s[from..to]`, which must be digits.
+priv fn run(s: str, from: u64, to: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..to {
+        v = v * 10 + (s.byte(i) - '0').to_u64()
+    }
+    v
+}
+
+priv fn pow10(n: u64) -> u64 {
+    let v: u64 = 1
+    for _ in 0..n {
+        v *= 10
+    }
+    v
+}
+
+/// Drop the leading all-zero groups, which carry no information and would shift `weight`.
+priv fn trim_front(groups: Vec<u64>) -> Vec<u64> {
+    let start: u64 = 0
+    while start < groups.len() && groups[start] == 0 {
+        start += 1
+    }
+    groups.slice(start, groups.len())
+}
+
+/// Drop the trailing all-zero groups: `dscale` records the scale, so they carry nothing, and a
+/// server strips them before sending.
+priv fn trim_back(groups: Vec<u64>) -> Vec<u64> {
+    let end: u64 = groups.len()
+    while end > 0 && groups[end - 1] == 0 {
+        end -= 1
+    }
+    groups.slice(0, end)
+}
+
+/// An optional sign, digits, at most one point: the shape both formats accept.
+priv fn check_dec(text: str, fmt: Format, dscale: u64) fails { Bad } {
+    if text.len() == 0 {
+        fail Bad { why: .Short, kind: .Numeric, format: fmt, want: 1, got: 0 }
+    }
+    let from = if text.byte(0) == '-' || text.byte(0) == '+' { 1 } else { 0 }
+    if from >= text.len() {
+        fail Bad { why: .Lexical, kind: .Numeric, format: fmt, offset: 0, len: text.len(), note: "a sign with no digits" }
+    }
+    let dots: u64 = 0
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if b == '.' {
+            dots += 1
+            if dots > 1 || i == from || i + 1 >= text.len() {
+                fail Bad { why: .Lexical, kind: .Numeric, format: fmt, offset: i, len: 1, note: "misplaced decimal point" }
+            }
+            continue
+        }
+        if b < '0' || b > '9' {
+            fail Bad { why: .Lexical, kind: .Numeric, format: fmt, offset: i, len: 1, note: "not a numeric" }
+        }
+    }
+    let scale = if dscale > 0 { dscale } else { frac_len(text) }
+    if scale > NUM_MAX_SCALE {
+        fail Bad { why: .Scale, kind: .Numeric, format: fmt, want: NUM_MAX_SCALE, got: scale }
+    }
+}
+
+/// The digits after the point.
+priv fn frac_len(text: str) -> u64 {
+    let dot = point_at(text)
+    if dot >= text.len() {
+        0
+    } else {
+        text.len() - dot - 1
+    }
+}
+
+/// The byte index of the decimal point, or the length when there is none.
+priv fn point_at(text: str) -> u64 {
+    let at: Option<u64> = try text.find(".")
+    at ?? text.len()
+}
+
+/// The significant digit count: every digit but the leading zeros and the point.
+priv fn sig_digits(text: str) -> u64 {
+    let n: u64 = 0
+    let seen: bool = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '0' && !seen {
+            continue
+        }
+        if b >= '1' && b <= '9' {
+            seen = true
+        }
+        if b >= '0' && b <= '9' {
+            n += 1
+        }
+    }
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+}
+
+/// Parse into a `Decimal`, saying which limit the value crossed when it does not fit.
+priv fn dec_from(s: str, fmt: Format) -> decimal.Decimal fails { Bad } {
+    let scale = frac_len(s)
+    let digits = sig_digits(s)
+    if scale > DEC_MAX_SCALE {
+        fail Bad { why: .Scale, kind: .Numeric, format: fmt, want: DEC_MAX_SCALE, got: scale, note: "a Decimal keeps at most 28 fractional digits" }
+    }
+    if digits > DEC_MAX_DIGITS {
+        fail Bad { why: .Digits, kind: .Numeric, format: fmt, want: DEC_MAX_DIGITS, got: digits, note: "a Decimal holds a 128-bit mantissa" }
+    }
+    let v: Option<decimal.Decimal> = try decimal.Decimal.parse_exact(s)
+    match v {
+        .Some(v) => v
+        .None => fail Bad { why: .Digits, kind: .Numeric, format: fmt, want: DEC_MAX_DIGITS, got: digits, offset: 0, note: "outside a Decimal without rounding" }
+    }
+}
