@@ -1,0 +1,42 @@
+namespace flow_play
+
+@derive(std.Json)
+priv struct Output {
+    columns: Vec<str>
+    rows: Vec<Vec<Option<str>>>
+}
+
+priv fn query(text: str) -> str fails { bf_sqlite.Error } {
+    provide { std.sys.MemFs } {
+        let db = bf_sqlite.Conn.open_memory()?
+        defer bf_sqlite.Conn.close(move db)
+        db.script("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, stars INTEGER); INSERT INTO projects VALUES (1, 'Orbit', 142), (2, 'Lumen', 98), (3, 'Pulse', 76), (4, 'Atlas', 207);")?
+        let rows = db.all(text, [])?
+        let result = Output { columns: [], rows: [] }
+        for c in rows.columns { result.columns.push(c.name.clone()) }
+        for row in rows.rows {
+            let values = Vec.new<Option<str>>()
+            for v in row.values {
+                let cell: Option<str> = match v {
+                    .Null => .None
+                    .Text(_) => v.as_text()
+                    .Int(n) => .Some(std.text.show(n))
+                    .Real(n) => .Some(std.text.show(n))
+                    .Blob(b) => .Some("BLOB (${b.len()} bytes)")
+                }
+                values.push(move cell)
+            }
+            result.rows.push(move values)
+        }
+        std.json.encode(result)
+    }
+}
+
+@export("flow_query")
+pub fn run(src: [u8], mut out: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(src) catch { std.Malformed => return -1 }
+    let result = query(text) catch { err => return if err == .ResourceLimit { -3 } else { -2 } }
+    if result.len() > out.len { return -3 }
+    for i in 0..result.len() { out[i] = result.byte(i) }
+    result.len().to_i32()
+}
