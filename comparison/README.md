@@ -9,7 +9,7 @@ database. Results, raw nanosecond samples and an HTML chart go in
 
 ## Recorded run
 
-[Results](measurements/results.md) on Apple M4 Pro with Bun 1.5.0, Drizzle ORM 0.45.4
+The December 29, 2026 [results](measurements/results.md) were measured on Apple M4 Pro with Bun 1.5.0, Drizzle ORM 0.45.4
 using its Bun SQL adapter, and a Blood 0.0.25 release binary. The
 [compressed samples](measurements/samples.tar.gz) contain exact SQL, trial order, client
 and server versions and all 324,000 timings. To regenerate the tables from
@@ -68,7 +68,7 @@ to 800 before running `make parity-pg`. Keep each run’s output separate.
 Restore 200 before replaying the archived samples. The runner and report
 use the same block count. Only p95 determines the exit status.
 
-The original raw pg client alone varied substantially between processes.
+In an earlier run, the raw pg client alone varied substantially between processes.
 For example, PostgreSQL 19 branch join p95 spanned 36.792–59.791 µs over
 12 raw trials. The median absolute change between consecutive raw p95s
 was 9.18%, comparable to the apparent +9.05% Borm change. Those trials

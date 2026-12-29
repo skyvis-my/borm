@@ -1,7 +1,8 @@
-// Run after make site. Exercise the same binary and memory layout as the worker.
+// Build the standalone module before running this test.
+// blood build flow_play --emit cdylib --target wasm32-unknown-unknown -o build/query.wasm
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-const wasm = new WebAssembly.Module(readFileSync(process.argv[2] ?? 'build/site/query.wasm'));
+const wasm = new WebAssembly.Module(readFileSync(process.argv[2] ?? 'build/query.wasm'));
 assert.deepEqual(WebAssembly.Module.imports(wasm), []);
 function query(sql, cap = 65536) {
   const ex = new WebAssembly.Instance(wasm).exports;

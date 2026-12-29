@@ -1,11 +1,17 @@
 // Run after make site. Check which guide the first paint shows, with scripts off and on.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const out = process.argv[2] ?? 'build/site';
 const page = readFileSync(out + '/guides.html', 'utf8');
 const css = readFileSync(out + '/assets/docs.css', 'utf8');
 const js = readFileSync(out + '/assets/docs.js', 'utf8');
+
+assert.doesNotMatch(page, /id="(?:playground|demo)"|href="#playground"/,
+  'the published guides have no playground or navigation link');
+for (const asset of ['query.wasm', 'assets/query.js', 'assets/blood-compiler.js', 'assets/examples.js']) {
+  assert.ok(!existsSync(out + '/' + asset), asset + ' is excluded from the published site');
+}
 
 const main = page.slice(page.indexOf('<main id="content"'), page.indexOf('</main>'));
 const marks = [...main.matchAll(/<article([^>]*)>/g)];

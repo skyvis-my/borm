@@ -2,12 +2,13 @@
 
 [Matched round results](reports/results.md) · [Recorded samples](reports/samples.tar.gz)
 
-The archived run **does not establish parity**. The individual request
-diagnostic returned FAIL on each major. The matched round intervals are
-also wide and some exceed the budget. For example, PostgreSQL 17 SELECT 1
-showed +8.72% median p95 change with a +3.17% to +12.78% interval.
-The [longer paired benchmark](../comparison/measurements/parity.md) covers three
-specific prepared reads with a different dataset and protocol.
+The December 29, 2026 run completed 75,600 timed calls with matching
+results across five client paths. The individual request diagnostic
+returned FAIL on PostgreSQL 17.12, 18.7 and 19.0. The matched-round
+intervals are wide. For example, the PostgreSQL 17 single insert showed
+a +14.13% median p95 change with a −5.90% to +37.19% interval.
+The [paired benchmark](../comparison/measurements/parity.md) covers
+three prepared reads with a different dataset and protocol.
 
 ## Run from the workspace root
 
@@ -53,9 +54,8 @@ from `git status --porcelain`. A commit names the sources only for an
 unmodified tree, so the fields stay apart and the analyzer keeps both in the
 report identity. A comparison lists a changed tree state as environment drift
 and warns when either side was built from a modified or unrecorded tree, since
-its numbers cannot be attributed to its SHA. The archived samples in this
-directory predate the field, and so render as unrecorded, along with any run
-whose script did not export the variable.
+its numbers cannot be attributed to its SHA. The archived manifests record
+a modified working tree based on commit `5bb936c`.
 
 ## Separate WAL allocation from steady-state writes
 
@@ -119,12 +119,9 @@ arm omits typed decoding to help assess noise. Nested results use the
 benchmark SQL shape. This does not time generated models or the full
 relation loader. Memory counters cover execution only.
 
-The archived samples predate the direct decoder and used the same decoder
-on both paths. Each major contributed 25,200 timed samples from 1,000 synthetic users,
-5,000 orders, 100-row bulk writes and a 1,000-row wide read. The manifest
-records the source base before integration. The measured harness included
-the uncommitted Borm adapter integration. All arms completed and
-the analyzer found zero equal-work mismatches on each major.
+Each major contributed 25,200 timed samples from 1,000 synthetic users,
+5,000 orders, 100-row bulk writes and a 1,000-row wide read. All arms
+completed and the analyzer found zero equal-work mismatches on each major.
 
 The summary compares nearest-rank percentiles within matched rounds,
 then reports median changes with 10,000 round resamples for p95 (seed
@@ -140,15 +137,15 @@ The PostgreSQL workload named d1_batch is a five-statement PG pipeline.
 For an actual local D1 binding, make bench-d1 requires wasm-ld, Node and
 workerd on PATH. It measures 200 atomic batches of three inserts after
 20 warmups, including local HTTP transport and Worker verification. Reset
-statements are outside the timer. The recorded local p95 was 1.629 ms.
-The D1 Wasm module was 65,545 bytes. No remote D1 service was contacted.
+statements are outside the timer. The recorded local p95 was 16.681 ms.
+The D1 Wasm module was 55,727 bytes. No remote D1 service was contacted.
 
 On the Apple M4 Pro test host the native benchmark executable was
-2,012,258 bytes. The isolated build took 2.679 s with a fresh Blood store,
-0.107 s unchanged and 0.194 s after a comment edit. The standard library
-is precompiled. Median startup across 25 help invocations was 3.162 ms.
+2,026,322 bytes. The isolated build took 4.512 s with a fresh Blood store,
+0.074 s unchanged and 0.187 s after a comment edit. The standard library
+is precompiled. Median startup across 25 help invocations was 3.444 ms.
 See resources.json for timings and each cold.txt for pool setup, first
-query time and RSS. These are local observations, not deployment estimates.
+query time and RSS. These are local observations.
 
 ## Concurrent pool sizing
 

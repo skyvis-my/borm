@@ -2,16 +2,17 @@
 
 ## Prepared PostgreSQL performance
 
-All nine prepared read cases stayed within the **1% p95 overhead budget**
-against raw Blood pg. Across 3.6 million timed reads, the largest median
-increase was **+0.36%** and the highest upper bound of the individual 95%
-intervals was **+0.67%**.
+The December 29, 2026 paired run measured 3.6 million reads against raw
+Blood pg. Four of nine cases met the **1% p95 overhead budget**. The
+remaining five had confidence intervals that crossed +1%, leaving the
+overall gate inconclusive. The largest median increase was **+0.42%**,
+and the highest upper bound of an individual 95% interval was **+1.71%**.
 
 | PostgreSQL | Key lookup | 10 rows | Branch join |
 |---|---:|---:|---:|
-| 17.12 | −0.12% | −0.15% | +0.26% |
-| 18.7 | +0.17% | −0.02% | +0.20% |
-| 19.0 | −0.24% | +0.36% | −0.10% |
+| 17.12 | −0.48% | −0.42% | −0.64% |
+| 18.7 | +0.16% | +0.37% | −0.04% |
+| 19.0 | +0.42% | −0.30% | +0.38% |
 
 These are median paired p95 changes on warm, local pgbench data. Each
 client ran the same key on the same connection in alternating order.

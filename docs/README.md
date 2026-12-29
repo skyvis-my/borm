@@ -28,7 +28,7 @@ Use the [empirical research guide](development/empirical-research.md) to test a 
 - [Performance results](performance.md) separate prepared reads from broader
   workloads. See [benchmark methods](../benchmarks/README.md) and
   [client comparisons](../comparison/README.md) for reproduction details.
-- [Website build and publication](../apps/site/README.md) covers the playground and reports.
+- [Website build and publication](../apps/site/README.md) covers the guides and benchmark reports.
 
 The [Drizzle export inventories](inventory) list upstream symbols. To refresh
 them, run `node tools/maintenance/inventory.cjs <root>` from the checkout with TypeScript

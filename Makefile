@@ -195,6 +195,7 @@ parity-tests: toolchain
 
 .PHONY: site
 site: toolchain
+	rm -f build/site/query.wasm build/site/assets/query.js build/site/assets/blood-compiler.js build/site/assets/examples.js
 	mkdir -p build/site/assets
 	blood build flow_site.main -o build/flow-site
 	./build/flow-site >build/guide-shell.html
@@ -202,8 +203,7 @@ site: toolchain
 	cp apps/site/templates/home.html build/site/index.html
 	cp apps/site/assets/home.css apps/site/assets/home.js build/site/assets/
 	./build/flow-site overview >build/site/overview.html
-	cp apps/site/assets/docs.css apps/site/assets/docs.js apps/site/assets/highlight.js apps/site/assets/search.js apps/site/assets/query.js apps/site/assets/blood-compiler.js apps/site/assets/examples.js build/site/assets/
-	blood build flow_play --emit cdylib --target wasm32-unknown-unknown -o build/site/query.wasm
+	cp apps/site/assets/docs.css apps/site/assets/docs.js apps/site/assets/highlight.js apps/site/assets/search.js build/site/assets/
 	mkdir -p build/site/docs
 	./build/flow-site docs >build/site/docs/index.html.tmp
 	mv build/site/docs/index.html.tmp build/site/docs/index.html

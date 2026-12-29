@@ -39,7 +39,6 @@ pages.forEach((p,i)=>{
   }else entry.text+=' '+el.textContent;
  }
 });
-entries.unshift({title:'Quickstart',heading:'Run Blood in your browser',hash:'#playground',text:'Blood code compiler SQL editor SQLite WebAssembly playground WASM demo projects'});
 // Keep the guide plain text and mark identifiers without inserting guide HTML.
 for(const p of all('article:not(.reference) p')){
  const tokens=p.textContent.split(/(\b(?:make [a-z][\w-]*|[a-z][\w-]*\/[\w./-]*[\w]|[A-Za-z_]\w*(?:\.\w+)+|bf_\w+)\b|--[a-z][\w-]*)/g);
@@ -48,7 +47,6 @@ for(const p of all('article:not(.reference) p')){
   const code=document.createElement('code');code.textContent=text;return code
  }))
 }
-first.querySelector('p').after($('#demo').content.cloneNode(true));
 function menu(open){$('#sidebar').classList.toggle('open',open);$('#menu').setAttribute('aria-expanded',open);if(open)$('#sidebar [aria-current]').focus()}
 $('#menu').onclick=()=>menu(!$('#sidebar').classList.contains('open'));
 let active;
@@ -87,6 +85,7 @@ function show(){
  currentHeading()
 }
 window.addEventListener('hashchange',show);window.addEventListener('scroll',currentHeading,{passive:true});show();
+if(!/Mac|iPhone|iPad/.test(navigator.platform)) $('#find kbd').textContent='Ctrl K';
 const search=$('#search'),results=$('#matches'),modal=$('dialog');
 function matches(){
  const q=search.value.trim(),list=q?rankDocs(q,entries):entries.filter(e=>!e.heading);
@@ -113,84 +112,8 @@ document.addEventListener('click',e=>{
  if(a){if(modal.open)modal.close();if(a.closest('nav,dialog,.pager'))$('#content').focus({preventScroll:true});menu(false);if(a.hash&&a.hash===location.hash&&a.pathname===location.pathname){e.preventDefault();show()}}
 });
 for(const b of all('.copy'))b.onclick=async()=>{
- const element=b.closest('.sample')?.querySelector('code')||$('#source');
- try{await navigator.clipboard.writeText(element.value??element.textContent);b.textContent='Copied'}
- catch{if(element.select)element.select();else{const r=document.createRange();r.selectNodeContents(element);getSelection().removeAllRanges();getSelection().addRange(r)}b.textContent='Selected'}
+ const element=b.closest('.sample').querySelector('code');
+ try{await navigator.clipboard.writeText(element.textContent);b.textContent='Copied'}
+ catch{const r=document.createRange();r.selectNodeContents(element);getSelection().removeAllRanges();getSelection().addRange(r);b.textContent='Selected'}
  setTimeout(()=>b.textContent='Copy',1500)
 };
-const queries=['SELECT name, stars\nFROM projects\nWHERE stars > 80\nORDER BY stars DESC;','SELECT * FROM projects\nORDER BY id;','SELECT COUNT(*) AS total\nFROM projects;','SELECT SUM(stars) AS total\nFROM projects;'];
-const editor=$('#source'),mirror=$('#mirror'),lines=$('#lines');
-function paint(){
- const n=Math.max(4,editor.value.split('\n').length);
- lines.textContent=Array.from({length:n},(_,i)=>i+1).join('\n');
- lines.style.height=Math.min(n,12)*parseFloat(getComputedStyle(editor).lineHeight)+'px';
- mirror.innerHTML=highlight(editor.value,blood?'Blood':'SQL')+'\n';editor.onscroll()
-}
-editor.onscroll=()=>{mirror.scrollLeft=editor.scrollLeft;mirror.scrollTop=lines.scrollTop=editor.scrollTop};
-
-if(!/Mac|iPhone|iPad/.test(navigator.platform)){ $('#find kbd').textContent='Ctrl K';$('#run kbd').textContent='Ctrl ↵' }
-let last,worker,timer,blood=true;
-function display(schema=false){
- $('#resultTab').setAttribute('aria-pressed',!schema);$('#schemaTab').setAttribute('aria-pressed',schema);
- const data=schema?{columns:['projects','Type'],rows:[['id','INTEGER PRIMARY KEY'],['name','TEXT'],['stars','INTEGER']]}:last;
- const out=$('#output');out.replaceChildren();$('#count').textContent='';
- if(!data)return;
- if(data.error){const p=document.createElement('p');p.setAttribute('role','alert');p.textContent=data.error;out.append(p);return}
- const table=document.createElement('table');
- for(const [i,row] of [data.columns,...data.rows].entries()){
- const tr=table.insertRow();for(const v of row){const cell=document.createElement(i?'td':'th');if(!i)cell.scope='col';cell.textContent=v??'NULL';tr.append(cell)}
- }
- out.append(table);$('#count').textContent=schema?'4 sample rows':data.rows.length+(data.rows.length===1?' row':' rows')
-}
-$('#schemaTab').onclick=()=>display(true);$('#resultTab').onclick=()=>display(false);
-function finish(data){
- clearTimeout(timer);worker?.terminate();$('#run').disabled=false;
- $('#engine').textContent=data.error?'Run failed':data.bytes?('Wasm · '+data.bytes+' bytes'):'SQLite · WebAssembly';
- last=data;display()
-}
-function run(){
- worker?.terminate();clearTimeout(timer);last=null;display();$('#run').disabled=true;$('#engine').textContent='Running…';
- try{
- worker=new Worker('assets/query.js');
- worker.onmessage=e=>finish(e.data);
- worker.onerror=()=>finish({system:true,error:'Could not load the local engine. Reload the page to retry.'});
- worker.postMessage({source:editor.value,blood});
- timer=setTimeout(()=>finish({error:'Run timed out. Check the loop condition or reduce the query size.'}),12000)
- }catch{finish({system:true,error:'This demo needs Web Workers and WebAssembly enabled.'})}
-}
-$('#run').onclick=run;editor.onkeydown=e=>{if((e.metaKey||e.ctrlKey)&&e.key==='Enter'){e.preventDefault();run()}};
-const presets=$('#presets');
-const modes=[
- {labels:['Top projects','All projects','Count projects','Total stars'],examples:queries,drafts:[],selected:0},
- {labels:['Score','Featured','Helpers','Sum'],examples:bloodExamples,drafts:[],selected:0}
-];
-function loadExample(reset=false){
- const m=modes[Number(blood)], i=presets.selectedIndex;
- m.selected=i;
- if(reset)delete m.drafts[i];
- editor.value=m.drafts[i]??m.examples[i];
- editor.scrollTop=editor.scrollLeft=0;
- paint();run()
-}
-function language(isBlood){
- blood=isBlood;
- const m=modes[Number(blood)];
- $('#bloodMode').setAttribute('aria-pressed',blood);
- $('#sqlMode').setAttribute('aria-pressed',!blood);
- $('#action').textContent=blood?'Run Blood':'Run SQL';
- editor.setAttribute('aria-label',blood?'Blood editor':'SQL editor');
- presets.replaceChildren(...m.labels.map(label=>new Option(label)));
- presets.selectedIndex=m.selected;
- loadExample()
-}
-$('#bloodMode').onclick=()=>language(true);
-$('#sqlMode').onclick=()=>language(false);
-presets.onchange=()=>loadExample();
-$('#reset').onclick=()=>loadExample(true);
-editor.oninput=()=>{
- modes[Number(blood)].drafts[presets.selectedIndex]=editor.value;
- paint();$('#engine').textContent='Edited · run to update'
-};
-function startDemo(){if(!first.hidden&&!presets.options.length)language(true)}
-window.addEventListener('hashchange',startDemo);
-startDemo();
