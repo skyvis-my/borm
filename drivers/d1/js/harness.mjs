@@ -15,7 +15,7 @@ import net from "node:net"
 import { BfD1, decodeRequest } from "./bf_d1.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
-const pkg = join(here, "../../../..")
+const pkg = join(here, "../../..")
 const wasmPath = process.env.BF_D1_WASM ?? join(pkg, "build", "bf_d1.wasm")
 const workerd = process.env.WORKERD ?? "workerd"
 

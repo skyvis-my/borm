@@ -10,7 +10,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { BfD1, Code, decodeRequest, encodeResponse, execute } from "./bf_d1.mjs"
 
-const wasmPath = process.env.BF_D1_WASM ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "build", "bf_d1.wasm")
+const wasmPath = process.env.BF_D1_WASM ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "build", "bf_d1.wasm")
 const haveWasm = existsSync(wasmPath)
 const sha = (b) => createHash("sha256").update(b).digest("hex").slice(0, 16)
 const BMS = [null, null, "position-abc", "\u4f60".repeat(300)]
