@@ -1,6 +1,6 @@
 # Prepared account reads
 
-Median trial latency in microseconds. Rate is the reciprocal of mean timed latency, excluding validation. See [method](README.md).
+Median trial latency in microseconds. Rate is the reciprocal of mean timed latency, excluding validation. See [method](../README.md).
 
 | PG | Query | Client | p50 | p95 | p99 | Rate/s |
 |---|---|---|---:|---:|---:|---:|

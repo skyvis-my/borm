@@ -2,15 +2,15 @@
 
 Run `make site` from the checkout root with Python 3.9+, Pandoc 3.8+ and Blood 0.0.25 on PATH.
 Serve `build/site/` over HTTP. Open the root for the homepage, `guides.html` for the [guides](templates/guide.txt),
-or `overview.html` for the animated overview and benchmarks.
+or `overview.html` for the animated overview. Benchmark results are under Performance results in the guides.
 The older `docs/` URLs redirect to the corresponding guide.
 
 Run `node apps/site/tests/test-guides.mjs` after building to check guide navigation.
 Each address fragment selects an article with or without scripts.
 
-The [Blood generator](main.blood) reads the benchmark reports and renders
+The [Blood generator](main.blood) renders
 the [documentation shell](templates/docs.html) and [overview](templates/template.html).
-Verify the headline figures when replacing the reports.
+The reference build renders the benchmark reports directly from Markdown.
 
 GitHub Pages serves [Borm](https://skyvis-my.github.io/borm/) from the root of
 the `gh-pages` branch of [skyvis-my/borm](https://github.com/skyvis-my/borm).

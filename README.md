@@ -1,6 +1,6 @@
 # Borm
 
-[Guides](docs/README.md) · [Compatibility](docs/development/compatibility.md) · [Interactive benchmarks](https://skyvis-my.github.io/borm/overview.html#benchmarks) · [Online documentation](https://skyvis-my.github.io/borm/guides.html)
+[Guides](docs/README.md) · [Compatibility](docs/development/compatibility.md) · [Benchmarks](https://skyvis-my.github.io/borm/guides.html#docs-performance) · [Online documentation](https://skyvis-my.github.io/borm/guides.html)
 
 Borm is an experimental database toolkit for **Blood 0.0.25**. Build
 typed queries for PostgreSQL, [MySQL 8](drivers/mysql/native/README.md), SQLite and Cloudflare D1, generate binders

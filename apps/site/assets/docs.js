@@ -57,7 +57,8 @@ function currentHeading(){
 }
 function show(){
  const hash=location.hash.slice(1);
- if(['benchmarks','toolkit','start','workloads','method'].includes(hash)){location.replace('overview.html#'+hash);return}
+ if(['benchmarks','mixed','workloads','method'].includes(hash)){location.replace('guides.html#docs-performance');return}
+ if(['toolkit','start'].includes(hash)){location.replace('overview.html#'+hash);return}
  if(hash==='content'&&active){window.scrollTo(0,0);$('#content').focus();return}
  const p=pages.find(p=>p.id===hash.split('--')[0])||first,i=pages.indexOf(p);
  if(!p.dataset.highlighted){

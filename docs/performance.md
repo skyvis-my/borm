@@ -29,6 +29,10 @@ diagnostic failed on each PostgreSQL major. [Explore the measurements](../benchm
 for inserts, bulk writes, JSONB, transactions and large reads. Use
 `make bench-matrix` for PostgreSQL and `make bench-d1` for local D1.
 
+## Mixed reads and writes
+
+The [mixed workload results](../benchmarks/pools/mixed-results.md) report throughput and queue-inclusive p95 latency at 128 concurrent callers across PostgreSQL, MySQL, SQLite and local D1.
+
 ## Compare PostgreSQL clients
 
 Run `make compare-pg` for Borm, raw Blood pg and Drizzle on Bun against
