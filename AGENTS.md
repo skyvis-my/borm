@@ -12,12 +12,12 @@ for package paths and the local `package.blood` for the compiler name.
 
 | Area | Start in | Focused Make targets |
 | --- | --- | --- |
-| Public API and query builders | borm, schema, expressions, select, mutations | catalog, compound |
-| Loading and request scope | relations, integration, transactions | eager, host-check, native |
-| Drivers and decoding | adapters, postgres, codecs, sqlite, mysql, mysql_client | native, sqlite-native, mysql-native |
-| Worker and administration | d1, d1kit | d1-worker, d1-admin |
-| Schema lifecycle | introspect, snapshots, diff, migrate | introspection, snapshots, schema-diff, migrations |
-| Static queries and CLI | codegen, cli, bin | codegen, cli-check, mysql-migrations, mysql-push |
+| Public API and query builders | [packages/query](packages/query) | catalog, compound |
+| Loading and request scope | `packages/query/relations`, `packages/runtime/integration`, `packages/runtime/transactions` | eager, host-check, native |
+| Drivers and decoding | [packages/runtime](packages/runtime) | native, sqlite-native, mysql-native |
+| Worker and administration | `packages/runtime/d1`, `packages/schema/d1kit` | d1-worker, d1-admin |
+| Schema lifecycle | [packages/schema](packages/schema) | introspection, snapshots, schema-diff, migrations |
+| Static queries and CLI | [packages/tooling](packages/tooling), `bin` | codegen, cli-check, mysql-migrations, mysql-push |
 | Examples and test harnesses | examples, testing, fixtures, acceptance, tools | fixtures, matrix-tests |
 | Measurements and website | benchmarks, comparison, site | parity-tests, site |
 
