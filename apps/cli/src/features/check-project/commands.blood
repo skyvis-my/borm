@@ -18,6 +18,30 @@ pub fn siblings() -> std.json.Value {
     object([("snapshots", entry.clone()), ("diff", entry.clone()), ("introspect", entry.clone()), ("migrate", entry)])
 }
 
+/// A version stamp as metadata spells it, in the number or the string form.
+priv fn stamp(value: std.json.Value) -> str {
+    if value is .Number { value: n } { return n.text.clone() }
+    if value is .Str { value: s } { return s.clone() }
+    ""
+}
+
+pub fn version_findings(p: Project) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let findings: Vec<std.json.Value> = []
+    let supported = "$SNAPSHOT_VERSION"
+    let journal_path = std.path.join(p.meta, "_journal.json")
+    if exists(journal_path) {
+        let metadata = journal(p) catch { e => {
+            findings.push(check_finding("error", journal_path, e.message))
+            return findings
+        } }
+        let recorded = stamp(get(metadata, "version"))
+        if !recorded.is_empty() && recorded != supported {
+            findings.push(check_finding("warning", journal_path, "the journal header records version '$recorded' while every entry borm generate writes is stamped version $supported; regenerating keeps the header, so correct it to \"$supported\""))
+        }
+    }
+    findings
+}
+
 pub fn check(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
     let loaded = try project(args, true)
     let issues: Vec<std.json.Value> = []
@@ -41,6 +65,7 @@ pub fn check(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.
     if configured_url(p.doc).is_empty() && txt_or(p.doc, "dbEnv", txt(p.doc, "db_url_env")).is_empty() {
         issues.push(check_finding("warning", p.path, "no connection URL configured (db/dbEnv)"))
     }
+    for issue in version_findings(p) { issues.push(issue.clone()) }
     if generation_pending(p) {
         issues.push(check_finding("error", p.meta, "incomplete migration publication. Run borm generate to recover"))
         return check_report(string(p.path), p.root, p.dialect, .Null, .Null, .Null, issues, args)

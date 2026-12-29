@@ -43,6 +43,125 @@ pub fn renames(p: Project, args: Args) -> str needs { std.sys.Fs } fails { Error
     std.json.encode(array(entries))
 }
 
+/// The name without its table qualifier: `users.mail` and `members.mail` both give `mail`.
+priv fn unqualified(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// Rename pairs the user wrote, as `(owner, source, target)` triples with an empty
+/// owner for a table rename. Qualified names such as `users.mail` supply the owner.
+priv fn selection_pairs(value: std.json.Value) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    if value is .List { .. } {
+        for entry in items(value) {
+            let from = text(get(entry, "from"))
+            if from.is_empty() { continue }
+            let to = std.text.lower(unqualified(text(get(entry, "to"))))
+            let parts = from.split(".")
+            if parts.len() > 1 {
+                out.push((std.text.lower(parts[0].clone()), std.text.lower(parts[1].clone()), to))
+            } else if txt(entry, "kind") == "column" {
+                out.push((std.text.lower(txt(entry, "table")), std.text.lower(from), to))
+            } else {
+                out.push(("", std.text.lower(from), to))
+            }
+        }
+        return out
+    }
+    for pair in fields(get(value, "tables")) {
+        out.push(("", std.text.lower(pair.0), std.text.lower(text(pair.1))))
+    }
+    for owner in fields(get(value, "columns")) {
+        for pair in fields(owner.1) {
+            out.push((std.text.lower(owner.0), std.text.lower(pair.0), std.text.lower(text(pair.1))))
+        }
+    }
+    out
+}
+
+/// Pairs an explicit selection covers, keyed as `table|<source>|<target>` and
+/// `column|<table>|<source>|<target>` in lower case.
+priv fn explicit_selections(document: str) -> Set<str> fails { Error } {
+    let keys = Set.new<str>()
+    if document.trim().is_empty() { return keys }
+    for pair in selection_pairs(parse(document, "renames")?) {
+        if pair.0.is_empty() { keys.insert("table|${pair.1.clone()}|${pair.2.clone()}") } else {
+            keys.insert("column|${pair.0.clone()}|${pair.1.clone()}|${pair.2.clone()}")
+        }
+    }
+    keys
+}
+
+priv fn select_flag(is_table: bool, owner: str, source: str, target: str) -> str {
+    if is_table { return "--rename $source:$target" }
+    "--rename $owner.$source:$target"
+}
+
+/// Rename candidates for a preview. bf_diff is asked with an empty rename map so the
+/// list does not depend on what was selected, and each candidate reports whether the
+/// user selected it. Suggestions never reach the plan on their own.
+pub fn rename_advice(base: std.json.Value, target: std.json.Value, selections: str) -> std.json.Value fails { Error } {
+    let raw = bf_diff.suggest_renames(std.json.encode(base), std.json.encode(target), "{}") catch {
+        error => fail invalid(bf_diff.message(error))
+    }
+    let chosen = explicit_selections(selections)?
+    let candidates: Vec<std.json.Value> = []
+    let applied: u64 = 0
+    for item in items(parse(raw, "rename suggestions")?) {
+        let kind = txt_or(item, "kind", "column")
+        let owner = txt(item, "table")
+        let source = txt(item, "from")
+        let destination = txt(item, "to")
+        let pair = if kind == "table" {
+            "table|${std.text.lower(source)}|${std.text.lower(destination)}"
+        } else {
+            "column|${std.text.lower(owner)}|${std.text.lower(source)}|${std.text.lower(destination)}"
+        }
+        let selected = chosen.contains(pair)
+        if selected { applied += 1 }
+        candidates.push(object([
+            ("kind", string(kind)), ("table", string(owner)), ("from", string(source)), ("to", string(destination)),
+            ("confidence", get(item, "confidence")), ("ambiguous", boolean(bool_or(item, "ambiguous", false))),
+            ("recommended", boolean(bool_or(item, "recommended", false))), ("selected", boolean(selected)),
+            ("detail", string(txt(item, "detail"))), ("alternatives", get(item, "alternatives")),
+            ("select", string(select_flag(kind == "table", owner, source, destination))),
+        ]))
+    }
+    object([
+        ("candidates", array(candidates)), ("total", unsigned(candidates.len())),
+        ("selected", unsigned(applied)), ("advisory", unsigned(candidates.len() - applied)),
+    ])
+}
+
+priv fn confidence_percent(value: std.json.Value) -> u64 {
+    let score = if value is .Number { value: n } { std.num.parse_f64(n.text) ?? 0.0 } else { 0.0 }
+    (score * 100.0 + 0.5).to_u64()
+}
+
+pub fn describe_advice(advice: std.json.Value) -> str {
+    let candidates = items(get(advice, "candidates"))
+    if candidates.is_empty() { return "" }
+    let unselected = uint(advice, "advisory")
+    let out = if unselected == 0 {
+        "  rename review: ${candidates.len()} suggestion(s) selected\n"
+    } else {
+        "  rename review: $unselected suggestion(s) not applied; only --rename selects a rename\n"
+    }
+    for item in candidates {
+        let kind = txt(item, "kind")
+        let source = txt(item, "from")
+        let owner = txt(item, "table")
+        let destination = txt(item, "to")
+        let named = if kind == "table" { "'$source'" } else { "'$owner'.'$source'" }
+        let rate = confidence_percent(get(item, "confidence"))
+        let marks = if bool_or(item, "ambiguous", false) { " (ambiguous)" } else { "" }
+        let state = if bool_or(item, "selected", false) { "selected" } else { "select with ${txt(item, "select")}" }
+        out.push("    $kind $named -> '$destination' $rate%$marks  $state\n")
+    }
+    out
+}
+
 pub fn plan_steps(before: std.json.Value, after: std.json.Value, rename_map: str) -> Vec<std.json.Value> fails { Error } {
     let steps = bf_diff.plan(std.json.encode(before), std.json.encode(after), rename_map) catch {
         error => fail invalid(bf_diff.message(error))

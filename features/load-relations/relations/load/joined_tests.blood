@@ -1,0 +1,341 @@
+namespace bf_relations
+
+/// Fixture rows for the strategy-equivalence runs. Each level is listed in the order its statement hands
+/// rows back, which is all `assemble` depends on. Post 12 has no comments, and post 13 and comment 101
+/// have no author, so an empty child list and a null key are both in the data.
+priv fn eq_posts() -> Vec<Row> {
+    [
+        post(10, "hello", Value.int(1)),
+        post(11, "world", Value.int(2)),
+        post(12, "quiet", Value.int(1)),
+        post(13, "orphan", Value.null()),
+    ]
+}
+
+priv fn eq_users() -> Vec<Row> {
+    [user(1, "ada"), user(2, "bob"), user(3, "cy")]
+}
+
+priv fn eq_comments() -> Vec<Row> {
+    [comment(100, 10, "hi", Value.int(2)), comment(101, 11, "yo", Value.null()),
+        comment(102, 10, "again", Value.int(1))]
+}
+
+/// The pools behind `join_plan()`: posts, their authors, their comments, and the comments' authors.
+priv fn eq_levels() -> Vec<Vec<Row>> { [eq_posts(), eq_users(), eq_comments(), eq_users()] }
+
+/// The level's own projection of a pool, so both strategies read the same columns.
+priv fn projected(stage: Stage, pool: Vec<Row>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for row in pool.view_of() {
+        let values: Vec<Value> = []
+        for col in stage.columns.view_of() {
+            values.push(row.at(col))
+        }
+        out.push(Row.new(row.table.clone(), stage.columns.clone(), values))
+    }
+    out
+}
+
+/// What a batched statement answers with: the pool rows whose key tuple the statement bound.
+priv fn served(stage: Stage, query: Query, pool: Vec<Row>) -> Vec<Row> {
+    if stage.is_root() { return projected(stage, pool) }
+    let bound = query.values()
+    let arity = stage.own_keys.len()
+    let hits: Vec<Row> = []
+    for row in pool.view_of() {
+        let found = false
+        let at: u64 = 0
+        while arity > 0 && at + arity <= bound.len() {
+            let same = true
+            for j in 0..arity {
+                if row.at(stage.own_keys[j]) != bound[at + j] { same = false }
+            }
+            if same { found = true }
+            at += arity
+        }
+        if found { hits.push(row.clone()) }
+    }
+    projected(stage, hits)
+}
+
+/// One level's columns lifted onto a wire row under the aliases the joined statement selects them with.
+/// An unmatched level arrives as nulls, which is what a left join leaves behind.
+priv fn push_level(stage: Stage, head: Row, child: Row, matched: bool) -> Row {
+    let columns: Vec<str> = []
+    let values: Vec<Value> = []
+    for i in 0..head.columns.len() {
+        columns.push(head.columns[i].clone())
+        values.push(head.values[i].clone())
+    }
+    for col in stage.columns.view_of() {
+        columns.push(column_alias(stage.index, col))
+        values.push(if matched { child.at(col) } else { Value.null() })
+    }
+    Row.new(head.table.clone(), columns, values)
+}
+
+/// The rows a server would hand back for the plan's one joined statement: each level left joined onto the
+/// rows so far, in plan order, aliased the way `Plan.joined_query` spells them.
+priv fn wire_rows(p: Plan, levels: Vec<Vec<Row>>) -> Vec<Row> fails { RelationsError } {
+    let .Some(root) = p.stage_at(0) else { fail RelationsError.UnknownStage { index: 0 } }
+    let bare = Row.new(root.table.clone(), [], [])
+    let out: Vec<Row> = []
+    for row in projected(root, levels.get_cloned(0) ?? []).view_of() {
+        out.push(push_level(root, bare, row, true))
+    }
+    for i in 1..p.stage_count() {
+        let .Some(stage) = p.stage_at(i) else { break }
+        let next: Vec<Row> = []
+        for head in out.view_of() {
+            let hits: Vec<Row> = []
+            for candidate in projected(stage, levels.get_cloned(i) ?? []).view_of() {
+                let same = true
+                for j in 0..stage.parent_keys.len() {
+                    let above = head.at(column_alias(stage.parent, stage.parent_keys[j]))
+                    if above.is_null() || above != candidate.at(stage.own_keys[j]) { same = false }
+                }
+                if same { hits.push(candidate.clone()) }
+            }
+            if hits.is_empty() {
+                next.push(push_level(stage, head, bare, false))
+            }
+            for hit in hits.view_of() {
+                next.push(push_level(stage, head, hit, true))
+            }
+        }
+        out = next
+    }
+    out
+}
+
+/// Runs the plan the batched way: one statement per level, answered from the same pools.
+priv fn batched_run(move p: Plan, levels: Vec<Vec<Row>>, d: Dialect) -> LoaderRun fails { RelationsError } {
+    let model = p.clone()
+    let ld = Loader.new(move p, d)
+    for i in 0..ld.stage_count() {
+        let stmts = ld.queries(i)?
+        let .Some(stage) = model.stage_at(i) else { break }
+        let answer: Vec<Row> = []
+        for q in stmts.view_of() {
+            for row in served(stage, q, levels.get_cloned(i) ?? []).view_of() {
+                answer.push(row.clone())
+            }
+        }
+        ld.feed(i, answer)?
+    }
+    ld.finish()?
+}
+
+/// Runs the same plan the joined way: one statement, one result set, split back into levels on the way in.
+priv fn joined_run(move p: Plan, levels: Vec<Vec<Row>>, d: Dialect) -> LoaderRun fails { RelationsError } {
+    let joined = p.with_strategy(.Joined)?
+    let wire = wire_rows(joined, levels)?
+    let ld = Loader.new(joined, d)
+    ld.queries(0)?
+    ld.feed(0, wire)?
+    ld.finish()?
+}
+
+/// A posts-and-tags schema whose join and identity keys both span two columns.
+priv fn tag_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("posts", ["id", "tenant", "title"])?
+        .with_table("tags", ["post_id", "post_tenant", "tag", "label"])?
+        .with_many("tags", "posts", "tags", [
+            FieldPair.new("id", "post_id"),
+            FieldPair.new("tenant", "post_tenant"),
+        ])?
+        .with_unique_keys("posts", ["id", "tenant"])?
+        .with_unique_keys("tags", ["post_id", "post_tenant", "tag"])?
+}
+
+priv fn tag_post(move id: i64, move tenant: str) -> Row {
+    Row.new("posts", ["id", "tenant", "title"], [Value.int(id), Value.text(tenant), Value.text("t$id")])
+}
+
+priv fn tag_row(move post: i64, move tenant: str, move tag: str) -> Row {
+    let label = "label-$tag"
+    Row.new("tags", ["post_id", "post_tenant", "tag", "label"],
+        [Value.int(post), Value.text(tenant), Value.text(tag.clone()), Value.text(label)])
+}
+
+priv fn tag_plan() -> Plan fails { RelationsError } {
+    Plan.new(tag_schema()?, "posts")?.eager(["tags"], Eager.all())?
+}
+
+test "a joined run answers one slot and prices the columns it repeated" {
+    let plan = join_plan()?.with_strategy(.Joined)?
+    assert plan.width() == 11
+    let wire = wire_rows(plan, eq_levels())?
+    assert wire.len() == 5
+    assert wire[0].columns.len() == 11
+    assert wire[4].at("bf_1_name") == Value.null()
+    let ld = Loader.new(plan, Dialect.Postgres)
+    assert ld.stage_count() == 1
+    assert ld.keys_for(0)?.is_empty()
+    assert ld.keys_for(3)?.is_empty()
+    assert queries_err(mut ld, 1) == "unknown_stage"
+    assert feed_err(mut ld, 1, wire.clone()) == "unknown_stage"
+    let stmts = ld.queries(0)?
+    assert stmts.len() == 1
+    assert stmts[0].binds.is_empty()
+    ld.feed(0, wire)?
+    assert ld.issued() == [1]
+    let a = ld.audit()
+    assert a.planned == 4
+    assert a.expected == 1
+    assert a.executed == 1
+    assert a.clean()
+    let run = ld.finish()?
+    assert run.stats.queries == 1
+    assert run.stats.rows == 5
+    assert run.audit.expected == 1
+    assert run.audit.clean()
+    assert run.cost.strategy is .Joined
+    assert run.cost.levels == 4
+    assert run.cost.statements == 1
+    assert run.cost.rows_read == 5
+    assert run.cost.values_needed == 32
+    assert run.cost.values_sent == 55
+    assert run.cost.duplicated() == 23
+
+    let again = Loader.new(join_plan()?.with_strategy(.Joined)?, Dialect.Postgres)
+    again.queries(0)?
+    again.queries(0)?
+    let dirty = again.audit()
+    assert dirty.clean() == false
+    assert dirty.expected == 1
+    assert dirty.executed == 2
+    assert reason_names(dirty) == [":repeated_level:2"]
+    assert loader_err(try again.finish()) == "ok"
+}
+
+test "joined and batched plans load the same trees from the same rows" {
+    let flat = batched_run(join_plan()?, eq_levels(), Dialect.Postgres)?
+    let wide = joined_run(join_plan()?, eq_levels(), Dialect.Postgres)?
+    assert wide.trees == flat.trees
+    assert wide.trees.len() == 4
+    assert wide.stats.queries == 1
+    assert flat.stats.queries == 4
+    assert wide.clean()
+    assert flat.clean()
+
+    let first = wide.trees[0]
+    let .Some(first_author) = first.one("author")? else {
+        fail RelationsError.NotLoaded { path: ["author"] }
+    }
+    assert first.value("title") == Value.text("hello")
+    assert first_author.value("name") == Value.text("ada")
+    let kids = first.many("comments")?
+    assert kids.len() == 2
+    assert kids[0].value("body") == Value.text("hi")
+    let .Some(hi_author) = kids[0].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["comments", "author"] }
+    }
+    assert hi_author.value("name") == Value.text("bob")
+    assert kids[1].value("id") == Value.int(102)
+    let .Some(again_author) = kids[1].one("author")? else {
+        fail RelationsError.NotLoaded { path: ["comments", "author"] }
+    }
+    assert again_author.value("name") == Value.text("ada")
+    let loud = wide.trees[1].many("comments")?
+    assert loud[0].one("author")?.is_none()
+
+    assert flat.cost.duplicated() == 0
+    assert flat.cost.values_needed == wide.cost.values_needed
+    assert wide.cost.duplicated() > 0
+    assert wide.cost.statements < flat.cost.statements
+}
+
+test "an empty child list and a null key load the same under both strategies" {
+    let flat = batched_run(join_plan()?, eq_levels(), Dialect.Sqlite)?
+    let wide = joined_run(join_plan()?, eq_levels(), Dialect.Sqlite)?
+    assert wide.trees == flat.trees
+    let quiet = wide.trees[2]
+    assert quiet.value("id") == Value.int(12)
+    assert quiet.many("comments")?.is_empty()
+    assert flat.trees[2].many("comments")?.is_empty()
+    let orphan = wide.trees[3]
+    assert orphan.value("author_id") == Value.null()
+    assert orphan.one("author")?.is_none()
+    assert flat.trees[3].one("author")?.is_none()
+    let loud2 = wide.trees[1].many("comments")?
+    let writerless = loud2[0]
+    assert writerless.value("author_id") == Value.null()
+    assert writerless.one("author")?.is_none()
+
+    let barren: Vec<Vec<Row>> = [[], eq_users(), [], []]
+    let none_flat = batched_run(join_plan()?, barren, Dialect.Postgres)?
+    let none_wide = joined_run(join_plan()?, barren, Dialect.Postgres)?
+    assert none_flat.trees.is_empty()
+    assert none_wide.trees == none_flat.trees
+    assert none_wide.cost.rows_read == 0
+    assert none_wide.cost.duplicated() == 0
+}
+
+test "a composite identity collapses joined repeats without losing a row" {
+    let parents: Vec<Vec<Row>> = [
+        [tag_post(1, "a"), tag_post(2, "b"), tag_post(3, "c")],
+        [tag_row(1, "a", "new"), tag_row(1, "a", "hot"), tag_row(2, "b", "new"), tag_row(2, "b", "hot")],
+    ]
+    let flat = batched_run(tag_plan()?, parents, Dialect.Postgres)?
+    let wide = joined_run(tag_plan()?, parents, Dialect.Postgres)?
+    assert wide.trees == flat.trees
+    assert wide.trees.len() == 3
+    let tags = wide.trees[0].many("tags")?
+    assert tags.len() == 2
+    assert tags[1].value("label") == Value.text("label-hot")
+    assert wide.trees[2].many("tags")?.is_empty()
+    assert wide.stats.queries == 1
+    assert flat.stats.queries == 2
+    assert wide.cost.rows_read == 5
+    assert wide.cost.values_needed == 25
+    assert wide.cost.duplicated() == 10
+}
+
+test "both strategies load the same trees in every dialect" {
+    for d in [Dialect.Postgres, Dialect.Sqlite, Dialect.Mysql] {
+        let flat = batched_run(join_plan()?, eq_levels(), d)?
+        let wide = joined_run(join_plan()?, eq_levels(), d)?
+        assert wide.trees == flat.trees
+        assert wide.cost.values_needed == flat.cost.values_needed
+        assert wide.stats.rows == wide.cost.rows_read
+        assert flat.stats.rows == flat.cost.rows_read
+        assert wide.audit.expected == 1
+        assert flat.audit.expected == 4
+    }
+}
+
+test "the plan price and the run price agree on the same shape" {
+    let p = join_plan()?
+    let flat = p.cost([4, 2, 3, 2])
+    assert flat.strategy is .Batched
+    assert flat.statements == 4
+    assert flat.rows_read == 11
+    assert flat.values_sent == 32
+    assert flat.duplicated() == 0
+    assert p.audit_shape().expected == 4
+
+    let joined_plan = p.clone().with_strategy(.Joined)?
+    let wide = joined_plan.cost([4, 2, 3, 2])
+    assert wide.strategy is .Joined
+    assert wide.statements == 1
+    assert wide.rows_read == 4
+    assert wide.values_needed == 32
+    assert wide.values_sent == 44
+    assert wide.duplicated() == 12
+    assert joined_plan.audit_shape().expected == 1
+
+    let even: Vec<Vec<Row>> = [
+        [tag_post(1, "a"), tag_post(2, "b")],
+        [tag_row(1, "a", "new"), tag_row(1, "a", "hot"), tag_row(2, "b", "new"), tag_row(2, "b", "hot")],
+    ]
+    let shaped = tag_plan()?.with_strategy(.Joined)?.cost([2, 4])
+    let run = joined_run(tag_plan()?, even, Dialect.Postgres)?
+    assert shaped.statements == 1
+    assert shaped.rows_read == 4
+    assert shaped.values_needed == 22
+    assert shaped == run.cost
+    assert run.trees[0].many("tags")?.len() == 2
+}

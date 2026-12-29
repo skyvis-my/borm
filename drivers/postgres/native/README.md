@@ -18,7 +18,7 @@ See [Choosing an adapter execution path](../../../docs/adapter-performance.md) f
 | `exec.blood` | `connect`, `open`, `exec`/`query` on a `Stmt`, `exec_sql`/`query_sql`, `plan`, `raw`, `exec_once`/`query_once`, `is_usable`, `cached_stmts`, `clear_cache`, `check_idle` |
 | `plan.blood` | `$n` scanning (`Plan`, `PlanError`), the prepared-cache key `StmtId`, `Stmt.of`, `Stmt.ordered` and `Stmt.stamped` |
 | `bind.blood` | ordered native binds: `null`, `text`, `bytea`, `i64`, `u64`, `i32`, `i16`, `flag`, the `opt_*` forms, `raw` for the driver's rich types |
-| `pool.blood` | `Pool` and the linear `Lease` over `pool.Pool<pg.Conn>`, `acquire`/`release`/`discard`/`with`, `exec`/`query`, `stats`, `evict`, `close` |
+| `pool.blood` | `Pool` and the linear `Lease` over `pool.Pool<pg.Conn>`, `open`/`open_reset`, `open_checked`/`open_checked_reset`, `acquire`/`release`/`discard`/`with`, `exec`/`query`, `stats`, `evict`, `close` |
 | `deadline.blood` | `Deadline`, `set_timeout`, `with_timeout`, `with_deadline` |
 | `cancel.blood` | `cancel`, `cancel_on`, `terminate`, `terminate_on` |
 | `sqlstate.blood` | `sqlstate_of`, `query_cancelled`, `unique_violation`, `deadlock`, ... and the code constants |
@@ -110,6 +110,20 @@ Cursor declarations use the unnamed statement because each cursor name
 is unique. Opening a stream leaves the prepared cache available for
 reusable statements.
 
+## Pool construction and URL checking
+
+`Pool.open` and `Pool.open_reset` keep the connection string and parse it when
+an acquire opens a new connection. A mistyped URL therefore builds a pool and
+fails later, on the first `acquire`, as a `pg.Error.Config` alongside the
+network failures.
+
+`Pool.open_checked` and `Pool.open_checked_reset` parse the URL first, so the
+same `pg.Error.Config` is reported at construction. Nothing else changes: no
+name is resolved, no socket is opened, and a well-formed URL for a server that
+is down still builds a pool that fails on acquire. Use them where the string
+comes from configuration or user input and a bad target should stop a startup
+rather than the first query.
+
 ## Pool session isolation
 
 `Pool.open` runs `DISCARD ALL` on each healthy return, including after
@@ -127,7 +141,9 @@ the local prepared cache. Cleanup must leave the connection idle.
 
 Keep one `TextParams` per sequential worker. For a known arity,
 `reset_for(count)` reserves parameter slots without exposing old values.
-Payload buffers can still grow when you bind larger values.
+Payload buffers can still grow when you bind larger values. When no buffer is available for reuse,
+Borm reserves the text byte length, one byte for a boolean, or enough space
+for any signed 64-bit integer. Empty text stays distinct from SQL NULL.
 For a variable arity, call `reset()` before each
 statement, append values in placeholder order with `push_int`, `push_bool`, `push_text`
 and `push_null`, then pass `params()` to `query` or `exec`. The borrowed
@@ -173,3 +189,10 @@ Without transaction control, statements share an implicit transaction.
 A client decoding error after Sync cannot undo committed writes. For
 validation before commit, start an explicit transaction, check the results,
 then commit or roll back. The caller owns that transaction throughout.
+
+## Decode errors
+
+Text and binary readers include the [shared codec code](../../../shared/codecs/bad.blood)
+in `pg.Error.Codec` messages. For example, `[invalid_utf8]` identifies invalid
+text in either format. Use the code for grouping errors and keep the rest
+of the message for troubleshooting.

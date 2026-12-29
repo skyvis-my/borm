@@ -1,40 +1,37 @@
 namespace bf_gen
 
-/// Resolve simple, non-recursive CTEs and FROM subqueries in source order. This
-/// pass only builds a type environment. SQL and parameter offsets stay unchanged.
+/// Resolve CTEs and FROM subqueries in source order, including the arms of a set operation. This pass
+/// only builds a type environment. SQL and parameter offsets stay unchanged.
 priv fn select_scope(tokens: [Token], tables: [Table], src: Source, mut diags: Diagnostics) -> (Scope, Vec<Table>) {
     let local: Vec<Table> = []
     let derived: Map<str, str> = Map.new()
+    let no_labels: Vec<str> = []
+    let self_ref = tokens.len > 1 && tokens[0].word == "with" && tokens[1].word == "recursive"
+    let definitions = read_ctes(tokens)
+    let cte_groups: Set<u64> = Set.new()
+    for cte in definitions { cte_groups.insert(cte.open) }
+    for cte in definitions {
+        let body = body_text(tokens, cte.open, cte.close, src)
+        if body.is_empty() { continue }
+        let env = visible_tables(local, tables)
+        let .Some(columns) = derive_columns(cte.name, cte.labels, body, env, self_ref, .Some(tokens[cte.open].start), src, mut diags) else { continue }
+        local.push(Table { name: cte.name.clone(), columns: move columns })
+    }
     for i in 1..tokens.len {
-        if tokens[i].depth != 0 || tokens[i].text != "(" || i + 1 >= tokens.len || tokens[i + 1].word != "select" { continue }
+        if tokens[i].depth != 0 || tokens[i].text != "(" || cte_groups.contains(i) { continue }
+        if i + 1 >= tokens.len || tokens[i + 1].word != "select" { continue }
         let end = skip_group(tokens, i)
         if end <= i + 2 || tokens[end - 1].text != ")" { continue }
-        let cte = tokens[0].word == "with" && tokens[i - 1].word == "as" && i >= 2 && tokens[i - 2].identifier
-        let name = ""
-        if cte {
-            name = unquote(tokens[i - 2].text)
-        } else if tokens[i - 1].word == "from" || tokens[i - 1].word == "join" {
-            let at = if end < tokens.len && tokens[end].word == "as" { end + 1 } else { end }
-            if at >= tokens.len || !alias_token(tokens[at]) { continue }
-            name = unquote(tokens[at].text)
-        } else { continue }
-        let sql = src.text[tokens[i + 1].start..tokens[end - 1].start].clone()
-        let inner = scan(sql)
-        let probe = Diagnostics {}
-        let env = local.clone()
-        for t in tables { env.push(t.clone()) }
-        let sub = Source { path: src.path.clone(), text: sql.clone(), context: name.clone() }
-        let scope = read_scope(inner.tokens, env, sub, mut probe)
-        if probe.errors > 0 || probe.warnings > 0 { continue }
-        let query = Query { name: name.clone(), sql: move sql, params: [], declarations: [] }
-        let .Some(fields) = read_projections(query, inner.tokens, scope, env, sub, mut probe) else { continue }
-        if probe.errors > 0 { continue }
-        let columns: Vec<Column> = []
-        for field in fields {
-            columns.push(Column { name: field.label.clone(), logical: field.logical.clone(), nullable: .Some(field.nullable) })
-        }
-        let key = if cte { name.clone() } else { "@derived:$name" }
-        if !cte { derived.insert(name.clone(), key.clone()) }
+        if !contains_word(["from", "join"], tokens[i - 1].word) { continue }
+        let at = if end < tokens.len && tokens[end].word == "as" { end + 1 } else { end }
+        if at >= tokens.len || !alias_token(tokens[at]) { continue }
+        let name = unquote(tokens[at].text)
+        let body = body_text(tokens, i, end - 1, src)
+        if body.is_empty() { continue }
+        let env = visible_tables(local, tables)
+        let key = "@derived:$name"
+        let .Some(columns) = derive_columns(name, no_labels, body, env, false, .Some(tokens[i].start), src, mut diags) else { continue }
+        derived.insert(name.clone(), key.clone())
         local.push(Table { name: move key, columns: move columns })
     }
     for table in tables { local.push(table.clone()) }
@@ -45,4 +42,11 @@ priv fn select_scope(tokens: [Token], tables: [Table], src: Source, mut diags: D
         }
     }
     (move scope, move local)
+}
+
+priv fn visible_tables(local: [Table], tables: [Table]) -> Vec<Table> {
+    let out: Vec<Table> = []
+    for table in local { out.push(table.clone()) }
+    for table in tables { out.push(table.clone()) }
+    out
 }

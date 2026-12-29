@@ -5,7 +5,7 @@ pub fn main() fails { bf_mysql.Error, bf_mysql.Bad, bf_schema.Error, bf_mutation
         let socket = std.os.env("MYSQL_UNIX_PORT")?
         assert socket.starts_with("/tmp/borm-mysql.")
         let db = bf_mysql.Conn.open(bf_mysql.Config {
-            socket, user: "root", password: "", database: "borm"
+            socket: socket.clone(), user: "root", password: "", database: "borm"
         })?
         defer db.close()
         let binary: Vec<u8> = [0, 255, 128, 0]
@@ -30,6 +30,7 @@ pub fn main() fails { bf_mysql.Error, bf_mysql.Bad, bf_schema.Error, bf_mutation
         metadata(mut db)?
         generated_read(mut db)?
         chaos(mut db)?
+        descriptions(mut db, socket)?
         stream_fixture(mut db)?
         std.sys.Stdio.write_out("MySQL prepared statements and chaos recovery passed\n")?
     }
@@ -88,17 +89,86 @@ priv fn attempt(mut db: bf_mysql.Conn, statement: str, params: [sql.Val]) -> Opt
     }
 }
 
+/// Opens a connection the server has to turn down, handing back the driver error. A connection the
+/// server accepted is closed and handed back as `.None`, so a case that stops failing says so.
+priv fn refused(config: bf_mysql.Config) -> Option<bf_mysql.Error> needs { bf_mysql.Client } {
+    match try bf_mysql.Conn.open(config) {
+        .Ok(conn) => { conn.close(); .None }
+        .Err(error) => .Some(error)
+    }
+}
+
+/// The reason a failure renders as, for a case that has already pinned the code. A missing failure
+/// renders as text no code could produce, so the assertion after it fails rather than passing quiet.
+priv fn reason(caught: Option<bf_mysql.Error>) -> str {
+    match caught {
+        .Some(error) => error.message()
+        .None => "nothing failed"
+    }
+}
+
+/// Fails when a rendered reason carries a fact only the connection or the statement knew: the
+/// account, the password, the socket path, the database, a table name, or any name MySQL wraps in
+/// quotes. The driver reports a number and this package's own sentence, never the server's text.
+priv fn carries_no_details(text: str) {
+    for marker in ["root", "hunter2", "borm", "bf_faults", "/tmp", "@", "'", "`", "\"", "password"] {
+        assert !text.contains(marker)
+    }
+}
+
+/// What the failures a live server produces say about themselves: the code MySQL reported, kept in
+/// the text, named by its symbol, and described in fixed words that repeat nothing the connection
+/// or the statement carried. A number this driver does not name keeps only its number.
+priv fn descriptions(mut db: bf_mysql.Conn, socket: str) needs { bf_mysql.Client }
+    fails { bf_mysql.Error } {
+    let _ = db.run("DROP TABLE IF EXISTS bf_faults", [])?
+    let _ = db.run("CREATE TABLE bf_faults (`id` INT PRIMARY KEY, `note` VARCHAR(8) NOT NULL) ENGINE=InnoDB", [])?
+    let _ = db.run("INSERT INTO bf_faults VALUES (1, 'seed')", [])?
+
+    let clash = attempt(mut db, "INSERT INTO bf_faults VALUES (?, ?)", [.Int(1), .Text("again")])
+    assert clash is .Some(.Database(1062))
+    let absent = attempt(mut db, "SELECT * FROM bf_faults_missing", [])
+    assert absent is .Some(.Database(1146))
+    let denied = refused(bf_mysql.Config {
+        socket: socket.clone(), user: "root", password: "hunter2", database: "borm"
+    })
+    assert denied is .Some(.Database(1045))
+
+    let dup = reason(clash)
+    assert dup.contains("ER_DUP_ENTRY (1062)")
+    assert dup.contains("the write would duplicate a unique key")
+    carries_no_details(dup)
+
+    let gone = reason(absent)
+    assert gone.contains("ER_NO_SUCH_TABLE (1146)")
+    assert gone.contains("a table the database does not have")
+    carries_no_details(gone)
+
+    // The server's own wording here is `Access denied for user 'root'@'localhost' (using password:
+    // YES)`, which names the account, the host and whether a password was sent.
+    let refused_text = reason(denied)
+    assert refused_text.contains("ER_ACCESS_DENIED_ERROR (1045)")
+    assert refused_text.contains("the server refused the credentials")
+    carries_no_details(refused_text)
+
+    let unnamed = bf_mysql.Error.Database(12345).message()
+    assert unnamed == "the server reported MySQL error 12345"
+    carries_no_details(unnamed)
+
+    let _ = db.run("DROP TABLE bf_faults", [])?
+}
+
 /// Global prepared statement count on the isolated server, as raw rows so the
 /// caller can compare them without parsing. The reading statement counts itself both times.
 priv fn open_statements(mut db: bf_mysql.Conn) -> Vec<Vec<Option<Vec<u8>>>> needs { bf_mysql.Client }
-    fails { bf_mysql.Error, NotFound } {
+    fails { bf_mysql.Error } {
     let status = db.run("SHOW SESSION STATUS LIKE 'Prepared_stmt_count'", [])?
     assert status.rows.len() == 1
     assert status.rows[0].len() == 2
     status.rows
 }
 
-priv fn expect_rows(mut db: bf_mysql.Conn, want: u64) needs { bf_mysql.Client } fails { bf_mysql.Error, std.Overflow, NotFound } {
+priv fn expect_rows(mut db: bf_mysql.Conn, want: u64) needs { bf_mysql.Client } fails { bf_mysql.Error } {
     let counted = db.run("SELECT COUNT(*) FROM bf_chaos", [])?
     let row: Vec<Option<Vec<u8>>> = [.Some(std.bytes.of_str(std.text.show(want)))]
     assert counted.rows == [row]
@@ -120,7 +190,7 @@ priv fn reject(mut db: bf_mysql.Conn) needs { bf_mysql.Client } {
 /// Good traffic on the same connection, immediately after a rejection: a projection wider and a
 /// parameter list longer than the failure before it, a write, a write that changes nothing, and
 /// the exact bytes of the row that write stored.
-priv fn reuse(mut db: bf_mysql.Conn, round: u64) needs { bf_mysql.Client } fails { bf_mysql.Error, std.Overflow, NotFound } {
+priv fn reuse(mut db: bf_mysql.Conn, round: u64) needs { bf_mysql.Client } fails { bf_mysql.Error } {
     let id = 100 + round.to_i64()
     let tag = "chaos? O'Brien 漢字"
     let read = db.run("SELECT ?, ?, ?, ?", [.Int(id), .Text(tag.clone()), .Null, .Real(-0.5)])?
@@ -147,7 +217,7 @@ priv fn reuse(mut db: bf_mysql.Conn, round: u64) needs { bf_mysql.Client } fails
 /// A rejection inside a transaction ends that statement only: the transaction stays open, keeps
 /// the writes it accepted and still honours the control statement that follows.
 priv fn transactions(mut db: bf_mysql.Conn, rows: u64) needs { bf_mysql.Client }
-    fails { bf_mysql.Error, std.Overflow, NotFound } {
+    fails { bf_mysql.Error } {
     db.begin()?
     assert attempt(mut db, "SELECT * FROM bf_chaos_missing", []) is .Some(.Database(1146))
     assert attempt(mut db, "INSERT INTO bf_chaos VALUES (?, ?, ?)", [.Int(200), .Text("toolong"), .Real(1.0)]) is .Some(.Database(1406))
@@ -168,7 +238,7 @@ priv fn transactions(mut db: bf_mysql.Conn, rows: u64) needs { bf_mysql.Client }
 /// Chaos pass over one live connection: repeated server rejections, good traffic after every
 /// batch, and a final check that the server still holds the same prepared statements it held
 /// before the failures, so nothing from a rejected statement was left behind.
-priv fn chaos(mut db: bf_mysql.Conn) needs { bf_mysql.Client } fails { bf_mysql.Error, std.Overflow, NotFound } {
+priv fn chaos(mut db: bf_mysql.Conn) needs { bf_mysql.Client } fails { bf_mysql.Error } {
     let _ = db.run("DROP TABLE IF EXISTS bf_chaos", [])?
     let _ = db.run("CREATE TABLE bf_chaos (`id` INT PRIMARY KEY, `code` VARCHAR(4) NOT NULL, `amount` DECIMAL(4,2) NOT NULL) ENGINE=InnoDB", [])?
     let _ = db.run("INSERT INTO bf_chaos VALUES (1, 'seed', 1.50)", [])?
@@ -194,7 +264,7 @@ priv fn chaos(mut db: bf_mysql.Conn) needs { bf_mysql.Client } fails { bf_mysql.
 /// from `''` and from a stored zero byte. A statement that matches nothing must read as no rows and
 /// leave the read after it intact.
 priv fn typed_cells(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
-    fails { bf_mysql.Error, std.Overflow, NotFound } {
+    fails { bf_mysql.Error } {
     let _ = db.run("DROP TABLE IF EXISTS bf_typed", [])?
     let _ = db.run("CREATE TABLE bf_typed (`id` BIGINT PRIMARY KEY, `amount` DECIMAL(6,2), `big` BIGINT UNSIGNED, `note` VARCHAR(120), `wide` VARBINARY(200), `bits` BIT(8), `tags` SET('x','y'), `doc` JSON) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", [])?
     let note = "漢字 O'Brien 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW"

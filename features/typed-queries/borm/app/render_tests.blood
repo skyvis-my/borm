@@ -1,0 +1,246 @@
+namespace borm
+
+priv fn tenant_app() -> App fails { Error } {
+    App.of("tenant_id", Value.text("t7"))?.deleting("deleted_at")?
+}
+
+priv fn bare_app() -> App fails { Error } {
+    App.of("tenant_id", Value.text("t7"))?
+}
+
+priv fn app_orders() -> bf_select.Select<i64> {
+    bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id"))).from_table("orders")
+}
+
+priv fn app_archive() -> bf_select.Select<i64> {
+    bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id"))).from_table("archive")
+}
+
+priv fn app_table() -> bf_mutations.Table {
+    bf_mutations.Table {
+        name: "orders",
+        schema: .Some("app"),
+        columns: [
+            bf_mutations.Column { name: "id", kind: .Int },
+            bf_mutations.Column { name: "status", kind: .Text },
+            bf_mutations.Column { name: "tenant_id", kind: .Text },
+            bf_mutations.Column { name: "deleted_at", kind: .Text, nullable: true }
+        ]
+    }
+}
+
+priv fn app_patch() -> bf_mutations.Update {
+    bf_mutations.Update { table: app_table() }
+        .filter(bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "id", bf_mutations.Value.Int(41)))
+}
+
+priv fn app_purge() -> bf_mutations.Delete {
+    bf_mutations.Delete { table: app_table() }
+}
+
+priv fn app_graph() -> bf_relations.Schema fails { bf_relations.RelationsError } {
+    (bf_relations.Schema.new()
+        .with_table("authors", ["id", "name", "tenant_id", "deleted_at"])?
+        .with_table("posts", ["id", "author_id", "title", "tenant_id", "deleted_at"])?
+        .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?
+        .with_unique_keys("authors", ["id"])?
+        .with_unique_keys("posts", ["id"])?)
+}
+
+priv fn app_keys(n: i64) -> Vec<bf_relations.Key> {
+    [bf_relations.Key.new([bf_relations.Value.int(n)])]
+}
+
+test "an App read guards the tenant and hides tombstones in one statement" {
+    let stmt = tenant_app()?.render_select(app_orders(), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE ("tenant_id" = $1) AND ("deleted_at" IS NULL)"#
+    assert stmt.binds == [bf_select.Bind.Text("t7")]
+}
+
+test "the guard binds after the caller's own filters, in part order" {
+    let caller = app_orders().r#where(bf_select.compare(
+        bf_select.column<i64>("id"), bf_select.CompareOp.Eq, bf_select.Bind.I64(7)))
+    let stmt = tenant_app()?.render_select(caller, bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE ("id" = $1) AND (("tenant_id" = $2) AND ("deleted_at" IS NULL))"#
+    assert stmt.binds == [bf_select.Bind.I64(7), bf_select.Bind.Text("t7")]
+}
+
+test "each dialect keeps its own placeholders for one App read" {
+    let lite = tenant_app()?.render_select(app_orders(), bf_select.Dialect.Sqlite)?
+    assert lite.sql == r#"SELECT "id" FROM "orders" WHERE ("tenant_id" = ?1) AND ("deleted_at" IS NULL)"#
+    let my = tenant_app()?.render_select(app_orders(), bf_select.Dialect.Mysql)?
+    assert my.sql == "SELECT `id` FROM `orders` WHERE (`tenant_id` = ?) AND (`deleted_at` IS NULL)"
+    assert my.binds == lite.binds
+}
+
+test "an App with no deletion column guards the tenant and nothing else" {
+    let stmt = bare_app()?.render_select(app_orders(), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE "tenant_id" = $1"#
+    assert stmt.binds == [bf_select.Bind.Text("t7")]
+}
+
+test "widening to tombstones keeps the tenant guard and drops only the default" {
+    let seen = tenant_app()?
+        .render_select_rows(app_orders(), Rows.WithDeleted, bf_select.Dialect.Postgres)?
+    assert seen.sql == r#"SELECT "id" FROM "orders" WHERE "tenant_id" = $1"#
+    assert seen.binds == [bf_select.Bind.Text("t7")]
+    let gone = tenant_app()?
+        .render_select_rows(app_orders(), Rows.OnlyDeleted, bf_select.Dialect.Postgres)?
+    assert gone.sql == r#"SELECT "id" FROM "orders" WHERE ("tenant_id" = $1) AND ("deleted_at" IS NOT NULL)"#
+    assert gone.binds == [bf_select.Bind.Text("t7")]
+    let typed = tenant_app()?
+        .render_typed_select_rows(app_orders(), Rows.WithDeleted, bf_select.Dialect.Postgres)?
+    assert typed.columns.len() == 1
+    assert typed.stmt.sql == seen.sql
+}
+
+test "an undo list on a table that marks nothing has no rows to name" {
+    let why = try {
+        bare_app()?.render_select_rows(app_orders(), Rows.OnlyDeleted, bf_select.Dialect.Postgres)?
+        "rendered"
+    } catch { Error.NoTombstone => "NoTombstone", _ => ? }
+    assert why == "NoTombstone"
+}
+
+test "an App update stamps the tombstone over live rows of this tenant only" {
+    let q = tenant_app()?.mark(app_patch(), Value.text("2026-12-29"), bf_mutations.Dialect.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"orders\" SET \"deleted_at\" = $1 WHERE \"id\" = $2 AND \"tenant_id\" = $3 AND \"deleted_at\" IS NULL"
+    assert q.binds == [
+        bf_mutations.Value.Text("2026-12-29"),
+        bf_mutations.Value.Int(41),
+        bf_mutations.Value.Text("t7")
+    ]
+    let why = try {
+        bare_app()?.mark(app_patch(), Value.text("2026-12-29"), bf_mutations.Dialect.Postgres)?
+        "rendered"
+    } catch { Error.NoTombstone => "NoTombstone", _ => ? }
+    assert why == "NoTombstone"
+}
+
+test "a restore clears the marker where a delete left it, and nowhere else" {
+    let q = tenant_app()?.restore(app_patch(), bf_mutations.Dialect.Postgres)?
+    assert q.sql.contains("WHERE \"id\" = $")
+    assert q.sql.contains("AND \"tenant_id\" = $")
+    assert q.sql.contains(r#"AND "deleted_at" IS NOT NULL"#)
+    assert q.binds.contains(bf_mutations.Value.Text("t7"))
+    assert !q.binds.contains(bf_mutations.Value.Text("2026-12-29"))
+}
+
+test "an App update keeps a plain SET and still refuses an unfiltered write" {
+    let q = tenant_app()?.render_update(app_patch().set("status", bf_mutations.Value.Text("shipped")), bf_mutations.Dialect.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"orders\" SET \"status\" = $1 WHERE \"id\" = $2 AND \"tenant_id\" = $3 AND \"deleted_at\" IS NULL"
+    assert q.binds == [
+        bf_mutations.Value.Text("shipped"),
+        bf_mutations.Value.Int(41),
+        bf_mutations.Value.Text("t7")
+    ]
+}
+
+test "a hard delete stays inside the tenant, and a purge stays on the tombstones" {
+    let live = tenant_app()?.render_delete(app_purge(), bf_mutations.Dialect.Postgres)?
+    assert live.sql == "DELETE FROM \"app\".\"orders\" WHERE \"tenant_id\" = $1 AND \"deleted_at\" IS NULL"
+    assert live.binds == [bf_mutations.Value.Text("t7")]
+    let gone = tenant_app()?.render_delete_rows(app_purge(), Rows.OnlyDeleted, bf_mutations.Dialect.Postgres)?
+    assert gone.sql == "DELETE FROM \"app\".\"orders\" WHERE \"tenant_id\" = $1 AND \"deleted_at\" IS NOT NULL"
+    let bare = bare_app()?.render_delete(app_purge(), bf_mutations.Dialect.Postgres)?
+    assert bare.sql == "DELETE FROM \"app\".\"orders\" WHERE \"tenant_id\" = $1"
+}
+
+test "one App reaches both sides of a soft delete without letting them disagree" {
+    let a = tenant_app()?
+    let hidden = a.clone().render_select_rows(app_orders(), Rows.OnlyDeleted, bf_select.Dialect.Postgres)?
+    let cleared = a.restore(app_patch(), bf_mutations.Dialect.Postgres)?
+    assert hidden.binds == [bf_select.Bind.Text("t7")]
+    assert cleared.binds.contains(bf_mutations.Value.Text("t7"))
+    assert cleared.sql.contains("IS NOT NULL")
+}
+
+test "a complete eager plan carries the guard at every level in one statement" {
+    let plan = bf_relations.Plan.new(app_graph()?, "authors")?
+        .eager(["posts"], bf_relations.Eager.all())?
+        .with_strategy(.Joined)?
+    let q = tenant_app()?.render_plan(plan, bf_relations.Dialect.Postgres)?
+    assert q.sql.contains(r#"AND bf_1."tenant_id" = $1 AND bf_1."deleted_at" IS NULL WHERE bf_0."tenant_id" = $2 AND bf_0."deleted_at" IS NULL"#)
+    assert q.values() == [bf_relations.Value.text("t7"), bf_relations.Value.text("t7")]
+}
+
+test "a batched plan renders one guarded statement per level" {
+    let plan = bf_relations.Plan.new(app_graph()?, "authors")?
+        .eager(["posts"], bf_relations.Eager.all())?
+    let queries = tenant_app()?.render_plan_levels(plan, Rows.Live, app_keys(3).view_of(), bf_relations.Dialect.Postgres)?
+    assert queries.len() == 2
+    assert queries[0].sql == "SELECT \"authors\".\"id\", \"authors\".\"name\", \"authors\".\"tenant_id\", \"authors\".\"deleted_at\" FROM \"authors\" WHERE \"authors\".\"tenant_id\" = $1 AND \"authors\".\"deleted_at\" IS NULL"
+    assert queries[1].sql == "SELECT \"posts\".\"id\", \"posts\".\"author_id\", \"posts\".\"title\", \"posts\".\"tenant_id\", \"posts\".\"deleted_at\" FROM \"posts\" WHERE \"posts\".\"author_id\" IN ($1) AND \"posts\".\"tenant_id\" = $2 AND \"posts\".\"deleted_at\" IS NULL"
+    assert queries[1].values() == [bf_relations.Value.int(3), bf_relations.Value.text("t7")]
+}
+
+test "a plan level missing the tenant column stops the whole render" {
+    let partial = (bf_relations.Schema.new()
+        .with_table("authors", ["id", "name", "tenant_id", "deleted_at"])?
+        .with_table("posts", ["author_id", "title"])?
+        .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?
+        .with_unique_keys("authors", ["id"])?)
+    let plan = bf_relations.Plan.new(partial, "authors")?
+        .eager(["posts"], bf_relations.Eager.all())?
+    let joined = try {
+        tenant_app()?.render_plan(plan.clone(), bf_relations.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        bf_relations.RelationsError.UnknownColumn { table, column } => std.text.join([table, ".", column], "")
+        _ => ?
+    }
+    assert joined == "posts.tenant_id"
+    let batched = try {
+        tenant_app()?.render_plan_levels(plan, Rows.Live, app_keys(3).view_of(), bf_relations.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        bf_relations.RelationsError.UnknownColumn { table, column } => std.text.join([table, ".", column], "")
+        _ => ?
+    }
+    assert batched == "posts.tenant_id"
+}
+
+test "an App without a deletion column still guards both plan paths" {
+    let plan = bf_relations.Plan.new(app_graph()?, "authors")?
+        .eager(["posts"], bf_relations.Eager.all())?
+        .with_strategy(.Joined)?
+    let q = bare_app()?.render_plan(move plan, bf_relations.Dialect.Postgres)?
+    assert q.sql.contains(r#"bf_1."tenant_id" = $1 WHERE bf_0."tenant_id" = $2"#)
+    assert !q.sql.contains("IS NULL")
+    assert q.values() == [bf_relations.Value.text("t7"), bf_relations.Value.text("t7")]
+}
+
+test "contains_tenant_condition answers false for a query the App never guarded" {
+    let a = tenant_app()?
+    assert !a.contains_tenant_condition(app_orders())
+    let guarded = app_orders().r#where(bf_select.all_of([
+        bf_select.Fragment.ident("tenant_id").append(bf_select.Fragment.sql(" = ")).append(bf_select.Fragment.param(bf_select.Bind.Text("t7")))
+    ]))
+    assert a.contains_tenant_condition(guarded)
+    assert !a.contains_tenant_condition(app_orders().r#where(bf_select.Fragment.ident("tenant_id")
+        .append(bf_select.Fragment.sql(" = "))
+        .append(bf_select.Fragment.param(bf_select.Bind.Text("t8")))))
+}
+
+test "an update cannot move a matched row to another tenant" {
+    let patch = app_patch().set("tenant_id", bf_mutations.Value.Text("other"))
+    assert update_refusal(patch.clone())? == "SET"
+    let marked = try {
+        tenant_app()?.mark(patch, Value.text("today"), bf_mutations.Dialect.Postgres)?
+        false
+    } catch { Error.Unscopeable { .. } => true, _ => ? }
+    assert marked
+    let restored = try {
+        bare_app()?.deleting("tenant_id")?.restore(app_patch(), bf_mutations.Dialect.Postgres)?
+        false
+    } catch { Error.Unscopeable { .. } => true, _ => ? }
+    assert restored
+}
+
+test "a tenant read checks grouping, ordering and opaque SQL" {
+    let inner = bf_select.Fragment.exists(app_archive().into_query())
+    assert read_refusal(app_orders().group_expr(inner.clone()))? == "nested expression"
+    assert read_refusal(app_orders().order(bf_select.Order { expr: inner }))? == "nested expression"
+    let literal = bf_select.Fragment.sql("EXISTS (SELECT 1 FROM archive)")
+    assert read_refusal(app_orders().r#where(literal))? == "raw expression"
+}

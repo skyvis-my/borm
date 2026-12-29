@@ -1,0 +1,105 @@
+namespace borm
+
+priv fn orders() -> bf_select.Select<i64> {
+    bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id"))).from_table("orders")
+}
+
+priv fn scoped(tenant: str) -> Scope fails { Error } {
+    Policy.for_tenant(Tenant.of("tenant_id", Value.text(tenant.clone()))?).deleting("deleted_at")?.visible()?
+}
+
+priv fn id_is(n: i64) -> bf_select.Fragment {
+    bf_select.Fragment.ident("id")
+        .append(bf_select.Fragment.sql(" = "))
+        .append(bf_select.Fragment.param(bf_select.Bind.I64(n)))
+}
+
+test "a scoped read ANDs the guard and the hidden-rows default onto the caller filter" {
+    let stmt = scoped("t7")?.render_select(orders().r#where(id_is(7)), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE ("id" = $1) AND (("tenant_id" = $2) AND ("deleted_at" IS NULL))"#
+    assert stmt.binds == [bf_select.Bind.I64(7), bf_select.Bind.Text("t7")]
+}
+
+test "the same scope renders each dialect's placeholders without renumbering" {
+    let query = orders().r#where(id_is(7))
+    let lite = scoped("t7")?.render_select(query.clone(), bf_select.Dialect.Sqlite)?
+    assert lite.sql == r#"SELECT "id" FROM "orders" WHERE ("id" = ?1) AND (("tenant_id" = ?2) AND ("deleted_at" IS NULL))"#
+    let my = scoped("t7")?.render_select(query.clone(), bf_select.Dialect.Mysql)?
+    assert my.sql == "SELECT `id` FROM `orders` WHERE (`id` = ?) AND ((`tenant_id` = ?) AND (`deleted_at` IS NULL))"
+    assert my.binds == lite.binds
+}
+
+test "bind order follows emission order, not the order a scope was built in" {
+    let s = (Scope.empty()
+        .with_default("first", Cond.eq("a", Value.int(1))?)
+        .with_default("second", Cond.eq("b", Value.int(2))?))
+    let late = orders().r#where(id_is(9)).r#where(s.to_fragment()?)
+    let stmt = late.render(bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE ("id" = $1) AND (("a" = $2) AND ("b" = $3))"#
+    assert stmt.binds == [bf_select.Bind.I64(9), bf_select.Bind.I64(1), bf_select.Bind.I64(2)]
+}
+
+test "an empty scope leaves the query exactly as it was" {
+    let plain = orders().r#where(id_is(3))
+    let scoped_stmt = Scope.empty().render_select(plain.clone(), bf_select.Dialect.Postgres)?
+    assert scoped_stmt == plain.render(bf_select.Dialect.Postgres)?
+    assert Scope.empty().to_fragment()?.is_empty()
+}
+
+test "a tenant that was declared but never bound cannot produce a statement" {
+    let pending = Policy.for_tenant(Tenant.on("tenant_id")?).deleting("deleted_at")?
+    let refused = try pending.visible()
+    assert refused.err() == .Some(Error.UnboundTenant { column: "tenant_id" })
+    let rendered = try Scope.empty().to_select(move plain_write())
+    assert rendered.err().is_none()
+}
+
+priv fn plain_write() -> bf_select.Select<i64> { orders() }
+
+test "a global read still renders, and says so by having no guard to check" {
+    let stmt = Policy.global().visible()?.render_select(orders(), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders""#
+    assert stmt.binds.len() == 0
+}
+
+test "covers reports the guard, the bound value, and a filter that was replaced" {
+    let s = scoped("t7")?
+    let applied = s.to_select(orders().r#where(id_is(7)))?
+    assert s.covers(applied.clone())
+    let wiped = applied.clone().set_where(.Some(id_is(7)))
+    assert !s.covers(wiped.clone())
+    let other_tenant = scoped("t8")?
+    assert !other_tenant.covers(applied.clone())
+    let unguarded = Policy.global().visible()?
+    assert unguarded.covers(wiped)
+}
+
+test "a group of conditions keeps its own parentheses in the where clause" {
+    let inner = Cond.any([Cond.eq("tenant_id", Value.text("t1"))?, Cond.eq("shared_with", Value.text("t1"))?])?
+    let s = Scope.of([Part.guard("tenant", inner)])?
+    let stmt = s.render_select(orders(), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE ("tenant_id" = $1) OR ("shared_with" = $2)"#
+    assert stmt.binds == [bf_select.Bind.Text("t1"), bf_select.Bind.Text("t1")]
+    assert s.covers(s.to_select(orders())?)
+}
+
+test "a negated default-only scope renders NOT over the whole group" {
+    let open = Scope.of([Part.default("public", Cond.eq("visible", Value.flag(true))?)])?
+    let hidden = open.negated("not_public")?
+    let stmt = hidden.render_select(orders(), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE NOT ("visible" = $1)"#
+    assert stmt.binds == [bf_select.Bind.Bool(true)]
+}
+
+test "a dotted column is quoted part by part, so an alias survives" {
+    let s = Scope.of([Part.guard("tenant", Cond.eq("o.tenant_id", Value.text("t1"))?)])?
+    let stmt = s.render_select(orders(), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE "o"."tenant_id" = $1"#
+}
+
+test "render_typed keeps the row shape a plain render would drop" {
+    let s = scoped("t7")?
+    let typed = s.render_typed_select(orders().r#where(id_is(1)), bf_select.Dialect.Postgres)?
+    assert typed.columns.len() == 1
+    assert typed.stmt.binds.len() == 2
+}

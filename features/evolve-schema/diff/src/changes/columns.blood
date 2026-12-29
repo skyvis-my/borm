@@ -78,23 +78,23 @@ priv fn add_column(mut changes: Vec<Change>, dialect: Dialect, table: Table, col
     if generated {
         reason.push("; every row takes the computed value, so nothing needs backfilling")
     }
-    step(mut changes, "expand", "add_column", table.name,
+    step(mut changes, .Expand, "add_column", table.name,
         "${alter_table(dialect, table)} ADD COLUMN ${column_sql(dialect, table, definition, false)}", false, reason)
     if dialect == .MySQL {
         if staged {
-            step(mut changes, "contract", "set_not_null", table.name, mysql_modify_sql(table, column.name, column), false,
+            step(mut changes, .Contract, "set_not_null", table.name, mysql_modify_sql(table, column.name, column), false,
                 "$label must be NOT NULL; MySQL rejects the statement while any row still holds NULL, so backfill first")
         }
         return
     }
     if dialect == .Postgres {
         if unenforced {
-            step(mut changes, "contract", "set_not_null", table.name, "${alter_column(dialect, table, column.name)} SET NOT NULL", false,
+            step(mut changes, .Contract, "set_not_null", table.name, "${alter_column(dialect, table, column.name)} SET NOT NULL", false,
                 "$label must be NOT NULL; this fails while any row still holds NULL, so backfill first")
         }
         if auto {
             for sql in create_identity_sql(table, column) {
-                step(mut changes, "post", "create_identity", table.name, sql, false,
+                step(mut changes, .Post, "create_identity", table.name, sql, false,
                     "give $label a sequence so future inserts receive an id")
             }
         }
@@ -113,7 +113,7 @@ priv fn drop_column(mut changes: Vec<Change>, dialect: Dialect, table: Table, co
             reason.push(" MySQL drops every single-column index on it and removes it from the composite ones")
         }
     }
-    step(mut changes, "contract", "drop_column", table.name,
+    step(mut changes, .Contract, "drop_column", table.name,
         "${alter_table(dialect, table)} DROP COLUMN ${quote(dialect, column.name)}", true, reason)
 }
 
@@ -202,22 +202,22 @@ priv fn stage_column(mut changes: Vec<Change>, table: Table, after: Column) {
     let old_name = quote(.Postgres, after.name)
     let new_name = quote(.Postgres, shadow)
     let column = alter_column(.Postgres, table, after.name)
-    step(mut changes, "expand", "add_column", table.name,
+    step(mut changes, .Expand, "add_column", table.name,
         "$alter ADD COLUMN ${column_sql(.Postgres, table, staged, false)}", false,
         "expand: '$shadow' will hold ${after.name} retyped to '${after.declared}' without touching the live column")
-    step(mut changes, "backfill", "backfill", table.name,
+    step(mut changes, .Backfill, "backfill", table.name,
         "UPDATE $table_name SET $new_name = CAST($old_name AS ${staged.declared})", false,
         "backfill: copy ${after.name} into '$shadow' through the cast, so rows that cannot convert fail here while the original column is still intact")
-    step(mut changes, "contract", "drop_column", table.name, "$alter DROP COLUMN $old_name", true,
+    step(mut changes, .Contract, "drop_column", table.name, "$alter DROP COLUMN $old_name", true,
         "contract: drop ${after.name} once its retyped copy exists in '$shadow'")
-    step(mut changes, "contract", "rename_column", table.name, "$alter RENAME COLUMN $new_name TO $old_name", false,
+    step(mut changes, .Contract, "rename_column", table.name, "$alter RENAME COLUMN $new_name TO $old_name", false,
         "contract: '$shadow' takes over the name '${after.name}'")
     if !after.default_sql.is_empty() {
-        step(mut changes, "contract", "set_default", table.name, "$column SET DEFAULT ${after.default_sql}", false,
+        step(mut changes, .Contract, "set_default", table.name, "$column SET DEFAULT ${after.default_sql}", false,
             "restore the default on the retyped ${after.name}")
     }
     if !after.nullable {
-        step(mut changes, "contract", "set_not_null", table.name, "$column SET NOT NULL", false,
+        step(mut changes, .Contract, "set_not_null", table.name, "$column SET NOT NULL", false,
             "restore NOT NULL on the retyped ${after.name}; rows that backfilled as NULL make this fail")
     }
 }
@@ -241,7 +241,7 @@ priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, 
         } else {
             "$label was renamed from '${before.name}'; renaming is metadata only and keeps every value that ALTER COLUMN TYPE would have to recast"
         }
-        step(mut changes, "expand", "rename_column", table.name,
+        step(mut changes, .Expand, "rename_column", table.name,
             "${alter_table(dialect, table)} RENAME COLUMN ${quote(dialect, before.name)} TO ${quote(dialect, after.name)}", false, reason)
     }
     if dialect == .SQLite {
@@ -268,30 +268,30 @@ priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, 
             } else {
                 " and collation '${collation_label(before)}' -> '${collation_label(after)}'"
             }
-            step(mut changes, "contract", "alter_column_type", table.name,
+            step(mut changes, .Contract, "alter_column_type", table.name,
                 "$column SET DATA TYPE $target${collation_clause(after)} USING ${quote(dialect, after.name)}::$target", change != "widen" || !recast.is_empty(),
                 "$label changes type '${before.declared}' -> '${after.declared}'$recast: $detail")
         } else if !same_collation(before, after) {
-            step(mut changes, "contract", "alter_column_collation", table.name,
+            step(mut changes, .Contract, "alter_column_collation", table.name,
                 "$column SET DATA TYPE ${canonical_type(dialect, after.declared)}${collation_clause(after)}", true,
                 "$label changes collation '${collation_label(before)}' -> '${collation_label(after)}': PostgreSQL recasts every value, so comparisons and index order follow the new collation and an index that needs uniqueness can reject rows already stored")
         }
 
         if default_key(before) != default_key(after) {
             if after.default_sql.is_empty() {
-                step(mut changes, "contract", "drop_default", table.name, "$column DROP DEFAULT", false,
+                step(mut changes, .Contract, "drop_default", table.name, "$column DROP DEFAULT", false,
                     "$label loses its default; future inserts store NULL unless the column is also NOT NULL, existing rows are untouched")
             } else {
-                step(mut changes, "expand", "set_default", table.name, "$column SET DEFAULT ${after.default_sql}", false,
+                step(mut changes, .Expand, "set_default", table.name, "$column SET DEFAULT ${after.default_sql}", false,
                     "$label gains or changes a default, which only affects future inserts")
             }
         }
         if before.nullable != after.nullable {
             if after.nullable {
-                step(mut changes, "expand", "drop_not_null", table.name, "$column DROP NOT NULL", false,
+                step(mut changes, .Expand, "drop_not_null", table.name, "$column DROP NOT NULL", false,
                     "$label becomes nullable; relaxing a constraint never rewrites stored rows")
             } else {
-                step(mut changes, "contract", "set_not_null", table.name, "$column SET NOT NULL", false,
+                step(mut changes, .Contract, "set_not_null", table.name, "$column SET NOT NULL", false,
                     "$label becomes NOT NULL; PostgreSQL scans the table and the statement fails while any row still holds NULL, so backfill first")
             }
         }
@@ -307,7 +307,7 @@ priv fn alter_columns(mut changes: Vec<Change>, dialect: Dialect, table: Table, 
             "stops auto incrementing; the sequence is dropped and future inserts must supply a value"
         }
         for sql in statements {
-            step(mut changes, "contract", kind, table.name, sql, !gaining, "$label $why")
+            step(mut changes, .Contract, kind, table.name, sql, !gaining, "$label $why")
         }
     }
 }
@@ -404,7 +404,7 @@ priv fn mysql_alter_columns(mut changes: Vec<Change>, table: Table, before: Colu
     let lost = is_auto(.MySQL, before) && !is_auto(.MySQL, after)
     if change == "equal" && !recalc && nullability.is_empty() && default_change.is_empty() && !gained && !lost {
         if renamed {
-            step(mut changes, "expand", "rename_column", table.name,
+            step(mut changes, .Expand, "rename_column", table.name,
                 "${alter_table(.MySQL, table)} RENAME COLUMN ${quote(.MySQL, before.name)} TO ${quote(.MySQL, after.name)}", false,
                 "$label was renamed from '${before.name}'; a MySQL rename is metadata only and keeps every value that MODIFY COLUMN would have to recast")
         }
@@ -442,10 +442,10 @@ priv fn mysql_alter_columns(mut changes: Vec<Change>, table: Table, before: Colu
         notes.push("stops auto incrementing; the ids already stored remain, but every future insert has to supply one")
     }
 
-    let phase = if change == "narrow" || change == "cast" || recalc || nullability == "tighten" || default_change == "lose" || gained || lost {
-        "contract"
+    let phase: StepPhase = if change == "narrow" || change == "cast" || recalc || nullability == "tighten" || default_change == "lose" || gained || lost {
+        .Contract
     } else {
-        "expand"
+        .Expand
     }
     let kind = if change != "equal" {
         "alter_column_type"

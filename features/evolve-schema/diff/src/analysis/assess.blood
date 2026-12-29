@@ -164,19 +164,19 @@ priv fn infer_dialect(steps: [Change]) -> str {
     "unknown"
 }
 
-priv fn backfill_rule(dialect: str, kind: str, phase: str, table: str, column: str) -> BackfillRule {
+priv fn backfill_rule(dialect: str, change: Change, column: str) -> BackfillRule {
     let none = BackfillRule { applies: false, blocking: false, severity: "", reason: "", remediation: "", verification: "" }
-    let label = impact_label(table, column)
+    let label = impact_label(change.table, column)
     let probe = if column.is_empty() {
         ""
     } else {
-        "SELECT count(*) FROM ${impact_quoted(dialect, table)} WHERE ${impact_quoted(dialect, column)} IS NULL must return 0 before this statement runs"
+        "SELECT count(*) FROM ${impact_quoted(dialect, change.table)} WHERE ${impact_quoted(dialect, column)} IS NULL must return 0 before this statement runs"
     }
-    match kind {
+    match change.kind {
         "set_not_null" => BackfillRule {
             applies: true, blocking: true, severity: "blocking", verification: probe,
-            reason: "$label is enforced NOT NULL in the $phase phase, so the statement fails while any stored row still holds NULL",
-            remediation: "Backfill $label in bounded batches, verify the result, then apply the $phase enforcement statement",
+            reason: "$label is enforced NOT NULL in the ${change.phase} phase, so the statement fails while any stored row still holds NULL",
+            remediation: "Backfill $label in bounded batches, verify the result, then apply the ${change.phase} enforcement statement",
         },
         "add_column" => BackfillRule {
             applies: true, blocking: false, severity: "warning", verification: probe,
@@ -212,14 +212,14 @@ priv fn loss_reversible(loss: str) -> bool {
     loss == "constraint" || loss == "index"
 }
 
-priv fn approval_action(kind: str, label: str, table: str, phase: str) -> str {
-    match kind {
-        "drop_table" => "Archive or export the rows of $table, confirm no service reads it, and apply the drop as its own $phase release",
+priv fn approval_action(change: Change, label: str) -> str {
+    match change.kind {
+        "drop_table" => "Archive or export the rows of ${change.table}, confirm no service reads it, and apply the drop as its own ${change.phase} release",
         "drop_column" => "Export $label or declare it in renames so the values survive, then drop it once no query selects it",
         "alter_column_type" => "Copy $label into a new column and cast there, or reconcile the values that the cast truncates or rejects before applying",
         "alter_column_collation" => "Compare the rows of $label under the new collation first, including anything a unique index holds, then apply the reverse statement to restore the old one",
         "change_primary_key" => "Verify every key and foreign reference of $label, take a restore point, and apply the key change in a write-quiesced window",
-        "rebuild_swap" | "rebuild_create" | "rebuild_rename" | "rebuild_copy" => "Back up the database file and verify row counts before the swap renames the staging table over $table",
+        "rebuild_swap" | "rebuild_create" | "rebuild_rename" | "rebuild_copy" => "Back up the database file and verify row counts before the swap renames the staging table over ${change.table}",
         "drop_index" => "Recreate $label from the target schema if a query plan regresses, and build the replacement first",
         "drop_foreign_key" | "drop_primary_key" | "drop_check" => "Find the orphan rows the removed rule would have rejected, clean them up, and re-add the rule in a later release",
         "drop_identity" => "Confirm every insert for $label supplies its own id before the sequence disappears",
@@ -331,7 +331,7 @@ priv fn build_impact(steps: [Change], dialect: str) -> MigrationImpact {
         }
         let seen = counts.lookup(change.phase) ?? 0
         counts.insert(change.phase.clone(), seen + 1)
-        let rule = backfill_rule(dialect, change.kind, change.phase, change.table, column)
+        let rule = backfill_rule(dialect, change, column)
         if rule.applies && rule.blocking {
             blockers.push(ImpactFinding {
                 id: "backfill-${blockers.len()}", index: index, table: change.table.clone(), column: column.clone(),
@@ -349,11 +349,11 @@ priv fn build_impact(steps: [Change], dialect: str) -> MigrationImpact {
                 id: "approval-${approvals.len()}", index: index, table: change.table.clone(), column: column.clone(),
                 kind: change.kind.clone(), phase: change.phase.clone(), statement: statement.clone(),
                 data_loss: loss.clone(), reversible: loss_reversible(loss), approval_required: true,
-                reason: change.reason.clone(), remediation: approval_action(change.kind, label, change.table, change.phase),
+                reason: change.reason.clone(), remediation: approval_action(change, label),
             })
             let approved = approval_count.lookup(change.phase) ?? 0
             approval_count.insert(change.phase.clone(), approved + 1)
-            push_unique(mut remediations, approval_action(change.kind, label, change.table, change.phase))
+            push_unique(mut remediations, approval_action(change, label))
             if loss == "rows" && !destructive.contains(change.table) {
                 destructive.push(change.table.clone())
             }

@@ -44,14 +44,14 @@ priv fn mysql_index_parts(item: std.json.Value, columns: Vec<str>) -> str fails 
 
 priv fn mysql_drop_fk(mut changes: Vec<Change>, table: Table, fk: ForeignKey, removed: bool) {
     let name = foreign_name(table, fk)
-    step(mut changes, "expand", "drop_foreign_key", table.name,
+    step(mut changes, .Expand, "drop_foreign_key", table.name,
         "${alter_table(.MySQL, table)} DROP FOREIGN KEY ${quote(.MySQL, name)}", removed,
         if removed { "remove foreign key $name" } else { "detach foreign key $name before changing its columns or indexes" })
 }
 
 priv fn mysql_add_fk(mut changes: Vec<Change>, table: Table, fk: ForeignKey) {
     let name = foreign_name(table, fk)
-    step(mut changes, "post", "add_foreign_key", table.name,
+    step(mut changes, .Post, "add_foreign_key", table.name,
         "${alter_table(.MySQL, table)} ADD CONSTRAINT ${quote(.MySQL, name)} ${foreign_sql(.MySQL, table, fk)}", false,
         "add foreign key $name after both tables and their indexes exist")
 }
@@ -77,7 +77,7 @@ priv fn mysql_create(mut changes: Vec<Change>, table: Table) {
         let parts = if index.parts.is_empty() { quoted_names(.MySQL, index.columns) } else { index.parts.clone() }
         clauses.push("${unique}INDEX ${quote(.MySQL, index.name)} ($parts)")
     }
-    step(mut changes, "expand", "create_table", table.name,
+    step(mut changes, .Expand, "create_table", table.name,
         "CREATE TABLE ${quote(.MySQL, table.name)} (\n  ${std.text.join(clauses, ",\n  ")}\n)", false, "create table ${table.name}")
 }
 
@@ -129,7 +129,7 @@ priv fn mysql_alter(mut changes: Vec<Change>, source: Table, target: Table, rena
     }
     for check in source.checks {
         if !mysql_has_check(target, check) {
-            step(mut changes, "contract", "drop_check", target.name, "$alter DROP CHECK ${quote(.MySQL, check.name)}", true, "remove check ${check.name}")
+            step(mut changes, .Contract, "drop_check", target.name, "$alter DROP CHECK ${quote(.MySQL, check.name)}", true, "remove check ${check.name}")
         }
     }
     let edits: Vec<Change> = []
@@ -153,7 +153,7 @@ priv fn mysql_alter(mut changes: Vec<Change>, source: Table, target: Table, rena
             destructive = destructive || edit.destructive
         }
         if !target.primary.columns.is_empty() { clauses.push("ADD ${primary_sql(.MySQL, target)}") }
-        step(mut changes, "contract", "change_primary_key", target.name,
+        step(mut changes, .Contract, "change_primary_key", target.name,
             "$alter ${std.text.join(clauses, ", ")}", destructive, "change the primary key and its column definitions together")
     } else {
         for edit in edits { changes.push(edit.clone()) }
@@ -163,7 +163,7 @@ priv fn mysql_alter(mut changes: Vec<Change>, source: Table, target: Table, rena
     }
     for check in target.checks {
         if !mysql_has_check(source, check) {
-            step(mut changes, "post", "add_check", target.name, "$alter ADD ${mysql_check_sql(check)}", false, "validate check ${check.name}")
+            step(mut changes, .Post, "add_check", target.name, "$alter ADD ${mysql_check_sql(check)}", false, "validate check ${check.name}")
         }
     }
 }
@@ -182,7 +182,7 @@ priv fn mysql_plan(before: Schema, after: Schema, renames: RenameMap) -> Vec<Cha
         let _ = kept.insert(pair.source)
         let _ = existing.insert(pair.target)
         if !same_name(source.name, target.name) {
-            step(mut changes, "expand", "rename_table", target.name,
+            step(mut changes, .Expand, "rename_table", target.name,
                 "${alter_table(.MySQL, source)} RENAME TO ${quote(.MySQL, target.name)}", false, "rename table ${source.name} without dropping rows")
         }
         let start = changes.len()
@@ -219,7 +219,7 @@ priv fn mysql_plan(before: Schema, after: Schema, renames: RenameMap) -> Vec<Cha
         if kept.contains(i) { continue }
         let table = before.tables[i]
         for fk in table.foreign { mysql_drop_fk(mut detach, table, fk, true) }
-        step(mut changes, "contract", "drop_table", table.name, "DROP TABLE ${quote(.MySQL, table.name)}", true, "drop table ${table.name} and all its rows")
+        step(mut changes, .Contract, "drop_table", table.name, "DROP TABLE ${quote(.MySQL, table.name)}", true, "drop table ${table.name} and all its rows")
     }
     for change in changes { detach.push(change.clone()) }
     for change in attach { detach.push(change.clone()) }

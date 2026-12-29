@@ -1,0 +1,113 @@
+namespace borm
+
+/// A scope as eager relation filters.
+///
+/// A relation level is read with a key predicate the planner owns and the caller's filters AND-joined
+/// onto it, so an `Eager` filter list holds only conjunctions of single-column tests: there is no
+/// `OR`, no `NOT`, and no `NOT IN`. A scope part that needs one is refused here rather than skipped —
+/// dropping a condition from a child read would hand back rows the parent read excluded, and the
+/// assembled result would be wider than the query the caller wrote.
+///
+/// An `All` group flattens into the list, because AND is what the list already means.
+pub fn Scope.to_filters(s: Scope) -> Vec<bf_relations.Filter> fails { Error } {
+    let out: Vec<bf_relations.Filter> = []
+    for p in s.parts {
+        push_filters(p.name, p.cond, mut out)?
+    }
+    out
+}
+
+priv fn push_filters(part: str, c: Cond, mut out: Vec<bf_relations.Filter>) fails { Error } {
+    match c {
+        .Cmp { column, op, value } => {
+            out.push(bf_relations.Filter.Cmp {
+                column: column.clone(), op: op.to_relation(), value: value.to_relation()
+            })
+        }
+        .Member { column, membership, values } => {
+            if !membership.is_in() {
+                fail Error.Unexpressible {
+                    layer: "relation", part: part.clone(), column: column.clone(),
+                    instead: "an In list, or filter the assembled rows"
+                }
+            }
+            out.push(bf_relations.Filter.In {
+                column: column.clone(), values: values.map { v => v.to_relation() }
+            })
+        }
+        .Null { column, negated } => {
+            if negated { out.push(bf_relations.Filter.IsNotNull { column: column.clone() }) }
+            else { out.push(bf_relations.Filter.IsNull { column: column.clone() }) }
+        }
+        .All(cs) => {
+            for inner in cs {
+                push_filters(part, inner, mut out)?
+            }
+        }
+        .Any(cs) => {
+            fail Error.Unexpressible {
+                layer: "relation", part: part.clone(), column: column_hint(cs),
+                instead: "one condition per column, or an eager level per branch"
+            }
+        }
+        .Not(inner) => {
+            fail Error.Unexpressible {
+                layer: "relation", part: part.clone(), column: column_hint([inner.clone()]),
+                instead: "the opposite condition, or filter the assembled rows"
+            }
+        }
+    }
+}
+
+/// The first column a group names, so a refusal points at something a caller can grep for.
+priv fn column_hint(cs: [Cond]) -> str {
+    if cs.is_empty() { return "scope" }
+    cs[0].columns().get_cloned(0) ?? "scope"
+}
+
+/// The scope's filters, added after the caller's own on one eager level.
+pub fn Scope.to_eager(s: Scope, move e: bf_relations.Eager) -> bf_relations.Eager fails { Error } {
+    let own = e.filters.clone()
+    let merged = eager_filters(s, own)?
+    e.with_filters(merged)
+}
+
+priv fn eager_filters(s: Scope, move own: Vec<bf_relations.Filter>) -> Vec<bf_relations.Filter> fails { Error } {
+    let kept: Vec<bf_relations.Filter> = []
+    for f in own {
+        kept.push(f.clone())
+    }
+    for f in s.to_filters()? {
+        kept.push(f.clone())
+    }
+    kept
+}
+
+/// One column rename, for a scope that reaches several relation levels.
+@derive(Eq, Show)
+pub struct Rename {
+    pub from: str
+    pub to: str
+}
+
+pub fn Rename.to(move from: str, move to: str) -> Rename { Rename { from, to } }
+
+/// The scope with each listed column path spelled the other way.
+pub fn Scope.renamed_all(s: Scope, moves: Vec<Rename>) -> Scope {
+    Scope { parts: s.parts.map { p => Part {
+        cond: renamed_every(p.cond, moves.view_of()), ..p.clone()
+    } } }
+}
+
+priv fn renamed_every(c: Cond, moves: [Rename]) -> Cond {
+    let out = c.clone()
+    for r in moves {
+        out = Cond.renamed(out, r.from, r.to.clone())
+    }
+    out
+}
+
+/// The filters for one eager level whose columns are spelled differently from the scope's.
+pub fn Scope.to_eager_named(s: Scope, move e: bf_relations.Eager, moves: Vec<Rename>) -> bf_relations.Eager fails { Error } {
+    s.renamed_all(moves).to_eager(e)?
+}

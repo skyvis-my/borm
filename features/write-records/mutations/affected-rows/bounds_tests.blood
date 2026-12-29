@@ -1,0 +1,107 @@
+namespace bf_mutations
+
+/// One keyed update, the shape a caller bounds most often.
+priv fn queued() -> Update {
+    Update {
+        table: users()
+        sets: [Assignment.set("nick", Value.Text("z"))]
+        filters: [Predicate.cmp(.Eq, "id", Value.Int(7))]
+    }
+}
+
+/// One keyed delete over the same table.
+priv fn retire() -> Delete {
+    Delete { table: users(), filters: [Predicate.cmp(.Eq, "nick", Value.Text("gone"))] }
+}
+
+test "a bound travels with the statement it bounds" {
+    let u = queued().expect_rows(RowBounds.exactly(1))
+    let b = u.build_bounded(.Postgres)?
+    assert b.query == u.build(.Postgres)?
+    assert b.query.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1 WHERE \"id\" = $2"
+    assert b.query.binds == [Value.Text("z"), Value.Int(7)]
+    assert b.table == "app.users"
+    assert b.bounds == RowBounds { at_least: 1, at_most: .Some(1) }
+    assert b.verify(1)? == 1
+    let open = queued().build_bounded(.Postgres)?
+    assert open.bounds == RowBounds {}
+    assert open.verify(0)? == 0
+    assert open.verify(10_000)? == 10_000
+}
+
+test "a count outside the bound is refused by name" {
+    let b = queued().expect_rows(RowBounds.exactly(1)).build_bounded(.Postgres)?
+    assert (try b.verify(0)).err() == .Some(BoundsError.Below { table: "app.users", at_least: 1, affected: 0 })
+    assert (try b.verify(3)).err() == .Some(BoundsError.Above { table: "app.users", at_most: 1, affected: 3 })
+    let shown = std.text.show(try b.verify(0))
+    assert shown.contains("Below")
+    assert shown.contains("app.users")
+    assert shown.contains("at_least: 1")
+}
+
+test "either side of the bound can stay open" {
+    let floor = queued().expect_rows(RowBounds.no_fewer_than(2)).build_bounded(.Sqlite)?
+    assert floor.verify(9)? == 9
+    assert floor.verify(2)? == 2
+    assert (try floor.verify(1)).err() == .Some(BoundsError.Below { table: "app.users", at_least: 2, affected: 1 })
+    let ceiling = retire().expect_rows(RowBounds.no_more_than(4)).build_bounded(.Postgres)?
+    assert ceiling.query.sql == "DELETE FROM \"app\".\"users\" WHERE \"nick\" = $1"
+    assert ceiling.verify(0)? == 0
+    assert ceiling.verify(4)? == 4
+    assert (try ceiling.verify(5)).err() == .Some(BoundsError.Above { table: "app.users", at_most: 4, affected: 5 })
+}
+
+test "an inverted bound refuses every count rather than writing" {
+    let b = queued().expect_rows(RowBounds.between(5, 2)).build_bounded(.Postgres)?
+    assert !b.bounds.is_satisfiable()
+    let counts: Vec<u64> = [0, 2, 5, 9]
+    for n in counts {
+        assert (try b.verify(n)).err() == .Some(BoundsError.Unsatisfiable { table: "app.users", at_least: 5, at_most: 2 })
+    }
+    assert b.bounds.allows(5) == false
+    assert RowBounds.between(2, 2).is_satisfiable()
+    assert RowBounds.between(2, 5).is_satisfiable()
+    assert RowBounds.exactly(0).allows(0)
+}
+
+test "a bound limits a count, it does not scope a statement" {
+    let wide = Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))] }.expect_rows(RowBounds.no_more_than(10))
+    assert (try wide.build_bounded(.Postgres)).err() == .Some(BuildError.NoPredicate { table: "app.users" })
+    let opted = wide.confirm_all_rows().build_bounded(.Postgres)?
+    assert opted.query.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1"
+    assert opted.verify(10)? == 10
+    assert (try opted.verify(11)).err() == .Some(BoundsError.Above { table: "app.users", at_most: 10, affected: 11 })
+    let asked_rows = try Delete { returning: .All, ..retire() }.build_bounded(.Mysql)
+    assert asked_rows.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .Returning })
+    let lite = retire().expect_rows(RowBounds.exactly(1)).build_bounded(.Mysql)?
+    assert lite.query.sql == "DELETE FROM `app`.`users` WHERE `nick` = ?"
+    assert lite.table == "app.users"
+    assert (try lite.verify(2)).err() == .Some(BoundsError.Above { table: "app.users", at_most: 1, affected: 2 })
+}
+
+test "bounds reach the plain path as a field and a standalone check" {
+    let u = queued().expect_rows(RowBounds.between(1, 3))
+    let q = u.build(.Mysql)?
+    assert q.sql == "UPDATE `app`.`users` SET `nick` = ? WHERE `id` = ?"
+    assert q.binds.len() == 2
+    assert u.bounds.check("app.users", 2)? == 2
+    assert (try u.bounds.check("app.users", 4)).err() == .Some(BoundsError.Above { table: "app.users", at_most: 3, affected: 4 })
+    assert (try u.bounds.check("app.users", 0)).err() == .Some(BoundsError.Below { table: "app.users", at_least: 1, affected: 0 })
+    let cleared = Delete { table: anonymous() }.confirm_all_rows().expect_rows(RowBounds.no_more_than(0))
+    let once = cleared.build_bounded(.Sqlite)?
+    assert once.query.sql == "DELETE FROM \"audit\""
+    assert once.verify(0)? == 0
+    assert (try once.verify(1)).err() == .Some(BoundsError.Above { table: "audit", at_most: 0, affected: 1 })
+}
+
+test "a bounded build still honours an explicit bind ceiling" {
+    let ids: Vec<Value> = [Value.Int(1), Value.Int(2)]
+    let u = Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], filters: [Predicate.list(.In, "id", ids)], bounds: RowBounds.exactly(2) }
+    assert (try u.build_bounded_upto(.Postgres, 2)).err() == .Some(BuildError.BindLimit { binds: 3, limit: 2 })
+    let fit = u.build_bounded_upto(.Postgres, 4)?
+    assert fit.verify(2)? == 2
+    assert (try fit.verify(1)).err() == .Some(BoundsError.Below { table: "app.users", at_least: 2, affected: 1 })
+    let dl = Delete { table: users(), filters: [Predicate.list(.In, "id", [Value.Int(1), Value.Int(2), Value.Int(3)])], bounds: RowBounds.no_more_than(3) }
+    assert (try dl.build_bounded_upto(.Sqlite, 2)).err() == .Some(BuildError.BindLimit { binds: 3, limit: 2 })
+    assert dl.build_bounded(.Sqlite)?.verify(3)? == 3
+}

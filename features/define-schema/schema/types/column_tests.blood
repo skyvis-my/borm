@@ -1,0 +1,125 @@
+namespace bf_schema
+
+/// One column per constructor, plus a nullable column that carries a default set on the field. Every
+/// column is valid on all three dialects, so the scripts differ only in type spelling and quoting.
+priv fn shaped_db() -> Db {
+    let t = Table.new("shapes")
+    t.add_column(Column.new("required", ColumnType.varchar(40)))
+    t.add_column(Column.optional("nickname", ColumnType.varchar(40)))
+    t.add_column(Column.defaulted("visits", ColumnType.int(), DefaultValue.integer(0)))
+    let joined = Column.defaulted("joined", ColumnType.timestamp_tz(6),
+        DefaultValue.raw("current_timestamp"))
+    t.add_column(joined)
+    t.add_column(Column.defaulted("enabled", ColumnType.boolean(), DefaultValue.boolean(true)))
+    let note = Column.optional("note", ColumnType.varchar(8))
+    note.default_value = .Some(DefaultValue.string("n/a"))
+    t.add_column(note)
+    t.set_primary_key(PrimaryKey.of(["required"]))
+    let db = Db.new()
+    db.add_table(t)
+    db
+}
+
+test "each constructor sets only the fields it names" {
+    let plain = Column.new("a", ColumnType.text())
+    std.test.assert_msg(!plain.nullable, "new is not null")
+    std.test.assert_msg(plain.default_value.is_none(), "new has no default")
+
+    let opt = Column.optional("a", ColumnType.text())
+    std.test.assert_msg(opt.nullable, "optional accepts null")
+    std.test.assert_msg(opt.default_value.is_none(), "optional has no default")
+
+    let def = Column.defaulted("a", ColumnType.text(), DefaultValue.string("x"))
+    std.test.assert_msg(!def.nullable, "defaulted is not null")
+    match def.default_value {
+        .Some(d) => std.test.assert_eq_str("defaulted default", d.token(), "'x'"),
+        .None => std.test.fail_msg("defaulted carries no default")
+    }
+
+    let nullable = Column.new("a", ColumnType.text())
+    nullable.nullable = true
+    std.test.assert_msg(opt == nullable, "optional matches a column set by field")
+    let carried = Column.new("a", ColumnType.text())
+    carried.default_value = .Some(DefaultValue.string("x"))
+    std.test.assert_msg(def == carried, "defaulted matches a column set by field")
+}
+
+/// Golden: the same table written into all three scripts, so a nullability or default that reaches one
+/// dialect and not another fails here.
+test "optional and defaulted columns reach every dialect script" {
+    let pg: str = ""
+    pg.push("CREATE TABLE \"shapes\" (\n")
+    pg.push("  \"required\" character varying(40) NOT NULL,\n")
+    pg.push("  \"nickname\" character varying(40),\n")
+    pg.push("  \"visits\" integer NOT NULL DEFAULT 0,\n")
+    pg.push("  \"joined\" timestamp(6) with time zone NOT NULL DEFAULT current_timestamp,\n")
+    pg.push("  \"enabled\" boolean NOT NULL DEFAULT true,\n")
+    pg.push("  \"note\" character varying(8) DEFAULT 'n/a',\n")
+    pg.push("  CONSTRAINT \"shapes_required_pk\" PRIMARY KEY (\"required\")\n);\n")
+    std.test.assert_eq_str("postgres", shaped_db().ddl(.Postgres)?, pg)
+
+    let lite: str = ""
+    lite.push("CREATE TABLE \"shapes\" (\n")
+    lite.push("  \"required\" text NOT NULL,\n")
+    lite.push("  \"nickname\" text,\n")
+    lite.push("  \"visits\" integer NOT NULL DEFAULT 0,\n")
+    lite.push("  \"joined\" text NOT NULL DEFAULT current_timestamp,\n")
+    lite.push("  \"enabled\" integer NOT NULL DEFAULT 1,\n")
+    lite.push("  \"note\" text DEFAULT 'n/a',\n")
+    lite.push("  CONSTRAINT \"shapes_required_pk\" PRIMARY KEY (\"required\")\n);\n")
+    std.test.assert_eq_str("sqlite", shaped_db().ddl(.Sqlite)?, lite)
+
+    let my: str = ""
+    my.push("CREATE TABLE `shapes` (\n")
+    my.push("  `required` varchar(40) NOT NULL,\n")
+    my.push("  `nickname` varchar(40),\n")
+    my.push("  `visits` int NOT NULL DEFAULT 0,\n")
+    my.push("  `joined` timestamp(6) NOT NULL DEFAULT current_timestamp,\n")
+    my.push("  `enabled` boolean NOT NULL DEFAULT true,\n")
+    my.push("  `note` varchar(8) DEFAULT 'n/a',\n")
+    my.push("  CONSTRAINT `shapes_required_pk` PRIMARY KEY (`required`)\n);\n")
+    std.test.assert_eq_str("mysql", shaped_db().ddl(.Mysql)?, my)
+}
+
+test "mysql refuses a text default the other dialects write" {
+    let t = Table.new("notes")
+    t.add_column(Column.new("id", ColumnType.int()))
+    let body = Column.optional("body", ColumnType.text())
+    body.default_value = .Some(DefaultValue.string("n/a"))
+    t.add_column(body)
+    t.set_primary_key(PrimaryKey.of(["id"]))
+    let db = Db.new()
+    db.add_table(t)
+    let pg = db.ddl(.Postgres)?
+    let lite = db.ddl(.Sqlite)?
+    std.test.assert_msg(pg.contains("\"body\" text DEFAULT 'n/a'"), "postgres writes it")
+    std.test.assert_msg(lite.contains("\"body\" text DEFAULT 'n/a'"), "sqlite writes it")
+    let outcome = try db.ddl(.Mysql)
+    match outcome {
+        .Ok(_) => std.test.fail_msg("expected mysql to refuse the text default"),
+        .Err(e) => std.test.assert_eq_str("code", e.code(), "default.invalid")
+    }
+}
+
+/// `Table.add_column` stores a copy, which is why the constructors exist: a setting applied after the
+/// call reaches the caller's column and never the table.
+test "a column added to a table keeps the settings it had at the call" {
+    let t = Table.new("copied")
+    let c = Column.new("a", ColumnType.text())
+    t.add_column(c)
+    c.nullable = true
+    c.default_value = .Some(DefaultValue.integer(7))
+    std.test.assert_msg(!t.columns[0].nullable, "later nullability is not seen")
+    std.test.assert_msg(t.columns[0].default_value.is_none(), "later default is not seen")
+    let db = Db.new()
+    db.add_table(t)
+    let copied = db.ddl(.Postgres)?
+    std.test.assert_msg(copied.contains("\"a\" text NOT NULL"), "the script stays not null")
+    let built = Table.new("built")
+    built.add_column(Column.optional("a", ColumnType.text()))
+    let widened = Db.new()
+    widened.add_table(built)
+    let wide = widened.ddl(.Postgres)?
+    std.test.assert_msg(wide.contains("\"a\" text\n"), "optional reaches the script")
+    std.test.assert_msg(!wide.contains("NOT NULL"), "an optional column is never not-null")
+}

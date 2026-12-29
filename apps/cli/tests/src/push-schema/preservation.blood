@@ -48,6 +48,11 @@ needs { std.sys.Process } fails { std.sys.IoError, Mismatch } {
 }
 
 
+/// sha256 of a file's bytes, so a preview can be proven not to touch its source.
+priv fn file_digest(p: Project, relative: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(std.path.join(p.root, relative))?))
+}
+
 fn dependent_view_push(p: Project) needs { std.sys.Process, std.sys.Fs }
 fails { std.sys.IoError, Mismatch, NotFound } {
     init(p)?
@@ -55,9 +60,20 @@ fails { std.sys.IoError, Mismatch, NotFound } {
     let _ = json_run(p, 0, ["push"])?
     let _ = sqlite(p, "dev.db", "CREATE VIEW open_notes AS SELECT id, body FROM notes; CREATE VIEW nested AS SELECT * FROM open_notes; INSERT INTO notes(id, body) VALUES (1, 'kept')")?
     write(p, "schema/0001_core.json", NOTES_READY)?
-    let _ = json_run(p, 0, ["push", "--dry-run"])?
+    let source = file_digest(p, "dev.db")?
+    let preview = json_run(p, 0, ["push", "--dry-run"])?
+    expect(file_digest(p, "dev.db")? == source, "push preview modified the source database file")?
     expect(sqlite(p, "dev.db", "SELECT sql FROM sqlite_master WHERE name='notes'")?.contains("DEFAULT 'draft'"), "preview modified notes")?
-    let _ = json_run(p, 0, ["push"])?
+    // The plan steps carry the plain rebuild SQL, so the reported script has to be
+    // the wrapped one the rebuild actually runs: PRAGMA toggles around the swap and
+    // a probe for every stored view, including one that resolves through another view.
+    let prepared = preview.get("sql")?.as_str() ?? ""
+    expect(prepared.contains("PRAGMA legacy_alter_table=ON;"), "preview omitted the legacy_alter_table toggle: $prepared")?
+    expect(prepared.contains("PRAGMA legacy_alter_table=OFF;"), "preview omitted the legacy_alter_table reset: $prepared")?
+    expect(prepared.contains("SELECT * FROM main.\"open_notes\" LIMIT 0;"), "preview omitted the view probe: $prepared")?
+    expect(prepared.contains("SELECT * FROM main.\"nested\" LIMIT 0;"), "preview omitted the dependent view probe: $prepared")?
+    let applied = json_run(p, 0, ["push"])?
+    expect((applied.get("sql")?.as_str() ?? "") == prepared, "push applied a different script than its preview reported")?
     expect(sqlite(p, "dev.db", "SELECT body FROM nested")? == "kept", "dependent view lost its row")?
 }
 

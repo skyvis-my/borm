@@ -1,5 +1,7 @@
 namespace bf_cli
 
+pub const SNAPSHOT_VERSION: u64 = 7
+
 pub struct Project {
     path: str,
     root: str,
@@ -46,7 +48,10 @@ pub fn dialect_name(name: str) -> str fails { Error } {
         "postgresql" => "postgresql",
         "mysql" => "mysql",
         "d1" => "d1",
-        other => fail invalid("unknown dialect '$other'; expected ${std.text.join(DIALECTS.split(" "), ", ")}"),
+        other => {
+            let error = spelling("unknown dialect '$other', expected ${std.text.join(DIALECTS.split(" "), ", ")}", other, DIALECTS, false)
+            fail Error { code: 3, message: error.message, hint: error.hint }
+        },
     }
 }
 
@@ -70,13 +75,14 @@ pub fn mysql_target(url: str) -> Vec<str> fails { Error } {
     bf_mysql_client.args(url) catch { _ => fail invalid("invalid MySQL target, expected mysql://[user@]host[:port]/database without a password") }
 }
 
-priv fn discover(start: str) -> str needs { std.sys.Fs } {
+priv fn discover(start: str, ancestors: bool) -> str needs { std.sys.Fs } {
     let folder = start.clone()
     while !folder.is_empty() {
         for name in ["borm.json", "borm.config.json"] {
             let candidate = std.path.join(folder, name)
             if exists(candidate) && !directory_exists(candidate) { return candidate }
         }
+        if !ancestors { break }
         let parent = std.path.parent(folder) ?? ""
         if parent == folder { break }
         folder = parent
@@ -92,10 +98,14 @@ pub fn project(args: Args, required: bool) -> Project needs { std.sys.Fs, std.sy
     let start = cwd()?
     let explicit = args.opt("config")
     let candidate = if explicit.is_empty() {
-        discover(start)
+        discover(start, true)
     } else {
         let chosen = resolve(start, explicit)
-        if directory_exists(chosen) { discover(chosen) } else { chosen }
+        if directory_exists(chosen) {
+            let local = discover(chosen, false)
+            if local.is_empty() { fail invalid("$chosen: expected borm.json or borm.config.json in this directory") }
+            local
+        } else { chosen }
     }
     if candidate.is_empty() && (required || !explicit.is_empty()) {
         fail Error { code: 3, message: "no borm.json found", hint: "Run `borm init` first, or pass --config /path/to/borm.json." }
@@ -104,6 +114,9 @@ pub fn project(args: Args, required: bool) -> Project needs { std.sys.Fs, std.sy
         fail invalid("$candidate: config file not found")
     }
     let doc = if candidate.is_empty() { object([]) } else { read_json(candidate)? }
+    if has(doc, "snapshotVersion") && uint(doc, "snapshotVersion") != SNAPSHOT_VERSION {
+        fail invalid("$candidate: snapshotVersion must be the number $SNAPSHOT_VERSION")
+    }
     let root = if candidate.is_empty() { start } else { std.path.parent(candidate) ?? start }
     let configured = configured_url(doc)
     let env_key = txt_or(doc, "dbEnv", txt(doc, "db_url_env"))

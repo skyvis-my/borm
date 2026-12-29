@@ -98,9 +98,6 @@ priv fn recover(mut conn: Connection, files: [Migration], opts: Options) -> Vec<
 }
 
 priv fn validate(action: str, opts: Options) -> u64 fails { Error } {
-    if action != "status" && action != "apply" && action != "baseline" && action != "recover" {
-        fail Error.Usage("unknown migration action $action")
-    }
     if action == "recover" {
         let change = opts.action.clone() ?? ""
         if change != "retry" && change != "mark_applied" && change != "rechecksum" {
@@ -168,25 +165,78 @@ priv fn run_live(action: str, postgres: bool, url: str, directory: str, files: [
     dispatch(mut conn, action, url, directory, files, opts, lock, started)?
 }
 
+/// Database connection for a migration operation.
+pub struct Target {
+    pub dialect: str,
+    pub url: str,
+}
+
+/// Build a native target. D1 replay must explicitly select local SQLite.
+pub fn Target.from(dialect: str, url: str) -> Target fails { Error } {
+    let name = if dialect == "postgresql" { "postgres" } else { dialect.clone() }
+    let target = Target { dialect: name, url: url.clone() }
+    check_target(target)?
+    target
+}
+
+priv fn check_target(target: Target) fails { Error } {
+    if target.url.trim().is_empty() { fail Error.Usage("migration database URL must not be empty") }
+    match target.dialect {
+        "postgres" | "postgresql" => {
+            if !(target.url.starts_with("postgres://") || target.url.starts_with("postgresql://")) {
+                fail Error.Usage("PostgreSQL requires a postgres:// or postgresql:// connection URL")
+            }
+        },
+        "sqlite" => {
+            if sqlite_url(target.url).is_empty() { fail Error.Usage("SQLite requires a database path") }
+        },
+        "mysql" => {
+            let _ = bf_mysql_client.args(target.url) catch { _ =>
+                fail Error.Usage("invalid MySQL target, use mysql://[user@]host[:port]/database without an inline password")
+            }
+        },
+        _ => fail Error.Usage("unknown migration dialect ${target.dialect}"),
+    }
+}
+
+priv fn check_options(action: str, raw: str) fails { Error } {
+    let allowed = match action {
+        "apply" => "transactional timeout allow_drift allow_out_of_order max_passes",
+        "baseline" => "target",
+        "recover" => "action migration_id",
+        "status" => "",
+        _ => fail Error.Usage("unknown migration action $action"),
+    }
+    let accepted = if allowed.is_empty() { "lock_timeout" } else { "lock_timeout $allowed" }
+    let value = std.json.decode<std.json.Value>(raw) catch { e => fail Error.Usage("invalid migration options: ${std.text.show(e)}") }
+    let .Object { keys, values } = value else { fail Error.Usage("migration options must be a JSON object") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "lock_timeout" && (key.is_empty() || !allowed.split(" ").contains(key)) {
+            fail Error.Usage("invalid option '$key' for $action. Accepted options: $accepted")
+        }
+    }
+}
+
 /// Run an ordered migration operation. Options and the returned report are JSON.
-pub fn run(action: str, dialect: str, url: str, directory: str, options: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
-    let postgres = dialect == "postgres" || dialect == "postgresql"
-    if !postgres && dialect != "mysql" && dialect != "sqlite" { fail Error.Usage("unknown migration dialect $dialect") }
-    if url.is_empty() { fail Error.Usage("migration database URL must not be empty") }
+pub fn run(action: str, target: Target, directory: str, options: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let postgres = target.dialect == "postgres" || target.dialect == "postgresql"
+    check_target(target)?
     let raw = if options.is_empty() { "{}" } else { options.clone() }
+    check_options(action, raw)?
     let opts = std.json.decode<Options>(raw) catch { e => fail Error.Usage("invalid migration options: ${std.text.show(e)}") }
     let lock = validate(action, opts)?
-    let files = discover(directory, dialect == "mysql")?
-    if dialect == "mysql" {
+    let files = discover(directory, target.dialect == "mysql")?
+    if target.dialect == "mysql" {
         if opts.transactional == .Some(true) { fail Error.Usage("MySQL migrations cannot guarantee transactional DDL") }
         let started = std.sys.Clock.now()
-        let conn = open(url, false, false, true)?
+        let conn = open(target.url, false, false, true)?
         defer { close(move conn) }
         configure(mut conn, lock)?
         if action == "status" { return std.json.encode(report_status(mut conn, files, "")?) }
         advisory_lock(mut conn, lock)?
-        return dispatch(mut conn, action, url, directory, files, opts, lock, started)?
+        return dispatch(mut conn, action, target.url, directory, files, opts, lock, started)?
     }
-    let database = if postgres { url.clone() } else { sqlite_url(url) }
+    let database = if postgres { target.url.clone() } else { sqlite_url(target.url) }
     run_live(action, postgres, database, directory, files, opts, lock)?
 }

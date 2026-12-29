@@ -59,7 +59,7 @@ priv fn regression_budget() -> str {
 
 priv fn budget_report(gates: std.json.Value, per_round: u64, timings: Vec<u64>, workload: str,
                       opts: Options) -> std.json.Value fails { AnalysisError } {
-    let records = round_grid(per_round, timings, workload.clone())
+    let records = round_grid(per_round, timings, workload)
     analyze(records, fixture_manifest(timings.len(), workload), fixture_gates(gates, workload), opts)?
 }
 
@@ -78,7 +78,7 @@ priv fn slow_tail() -> Vec<u64> {
 
 test "a tail the global contract rejects passes under that workload's own budget" {
     let gates = budget_gates()?
-    let plain = budget_report(gates.clone(), 15, slow_tail(), "select_1", Options {})?
+    let plain = budget_report(gates, 15, slow_tail(), "select_1", Options {})?
     let strict = workload_block(plain, "sql_pg_text", "select_1")
     assert field(strict, "budget") == "default"
     assert field(strict, "verdict") == "FAIL"
@@ -114,7 +114,7 @@ test "a budget naming no measured workload is reported and never applied" {
 test "rounds below the minimum leave the verdict inconclusive instead of narrow" {
     let gates = budget_gates()?
     let inside = Vec.filled(60, 100100u64)
-    let thin = budget_report(gates.clone(), 30, inside.clone(), "select_1", Options {})?
+    let thin = budget_report(gates, 30, inside, "select_1", Options {})?
     let block = workload_block(thin, "sql_pg_text", "select_1")
     assert count(get(block, "cells"), "paired") == 60
     assert count(get(block, "cells"), "rounds") == 2
@@ -134,7 +134,7 @@ test "only rounds with usable pairs count toward the minimum" {
     for i in 0..lost.len() {
         if lost[i].round < 2 && lost[i].arm == "sql_pg_text" { lost[i].ok = false }
     }
-    let four = analyze(lost.clone(), fixture_manifest(60), fixture_gates(gates.clone()), Options {})?
+    let four = analyze(lost.clone(), fixture_manifest(60), fixture_gates(gates), Options {})?
     let block = workload_block(four, "sql_pg_text", "select_1")
     assert count(get(block, "cells"), "paired") == 40
     assert count(get(block, "cells"), "rounds") == 4
@@ -161,26 +161,26 @@ test "budgets override, disable with null and inherit whatever they omit" {
     let base = parse("""
     {"p50_overhead_pct_max": 0.5, "p95_overhead_pct_max": 1.0, "throughput_ratio_min": 0.99}
     """, "limits")?
-    assert budget_key(budgets.clone(), "w") == "w"
-    assert budget_key(budgets.clone(), "elsewhere") == "default"
-    let own = budget_section(budgets.clone(), base.clone(), "limits", "w")
+    assert budget_key(budgets, "w") == "w"
+    assert budget_key(budgets, "elsewhere") == "default"
+    let own = budget_section(budgets, base, "limits", "w")
     assert number(own, "p95_overhead_pct_max") == 3.0
     assert number(own, "throughput_ratio_min").is_nan()
     assert number(own, "p50_overhead_pct_max") == 0.5
-    assert count(budget_section(budgets.clone(), base.clone(), "inconclusive", "w"), "min_rounds") == 9
-    assert number(budget_section(budgets.clone(), base.clone(), "regression", "w"), "p50_delta_pp_max").is_nan()
-    let inherited = budget_section(budgets.clone(), base.clone(), "limits", "elsewhere")
+    assert count(budget_section(budgets, base, "inconclusive", "w"), "min_rounds") == 9
+    assert number(budget_section(budgets, base, "regression", "w"), "p50_delta_pp_max").is_nan()
+    let inherited = budget_section(budgets, base, "limits", "elsewhere")
     assert number(inherited, "p50_overhead_pct_max") == 7.0
     assert number(inherited, "p95_overhead_pct_max") == 1.0
-    assert count(budget_section(budgets.clone(), base.clone(), "inconclusive", "w"), "min_cells") == 0
+    assert count(budget_section(budgets, base, "inconclusive", "w"), "min_cells") == 0
     assert number(budget_section(.Null, base, "limits", "w"), "p95_overhead_pct_max") == 1.0
 }
 
 test "regression budgets apply to the workload they name" {
     let gates = budget_gates()?
-    let clean = budget_report(gates.clone(), 15, Vec.filled(60, 100100u64), "select_1", Options {})?
-    let slow = budget_report(gates.clone(), 15, Vec.filled(60, 103000u64), "select_1", Options {})?
-    let strict = compare(slow.clone(), clean.clone(), gates.clone())
+    let clean = budget_report(gates, 15, Vec.filled(60, 100100u64), "select_1", Options {})?
+    let slow = budget_report(gates, 15, Vec.filled(60, 103000u64), "select_1", Options {})?
+    let strict = compare(slow, clean, gates)
     assert field(strict, "verdict") == "FAIL"
     let pooled = false
     for change in items(get(strict, "changes")) {

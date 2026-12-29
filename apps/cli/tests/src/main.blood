@@ -106,8 +106,22 @@ fn dispatch(p: Project) needs { std.sys.Process } fails { std.sys.IoError, Misma
     }
     let version = text_run(p, 0, ["--version"])?
     expect(!version.stdout.trim().is_empty(), "version output is empty")?
+    let _ = json_run(p, 2, [])?
+    let choice = json_run(p, 2, ["drift", "--against", "shapshot"])?
+    expect(choice.get("command")?.as_str() == .Some("drift"), "lost command in parse error")?
+    expect(choice.get("hint")?.as_str() == .Some("Did you mean snapshot?"), "missing value suggestion")?
+    let formats = text_run(p, 0, ["export", "--help"])?
+    expect(formats.stdout.contains("sql snapshot json markdown all"), "missing export choices")?
+    let _ = json_run(p, 2, ["export", "--format", "shapshot", "--format", "sql"])?
+    let info = json_run(p, 0, ["drift", "--help"])?
+    expect(info.get("help")?.encode().contains("snapshot schema replay"), "JSON help omitted drift choices")?
+    let typo = json_run(p, 2, ["genearte"])?
+    expect(typo.get("hint")?.as_str() == .Some("Did you mean generate?"), "missing command suggestion")?
+    let flag = json_run(p, 2, ["generate", "--dry-runn"])?
+    expect(flag.get("hint")?.as_str() == .Some("Did you mean --dry-run?"), "missing flag suggestion")?
     let _ = text_run(p, 2, [])?
-    let _ = text_run(p, 2, ["unknown-command"])?
+    let unrelated = text_run(p, 2, ["unknown-command"])?
+    expect(unrelated.stdout.is_empty() && !unrelated.stderr.contains("Did you mean"), "unrelated command produced a guess")?
     let _ = text_run(p, 2, ["status", "--unknown-option"])?
     let _ = json_run(p, 3, ["--config", "missing.json", "check"])?
 }
@@ -122,6 +136,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.
         "SQLite bootstrap and upgrade" => lifecycle(p)?,
         "project configuration and database precedence" => configuration(p)?,
         "migration safety and rollback" => migration_safety(p)?,
+        "recovery guidance and unconfirmed retry" => recovery_guidance(p)?,
         "baseline confirmation and prefix" => baseline_safety(p)?,
         "push safety and data-preserving rename" => push_safety(p)?,
         "drift detection and filtered pull" => drift_and_pull(p)?,
@@ -140,6 +155,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.
         "SQLite rebuild preserves allocated ids" => allocated_ids(p)?,
         "SQLite rebuild preserves cascading rows" => cascade_rebuild(p)?,
         "project document validation and plan gates" => document_validation(p)?,
+        "rename candidates stay advisory in previews" => rename_preview(p)?,
         _ => fail Mismatch { detail: "unknown suite $name" },
     }
 }
@@ -155,6 +171,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, Mismatch } {
             "SQLite bootstrap and upgrade",
             "project configuration and database precedence",
             "migration safety and rollback",
+            "recovery guidance and unconfirmed retry",
             "baseline confirmation and prefix",
             "push safety and data-preserving rename",
             "drift detection and filtered pull",
@@ -173,6 +190,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, Mismatch } {
             "SQLite rebuild preserves allocated ids",
             "SQLite rebuild preserves cascading rows",
             "project document validation and plan gates",
+            "rename candidates stay advisory in previews",
         ] {
             let problem: str = try {
                 run_suite(binary, name)?

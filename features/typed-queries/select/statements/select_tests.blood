@@ -212,3 +212,203 @@ test "sqlite nests limited set operands and rejects unsupported ALL variants" {
     let invalid = try left.set_op(.Except, true, right).render(.Sqlite)
     assert invalid.is_err()
 }
+
+// `Select.render_typed`: the row shape, one `Column` per select-list slot, and the row-plan check that
+// `Select.render` drops at the SQL string.
+
+test "a typed statement keeps the row shape and reports every slot" {
+    let q = Select.new(row3(
+        column<i64>("id"),
+        column<str>("users.name").aliased("author"),
+        column<i64>("deleted_id").nulled()
+    )).from_table("notes").limit(2)
+    let typed = q.render_typed(.Postgres)?
+    assert typed.columns == [
+        Column { index: 0, name: .Some("id") },
+        Column { index: 1, alias: .Some("author"), name: .Some("author") },
+        Column { index: 2, name: .Some("deleted_id"), nullability: .Nullable }
+    ]
+    assert typed.stmt.sql == r#"SELECT "id", "users"."name" AS "author", "deleted_id" FROM "notes" LIMIT 2"#
+    assert typed.into_statement() == q.render(.Postgres)?
+}
+
+test "aggregates report their nullability into the plan" {
+    let typed = Select.new(row3(count_star(), sum(column<i64>("amount")), count(column<i64>("id"))))
+        .from_table("runs")
+        .render_typed(.Sqlite)?
+    assert typed.columns == [
+        Column { index: 0 },
+        Column { index: 1, nullability: .Nullable },
+        Column { index: 2 }
+    ]
+    assert typed.matches(row3(count_star(), sum(column<i64>("amount")), count(column<i64>("id"))))
+}
+
+test "a plan naming a slot the query never nulled does not match" {
+    let typed = Select.new(row2(column<i64>("id"), column<str>("detail").nulled()))
+        .from_table("notes")
+        .render_typed(.Postgres)?
+    // The same row shape, with a slot claiming a value the select list does not promise. Only the
+    // unchecked builders can pair a type with another slot's nullability: `row1` … `row12` infer the
+    // type from `nulled`, so the reverse claim is refused while compiling instead.
+    let claim: Projections<(i64, Option<str>)> = row2(
+        column<i64>("id"),
+        as_projection<Option<str>>(Slot { expr: Fragment.ident("detail") })
+    )
+    assert !typed.matches(claim)
+    let honest: Projections<(i64, Option<str>)> = row2(
+        column<i64>("id"),
+        as_projection<Option<str>>(Slot { expr: Fragment.ident("detail"), nullability: .Nullable })
+    )
+    assert typed.matches(honest)
+}
+
+test "a star is one slot standing for a width no plan can name" {
+    let typed = Select.new(row1(column<i64>("id")))
+        .from_table("notes")
+        .star(.Some("notes"))
+        .render_typed(.Postgres)?
+    assert typed.stmt.sql == r#"SELECT "id", "notes".* FROM "notes""#
+    assert typed.columns == [
+        Column { index: 0, name: .Some("id") },
+        Column { index: 1, wildcard: true }
+    ]
+    let unknown = Select.dynamic<i64>([]).from_table("notes").star(.None).render_typed(.Postgres)?
+    assert !unknown.matches(row1(column<i64>("id")))
+}
+
+test "an asserted row shape reports the slots it was handed" {
+    let wide: Select<(i64, Option<str>)> = Select.dynamic<(i64, Option<str>)>([
+        Slot { expr: Fragment.ident("id") },
+        Slot { expr: Fragment.ident("detail"), nullability: .Nullable }
+    ]).from_table("notes")
+    assert wide.render_typed(.Postgres)?.columns == [
+        Column { index: 0, name: .Some("id") },
+        Column { index: 1, name: .Some("detail"), nullability: .Nullable }
+    ]
+    let plan = row2(column<i64>("id"), column<str>("detail").nulled())
+    assert wide.render_typed(.Postgres)?.matches(plan)
+    // The shape the caller asserted is two columns wide; the select list assembled for it is one.
+    let short: Select<(i64, Option<str>)> = Select.dynamic<(i64, Option<str>)>([Slot { expr: Fragment.ident("id") }])
+        .from_table("notes")
+    assert !short.render_typed(.Postgres)?.matches(plan)
+}
+
+// The names half of the check: two columns of one type written in the other order is the mistake no
+// row shape reports, because the tuple reads the same either way.
+
+test "a plan reading two same-typed columns in the other order does not match" {
+    let typed = Select.new(row2(column<str>("email"), column<str>("name")))
+        .from_table("users")
+        .render_typed(.Postgres)?
+    // Same width, same nullability, and the same `Projections<(str, str)>` the statement carries: only
+    // the names say which column the decoder means to read at each position.
+    let swapped = row2(column<str>("name"), column<str>("email"))
+    assert !typed.matches(swapped)
+    assert typed.mismatch(swapped) == .Some(Mismatch.Name {
+        at: 0,
+        want: .Some("name"),
+        got: .Some("email")
+    })
+    typed.assert_matches(row2(column<str>("email"), column<str>("name")))?
+}
+
+test "an aliased column answers under its alias, not its table column" {
+    let q = Select.new(row3(
+        qualified<i64>("u", "id").aliased("id"),
+        column<str>("u.email").aliased("address"),
+        column<str>("t.title").aliased("title").nulled()
+    ))
+        .from_aliased("users", "u")
+        .join(.Left, Source.aliased("posts", "t"), .Some(equal(qualified<i64>("u", "id"), qualified<i64>("t", "user_id"))))
+    let typed = q.render_typed(.Postgres)?
+    assert typed.stmt.sql ==
+        r#"SELECT "u"."id" AS "id", "u"."email" AS "address", "t"."title" AS "title" FROM "users" AS "u" LEFT JOIN "posts" AS "t" ON "u"."id" = "t"."user_id""#
+    // Every slot here carries an `AS`, so each answers under exactly that name, and the join's
+    // unmatched side is the one position a plan may read as `Option`.
+    for column in typed.columns {
+        assert column.name == column.alias
+    }
+    assert typed.columns[0].nullability is .NotNull
+    assert typed.columns[2].nullability is .Nullable
+    typed.assert_matches(row3(
+        qualified<i64>("u", "id").aliased("id"),
+        column<str>("u.email").aliased("address"),
+        column<str>("t.title").aliased("title").nulled()
+    ))?
+    // Reading an aliased column by its table column asks for a name this reply does not carry.
+    assert typed.mismatch(row3(
+        qualified<i64>("u", "id").aliased("id"),
+        column<str>("u.email"),
+        column<str>("t.title").aliased("title").nulled()
+    )) == .Some(Mismatch.Name { at: 1, want: .Some("email"), got: .Some("address") })
+}
+
+test "a name only the database knows cannot be contradicted" {
+    let counted = Select.new(row1(count_star())).from_table("runs").render_typed(.Postgres)?
+    // A bare aggregate is named by the dialect, so neither side claims a name and the check stays
+    // inside width and nullability.
+    counted.assert_matches(row1(as_projection<i64>(Slot { expr: Fragment.sql("COUNT(*)") })))?
+    let named = Select.new(row1(count_star().aliased("n"))).from_table("runs").render_typed(.Postgres)?
+    assert named.columns == [Column { index: 0, alias: .Some("n"), name: .Some("n") }]
+    assert named.mismatch(row1(expr<i64>(Fragment.sql("COUNT(*)")))) == .None
+    // A dotted path answers under its last part, which is what every dialect reports for it.
+    let plain = Select.new(row1(column<str>("public.users.name"))).from_table("users").render_typed(.Postgres)?
+    assert plain.columns == [Column { index: 0, name: .Some("name") }]
+    assert plain.mismatch(row1(column<str>("users.name"))) == .None
+}
+
+test "a mismatch names its position, and a wildcard ends the check" {
+    // `Select.dynamic` is the route that pairs one slot's nullability with another's type, so this is
+    // where a plan can disagree with the query it is checked against instead of failing to compile.
+    let nullable: Select<(i64, str)> = Select.dynamic<(i64, str)>([
+        column<i64>("id").slot.clone(),
+        column<str>("detail").nulled().slot
+    ]).from_table("notes")
+    let typed = nullable.render_typed(.Postgres)?
+    assert typed.mismatch(row2(column<i64>("id"), column<str>("detail"))) ==
+        .Some(Mismatch.Nullability { at: 1, want: .NotNull, got: .Nullable })
+    let narrower: Select<(i64, str, i64)> = Select.dynamic<(i64, str, i64)>([
+        column<i64>("id").slot.clone(),
+        column<str>("detail").slot
+    ]).from_table("notes")
+    let plan = row3(column<i64>("id"), column<str>("detail"), column<i64>("extra"))
+    assert narrower.render_typed(.Postgres)?.mismatch(plan) == .Some(Mismatch.Width { want: 3, got: 2 })
+    // A star expands to a width no plan can name, from either side of the comparison.
+    let star: Projections<i64> = Projections<i64> { slots: [Slot { expr: Fragment.sql("*"), wildcard: true }] }
+    let one = Select.new(row1(column<i64>("id"))).from_table("notes").render_typed(.Postgres)?
+    assert one.mismatch(star) == .Some(Mismatch.Wildcard { at: 0 })
+    let wide: Select<i64> = Select.dynamic<i64>([Slot { expr: Fragment.sql("*"), wildcard: true }])
+        .from_table("notes")
+    assert wide.render_typed(.Postgres)?.mismatch(row1(column<i64>("id"))) ==
+        .Some(Mismatch.Wildcard { at: 0 })
+}
+
+test "a query that cannot render has no typed statement" {
+    assert typed_failure(Select.dynamic<i64>([]), .Postgres) == .Some(Error.EmptySelectList)
+    let bad = Select.new(row1(column<i64>(r#"notes" --"#))).from_table("notes")
+    assert typed_failure(bad, .Postgres) == .Some(Error.BadIdentifier { name: r#"notes" --"# })
+}
+
+/// Render typed, and report the error instead of the statement.
+priv fn typed_failure<Row>(s: Select<Row>, dialect: Dialect) -> Option<Error> {
+    try {
+        s.render_typed(dialect)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+// The half of `matches` no test here can hold: a mismatched nullable field is refused while compiling,
+// so it cannot appear as a case. Staged for a compile-failure check — the route `tests/scripts/
+// negative.sh` takes for a mistyped bind — it refuses with a type error instead of reaching `matches`:
+//
+//     let typed = Select.new(row2(column<i64>("id"), column<str>("detail").nulled()))
+//         .from_table("notes")
+//         .render_typed(.Postgres)?
+//     typed.matches(row2(column<i64>("id"), column<str>("detail")))
+//
+// expect: type_mismatch — `Projections<(i64, str)>` is not the `Projections<(i64, Option<str>)>` the
+// statement's row shape asks for. Dropping `.nulled()` from the query instead of from the plan refuses
+// the same way, from the other side.

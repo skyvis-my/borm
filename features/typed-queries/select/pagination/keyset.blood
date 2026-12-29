@@ -9,6 +9,9 @@ pub struct SeekKey {
     /// — so a `NULL` cursor value for this key is refused. Naming a position makes the key
     /// `NULL`-safe: the `ORDER BY` carries the clause and `Bind.Null` may stand for this key.
     pub nulls: Option<NullsOrder> = .None
+    /// The name a `SeekCursor` addresses this key by. Rendering ignores it: naming a key changes how a
+    /// cursor value finds its column, not the SQL.
+    pub name: Option<str> = .None
 }
 
 /// Order ascending, and seek past values below the cursor.
@@ -31,6 +34,11 @@ pub fn SeekKey.nulls(move k: SeekKey, n: NullsOrder) -> SeekKey {
     SeekKey { nulls: .Some(n), ..k }
 }
 
+/// Name this key, which is what lets a `SeekCursor` carry its value by name instead of by position.
+pub fn SeekKey.named(move k: SeekKey, name: str) -> SeekKey {
+    SeekKey { name: .Some(name.clone()), ..k }
+}
+
 /// Keyset, or "seek", pagination: the page after `cursor`, ordered by `keys`.
 ///
 /// An empty `cursor` is the first page: the ordering and the limit are applied, and no comparison
@@ -50,6 +58,10 @@ pub fn SeekKey.nulls(move k: SeekKey, n: NullsOrder) -> SeekKey {
 ///
 /// Repeated keyset pages neither skip nor repeat rows the way `OFFSET` does when rows appear ahead
 /// of the cursor, and each comparison stays index-friendly.
+///
+/// `cursor` is positional: value `i` belongs to key `i`, so two values of the same type can be swapped
+/// without anything here noticing. `Select.seek_named` takes the same page with a cursor that labels each
+/// value with its key's name.
 pub fn Select.seek<Row>(
     move s: Select<Row>,
     keys: Vec<SeekKey>,
@@ -73,6 +85,76 @@ pub fn Select.seek<Row>(
     }
     s.query.limit = .Some(page_size)
     s
+}
+
+/// A keyset cursor that labels each value with the name of its key, so the order values are supplied in
+/// never reaches the SQL.
+///
+/// Built from `SeekCursor.new` with one `set` per name. `Select.seek_named` reads the values off in key
+/// order: a label no key carries, a key left unlabelled, two keys with one label, and a label with no
+/// value all fail instead of seeking from the wrong column.
+@derive(Eq, Show)
+pub struct SeekCursor {
+    priv values: Map<str, Bind> = Map.new()
+}
+
+/// A cursor with no values, which is the first page.
+pub fn SeekCursor.new() -> SeekCursor {
+    SeekCursor {}
+}
+
+/// The cursor value standing for the key named `name`. Setting a name twice replaces its value.
+pub fn SeekCursor.set(move c: SeekCursor, name: str, move value: Bind) -> SeekCursor {
+    c.values.insert(name.clone(), value)
+    c
+}
+
+/// How many values this cursor carries.
+pub fn SeekCursor.len(c: SeekCursor) -> u64 {
+    c.values.len()
+}
+
+/// Keyset, or "seek", pagination addressed by key name: the page after `cursor`, ordered by `keys`.
+///
+/// Every rule of `Select.seek` applies to the ordering, the limit, the `NULLS` handling and the refusals,
+/// and the rendered statement is the same one `Select.seek` produces for the equivalent positional cursor.
+/// What changes is how cursor values find their keys: each key is named with `SeekKey.named`, and the
+/// cursor is read in key order, so the order its values were set in cannot shift one value onto another
+/// key.
+///
+/// Every key must be named and no two keys may share a name, on the first page as on any other. An empty
+/// cursor is the first page; one that carries values supplies exactly one per key, and a name no key
+/// carries is refused.
+pub fn Select.seek_named<Row>(
+    move s: Select<Row>,
+    keys: Vec<SeekKey>,
+    cursor: SeekCursor,
+    page_size: u64
+) -> Select<Row> fails { Error } {
+    if keys.is_empty() { fail Error.MissingSeekKeys }
+    let ordered = seek_cursor_values(keys, cursor)?
+    s.seek(keys, ordered, page_size)?
+}
+
+/// `cursor` as one value per key, in the order of `keys`.
+priv fn seek_cursor_values(keys: Vec<SeekKey>, cursor: SeekCursor) -> Vec<Bind> fails { Error } {
+    let first_page = cursor.values.is_empty()
+    let ordered: Vec<Bind> = []
+    let named: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let .Some(name) = keys[i].name else { fail Error.UnnamedSeekKey { index: i } }
+        if named.contains_str(name) { fail Error.DuplicateSeekKey { name: name.clone() } }
+        named.insert_str_view(name)
+        if first_page { continue }
+        let .Some(value) = cursor.values.get_cloned_str(name) else {
+            fail Error.MissingCursorValue { name: name.clone() }
+        }
+        ordered.push(value)
+    }
+    if !first_page && keys.len() != cursor.values.len() {
+        fail Error.CursorLengthMismatch { keys: keys.len(), values: cursor.values.len() }
+    }
+    ordered
 }
 
 priv fn seek_predicate(keys: Vec<SeekKey>, cursor: Vec<Bind>) -> Fragment {

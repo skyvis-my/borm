@@ -4,6 +4,22 @@
 on the native PostgreSQL driver. It does not import Bloodline or require
 a running SkyConnect application.
 
+## PostgreSQL tenant policy
+
+In a migration transaction, execute the SQL returned by
+`tenant_policy_sql("public", "orders", "tenant_id")` for each table with a text
+tenant key. This enables and forces row-level security. The restrictive policy
+checks existing rows and new values for every role subject to RLS. A missing or
+empty transaction setting matches no rows. Duplicate installation raises an error.
+Grant table privileges and define a permissive policy for each intended role
+separately. Without a permissive policy PostgreSQL denies access.
+
+Use an unprivileged runtime role without superuser or BYPASSRLS privileges.
+The host must control the identity and session settings. A caller allowed to
+execute arbitrary SQL can change a custom setting. Keep migration privileges
+and role changes outside request code. `make host-check` exercises unfiltered
+reads, updates, deletes, inserts, failed tenant changes and rollback.
+
 ## Request lifecycle
 
 1. Build a `RequestScope` with named tenant, workspace, actor,
@@ -24,7 +40,11 @@ Application-side tenant checks complement a database policy. The example
 creates a transaction-local test role and a table with row-level security
 inside a disposable cluster. It verifies that the restricted role sees
 only its own tenant even when a query requests another tenant explicitly.
-Applications must provision their own roles and policies.
+Applications must provision their own roles and policies. The
+application-side counterpart is `borm`'s typed scope: bind a `Tenant` from
+this request's tenant, take `Policy.visible` for the rows the request may
+touch, and hand the one `Scope` to the read, the write and each eager level.
+See the [scope guide](../../typed-queries/borm/scope/README.md).
 
 ## SQL contract
 

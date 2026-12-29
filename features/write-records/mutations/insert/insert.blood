@@ -19,6 +19,23 @@ pub enum ConflictTarget {
     Any
     /// `("a", "b")` — the unique index or constraint inferred from these columns.
     Columns(Vec<str>)
+    /// `(expr, ...)` written as `((lower("email")), (coalesce("nick", "email")))` — the arbiter is an index
+    /// expression rather than a column list, optionally narrowed to a partial index by `predicate`.
+    /// PostgreSQL and SQLite wrap an index expression in its own parentheses inside the target list, which
+    /// is what `write_target` adds; each entry here is the bare expression.
+    ///
+    /// A server infers the index by comparing this text to the index definition, so an entry is constant
+    /// SQL over the stored row rather than a value: a `$` or `?` in it is refused (`RawPlaceholder`)
+    /// like any other raw fragment, and it contributes no binds. Redundant parentheses drop out of that
+    /// comparison, so an entry that is only a column name still infers that column's ordinary unique index —
+    /// name it in `Columns` instead, which is the one shape `check_conflict_keys` can scan for two rows
+    /// reaching one stored row. An entry no index matches is refused by the server rather than here.
+    ///
+    /// A server infers the index by comparing this text to the index definition, so an entry is constant
+    /// SQL over the stored row rather than a value: a `$` or `?` in it is refused (`RawPlaceholder`)
+    /// like any other raw fragment, and it contributes no binds. Because the arbiter is not a column
+    /// list, `check_conflict_keys` cannot prove two rows collide through it — see that function.
+    Expressions { exprs: Vec<str>, predicate: Option<str> }
     /// `ON CONSTRAINT name` — PostgreSQL only.
     Constraint(str)
 }
@@ -182,7 +199,9 @@ priv fn check_insert(i: Insert, d: Dialect) fails { BuildError } {
 ///
 /// Only a collision the builder can prove is reported. An arbiter column the row list does not bind takes
 /// a server-side default, and an `ON CONSTRAINT` arbiter names a constraint whose columns this builder
-/// never sees, so neither is compared at all. A `.Null` is left out too: the `NULLS DISTINCT` default
+/// never sees, so neither is compared at all. Neither is an `Expressions` arbiter: it is compared to an
+/// index definition rather than to these rows, and the server reports the collision for the batches a
+/// bare-column expression still infers. A `.Null` is left out too: the `NULLS DISTINCT` default
 /// makes those rows ordinary insertions rather than collisions. Values are then compared as bound, with no
 /// folding, because `Table` records neither collations nor index definitions — a `Text` pair that differs
 /// in case, a `Decimal` pair that a numeric scale collapses, or two rows a partial index keeps apart all
@@ -271,6 +290,22 @@ priv fn check_target(target: ConflictTarget, t: Table, d: Dialect) fails { Build
                 check_column(t, c)?
             }
         }
+        // Each entry is checked the way a raw fragment is checked everywhere else in the package: no
+        // placeholder, not empty. The column names inside it are deliberately not resolved — the server
+        // infers the index by comparing the text with the index definition, and an expression index may
+        // name a column this table does not declare, or a cast of one.
+        .Expressions { exprs, predicate } => {
+            if !d.supports(.ConflictExpression) { fail .Unsupported { dialect: d, feature: .ConflictExpression } }
+            if exprs.len() == 0 { fail .NoColumns }
+            for e in exprs {
+                if e.len() == 0 { fail .EmptyIdent }
+                check_raw(e)?
+            }
+            if predicate is .Some(text) {
+                if text.len() == 0 { fail .EmptyIdent }
+                check_raw(text)?
+            }
+        }
         .Constraint(name) => {
             if !d.supports(.OnConstraint) { fail .Unsupported { dialect: d, feature: .OnConstraint } }
             if name.len() == 0 { fail .EmptyIdent }
@@ -355,6 +390,24 @@ priv fn write_target(mut sql: str, d: Dialect, target: ConflictTarget) fails { B
             sql.push(" (")
             push_idents(mut sql, d, cols)?
             sql.push(")")
+        }
+        // An index expression carries its own parentheses, so a bare entry `lower("email")` is written
+        // `((lower("email")))`: the outer pair is the target list, the inner pair the expression.
+        .Expressions { exprs, predicate } => {
+            sql.push(" (")
+            let first: bool = true
+            for e in exprs {
+                if !first { sql.push(", ") }
+                first = false
+                sql.push("(")
+                sql.push(e)
+                sql.push(")")
+            }
+            sql.push(")")
+            if predicate is .Some(text) {
+                sql.push(" WHERE ")
+                sql.push(text)
+            }
         }
         .Constraint(name) => {
             sql.push(" ON CONSTRAINT ")

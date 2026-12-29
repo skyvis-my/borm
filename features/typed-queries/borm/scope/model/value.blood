@@ -1,0 +1,75 @@
+namespace borm
+
+/// One value a scope condition binds.
+///
+/// The set is the intersection of what the SELECT, write and relation builders each accept as a
+/// parameter, so one `Value` reaches all three without changing shape or being dropped. The layers
+/// carry more than this (an unsigned integer, `JSON`, a `DECIMAL` literal); a scope condition that
+/// needs one stays in that layer's own builder instead of widening the shared set.
+///
+/// There is no null variant. `column = NULL` matches no row and `column <> NULL` matches no row
+/// either, so a scope that could hold one would answer "nothing visible" for a caller who meant "no
+/// restriction" or the reverse. A null test is `Cond.is_null` or `Cond.is_not_null` instead, which
+/// spells `IS [NOT] NULL` in every layer.
+@derive(Eq, Show)
+pub enum Value {
+    Text(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Bytes(Vec<u8>)
+}
+
+pub fn Value.text(move s: str) -> Value { Value.Text(s) }
+
+pub fn Value.int(n: i64) -> Value { Value.Int(n) }
+
+pub fn Value.real(f: f64) -> Value { Value.Float(f) }
+
+pub fn Value.flag(b: bool) -> Value { Value.Bool(b) }
+
+pub fn Value.bytes(move b: Vec<u8>) -> Value { Value.Bytes(b) }
+
+/// The parameter for the same value in a `bf_select` fragment.
+pub fn Value.to_bind(v: Value) -> bf_select.Bind {
+    match v {
+        .Text(s) => bf_select.Bind.Text(s.clone())
+        .Int(n) => bf_select.Bind.I64(n)
+        .Float(f) => bf_select.Bind.F64(f)
+        .Bool(b) => bf_select.Bind.Bool(b)
+        .Bytes(b) => bf_select.Bind.Bytes(b.clone())
+    }
+}
+
+/// The parameter for the same value in a write statement.
+pub fn Value.to_write(v: Value) -> bf_mutations.Value {
+    match v {
+        .Text(s) => bf_mutations.Value.Text(s.clone())
+        .Int(n) => bf_mutations.Value.Int(n)
+        .Float(f) => bf_mutations.Value.Float(f)
+        .Bool(b) => bf_mutations.Value.Bool(b)
+        .Bytes(b) => bf_mutations.Value.Blob(b.clone())
+    }
+}
+
+/// The parameter for the same value in an eager relation read.
+pub fn Value.to_relation(v: Value) -> bf_relations.Value {
+    match v {
+        .Text(s) => bf_relations.Value.text(s.clone())
+        .Int(n) => bf_relations.Value.int(n)
+        .Float(f) => bf_relations.Value.float(f)
+        .Bool(b) => bf_relations.Value.bool(b)
+        .Bytes(b) => bf_relations.Value.Bytes { value: b.clone() }
+    }
+}
+
+/// A short label for diagnostics; never SQL.
+pub fn Value.kind_name(v: Value) -> str {
+    match v {
+        .Text(_) => "text",
+        .Int(_) => "int",
+        .Float(_) => "float",
+        .Bool(_) => "bool",
+        .Bytes(_) => "bytes",
+    }
+}

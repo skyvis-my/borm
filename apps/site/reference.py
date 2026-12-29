@@ -36,7 +36,7 @@ groups = {
     },
     "Testing and evidence": {
         "compatibility": ("Compatibility matrix", "docs/development/compatibility.md"),
-        "fixtures": ("Test fixtures", "testing/README.md"),
+        "fixtures": ("Test fixtures", "tests/support/README.md"),
         "checks": ("Local verification", "docs/development/verification.md"),
         "certification": ("Dialect certification", "docs/development/local-certification.md"),
         "performance": ("Performance results", "docs/performance.md"),
@@ -75,7 +75,7 @@ def render(path, route, title):
                   lambda m: '<div class="sample"><div class="cap">' + (m[1] or "Text") +
                   '<button class="copy">Copy</button></div><pre><code>', html)
     html = html.replace("</code></pre>", "</code></pre></div>")
-    return (f'<article class="reference" id="{route}" hidden><h1>{title}</h1>{html}'
+    return (f'<article class="reference" id="{route}"><h1>{title}</h1>{html}'
             f'<a class="source-link" href="{repo}{path}">View source on GitHub ↗</a></article>')
 
 

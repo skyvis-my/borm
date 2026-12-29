@@ -66,6 +66,9 @@ unmatched source with its confidence, ambiguity and alternatives. A table score 
 name similarity, column overlap, compatible types and its primary key. Column scores
 use names, types, nullability and position. Pass the JSON string `"\"auto\""` to
 apply only unambiguous suggestions at or above the confidence threshold of 0.75.
+`borm plan` and `borm generate --dry-run` call it with an empty rename map and report
+the candidates under `renameSuggestions`; the CLI has no `auto` input, so a suggestion
+is applied only by the pairs named with `--rename` or `--renames`.
 
 ## Execution order and safety
 

@@ -42,6 +42,33 @@ test "table references are quoted and stay static" {
     assert !e.is_dynamic()
 }
 
+/// `n` lowercase letters, for the alias length boundary shared with `bf_select`.
+priv fn alias_letters(n: u64) -> str {
+    let s: str = ""
+    for _ in 0u64..n {
+        std.text.push_byte(mut s, 'a')
+    }
+    s
+}
+
+test "an alias stops where the sql identifier limit stops" {
+    let at = alias_letters(sql.MAX_IDENT_LEN)
+    let over = alias_letters(sql.MAX_IDENT_LEN + 1u64)
+    assert (try column("a")?.aliased(at)).is_ok()
+    match (try column("a")?.aliased(over)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.InvalidIdentifier,
+    }
+    // `"orders" AS "<128 bytes>"` is 142 bytes, so the whole name is kept, not truncated.
+    let kept = table_alias(Ident.of("orders")?, Ident.of(at)?)
+    assert kept.render(Dialect.Postgres)?.sql.len() == sql.MAX_IDENT_LEN + 14u64
+    match (try Ident.of(over)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == Error.InvalidIdentifier,
+    }
+    assert (try Ident.qualified(["users", over])).is_err()
+}
+
 test "a bad table name fails at the call" {
     assert (try table_ref("users; DROP TABLE x")).is_err()
     assert (try table_ref_qualified(["main", ""])).is_err()

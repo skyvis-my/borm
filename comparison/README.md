@@ -63,6 +63,11 @@ blood build compare_pg.parity.main --release -o build/compare-parity
 ./build/compare-parity --gate
 ```
 
+For a larger independent run, set `BLOCKS` in [stats.blood](analysis/stats.blood)
+to 800 before running `make parity-pg`. Keep each run’s output separate.
+Restore 200 before replaying the archived samples. The runner and report
+use the same block count. Only p95 determines the exit status.
+
 The original raw pg client alone varied substantially between processes.
 For example, PostgreSQL 19 branch join p95 spanned 36.792–59.791 µs over
 12 raw trials. The median absolute change between consecutive raw p95s

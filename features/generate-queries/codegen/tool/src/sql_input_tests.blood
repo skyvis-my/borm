@@ -1,0 +1,191 @@
+namespace bf_gen
+
+priv fn sql_document(text: str) -> Input {
+    Input { source: Source { path: "people.queries.sql", text: text.clone() }, root: .Null, sql: true }
+}
+
+priv fn load_sql(text: str, mut diags: Diagnostics) -> Vec<Query> {
+    read_sql_queries(sql_document(text), mut diags)
+}
+
+test "an annotated .sql file generates the same group a JSON query list would" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/people.json", r#"[{"name":"people","columns":["id bigint","bio text null","score double precision"]}]"#)?
+        std.sys.write_text("/people.sql", r#"
+-- @query person_by_id
+-- @param id:bigint
+SELECT id, bio FROM people WHERE id = $1;
+
+-- @query best_scores
+-- @note max(score) has no schema type to read
+-- @param 1 floor:double precision
+-- @param 2 capped:integer
+-- @column best:double precision null
+SELECT id, max(score) AS best FROM people WHERE score > $1 AND id < $2 GROUP BY id;
+"#)?
+        assert run(["generate", "--group", "people", "--tables", "/people.json", "--queries", "/people.sql", "--out", "/out", "--quiet"]) == 0
+        let by_id = std.sys.Fs.read_text("/out/q_person_by_id.blood")?
+        assert by_id.contains("pub fn bind_person_by_id(mut out: borm_codegen.Params, id: i64)")
+        assert by_id.contains("pub bio: Option<str>")
+        assert by_id.contains("// Inputs: /people.sql#person_by_id")
+        let best = std.sys.Fs.read_text("/out/q_best_scores.blood")?
+        assert best.contains("pub fn bind_best_scores(mut out: borm_codegen.Params, floor: f64, capped: i64)")
+        assert best.contains("pub best: Option<f64>")
+        assert best.contains(r#"sql: r"SELECT id, max(score) AS best FROM people WHERE score > $1 AND id < $2 GROUP BY id""#)
+        assert best.contains("logical: borm_codegen.LogicalType.DoublePrecision")
+        assert std.sys.Fs.read_text("/out/manifest.json")?.contains("/people.sql")
+        assert run(["generate", "--group", "people", "--tables", "/people.json", "--queries", "/people.sql", "--out", "/out", "--check"]) == 0
+    }
+}
+
+test "annotations carry positional slots, shorthand types and nullability" {
+    let diags = Diagnostics {}
+    let queries = load_sql(r#"
+-- @query match_people
+-- @note the loader reads this line past
+-- @param person:bigint
+-- @param bio:text null
+-- @column level:enum:app.severity
+-- @column best:double precision null
+SELECT person, bio FROM people WHERE person = $1 OR person = $2;
+"#, mut diags)
+    assert diags.errors == 0
+    assert diags.warnings == 0
+    assert queries.len() == 1
+    let query = queries[0]
+    assert query.name == "match_people"
+    assert query.sql.starts_with("SELECT person")
+    assert !query.sql.ends_with(";")
+    assert query.params.len() == 2
+    assert query.params[0].name == "person"
+    assert query.params[0].nullable.is_none()
+    assert query.params[1].name == "bio"
+    assert query.params[1].nullable == .Some(true)
+    assert query.declarations.len() == 2
+    assert query.declarations[0].logical.variant == "Text"
+    assert query.declarations[1].logical.variant == "DoublePrecision"
+    assert query.declarations[1].nullable == .Some(true)
+}
+
+test "semicolons and annotation-looking text inside SQL data stay data" {
+    let diags = Diagnostics {}
+    let queries = load_sql(r#"
+-- @query masked
+-- @param needle:text
+SELECT id FROM people WHERE bio = 'a ; and -- @query fake' AND title = $$ ; $$ /* -- @query blocked */
+OR email = $1;
+-- @query next
+SELECT id, email FROM people;
+"#, mut diags)
+    assert diags.errors == 0
+    assert queries.len() == 2
+    assert queries[0].name == "masked"
+    assert queries[0].sql.contains("'a ; and -- @query fake'")
+    assert queries[0].sql.contains("$$ ; $$")
+    assert queries[0].sql.contains("/* -- @query blocked */")
+    assert queries[0].sql.ends_with("OR email = $1")
+    assert !queries[0].sql.contains("@query next")
+    assert queries[1].name == "next"
+    assert queries[1].sql == "SELECT id, email FROM people"
+}
+
+test "a directive written after a terminating semicolon annotates the next statement" {
+    let diags = Diagnostics {}
+    let queries = load_sql("-- @query one\nSELECT id FROM people; -- @query two\nSELECT bio FROM people;\n", mut diags)
+    assert diags.errors == 0
+    assert queries.len() == 2
+    assert queries[1].name == "two"
+    assert queries[1].sql == "SELECT bio FROM people"
+}
+
+test "multi-byte SQL data keeps every annotation offset on a character boundary" {
+    let diags = Diagnostics {}
+    let queries = load_sql("-- @query café\n-- @note naïve — an em dash, on its own line\n-- @param naïve:text\nSELECT id, 'café; naïve — 日本語' AS label FROM people WHERE bio = $1;\n", mut diags)
+    assert diags.errors == 0
+    assert queries[0].name == "café"
+    assert queries[0].sql.contains("'café; naïve — 日本語'")
+    assert queries[0].params[0].name == "naïve"
+    let positioned = Diagnostics {}
+    load_sql("-- @query ok\nSELECT '日本語' AS x\n-- @paramz late\nFROM people;\n", mut positioned)
+    assert positioned.items[0].code == "annotation_inside_statement"
+    assert positioned.items[0].line == 3
+    assert positioned.items[0].column == 4
+    assert positioned.render().contains("-- @paramz late")
+}
+
+test "explicit and implicit slots fill one binder in declaration order" {
+    let diags = Diagnostics {}
+    let queries = load_sql("-- @query range\n-- @param low:bigint\n-- @param $2 high:bigint\n-- @column n:bigint\nSELECT id, count(id) AS n FROM people WHERE id BETWEEN $1 AND $2;\n", mut diags)
+    assert diags.errors == 0
+    assert queries[0].params.len() == 2
+    assert queries[0].params[0].name == "low"
+    assert queries[0].params[1].name == "high"
+    assert queries[0].declarations[0].logical.variant == "BigInt"
+}
+
+test "a .sql mistake reports the annotation's own line, column and remedy" {
+    let cases: [(str, str, u64, u64)] = [
+        ("SELECT id FROM people;\n", "statement_without_annotation", 1, 1),
+        ("-- @qery alpha\nSELECT id FROM people;\n", "unknown_annotation", 1, 4),
+        ("-- @query\nSELECT id FROM people;\n", "missing_query_name", 1, 4),
+        ("-- @query alpha\n-- @query beta\nSELECT id FROM people;\n", "duplicate_query", 2, 4),
+        ("-- @query alpha\nSELECT id FROM people;\n-- @query alpha\nSELECT bio FROM people;\n", "duplicate_query", 3, 4),
+        ("-- @query alpha\n-- @param id:bigint\n", "missing_sql", 1, 4),
+        ("-- @param id:bigint\n-- @query alpha\nSELECT id FROM people WHERE id = $1;\n", "annotation_out_of_order", 1, 4),
+        ("-- @query alpha\n-- @param 2 id:bigint\nSELECT id FROM people WHERE id = $2;\n", "param_slot_gap", 2, 4),
+        ("-- @query alpha\n-- @param 0 id:bigint\nSELECT id FROM people WHERE id = $1;\n", "zero_slot", 2, 4),
+        ("-- @query alpha\n-- @param 1 id:bigint\n-- @param 1 bio:text\nSELECT id FROM people WHERE id = $1 OR id = $1;\n", "duplicate_param", 3, 4),
+        ("-- @query alpha\n-- @param x:bigint\n-- @param x:integer\nSELECT id FROM people WHERE id = $1 AND id = $2;\n", "duplicate_param", 3, 4),
+        ("-- @query alpha\n-- @param :bigint\nSELECT id FROM people WHERE id = $1;\n", "missing_param_name", 2, 11),
+        ("-- @query alpha\n-- @param id\nSELECT id FROM people WHERE id = $1;\n", "missing_type", 2, 13),
+        ("-- @query alpha\n-- @column\nSELECT id FROM people;\n", "bad_declared_column", 2, 4),
+        ("-- @query alpha\n-- @param 2x id:bigint\nSELECT id FROM people WHERE id = $1;\n", "bad_annotation", 2, 11),
+        ("-- @query alpha\nSELECT id, -- keep\n-- @param bio:text\n  bio FROM people;\n", "annotation_inside_statement", 3, 4)
+    ]
+    for pair in cases {
+        let diags = Diagnostics {}
+        load_sql(pair.0, mut diags)
+        assert diags.errors > 0
+        let item = diags.items[0]
+        assert item.code == pair.1
+        assert item.line == pair.2
+        assert item.column == pair.3
+        assert item.file == "people.queries.sql"
+        assert !item.hint.is_empty()
+    }
+    let specific = Diagnostics {}
+    load_sql("-- @qery alpha\nSELECT id FROM people;\n", mut specific)
+    assert specific.items[0].hint == "did you mean '@query'?"
+    assert specific.render().contains(" 1 | -- @qery alpha")
+}
+
+test "a .sql file is refused as a tables input and unannotated DDL names every statement" {
+    let diags = Diagnostics {}
+    let tables = read_tables(sql_document("CREATE TABLE people (id bigint);\nCREATE TABLE dogs (owner bigint);\n"), mut diags)
+    assert tables.is_empty()
+    assert diags.errors == 1
+    assert diags.items[0].code == "sql_not_tables"
+    let queries = load_sql("CREATE TABLE people (id bigint);\nCREATE TABLE dogs (owner bigint);\n", mut diags)
+    assert queries.is_empty()
+    assert diags.errors == 3
+    assert diags.items[1].code == "statement_without_annotation"
+    assert diags.items[1].line == 1
+    assert diags.items[2].line == 2
+    assert diags.render().contains("people.queries.sql:2:1")
+}
+
+test "an empty or unbalanced .sql query input never invents a query" {
+    let blank = Diagnostics {}
+    assert load_sql("", mut blank).is_empty()
+    assert blank.errors == 0
+    let comments = Diagnostics {}
+    assert load_sql("-- just prose, no annotation\n/* and a block comment */\n\n", mut comments).is_empty()
+    assert comments.errors == 0
+    let dangling = Diagnostics {}
+    let queries = load_sql("-- @query alpha\nSELECT id FROM people;;\n-- @note trailing prose\n", mut dangling)
+    assert queries.len() == 1
+    assert queries[0].sql == "SELECT id FROM people"
+    assert dangling.errors == 1
+    assert dangling.items[0].code == "annotation_without_query"
+    assert dangling.items[0].line == 3
+}

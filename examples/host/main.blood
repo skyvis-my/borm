@@ -89,7 +89,11 @@ pub fn main() fails { bf_integration.DbError, bf_integration.OrderedError, bf_in
         let scope = bf_integration.RequestScope.checked(bf_integration.RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(2000000000) })?
         let tenancy = bf_integration.Tenancy.new("harbour-1", "bf_tenant_ro")?
         db.begin()?
-        db.script("CREATE ROLE bf_tenant_ro NOLOGIN; CREATE TABLE bf_scoped (tenant_id text, label text); INSERT INTO bf_scoped VALUES ('harbour-1','visible'),('harbour-2','hidden'); ALTER TABLE bf_scoped ENABLE ROW LEVEL SECURITY; CREATE POLICY bf_scope ON bf_scoped FOR SELECT USING (tenant_id = current_setting('app.tenant_id', true)); GRANT SELECT ON bf_scoped TO bf_tenant_ro")?
+        db.script("CREATE ROLE bf_tenant_ro NOLOGIN; CREATE TABLE bf_scoped (tenant_id text, label text); INSERT INTO bf_scoped VALUES ('harbour-1','visible'),('harbour-2','hidden'),('','orphan'); CREATE POLICY bf_scope ON bf_scoped FOR ALL TO bf_tenant_ro USING (true) WITH CHECK (true); GRANT SELECT, INSERT, UPDATE, DELETE ON bf_scoped TO bf_tenant_ro")?
+        db.script(bf_integration.tenant_policy_sql("public", "bf_scoped", "tenant_id")?)?
+        db.script("SET LOCAL ROLE bf_tenant_ro")?
+        assert db.query("SELECT label FROM bf_scoped", [])?.is_empty()
+        db.script("RESET ROLE")?
         let installed = db.binds(plan.install, plan.install.bind(plan.installs(scope))?)?
         assert installed.len() == 1
         let back = db.binds(plan.verify, plan.verify.bind(plan.verifies())?)?
@@ -106,6 +110,20 @@ pub fn main() fails { bf_integration.DbError, bf_integration.OrderedError, bf_in
         assert visible[0][0] == .Some("visible")
         let hidden = db.query("SELECT label FROM bf_scoped WHERE tenant_id=$1", ["harbour-2"])?
         assert hidden.is_empty()
+        assert db.exec("UPDATE bf_scoped SET label='edited'", [])? == 1
+        assert db.exec("DELETE FROM bf_scoped WHERE tenant_id='harbour-2'", [])? == 0
+        assert db.exec("INSERT INTO bf_scoped VALUES ('harbour-1','added')", [])? == 1
+        db.script("SAVEPOINT guarded")?
+        let moved = try db.exec("UPDATE bf_scoped SET tenant_id='harbour-2'", [])
+        assert moved is .Err(.Server("42501"))
+        db.script("ROLLBACK TO guarded")?
+        let added = try db.exec("INSERT INTO bf_scoped VALUES ('harbour-2','wrong')", [])
+        assert added is .Err(.Server("42501"))
+        db.script("ROLLBACK TO guarded; SET LOCAL app.tenant_id = ''")?
+        assert db.query("SELECT label FROM bf_scoped", [])?.is_empty()
+        db.script("RESET ROLE")?
+        let saved = db.query("SELECT label FROM bf_scoped ORDER BY label", [])?
+        assert saved == [[.Some("added")], [.Some("edited")], [.Some("hidden")], [.Some("orphan")]]
         db.rollback()?
         // Transaction-local settings and role both unwind; an unset GUC reads back as empty text.
         let outside = db.query("select current_user, current_setting('app.tenant_id', true)", [])?

@@ -1,5 +1,87 @@
 namespace bf_postgres
 
+test "pool.open accepts a foreign URL and only refuses it on the first acquire" {
+    provide { std.sys.Host } {
+        let pool: Pool = Pool.open("redis://borm@127.0.0.1:6379/bf", pool.Config { max_size: 1 })?
+        defer move pool.close()
+        assert pool.created == 0
+        assert pool.stats().idle == 0
+        let verdict: str = try {
+            let lease: Lease = pool.acquire()?
+            pool.release(move lease)
+            "acquired"
+        } catch {
+            pg.Error.Config(_) => "config",
+            _ => ?
+        }
+        assert verdict == "config"
+        assert pool.created == 0
+    }
+}
+
+test "the checked constructors reject a bad URL at construction" {
+    provide { std.sys.Host } {
+        for url in [
+            "redis://x",
+            "redis://borm@127.0.0.1:6379/bf",
+            "",
+            "postgres://borm@127.0.0.1:0/bf?sslmode=disable",
+            "postgres://borm@/bf?sslmode=disable",
+            "postgres://borm@127.0.0.1:5432/bf?sslmode=nope",
+        ] {
+            let verdict: str = try {
+                let pool: Pool = Pool.open_checked(url, pool.Config { max_size: 1 })?
+                pool.close()
+                "built"
+            } catch {
+                pg.Error.Config(_) => "config",
+                _ => ?
+            }
+            let reset: str = try {
+                let pool: Pool = Pool.open_checked_reset(url, pool.Config { max_size: 1 }, Reset.None)?
+                pool.close()
+                "built"
+            } catch {
+                pg.Error.Config(_) => "config",
+                _ => ?
+            }
+            assert verdict == "config"
+            assert reset == "config"
+        }
+    }
+}
+
+test "a checked constructor still opens connections lazily" {
+    provide { std.sys.Host } {
+        // Neither target can answer: the name does not resolve (RFC 6761) and the loopback port has
+        // no listener, so an eager connect or probe would fail or hang right here.
+        for url in [
+            "postgres://borm@bf-unused.invalid:5432/bf?sslmode=disable",
+            "postgres://borm@127.0.0.1:1/bf?sslmode=disable",
+        ] {
+            let pool: Pool = Pool.open_checked(url, pool.Config { max_size: 1 })?
+            let made: bool = pool.created == 0 && pool.stats().idle == 0 && pool.is_open()
+            pool.close()
+            assert made
+        }
+    }
+}
+
+test "a checked pool runs queries like a lazy one" {
+    provide { std.sys.Host } {
+        if !configured() { return }
+        let url: str = url_or_fail()?
+        let pool: Pool = Pool.open_checked(url, pool.Config { max_size: 1 })?
+        defer move pool.close()
+        assert pool.created == 0
+        setup_via(mut pool, "poolg")?
+        assert pool.created == 1
+        assert i64_cell(pool.query(Stmt.of(r"SELECT v FROM bf_kv_poolg WHERE k = $1")?, [bind.text("a")])?, 0, 0)? == 1
+        assert pool.stats().idle == 1
+        assert pool.broken == 0
+    }
+}
+
 test "a pool reuses one connection across leases" {
     provide { std.sys.Host } {
         if !configured() { return }

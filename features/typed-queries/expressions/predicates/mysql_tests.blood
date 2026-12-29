@@ -1,5 +1,13 @@
 namespace bf_expressions
 
+/// Assert that rendering `e` for `d` fails with `want` rather than emitting SQL the server rejects.
+priv fn render_fails(e: Expr, d: Dialect, want: Error) {
+    match (try e.render(d)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == want,
+    }
+}
+
 test "mysql expression rendering agrees with the driver on names and bind order" {
     assert Dialect.from_sql(sql.Dialect.Mysql) == .Some(.Mysql)
     assert Dialect.from_sql(sql.Dialect.Duckdb).is_none()
@@ -11,10 +19,27 @@ test "mysql expression rendering agrees with the driver on names and bind order"
     assert statement == built.sql && values == built.binds
 }
 
-test "mysql rejects foreign operators and uses mysql cast types" {
-    assert (try ilike(column("title")?, "x%").render(.Mysql)).is_err()
+test "mysql rejects foreign operators and names the dialects that do spell them" {
+    render_fails(ilike(column("title")?, "x%").expr(), .Mysql,
+        Error.DialectMismatch { supported: [Dialect.Postgres], actual: Dialect.Mysql })
     assert cast(column("id")?, .BigInt).render(.Mysql)?.sql == "CAST(`id` AS SIGNED)"
-    assert (try cast(column("id")?, .Uuid).render(.Mysql)).is_err()
+    render_fails(cast(column("id")?, .Uuid), .Mysql,
+        Error.DialectMismatch { supported: [Dialect.Postgres, Dialect.Sqlite], actual: Dialect.Mysql })
+}
+
+test "mysql renders the unknown test and sqlite names both dialects that spell it" {
+    let p: Pred = is_unknown(column("flag")?)
+    let built: Built = p.render(.Mysql)?
+    assert built.sql == "`flag` IS UNKNOWN"
+    assert built.binds.is_empty()
+    let pair: (str, Vec<sql.Val>) = p.to_query(.Mysql)?.build(.Mysql)?
+    assert pair.0 == built.sql && pair.1 == built.binds
+    let lite: Error = Error.DialectMismatch { supported: [Dialect.Postgres, Dialect.Mysql], actual: Dialect.Sqlite }
+    render_fails(p.expr(), .Sqlite, lite)
+    match (try p.to_query(.Sqlite)) {
+        Result.Ok { .. } => assert false,
+        Result.Err { error } => assert error == lite,
+    }
 }
 
 test "mysql concatenation quotes each qualified segment and keeps null-safe comparisons" {

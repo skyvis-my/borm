@@ -41,7 +41,7 @@ pub fn Column.kind(c: Column) -> Option<Kind> {
 /// is a caller mistake to catch: [`Why.Arity`] when `values` and `columns` disagree, and
 /// [`Why.Format`] when a reported code is not text or binary.
 pub fn Row.described(columns: [Column], mut values: Vec<Option<Vec<u8>>>) -> Row fails { Bad } {
-    bridge(columns, mut values, [])?
+    Plan {}.bridge(columns, mut values)?
 }
 
 /// As [`Row.described`], with the caller's expectation checked against the server before any cell
@@ -58,88 +58,9 @@ pub fn Row.described(columns: [Column], mut values: Vec<Option<Vec<u8>>>) -> Row
 ///   the binary layout the server picked.
 ///
 /// A `NULL` is not a fault at this point: `want` checks the column's type, and its nullability
-/// belongs to the reader that asks for the value.
+/// belongs to the reader that asks for the value. A [`Plan`] is the richer ask — it names each
+/// column, pins an OID, and says which positions may be `NULL` — and this is [`Plan.bridge`] over
+/// [`Plan.of_kinds`], so a caller that wants names writes one more list and keeps the same guarantees.
 pub fn Row.adopt(columns: [Column], mut values: Vec<Option<Vec<u8>>>, want: [Kind]) -> Row fails { Bad } {
-    bridge(columns, mut values, want)?
-}
-
-priv fn bridge(columns: [Column], mut values: Vec<Option<Vec<u8>>>, want: [Kind]) -> Row fails { Bad } {
-    let cols = columns.len()
-    if values.len() != cols {
-        fail Bad {
-            why: .Arity
-            site: .Column
-            at: values.len()
-            want: cols
-            got: values.len()
-            note: "columns and values disagree"
-        }
-    }
-    if want.len() != 0 && want.len() != cols {
-        fail Bad {
-            why: .Arity
-            site: .Column
-            at: want.len()
-            want: cols
-            got: want.len()
-            note: "expected kinds disagree with columns"
-        }
-    }
-
-    // Validate the whole descriptor before moving any payload out of the driver row.
-    for i in 0..cols {
-        let column = columns[i]
-        let format = match column.format() {
-            .Some(f) => f
-            .None => fail Bad {
-                why: .Format
-                site: .Column
-                at: i
-                col: column.label.clone()
-                oid: column.oid
-                want: 1
-                got: column.format_code.to_u64()
-                note: "format code is neither text nor binary"
-            }
-        }
-        if want.len() == cols {
-            check(i, column, format, want[i])?
-        }
-    }
-    let out = Row.with_capacity(cols)
-    for i in 0..cols {
-        let column = columns[i]
-        let format = column.format() ?? Format.Text
-        let cell = match std.mem.take(mut values[i]) {
-            .None => Cell.nil(column.oid, format)
-            .Some(raw) => Cell { oid: column.oid, format: format, null: false, raw: raw }
-        }
-        out.push(column.label.clone(), move cell)
-    }
-    out
-}
-
-priv fn check(at: u64, column: Column, format: Format, want: Kind) fails { Bad } {
-    if !want.accepts(column.oid) {
-        fail Bad {
-            why: .Kind
-            site: .Column
-            at: at
-            col: column.label.clone()
-            kind: want
-            oid: column.oid
-            format: format
-        }
-    }
-    if format == Format.Binary && !Kind.reads_binary(want) {
-        fail Bad {
-            why: .Format
-            site: .Column
-            at: at
-            col: column.label.clone()
-            kind: want
-            oid: column.oid
-            format: format
-        }
-    }
+    Plan.of_kinds(want).bridge(columns, mut values)?
 }

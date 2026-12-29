@@ -1,0 +1,75 @@
+namespace bf_acceptance
+
+priv fn migration(action: str, fixture: Fixture) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Error, std.json.Bad } {
+    let Fixture { dialect, url, directory } = fixture
+    let result = bf_migrate.run(action, bf_migrate.Target { dialect: dialect.clone(), url: url.clone() }, directory, "{}") catch {
+        error => fail .Assertion { detail: "$dialect $action: ${bf_migrate.message(error).replace(url, "<test database>")}" }
+    }
+    parse(result)?
+}
+
+priv fn apply_count(fixture: Fixture, count: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Error, std.json.Bad, NotFound } {
+    let result = migration("apply", fixture)?
+    let applied = values(result, "applied")?
+    expect(applied.len() == count, "expected $count applied migrations, got ${applied.len()}")?
+}
+
+priv fn current(fixture: Fixture)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Error, std.json.Bad, NotFound } {
+    let result = migration("status", fixture)?
+    expect(boolean(result, "up_to_date")?, "expected up-to-date history: ${result.encode()}")?
+}
+
+priv fn failed_apply(fixture: Fixture, checksum: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Error } {
+    let Fixture { dialect, url, directory } = fixture
+    let result = try bf_migrate.run("apply", bf_migrate.Target { dialect: dialect.clone(), url: url.clone() }, directory, "{}")
+    if result is .Err(error) {
+        let detail = bf_migrate.message(error).replace(url, "<test database>")
+        if checksum {
+            expect(error is .Drift(_) && detail.contains("checksum"), "expected checksum drift, got $detail")?
+        } else {
+            expect(error is .Failure(_), "expected a migration failure, got $detail")?
+        }
+        return
+    }
+    fail .Assertion { detail: "expected migration apply to fail" }
+}
+
+priv fn migrations(fixture: Fixture)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let Fixture { dialect, url, directory } = fixture
+    let ddl = generated_ddl(dialect)?
+    write(directory, "0001_initial.sql", ddl)?
+    let _ = sql(dialect, url, ddl)?
+    let _ = sql(dialect, url, "INSERT INTO notices (id, title) VALUES (1, 'kept')")?
+    let baseline = migration("baseline", fixture)?
+    expect(strings(baseline.get("baselined")?)? == ["0001_initial"], "initial migration was not baselined")?
+
+    let target = generated_model(dialect, "{\"name\":\"visible\",\"type\":\"integer\",\"nullable\":false,\"default\":1}")?
+    let steps = plan(live(dialect, url)?, target)?
+    expect(steps.len() == 1, "expected one planned upgrade step")?
+    expect(field(steps[0], "kind")? == "add_column", "expected an add_column upgrade")?
+    expect(!boolean(steps[0], "destructive")?, "planned upgrade is destructive")?
+    write(directory, "0002_visible.sql", script(steps)?)?
+    apply_count(fixture, 1)?
+    apply_count(fixture, 0)?
+    synced(live(dialect, url)?, target, "adopted catalog after upgrade")?
+    expect(sql(dialect, url, "SELECT title,visible FROM notices")? == "kept|1", "upgrade modified existing data")?
+
+    write(directory, "0003_retry.sql", "CREATE TABLE extra (id integer); INSERT INTO absent VALUES (1);")?
+    failed_apply(fixture, false)?
+    synced(live(dialect, url)?, target, "adopted catalog after rolled-back migration")?
+    write(directory, "0003_retry.sql", "CREATE TABLE extra (id integer);")?
+    apply_count(fixture, 1)?
+    current(fixture)?
+    write(directory, "0002_visible.sql", "SELECT 1;")?
+    failed_apply(fixture, true)?
+}

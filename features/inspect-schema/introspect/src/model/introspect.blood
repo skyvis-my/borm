@@ -18,6 +18,28 @@ pub fn message(e: Error) -> str {
     }
 }
 
+@derive(Copy, std.Eq)
+priv enum Family {
+    Sqlite,
+    Postgres,
+    Mysql,
+    Unknown,
+}
+
+/// The dialect tags a catalog model accepts, spelled as the readers name them.
+priv const DIALECT_TAGS: str = "sqlite, d1, postgres, postgresql or mysql"
+
+/// The reader, check pass and renderer a dialect tag selects. `d1` shares everything with SQLite and
+/// `postgresql` is the long spelling of `postgres`, so pull, validation and rendering agree on tags.
+priv fn dialect_family(dialect: str) -> Family {
+    match dialect {
+        "sqlite" | "d1" => .Sqlite,
+        "postgres" | "postgresql" => .Postgres,
+        "mysql" => .Mysql,
+        _ => .Unknown,
+    }
+}
+
 /// Read the catalog with sqlite3, mysql or psql. An empty schema means SQLite main or all
 /// user schemas in PostgreSQL.
 pub fn pull(dialect: str, url: str, schema: str) -> str needs { std.sys.Process } fails { Error } {
@@ -25,16 +47,17 @@ pub fn pull(dialect: str, url: str, schema: str) -> str needs { std.sys.Process 
 }
 
 pub fn pull_excluding(dialect: str, url: str, schema: str, exclude: Vec<str>, include_bookkeeping: bool = false) -> str needs { std.sys.Process } fails { Error } {
-    let raw = match dialect {
-        "mysql" => read_mysql(url, schema, exclude, include_bookkeeping)?,
-        "sqlite" | "d1" => read_sqlite(url, schema, exclude, include_bookkeeping)?,
-        "postgres" | "postgresql" => read_postgres(url, schema, exclude, include_bookkeeping)?,
-        _ => fail .Unsupported { detail: "unknown dialect '$dialect'. Expected sqlite, mysql or postgres" },
+    let family = dialect_family(dialect)
+    let raw = match family {
+        .Mysql => read_mysql(url, schema, exclude, include_bookkeeping)?,
+        .Sqlite => read_sqlite(url, schema, exclude, include_bookkeeping)?,
+        .Postgres => read_postgres(url, schema, exclude, include_bookkeeping)?,
+        .Unknown => fail .Unsupported { detail: "unknown dialect '$dialect'. Expected ${DIALECT_TAGS}" },
     }
     let value = std.json.Value.parse(raw) catch {
         std.json.Bad { .. } => fail .Catalog { detail: "catalog query did not return a JSON schema" },
     }
-    if dialect == "sqlite" || dialect == "d1" { return sqlite_with_checks(sqlite_expressions(move value)).encode() }
+    if family == .Sqlite { return sqlite_with_checks(sqlite_expressions(move value)).encode() }
     value.encode()
 }
 

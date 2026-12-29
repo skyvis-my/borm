@@ -1,0 +1,207 @@
+namespace bf_gen
+
+// Shapes a statement types for itself: a cast, and a literal whose own spelling names its type. Both
+// fix one result shape on every engine that accepts the spelling, which is more than a bare integer,
+// decimal or boolean literal does — PostgreSQL reads `1` as `integer` where the other engines read a
+// wider type, so those stay declared columns. A cast borrows its wrapped value's nullability, and only
+// from a value that settles one of its own: a group aggregate, a shape this tool reads, or a literal.
+
+priv const INT4_LIMIT: str = "2147483647"
+
+priv const INT64_LIMIT: str = "9223372036854775807"
+
+/// A literal word the engines do not agree a type for: `NULL`, `TRUE`, `FALSE`, or an integer too wide
+/// for any Blood shape. It borrows no partner's type either, so it carries only whether the value can
+/// be missing, which is all an enclosing shape can learn from it.
+priv fn keyword_operand(nullable: bool) -> Operand {
+    Operand { logical: no_logical(), known: false, nullable: nullable, keyword: true }
+}
+
+/// A literal that carries a shape of its own, which is always present: no literal here reads back as
+/// NULL.
+priv fn shaped(t: Logical) -> Operand {
+    Operand { logical: t.clone(), known: true, nullable: false }
+}
+
+/// Drops the leading zeros so a digit run's length compares against a bound's.
+priv fn digit_run(text: str) -> str {
+    let trimmed = text.trim()
+    let at: u64 = 0
+    while at + 1 < trimmed.len() && trimmed.byte(at) == 48 { at += 1 }
+    trimmed[at..trimmed.len()].clone()
+}
+
+/// Whether one digit run is strictly above an equally simple one, compared as text because the wider
+/// values are exactly the ones no engine can hand back.
+priv fn above(text: str, bound: str) -> bool {
+    if text.len() != bound.len() { return text.len() > bound.len() }
+    for i in 0..text.len() {
+        if text.byte(i) != bound.byte(i) { return text.byte(i) > bound.byte(i) }
+    }
+    false
+}
+
+/// The shape of an integer literal. PostgreSQL types a literal that fits `int4` as `integer` and a
+/// wider one as `bigint`, while MySQL reports `bigint` for every integer literal and SQLite answers with
+/// a single integer type that holds either, so only the wider case has one type everywhere. A literal
+/// that fits `int4` keeps adopting its partner's type, and one past `i64` is a decimal on every engine,
+/// so it shapes nothing and adopts nothing.
+priv fn integer_operand(digits: str) -> Operand {
+    let run = digit_run(digits)
+    if above(run, INT64_LIMIT) { return keyword_operand(false) }
+    if above(run, INT4_LIMIT) { return shaped(bigint_logical()) }
+    literal_operand()
+}
+
+/// A literal written as one token: a string, an integer, or a keyword that stands for no type.
+priv fn token_operand(tok: Token) -> Option<Operand> {
+    if tok.identifier {
+        if tok.word == "null" { return .Some(keyword_operand(true)) }
+        if contains_word(["true", "false"], tok.word) { return .Some(keyword_operand(false)) }
+        return .None
+    }
+    if tok.text.starts_with("'") { return .Some(shaped(text_logical())) }
+    if decimal_digits(tok.text) { return .Some(integer_operand(tok.text)) }
+    .None
+}
+
+/// A literal with a type in front of it, as in `DATE '2020-01-01'`. Only the three temporal words
+/// whose shape this tool already maps count; `INTERVAL` and `TIME` have no Blood type, and anything
+/// else is not a typed literal at all.
+priv fn prefixed_operand(word: str, text: str) -> Option<Operand> {
+    if !contains_word(["date", "timestamp", "timestamptz"], word) { return .None }
+    if text.len() < 2 || !text.starts_with("'") { return .None }
+    .Some(shaped(type_shape(word)))
+}
+
+/// The shape of a literal expression, before it is read as a column reference. A leading `-` belongs to
+/// a number rather than to a subtraction, because `split_operator` only cuts at an operator that follows
+/// a value.
+priv fn literal_shape(tokens: [Token]) -> Option<Operand> {
+    if tokens.len() == 1 { return token_operand(tokens[0]) }
+    if tokens.len() != 2 { return .None }
+    let tail = tokens[1]
+    if tokens[0].text == "-" && !tail.identifier && decimal_digits(tail.text) {
+        // PostgreSQL folds the minus into INT_MIN. MySQL reports a bigint.
+        if digit_run(tail.text) == "2147483648" { return .Some(literal_operand()) }
+        return .Some(integer_operand(tail.text))
+    }
+    if tokens[0].identifier { return prefixed_operand(tokens[0].word, tail.text) }
+    .None
+}
+
+/// Whether the whole projection is a literal keyword rather than a column reference, so that `SELECT
+/// NULL AS n` reports the shape it cannot derive instead of a column that does not exist.
+priv fn literal_word(tokens: [Token]) -> bool {
+    if tokens.len() != 1 { return false }
+    contains_word(["null", "true", "false"], tokens[0].word)
+}
+
+/// Whether the token in front of `::` ends a value a cast can apply to: a name, a closing parenthesis,
+/// a number or a string. `operand_end` is narrower on purpose, because `'a' - 1` is no arithmetic this
+/// tool has to read, and a cast has no such reason to skip a string.
+priv fn castable_end(t: Token) -> bool {
+    t.identifier || t.text == ")" || t.text.starts_with("'") || (!t.text.is_empty() && digit(t.text.byte(0)))
+}
+
+/// Splits a cast into the value it casts and the type it names, as index ranges into `tokens`. Both
+/// spellings count: `CAST(expr AS type)` and `expr::type`.
+priv fn cast_ranges(tokens: [Token]) -> Option<(u64, u64, u64, u64)> {
+    if tokens.len() < 3 { return .None }
+    let base = tokens[0].depth
+    if is_call(tokens) && std.text.lower(tokens[0].word) == "cast" {
+        let open: u64 = 2
+        let close: u64 = tokens.len() - 1
+        for i in open + 1..close - 1 {
+            if tokens[i].depth == tokens[open].depth && tokens[i].word == "as" { return .Some((open, i, i + 1, close)) }
+        }
+        return .None
+    }
+    for i in 1..tokens.len() - 1 {
+        if tokens[i].depth != base || tokens[i].text != ":" || tokens[i + 1].text != ":" { continue }
+        if !castable_end(tokens[i - 1]) { continue }
+        return .Some((0, i, i + 2, tokens.len()))
+    }
+    .None
+}
+
+/// The type a cast names, resolved against the same table `resolve_type` uses for a declared column. A
+/// target this tool has no shape for is refused by `resolve_type`, and a refused target declines the
+/// whole cast rather than guessing: the probe keeps that complaint out of the caller's diagnostics, so
+/// the projection still falls back to its own `columns` entry.
+priv fn cast_target(tokens: [Token], src: Source) -> Option<Logical> {
+    let raw = origin_text(tokens, src)
+    if raw.is_empty() { return .None }
+    let probe = Diagnostics {}
+    let shape = resolve_type(raw, "cast", src, mut probe)
+    if probe.errors > 0 || probe.warnings > 0 { return .None }
+    if shape.variant.is_empty() || shape.variant == "Other" { return .None }
+    .Some(shape)
+}
+
+/// The name of `fn(args)`, with the `FILTER (WHERE …)` clause that narrows the rows read accepted as part
+/// of the same call. `is_call` is narrower on purpose — it wants one balanced group, and a filtered
+/// aggregate is two — so the shape is read a clause at a time here, and anything else trailing the
+/// argument list, an `IS NULL` or an operator, is no whole call at all.
+priv fn group_callee(tokens: [Token]) -> Option<str> {
+    if tokens.len() < 3 || !tokens[0].identifier || tokens[1].text != "(" { return .None }
+    let .Some(stop) = close_group(tokens, 1) else { return .None }
+    let tail = stop + 1
+    if tail == tokens.len() { return .Some(std.text.lower(tokens[0].word)) }
+    if std.text.lower(tokens[tail].word) != "filter" { return .None }
+    if tail + 1 >= tokens.len() || tokens[tail + 1].text != "(" { return .None }
+    let .Some(closed) = close_group(tokens, tail + 1) else { return .None }
+    if closed + 1 != tokens.len() { return .None }
+    .Some(std.text.lower(tokens[0].word))
+}
+
+/// Whether a group aggregate can answer NULL, which turns on how many rows a group has and never on the
+/// shape of the value it reads: `count` answers zero for an empty group and is never NULL, while `sum` and
+/// `avg` answer NULL for a group with no rows or with none that are non-NULL. All three hold on PostgreSQL,
+/// MySQL and SQLite. A value the aggregate reads is not consulted, so a not-null column still sums to NULL
+/// and an outer-joined one is still counted, and a sum behind an operator is a shape `unify` settles or
+/// refuses rather than one read from the aggregate.
+priv fn aggregate_nullable(tokens: [Token]) -> Option<bool> {
+    let .Some(callee) = group_callee(unwrap_parens(tokens)) else { return .None }
+    if callee == "count" { return .Some(false) }
+    if contains_word(["sum", "avg"], callee) { return .Some(true) }
+    .None
+}
+
+/// Whether the value a cast wraps settles its own nullability, and what that is. A group aggregate
+/// settles one from the statement. A settled shape settles one from the schema, and a literal that names
+/// no type still settles one, because a literal is either there or the one `NULL` keyword and the flag
+/// already says which. Anything else carries no evidence at all: the placeholder an unreadable value
+/// leaves behind says NULL is possible about a shape nothing read, so trusting it would let a cast over a
+/// function this tool does not type make a column `Option` for reasons the caller cannot see. The value is
+/// read first so that a wrapped expression with a complaint of its own, such as an unknown column under a
+/// `count`, still makes it.
+priv fn wrapped_nullable(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Option<bool> {
+    let shape = expression_operand(tokens, scope, tables, src, offset, mut diags)
+    if aggregate_nullable(tokens) is .Some(nullable) { return .Some(nullable) }
+    if shape.known || shape.numeric || shape.keyword { return .Some(shape.nullable) }
+    .None
+}
+
+/// A cast keeps the type it names whatever the value it wraps was typed as, and can be missing exactly
+/// when that value can. A wrapped value that settles no nullability declines the cast, which leaves the
+/// projection to the query's own `columns` entry rather than to a nullability the tool invented.
+priv fn cast_operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Option<Operand> {
+    let body = unwrap_parens(tokens)
+    let .Some((value_at, as_at, type_at, stop)) = cast_ranges(body) else { return .None }
+    let .Some(logical) = cast_target(body[type_at..stop], src) else { return .None }
+    let .Some(nullable) = wrapped_nullable(body[value_at..as_at], scope, tables, src, offset, mut diags) else { return .None }
+    .Some(Operand { logical: logical, known: true, nullable: nullable })
+}
+
+/// A projection whose shape the SQL itself declares — a cast, or a literal that spells its own type.
+/// Anything the server is free to report differently is left to the query's `columns` entry.
+priv fn infer_portable(tokens: [Token], label: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, origin: str, mut diags: Diagnostics) -> Option<Projection> {
+    if cast_operand(tokens, scope, tables, src, offset, mut diags) is .Some(shape) {
+        return .Some(projection_of(label, shape.logical, shape.nullable, origin))
+    }
+    if literal_shape(tokens) is .Some(shape) && shape.known {
+        return .Some(projection_of(label, shape.logical, shape.nullable, origin))
+    }
+    .None
+}

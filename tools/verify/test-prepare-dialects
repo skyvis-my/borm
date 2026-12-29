@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# SQLite and MySQL native validation, migration rehearsal and old-manifest re-checks.
+set -eu
+tmp=$(mktemp -d /tmp/borm-prepare-dialects.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+python3 - "$tmp" <<'PY'
+import json, pathlib, sys
+
+out = pathlib.Path(sys.argv[1])
+tables = [
+    {"name": "users", "columns": [
+        {"name": "id", "type": "integer", "nullable": False},
+        {"name": "email", "type": "varchar(120)", "nullable": False},
+        {"name": "bio", "type": "text", "nullable": True},
+        {"name": "score", "type": "double precision", "nullable": False, "default": "0"}]},
+    {"name": "posts", "columns": [
+        {"name": "pid", "type": "integer", "nullable": False},
+        {"name": "uid", "type": "integer", "nullable": False},
+        {"name": "title", "type": "varchar(200)", "nullable": False},
+        {"name": "tag", "type": "text", "nullable": True}]},
+]
+reads = [
+    {"name": "user_by_id", "sql": "SELECT id, email, bio, score FROM users WHERE email = $1",
+     "params": [{"name": "email", "type": "text"}], "columns": []},
+    {"name": "score_summary", "sql": "SELECT count(id) AS n, max(score) AS best FROM users WHERE score > $1",
+     "params": [{"name": "floor", "type": "double precision"}],
+     "columns": [{"name": "n", "type": "bigint", "nullable": False},
+                 {"name": "best", "type": "double precision", "nullable": True}]},
+    {"name": "post_titles", "sql": "SELECT u.id, p.title, p.tag FROM users u "
+        "LEFT JOIN posts p ON p.uid = u.id WHERE u.id BETWEEN $2 AND $1",
+     "params": [{"name": "high", "type": "integer"}, {"name": "low", "type": "integer"}], "columns": []},
+    {"name": "markers_in_text", "sql": "SELECT id, '$1 is text, not a marker' AS note FROM users "
+        "WHERE bio <> $1 -- $9 here is a comment too",
+     "params": [{"name": "needle", "type": "text"}],
+     "columns": [{"name": "note", "type": "text", "nullable": False}]},
+    {"name": "post_rows", "sql": "SELECT * FROM posts WHERE uid = $1",
+     "params": [{"name": "uid", "type": "integer"}], "columns": []},
+    {"name": "add_post", "sql": "INSERT INTO posts (pid, uid, title) VALUES ($1, $2, $3)",
+     "params": ["pid:integer", "uid:integer", "title:text"]},
+]
+write = {"name": "rename_email", "sql": "UPDATE users SET email = $1 WHERE id = $2 RETURNING id, email",
+         "params": ["email:text", "id:integer"]}
+(out / "tables.json").write_text(json.dumps(tables, indent=1))
+(out / "queries.json").write_text(json.dumps(reads + [write], indent=1))
+(out / "queries-lite.json").write_text(json.dumps(reads, indent=1))
+for config, queries in (("config", "queries"), ("config-lite", "queries-lite")):
+    (out / f"{config}.json").write_text(json.dumps({"groups": [{
+        "name": "dialect", "tables": [str(out / "tables.json")],
+        "queries": [str(out / f"{queries}.json")], "out": str(out / "gen")}]}, indent=1))
+
+shape = {
+    "sqlite": ("INTEGER PRIMARY KEY", "TEXT NOT NULL", "TEXT", "DOUBLE NOT NULL",
+               "INTEGER PRIMARY KEY", "INTEGER NOT NULL", "TEXT NOT NULL", "TEXT"),
+    "mysql": ("INT NOT NULL PRIMARY KEY", "VARCHAR(120) NOT NULL", "TEXT", "DOUBLE NOT NULL",
+              "INT NOT NULL PRIMARY KEY", "INT NOT NULL", "VARCHAR(200) NOT NULL", "TEXT"),
+}
+names = ("id", "email", "bio", "score", "pid", "uid", "title", "tag")
+base = "CREATE TABLE users (id {id}, email {email}, bio {bio}, score {score});\n"
+base += "CREATE TABLE posts (pid {pid}, uid {uid}, title {title}, tag {tag});\n"
+for engine, values in shape.items():
+    text = base.format(**dict(zip(names, values)))
+    (out / f"base.{engine}.sql").write_text(text)
+    (out / f"drift-type.{engine}.sql").write_text(text.replace(values[3], "TEXT"))
+    (out / f"drift-null.{engine}.sql").write_text(text.replace(values[1], values[1].replace(" NOT NULL", "")))
+    (out / f"missing.{engine}.sql").write_text("\n".join(line for line in text.splitlines()
+                                                          if not line.startswith("CREATE TABLE posts")) + "\n")
+    added = 'verified INTEGER' if engine == 'sqlite' else 'verified INT NULL'
+    (out / f"mig-benign.{engine}.sql").write_text(f"ALTER TABLE users ADD COLUMN {added};\n")
+    (out / f"mig-drop.{engine}.sql").write_text("ALTER TABLE users DROP COLUMN bio;\n")
+    (out / f"mig-widen.{engine}.sql").write_text("ALTER TABLE posts ADD COLUMN pinned INT NOT NULL DEFAULT 0;\n")
+PY
+
+failures=0
+expect_fail() { # <label> <needle> <prepare args...>
+  local label=$1 needle=$2
+  shift 2
+  if bin/borm prepare "$@" 2>"$tmp/err"; then
+    echo "expected $label to fail" >&2
+    failures=$((failures + 1))
+  elif ! grep -q -- "$needle" "$tmp/err"; then
+    echo "$label: expected /$needle/ in:" >&2
+    sed 's/^/  /' "$tmp/err" >&2
+    failures=$((failures + 1))
+  fi
+}
+sqlite() { bin/borm prepare --engine sqlite "$@"; }
+mysql() { bin/borm prepare --engine mysql "$@"; }
+
+# A disposable SQLite database compiles every query, and the cache records what it reported.
+sqlite --config "$tmp/config.json" --schema "$tmp/base.sqlite.sql" --out "$tmp/sqlite.json"
+sqlite --config "$tmp/config.json" --schema "$tmp/base.sqlite.sql" --out "$tmp/sqlite.json" --check
+sqlite --config "$tmp/config.json" --schema "$tmp/base.sqlite.sql" --out "$tmp/sqlite.json" --offline
+python3 - "$tmp/sqlite.json" <<'PY'
+import json, sys
+cache = json.load(open(sys.argv[1]))
+by_name = {q['name']: q for g in cache['groups'] for q in g['queries']}
+assert cache['engine'] == 'sqlite', cache['engine']
+assert by_name['post_titles']['parameter_slots'] == [2, 1], by_name['post_titles']
+assert by_name['markers_in_text']['parameter_slots'] == [1], 'marker masking counted a marker in text'
+assert by_name['user_by_id']['columns'][0]['declared'] == 'INTEGER', by_name['user_by_id']
+assert by_name['rename_email']['columns'][1]['declared'] == 'TEXT', by_name['rename_email']
+assert all(c['declared'] is None for c in by_name['score_summary']['columns']), 'invented a SQLite type'
+PY
+# The Python marker rewrite is the generator's own baking rule, byte for byte.
+blood run bf_gen.main -- generate --config "$tmp/config.json" >"$tmp/gen.out" 2>&1
+python3 - "$tmp" <<'PY'
+import importlib.machinery, importlib.util, json, pathlib, re, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader('prepare', importlib.machinery.SourceFileLoader(
+    'prepare', 'tools/database/prepare'))
+prepare = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prepare)
+root = pathlib.Path(sys.argv[1])
+original = next(q['sql'] for q in json.loads((root / 'queries.json').read_text())
+                if q['name'] == 'markers_in_text')
+expected, slots = prepare.retag(original, lambda slot: f'?{slot}')
+constants = re.findall(r'sql: r"([^"]*)"', (root / 'gen/q_markers_in_text.blood').read_text())
+assert slots == [1], slots
+assert constants == [original, expected], constants
+PY
+
+# Broken SQLite SQL, drifted types, a dropped NOT NULL and a manifest that no longer matches its markers.
+python3 - "$tmp/sqlite.json" "$tmp/edited.json" <<'PY'
+import hashlib, json, sys
+cache = json.load(open(sys.argv[1]))
+for group in cache['groups']:
+    for query in group['queries']:
+        if query['name'] == 'post_titles':
+            query['params'].append({'name': 'extra', 'type': 'Integer'})
+cache['metadata_digest'] = hashlib.sha256(json.dumps(cache['groups'], sort_keys=True).encode()).hexdigest()
+json.dump(cache, open(sys.argv[2], 'w'), indent=2, sort_keys=True)
+PY
+expect_fail 'missing table' 'no such table: posts' \
+  --engine sqlite --config "$tmp/config.json" --schema "$tmp/missing.sqlite.sql" --out "$tmp/never.json"
+expect_fail 'SQLite type drift' 'column 4 expected score DoublePrecision, got score TEXT' \
+  --engine sqlite --config "$tmp/config.json" --schema "$tmp/drift-type.sqlite.sql" --out "$tmp/never.json"
+expect_fail 'SQLite nullability drift' 'user_by_id.*email may return NULL' \
+  --engine sqlite --config "$tmp/config.json" --schema "$tmp/drift-null.sqlite.sql" --out "$tmp/never.json"
+expect_fail 'SQLite marker drift' 'markers cover slots' \
+  --engine sqlite --manifest "$tmp/edited.json" --schema "$tmp/base.sqlite.sql"
+expect_fail 'SQLite cache from another engine' 'cache was verified for SQLite, not MySQL' \
+  --engine mysql --config "$tmp/config.json" --schema "$tmp/base.sqlite.sql" --out "$tmp/sqlite.json" --offline
+
+# Migration rehearsal on the disposable database, then the pre-migration manifest against it.
+sqlite --config "$tmp/config.json" --schema "$tmp/base.sqlite.sql" --migrate "$tmp/mig-benign.sqlite.sql" \
+  --out "$tmp/post.json"
+cp "$tmp/post.json" "$tmp/post-snapshot"
+expect_fail 'SQLite widening migration' 'expected 4 result columns, got 5' \
+  --engine sqlite --config "$tmp/config.json" --schema "$tmp/base.sqlite.sql" \
+  --migrate "$tmp/mig-widen.sqlite.sql" --out "$tmp/post.json"
+cmp "$tmp/post.json" "$tmp/post-snapshot"
+sqlite --manifest "$tmp/sqlite.json" --schema "$tmp/base.sqlite.sql"
+sqlite --manifest "$tmp/sqlite.json" --schema "$tmp/base.sqlite.sql" --migrate "$tmp/mig-benign.sqlite.sql"
+expect_fail 'SQLite dropped column' 'user_by_id.*no such column: bio' \
+  --engine sqlite --manifest "$tmp/sqlite.json" --schema "$tmp/base.sqlite.sql" \
+  --migrate "$tmp/mig-drop.sqlite.sql"
+expect_fail 'manifest from another engine' 'manifest was verified for SQLite, not MySQL' \
+  --engine mysql --manifest "$tmp/sqlite.json" --schema "$tmp/base.sqlite.sql"
+expect_fail 'manifest writes no cache' 'drop --config, --check, --offline and --out' \
+  --engine sqlite --manifest "$tmp/sqlite.json" --schema "$tmp/base.sqlite.sql" --out "$tmp/never.json"
+
+mysql_bin=${MYSQL_80_BIN:-/opt/homebrew/opt/mysql@8.0/bin}
+checked=SQLite
+if [[ -z ${MYSQL_80_BIN:-} && -x /usr/sbin/mysqld ]]; then mysql_bin=/usr/bin; fi
+if [[ ! -x "$mysql_bin/mysqld" ]]; then
+  echo "prepare-dialects: skipped MySQL, no MySQL 8.0 binaries in $mysql_bin"
+else
+  checked="SQLite and MySQL"
+  fixtures=features/generate-queries/codegen/fixtures
+  mysql --config "$fixtures/codegen.json" --group ids --schema "$fixtures/ids.pg.sql" --out "$tmp/ids.mysql.json"
+  # The same contracts on a disposable MySQL 8.0 instance, plus the dialect gap MySQL really has.
+  mysql --config "$tmp/config-lite.json" --schema "$tmp/base.mysql.sql" --out "$tmp/mysql.json"
+  mysql --config "$tmp/config-lite.json" --schema "$tmp/base.mysql.sql" --out "$tmp/mysql.json" --check
+  mysql --config "$tmp/config-lite.json" --schema "$tmp/base.mysql.sql" --out "$tmp/mysql.json" --offline
+  python3 - "$tmp/mysql.json" <<'PY'
+import json, sys
+cache = json.load(open(sys.argv[1]))
+by_name = {q['name']: q for g in cache['groups'] for q in g['queries']}
+assert cache['engine'] == 'mysql', cache['engine']
+assert by_name['user_by_id']['columns'][1]['declared'] == 'varchar(120)', by_name['user_by_id']
+assert by_name['score_summary']['columns'][0]['declared'] == 'bigint', by_name['score_summary']
+assert by_name['post_titles']['columns'][1]['declared'] == 'varchar(200)', by_name['post_titles']
+assert by_name['add_post']['parameter_slots'] == [1, 2, 3], by_name['add_post']
+PY
+  expect_fail 'MySQL type drift' 'column 4 expected score DoublePrecision, got score text' \
+    --engine mysql --config "$tmp/config-lite.json" --schema "$tmp/drift-type.mysql.sql" --out "$tmp/never.json"
+  expect_fail 'MySQL nullability drift' 'user_by_id.*email may return NULL' \
+    --engine mysql --config "$tmp/config-lite.json" --schema "$tmp/drift-null.mysql.sql" --out "$tmp/never.json"
+  expect_fail 'MySQL missing table' "Table 'borm.posts' doesn't exist" \
+    --engine mysql --config "$tmp/config-lite.json" --schema "$tmp/missing.mysql.sql" --out "$tmp/never.json"
+  expect_fail 'MySQL rejects RETURNING' 'rename_email' \
+    --engine mysql --config "$tmp/config.json" --schema "$tmp/base.mysql.sql" --out "$tmp/never.json"
+  mysql --config "$tmp/config-lite.json" --schema "$tmp/base.mysql.sql" --migrate "$tmp/mig-benign.mysql.sql" \
+    --out "$tmp/mysql-post.json"
+  expect_fail 'MySQL widening migration' 'expected 4 result columns, got 5' \
+    --engine mysql --config "$tmp/config-lite.json" --schema "$tmp/base.mysql.sql" \
+    --migrate "$tmp/mig-widen.mysql.sql" --out "$tmp/mysql-post.json"
+  mysql --manifest "$tmp/mysql.json" --schema "$tmp/base.mysql.sql" --engine mysql \
+    --migrate "$tmp/mig-benign.mysql.sql"
+  expect_fail 'MySQL dropped column' 'user_by_id' \
+    --engine mysql --manifest "$tmp/mysql.json" --schema "$tmp/base.mysql.sql" \
+    --migrate "$tmp/mig-drop.mysql.sql"
+fi
+
+if [[ $failures != 0 ]]; then
+  echo "prepare-dialects: $failures expectation(s) did not hold" >&2
+  exit 1
+fi
+echo "prepare-dialects: $checked compile checks, drift, rehearsal and manifest re-checks hold"

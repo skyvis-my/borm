@@ -16,9 +16,44 @@ declared row type. The compiler does not check that declaration against
 a database catalog. Dynamic projections and stars also require caller
 supplied types.
 
+Use `query.render_typed(.Postgres)?` to keep the projected row type with
+the SQL and binds. Each `Column` reports its position, the name the value
+answers under — the alias, or the bare column of a plain identifier — and
+whether it can come back `NULL`. Compare the resulting statement with a
+decoder's projection using `statement.matches(shape)`, or
+`statement.assert_matches(shape)?` to be told which `Mismatch` refused it:
+width, a wildcard, nullability, or a name. The compiler rejects a different
+row type, including a missing `.nulled()`. A wildcard added with `Select.star`
+cannot establish a fixed width, so both checks refuse that query.
+
+Name and order are the facts no row type carries: two `str` columns written in
+the other order compile, type-check, and read back swapped — the mistake
+`seek_named` exists to avoid in a cursor. `matches` refuses it. A position whose
+name only the database can supply, such as a bare `COUNT(*)`, claims no name, so
+nothing can contradict it.
+
+Use [`borm.sql_driver.decoder_plan`](../../../shared/sql-adapter/decoder.blood)
+to carry a typed statement and expected shape into a codec plan. Supply one
+database kind per slot. To do this manually, map each
+rendered `Column` onto a `bf_codecs` `Spec` — `name` to `label`, `.Nullable` to
+`nullable`, and the type the caller decodes to `kind` — and let `Plan.agrees`
+compare it against the columns the driver described. See
+[shared codecs](../../../shared/codecs/README.md) for the decoder half; the two
+packages stay independent because a `Kind` names a PostgreSQL type this builder
+renders for three engines.
+Pass `statement.stmt` to an adapter that takes a plain statement.
+
 Use a stable, unique ordering for keyset pagination, with a primary key
 as the last tie breaker. Pass the entire ordering to `seek`. Omit separate
 ordering and offset clauses. The first page uses an empty cursor.
+
+`seek` reads a cursor by position, so two values of the same type written in
+the wrong order pass every check. `seek_named` reads it by name instead:
+name each key with `SeekKey.named` and build a `SeekCursor` with one `set`
+per name. Values are taken in key order, so the order they were set in
+cannot reach the SQL, and an unlabelled key, a repeated label, or a missing
+or unused value fails rather than seeking from the wrong column. The page
+renders exactly as `seek` does for the equivalent positional cursor.
 
 A `NULL` cursor value is refused unless that key names where `NULL` sorts,
 with `SeekKey.asc(c).nulls(.First)` or `.nulls(.Last)`. Such a key carries

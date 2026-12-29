@@ -1,8 +1,9 @@
 namespace bf_cli
 
-pub fn migration_run(action: str, p: Project, url: str, opts: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+pub fn migration_run(action: str, p: Project, url: str, opts: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let dialect = if p.dialect == "d1" { "sqlite" } else { p.dialect.clone() }
-    let raw = bf_migrate.run(action, dialect, url, p.directory, std.json.encode(opts)) catch {
+    let target = bf_migrate.Target.from(dialect, url) catch { error => fail failure(bf_migrate.message(error)) }
+    let raw = bf_migrate.run(action, target, p.directory, std.json.encode(opts)) catch {
         error => fail failure(bf_migrate.message(error))
     }
     parse(raw, "migration $action")?
@@ -115,7 +116,7 @@ priv fn execution(p: Project, risks: std.json.Value) -> std.json.Value {
     let notes: Vec<str> = []
     if mysql {
         notes.push("MySQL commits DDL immediately. Resumable DML commits one pass at a time.")
-        notes.push("Recover a failed file with borm recover --migration-id ID --action retry or mark_applied; neither undoes SQL that committed")
+        notes.push("Recover a failed file with borm recover --migration-id ID --action ACTION --yes, where ACTION is ${recovery_actions()}. Inspect what committed first: no action undoes SQL that already ran")
     }
     object([
         ("transactional", boolean(!mysql)), ("implicitCommits", get(risks, "implicitCommits")),
@@ -133,22 +134,29 @@ priv fn recovery_state(snapshot: std.json.Value) -> std.json.Value {
         }
     }
     object([
+        ("choices", array(items(get(snapshot, "recovery")))),
         ("resumable", strings(resumable)),
-        ("needsRecovery", boolean(failed.len() + interrupted.len() > resumable.len())),
+        ("needsRecovery", boolean(bool_or(snapshot, "needs_recovery", false))),
         ("failed", strings(failed)), ("interrupted", strings(interrupted)),
     ])
 }
 
 /// Where an apply left the database. On MySQL the committed statements stay committed, so this
 /// reads history again rather than assuming the transaction rolled the file back.
-priv fn partial_state(p: Project, url: str, base: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+priv fn partial_state(p: Project, url: str, base: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let after = migration_run("status", p, url, object([])) catch { error =>
-        return with_fields(base, [("statusError", string(error.message))])
+        // The pre-apply snapshot cannot describe what committed.
+        return with_fields(base, [("statusError", string(error.message)), ("recovery", .Null), ("partial", .Null)])
+    }
+    let actions: Vec<str> = []
+    for choice in items(get(after, "recovery")) {
+        let name = txt(choice, "action")
+        if !actions.contains(name) { actions.push(name.clone()) }
     }
     with_fields(base, [("recovery", recovery_state(after)), ("backfills", get(after, "backfills")), ("partial", object([
         ("applied", strings(migration_names(after, "applied"))),
         ("pending", strings(migration_names(after, "pending"))),
-        ("recovery", strings(["retry", "mark_applied"])),
+        ("recovery", strings(actions)),
     ]))])
 }
 
@@ -165,12 +173,18 @@ priv fn risk_lines(risks: std.json.Value) -> str {
 
 priv fn recovery_line(p: Project, recovery: std.json.Value) -> str {
     let open = texts(get(recovery, "failed")).len() + texts(get(recovery, "interrupted")).len()
-    if open == 0 { return "" }
-    if open == texts(get(recovery, "resumable")).len() {
+    let choices = items(get(recovery, "choices"))
+    if choices.is_empty() {
+        if open == 0 { return "" }
         return "  $open backfill(s) will resume from their last committed cursor on the next migrate\n"
     }
-    if p.dialect != "mysql" { return "  $open migration(s) recorded as failed or interrupted\n" }
-    "  $open migration(s) await a decision: the SQL that committed stays, so recover with borm recover --migration-id ID --action retry or mark_applied\n"
+    let out = "  Inspect the database first. Recovery changes history and refuses to run without --yes.\n"
+    if p.dialect == "mysql" { out.push("  MySQL statements already committed stay applied.\n") }
+    for choice in choices {
+        out.push("  ${txt(choice, "migration_id")} — ${txt(choice, "action")}: ${txt(choice, "reason")}\n")
+    }
+    out.push("  borm recover --migration-id ID --action ACTION --yes\n")
+    out
 }
 
 pub fn status(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
@@ -285,8 +299,10 @@ pub fn migrate(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Pro
     }
     let result = migration_run("apply", p, url, object([])) catch { error => {
         let left = if mysql { partial_state(p, url, data) } else { data.clone() }
-        let hint = if mysql {
-            "Rerun migrate to resume an unchanged backfill. For failed versioned SQL, inspect committed changes before using recover."
+        let hint = if mysql && get(left, "statusError") is .Str { .. } {
+            "Could not refresh migration history. Restore database access and run borm status before retrying or changing history."
+        } else if mysql {
+            "Rerun migrate to resume an unchanged backfill. For failed versioned SQL, inspect the statements that committed, then clear the attempt with borm recover --migration-id ID --action retry --yes."
         } else {
             error.hint.clone()
         }

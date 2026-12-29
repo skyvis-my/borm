@@ -2,7 +2,7 @@ namespace bf_cli
 
 pub const VERSION: str = "0.1.0"
 pub const COMMANDS: str = "init generate plan migrate status check pull push diff drift baseline recover verify export explain benchmark studio"
-pub const DIALECTS: str = "sqlite postgresql mysql d1"
+pub const DIALECTS: str = "sqlite postgresql postgres pg mysql d1"
 
 pub struct Args {
     command: str = "",
@@ -72,8 +72,52 @@ priv fn alias(name: str, command: str) -> str {
     }
 }
 
-pub fn parse_args(argv: [str]) -> Args fails { Error } {
-    let args = Args {}
+// Compare bytes because command names and option names are ASCII. Only suggest
+// a unique single insertion, deletion, substitution or adjacent transposition.
+priv fn close_name(a: str, b: str) -> bool {
+    if a.len() < 3 || b.len() < 3 { return false }
+    if a.len() > b.len() { return close_name(b, a) }
+    if b.len() - a.len() > 1 { return false }
+    let i: u64 = 0
+    while i < a.len() && a.byte(i) == b.byte(i) { i += 1 }
+    if i == a.len() { return b.len() > i }
+    if a.len() == b.len() {
+        if i + 1 < a.len() && a.byte(i) == b.byte(i + 1) && a.byte(i + 1) == b.byte(i) {
+            i += 1
+        }
+        i += 1
+    }
+    let delta = b.len() - a.len()
+    while i < a.len() {
+        if a.byte(i) != b.byte(i + delta) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn spelling(message: str, name: str, choices: str, flag: bool) -> Error {
+    let prefix = if flag { "--" } else { "" }
+    let best = ""
+    for choice in choices.split(" ") {
+        if close_name(name, choice) {
+            if !best.is_empty() && best != choice { return usage(message) }
+            best = choice.clone()
+        }
+    }
+    if best.is_empty() { return usage(message) }
+    Error { code: 2, message: message.clone(), hint: "Did you mean $prefix$best?" }
+}
+
+priv fn choices(flag: str) -> str {
+    match flag {
+        "against" => "snapshot schema replay",
+        "action" => RECOVERY_ACTIONS,
+        "format" => "sql snapshot json markdown all",
+        _ => "",
+    }
+}
+
+priv fn parse_into(mut args: Args, argv: [str]) fails { Error } {
     let i: u64 = 0
     let literal = false
     while i < argv.len {
@@ -86,13 +130,13 @@ pub fn parse_args(argv: [str]) -> Args fails { Error } {
         if !literal && arg.starts_with("-") {
             let equal = arg.find("=") ?? arg.len()
             let name = alias(arg[0..equal].clone(), args.command)
-            if name == "help" { args.help = true; return args }
-            if name == "version" && args.command.is_empty() { args.version = true; return args }
+            if name == "help" { args.help = true; return }
+            if name == "version" && args.command.is_empty() { args.version = true; return }
             let (value_options, bool_options) = options(args.command)
             let needs_value = name == "config" || value_options.split(" ").contains(name)
             let is_bool = "json quiet verbose".split(" ").contains(name) || bool_options.split(" ").contains(name)
             if !needs_value && !is_bool {
-                fail usage("unrecognized arguments: $arg")
+                fail spelling("unrecognized arguments: $arg", name, "$value_options $bool_options config json quiet verbose", true)
             }
             let value = ""
             if needs_value {
@@ -113,7 +157,7 @@ pub fn parse_args(argv: [str]) -> Args fails { Error } {
             args.flags.insert(move name, move values)
         } else if args.command.is_empty() {
             if !COMMANDS.split(" ").contains(arg) {
-                fail usage("unknown command: $arg")
+                fail spelling("unknown command: $arg", arg, COMMANDS, false)
             }
             args.command = arg
         } else {
@@ -131,16 +175,24 @@ pub fn parse_args(argv: [str]) -> Args fails { Error } {
             }
         }
     }
-    for entry in [("against", "snapshot schema replay"), ("format", "sql snapshot json markdown all")] {
-        if args.has(entry.0) && !entry.1.split(" ").contains(args.opt(entry.0)) {
-            fail usage("argument --${entry.0}: invalid choice")
+    for flag in ["against", "format"] {
+        let allowed = choices(flag)
+        for value in args.all(flag) {
+            if allowed.split(" ").contains(value) { continue }
+            fail spelling("argument --$flag: invalid choice (choose from $allowed)", value, allowed, false)
         }
     }
+}
+
+pub fn parse_args(argv: [str]) -> Args fails { Error } {
+    let args = Args {}
+    parse_into(mut args, argv)?
     args
 }
 
 /// The accepted values for a value option, so help names the forms a dialect and a URL take.
 priv fn flag_note(flag: str) -> str {
+    if !choices(flag).is_empty() { return "  [${choices(flag)}]" }
     if flag == "dialect" { "  [$DIALECTS]" }
     else if flag == "db-url" { "  [path | postgresql://... | mysql://[user@]host[:port]/db]" }
     else { "" }

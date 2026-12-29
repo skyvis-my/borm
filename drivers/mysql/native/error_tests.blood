@@ -1,0 +1,118 @@
+namespace bf_mysql
+
+/// Every case, so a fault added without a number, a symbol or a description trips a test.
+priv fn all_faults() -> Vec<Fault> {
+    [
+        Fault.DbAccessDenied, Fault.AccessDenied, Fault.BadNull, Fault.BadDb, Fault.BadField,
+        Fault.WrongFieldWithGroup, Fault.DupKeyName, Fault.DupEntry, Fault.ParseError,
+        Fault.WrongValueCount, Fault.NoSuchTable, Fault.LockWaitTimeout, Fault.Deadlock,
+        Fault.DataOutOfRange, Fault.TruncatedWrongValue, Fault.NoDefaultForField, Fault.DataTooLong,
+        Fault.RowIsReferenced, Fault.NoReferencedRow, Fault.ConnSocket, Fault.ConnHost,
+        Fault.UnknownHost, Fault.ServerGone, Fault.Handshake, Fault.ServerLost,
+        Fault.PacketTooLarge, Fault.SslConnection, Fault.MalformedPacket, Fault.ParamsNotBound,
+        Fault.UnsupportedParamType, Fault.NoResultSet, Fault.AuthPluginCannotLoad,
+        Fault.AuthPluginError
+    ]
+}
+
+/// What no description may contain: any digit, since MySQL puts a measured value, a port or a
+/// length where a digit is, the punctuation MySQL wraps a quoted name in, and the marks that only
+/// ever come from a credential, a host or a path.
+priv fn leak_markers() -> Vec<str> {
+    [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        "'", "`", "\"", "@", "/", ":", "user", "password", "root", "localhost", "hunter2"
+    ]
+}
+
+test "a refused login is named and keeps its number" {
+    assert fault_of(1045) == .Some(Fault.AccessDenied)
+    assert Fault.AccessDenied.name() == "ER_ACCESS_DENIED_ERROR"
+    assert Fault.AccessDenied.message().contains("refused")
+    let error = Error.Database(1045)
+    assert error.code() == .Some(1045)
+    let text = error.message()
+    assert text.contains("ER_ACCESS_DENIED_ERROR")
+    assert text.contains("1045")
+    // The server's own wording is `Access denied for user 'svc'@'10.0.0.5' (using password: YES)`.
+    assert !text.contains("'")
+    assert !text.contains("@")
+    assert !text.contains("using password")
+}
+
+test "a duplicate key is named and keeps its number" {
+    assert fault_of(1062) == .Some(Fault.DupEntry)
+    assert Fault.DupEntry.name() == "ER_DUP_ENTRY"
+    assert Fault.DupEntry.message().contains("duplicate")
+    let error = Error.Database(1062)
+    assert error.code() == .Some(1062)
+    assert error.message() == "the server reported ER_DUP_ENTRY (1062): the write would duplicate a unique key"
+    // The server's own wording names the key and prints the offending value.
+    assert !error.message().contains("for key")
+}
+
+test "a code this table does not name keeps its number and gains no name" {
+    for code in [0u32, 1000, 1046, 1047, 1063, 2000, 2074, 2999, 10999] {
+        assert fault_of(code) == .None
+        assert fault_label(code) == std.text.show(code)
+        let text = Error.Database(code).message()
+        assert text.contains(std.text.show(code))
+        assert !text.contains("ER_")
+        assert !text.contains("CR_")
+        assert !text.contains("unknown error")
+    }
+}
+
+test "each fault round-trips through its number" {
+    for fault in all_faults() {
+        assert fault_of(fault.code()) == .Some(fault)
+    }
+    assert all_faults().len() == 33
+}
+
+test "every fault is named, described and reachable" {
+    for fault in all_faults() {
+        assert fault.name().starts_with("ER_") || fault.name().starts_with("CR_")
+        assert !fault.message().is_empty()
+        assert Error.Database(fault.code()).message().contains(fault.name())
+    }
+}
+
+test "a description states a condition and never a value" {
+    for fault in all_faults() {
+        let text = fault.message()
+        for marker in leak_markers() {
+            assert !text.contains(marker)
+        }
+    }
+    let reasons: Vec<Error> = [Error.Arity, Error.ClientFailure, Error.InvalidConfig,
+        Error.UnsupportedValue, Error.NoResultSet]
+    for reason in reasons {
+        let text = reason.message()
+        assert !text.is_empty()
+        for marker in leak_markers() {
+            assert !text.contains(marker)
+        }
+    }
+}
+
+test "the driver's own failures have no server number" {
+    assert Error.Arity.code() == .None
+    assert Error.ClientFailure.code() == .None
+    assert Error.InvalidConfig.code() == .None
+    assert Error.UnsupportedValue.code() == .None
+    assert Error.NoResultSet.code() == .None
+    assert Error.Arity.message().contains("parameters")
+    assert Error.NoResultSet.message().contains("Conn.run")
+}
+
+test "the codes the MySQL 8 harness reaches for are all named" {
+    for code in [1045u32, 1048, 1054, 1055, 1062, 1064, 1146, 1264, 1406] {
+        assert fault_of(code).is_some()
+    }
+    assert fault_of(1055) == .Some(Fault.WrongFieldWithGroup)
+    assert fault_of(1146) == .Some(Fault.NoSuchTable)
+    assert fault_of(1406) == .Some(Fault.DataTooLong)
+    assert fault_of(1264) == .Some(Fault.DataOutOfRange)
+    assert fault_of(1048) == .Some(Fault.BadNull)
+}

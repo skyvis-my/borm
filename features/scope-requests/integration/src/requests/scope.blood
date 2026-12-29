@@ -13,13 +13,23 @@ pub const TIMEOUT_SETTING: str = "statement_timeout"
 pub const MAX_SCOPE_FIELD: u64 = 512
 
 /// Scope and setting validation failures.
+///
+/// Read-back failures name the setting that went wrong and never the values it holds. A value the
+/// server reports for a scope the request does not own belongs to another tenant, and these errors
+/// reach host logs and span exporters.
 @derive(Eq, Show)
 pub enum ScopeError {
     Missing { field: str }
     TooLong { field: str, limit: u64, got: u64 }
     BadByte { field: str, at: u64 }
     BadSetting { name: str }
-    OutOfScope { want: str, got: str }
+    /// The read-back came back with the wrong number of values, so none of it describes the session.
+    BadReadback { want: u64, got: u64 }
+    /// A setting the scope owns carries no value on the connection: SQL NULL, or the empty text
+    /// PostgreSQL reports for a custom setting that was cleared or never installed.
+    UnsetSetting { field: str }
+    /// The connection reports a value for a setting this request does not own.
+    OutOfScope { field: str }
     NoBudget
 }
 
@@ -128,15 +138,21 @@ pub fn ScopePlan.times_out(plan: ScopePlan, budget_ms: u64) -> Vec<Option<str>> 
     [.Some(std.text.show(budget_ms))]
 }
 
-/// Compare the settings the server reports back against the scope that should own them.
+/// The settings a scope owns, named as `check_scope_value` names them, in `verify` projection order.
+priv const SCOPE_FIELDS: Vec<str> = ["tenant", "workspace", "actor", "correlation_id"]
+
+/// Compare the settings the server reports back against the scope that should own them. A malformed
+/// read-back, a setting that is not installed and a value belonging to another request each fail
+/// apart, so a caller can tell its own broken projection from a scope it never installed.
 pub fn ScopePlan.assert_matches(plan: ScopePlan, seen: [Option<str>], scope: RequestScope) -> () fails { ScopeError } {
-    if seen.len() != 4 { fail .OutOfScope { want: scope.tenant.clone(), got: "" } }
+    if seen.len() != SCOPE_FIELDS.len() { fail .BadReadback { want: SCOPE_FIELDS.len(), got: seen.len() } }
     let want: Vec<str> = [scope.tenant.clone(), scope.workspace.clone(), scope.actor.clone(), scope.correlation_id.clone()]
-    for k in 0..4 {
+    for k in 0..SCOPE_FIELDS.len() {
         if seen[k] is .Some(effective) {
-            if effective != want[k] { fail .OutOfScope { want: want[k].clone(), got: effective.clone() } }
+            if effective.is_empty() { fail .UnsetSetting { field: SCOPE_FIELDS[k].clone() } }
+            if effective != want[k] { fail .OutOfScope { field: SCOPE_FIELDS[k].clone() } }
         } else {
-            fail .OutOfScope { want: want[k].clone(), got: "" }
+            fail .UnsetSetting { field: SCOPE_FIELDS[k].clone() }
         }
     }
 }

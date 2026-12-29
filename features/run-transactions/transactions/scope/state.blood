@@ -7,6 +7,13 @@ pub service TxState {
     fn aborted(id: u64) -> bool
     fn poison(id: u64) -> ()
     fn finish(id: u64) -> ()
+    /// Record that the rollback of `id` failed with `err`. The transaction stays held and poisoned
+    /// rather than released: what the engine has with it is unknown, so the wiring keeps refusing work
+    /// in its name until a `finish` — after the caller discarded the connection, or after a rollback
+    /// that the driver accepted — settles it.
+    fn abandon(id: u64, err: sql.Error) -> ()
+    /// The driver error that refused to roll `id` back, or `.None` when its cleanup completed.
+    fn uncertain(id: u64) -> Option<sql.Error>
     /// Claim a fresh generation token for the transaction the driver just opened under `id`. The token
     /// is what distinguishes this transaction from every transaction that later reuses the id.
     fn open(id: u64) -> u64
@@ -23,12 +30,15 @@ pub service TxState {
 priv struct Slots {
     gen: Map<u64, u64>,
     abort: Map<u64, bool>,
+    /// Transactions whose rollback the driver refused, and what it answered. Held until settled,
+    /// because releasing them would tell the next caller the connection was idle when it may not be.
+    uncertain: Map<u64, sql.Error>,
     live: Option<u64>,
     next: u64,
 }
 
 priv fn registry() -> std.sync.Mutex<Slots> {
-    std.sync.Mutex.new(Slots { gen: Map.new(), abort: Map.new(), live: .None, next: 0u64 })
+    std.sync.Mutex.new(Slots { gen: Map.new(), abort: Map.new(), uncertain: Map.new(), live: .None, next: 0u64 })
 }
 
 pub layer TxState.Live: TxState {
@@ -46,8 +56,21 @@ pub layer TxState.Live: TxState {
         state.with(|mut s: Slots| -> () {
             let _ = s.gen.remove(id)
             let _ = s.abort.remove(id)
+            let _ = s.uncertain.remove(id)
             if s.live is .Some(held) && held == id { s.live = .None }
         })
+    }
+
+    fn abandon(id: u64, err: sql.Error) -> () {
+        state.with(|mut s: Slots| -> () {
+            s.abort.insert(id, true)
+            s.uncertain.insert(id, err)
+            s.live = .Some(id)
+        })
+    }
+
+    fn uncertain(id: u64) -> Option<sql.Error> {
+        state.with(|mut s: Slots| -> Option<sql.Error> { s.uncertain.lookup(id) })
     }
 
     fn open(id: u64) -> u64 {
@@ -71,8 +94,12 @@ pub layer TxState.Live: TxState {
 /// Refuse a scope whose transaction is no longer the one it was copied from: poisoned inside its own
 /// lifetime, or already ended, which a reused driver id would otherwise hide. A scope with token `0`
 /// was bound to a transaction by hand rather than by `tx_at`, so there is no token to compare.
+///
+/// A rollback the driver refused outranks both: the transaction may still be open, so `TxUncertain` is
+/// the honest answer where `TxAborted` would only say it is dead and `TxEnded` would claim it finished.
 priv fn ensure_active(s: Scope) -> () needs { TxState } fails { Error } {
     if s.tx() is .In(id) {
+        if TxState.uncertain(id) is .Some(reason) { fail Error.TxUncertain { tx_id: id, reason } }
         if TxState.aborted(id) { fail Error.TxAborted { tx_id: id } }
         if s.gen != 0u64 && TxState.token(id) != s.gen { fail Error.TxEnded { tx_id: id } }
     }
@@ -85,8 +112,16 @@ priv fn ensure_active(s: Scope) -> () needs { TxState } fails { Error } {
 ///
 /// `ensure_active` runs first, so a scope aimed at a transaction that ended or was poisoned is answered
 /// with what happened to that transaction rather than with the one open now.
+///
+/// A transaction whose rollback the driver refused is still held, and for a reason that outlives the
+/// body: issuing the next `BEGIN` would put it inside a transaction no handle can commit or roll back,
+/// which is how work one caller abandoned ends up committed by the next. The refusal names the
+/// transaction and the driver's answer, so the caller settles the connection instead.
 priv fn ensure_openable(s: Scope) -> () needs { TxState } fails { Error } {
     ensure_active(s)?
-    if TxState.active() is .Some(open) { fail Error.AlreadyInTx { tx_id: open } }
+    if TxState.active() is .Some(open) {
+        if TxState.uncertain(open) is .Some(reason) { fail Error.TxUncertain { tx_id: open, reason } }
+        fail Error.AlreadyInTx { tx_id: open }
+    }
     if s.tx() is .In(id) { fail Error.AlreadyInTx { tx_id: id } }
 }

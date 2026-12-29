@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Prepare generated SQL on a private PostgreSQL cluster, without executing queries."""
+"""Compile generated SQL on a disposable PostgreSQL, SQLite or MySQL database, without executing queries."""
 import argparse
 import ctypes as ct
+import ctypes.util
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,66 @@ TYPES = {
     1007: 'IntArray', 1009: 'TextArray', 1042: 'Text', 1043: 'Text', 1082: 'Date', 1114: 'Timestamp',
     1184: 'TimestampWithZone', 1700: 'Decimal', 2950: 'Uuid', 3802: 'Json',
 }
+LABELS = {'postgres': 'PostgreSQL', 'sqlite': 'SQLite', 'mysql': 'MySQL'}
+
+# Base SQL type name -> logical variant. Mirrors the generator's own table in
+# features/generate-queries/codegen/tool/src/compile/types.blood: SQLite reports the declared
+# column text and MySQL reports a column type label, so both are compared by name instead of OID.
+VARIANTS = {
+    'smallint': 'SmallInt', 'int2': 'SmallInt', 'smallserial': 'SmallInt', 'tinyint': 'SmallInt',
+    'integer': 'Integer', 'int': 'Integer', 'int4': 'Integer', 'serial': 'Integer',
+    'mediumint': 'Integer', 'midint': 'Integer',
+    'bigint': 'BigInt', 'int8': 'BigInt', 'bigserial': 'BigInt', 'oid': 'BigInt', 'rowidentifier': 'BigInt',
+    'boolean': 'Boolean', 'bool': 'Boolean',
+    'real': 'Real', 'float4': 'Real', 'single': 'Real',
+    'double precision': 'DoublePrecision', 'double_precision': 'DoublePrecision',
+    'float8': 'DoublePrecision', 'float': 'DoublePrecision', 'double': 'DoublePrecision',
+    'bytea': 'Blob', 'blob': 'Blob', 'binary': 'Blob', 'varbinary': 'Blob', 'longblob': 'Blob',
+    'mediumblob': 'Blob', 'tinyblob': 'Blob', 'image': 'Blob',
+    'date': 'Date',
+    'timestamp': 'Timestamp', 'timestamp without time zone': 'Timestamp', 'datetime': 'Timestamp',
+    'smalldatetime': 'Timestamp',
+    'timestamptz': 'TimestampWithZone', 'timestamp with time zone': 'TimestampWithZone',
+    'datetime with time zone': 'TimestampWithZone', 'timestampz': 'TimestampWithZone',
+    'uuid': 'Uuid', 'guid': 'Uuid', 'uniqueidentifier': 'Uuid',
+    'json': 'Json', 'jsonb': 'Json', 'jsonpath': 'Json',
+    'numeric': 'Decimal', 'decimal': 'Decimal', 'dec': 'Decimal',
+}
+for name in ('text', 'varchar', 'character varying', 'character', 'char', 'bpchar', 'citext', 'name',
+             'clob', 'nchar', 'nvarchar', 'native character', 'varying character', 'string', 'enum',
+             'tinytext', 'mediumtext', 'longtext', 'longvarchar', 'ntext'):
+    VARIANTS[name] = 'Text'
+
+# MySQL has no boolean, uuid or array storage type: BOOLEAN is an alias for tinyint(1), a uuid is
+# char(36)/binary(16), and a marker replaced by a typed literal only feeds the temporary view.
+MYSQL_ALIASES = {'Boolean': ('tinyint(1)',), 'Uuid': ('char(36)', 'binary(16)')}
+LITERALS = {
+    'Text': "''", 'Blob': "''", 'Integer': '0', 'BigInt': '0', 'SmallInt': '0', 'Boolean': '0',
+    'Real': '0.0', 'DoublePrecision': '0.0', 'Decimal': '0.00', 'Date': "'1970-01-01'",
+    'Timestamp': "'1970-01-01 00:00:00'", 'TimestampWithZone': "'1970-01-01 00:00:00'",
+    'Json': "'{}'", 'Uuid': "'00000000-0000-0000-0000-000000000000'",
+}
+WRITES = ('insert', 'update', 'delete', 'replace')
+WORKERS = {'postgres': ('with-postgres', '--worker'), 'mysql': ('with-mysql', '--worker-mysql')}
+
+
+def variant(label):
+    """Logical variant of a declared SQL type name, or None when it maps to nothing Borm knows."""
+    if label is None:
+        return None
+    base = label.lower().strip()
+    if base in ('integer[]', 'int[]', 'int4[]'):
+        return 'IntArray'
+    if base == 'text[]':
+        return 'TextArray'
+    if base.endswith(']') or 'unsigned' in base or 'zerofill' in base:
+        return None
+    if base.endswith(')') and '(' in base:
+        head, _, tail = base.partition('(')
+        digits = tail[:-1].split(',')
+        if all(part.strip().isdigit() for part in digits if part.strip()) and len(digits) <= 2:
+            base = head.strip()
+    return VARIANTS.get(' '.join(base.split()))
 
 
 def libpq():
@@ -38,7 +100,7 @@ def libpq():
     return pg
 
 
-def describe(groups, ddl):
+def describe_postgres(groups, ddl):
     # Never use an application DSN. Only the with-postgres harness supplies this socket.
     host = Path(os.environ['PGHOST'])
     if host.parent != Path('/tmp') or not host.name.startswith('borm-pg.') or str(host/'data') != os.environ['PGDATA']:
@@ -101,48 +163,417 @@ def describe(groups, ddl):
         pg.PQfinish(conn)
 
 
-def main():
-    if sys.argv[1:] == ['--worker']:
-        request = json.load(sys.stdin)
-        print(json.dumps(describe(request['groups'], [x.encode() for x in request['ddl']])))
-        return
-    parser = argparse.ArgumentParser(prog='borm prepare', description=__doc__)
-    parser.add_argument('--config', required=True, type=Path)
-    parser.add_argument('--schema', required=True, action='append', type=Path, help='trusted PostgreSQL DDL, in apply order')
-    parser.add_argument('--out', type=Path, default=Path('borm.prepared.json'))
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--check', action='store_true', help='repeat live verification and compare cache')
-    mode.add_argument('--offline', action='store_true', help='compare inputs with previous verification, no PostgreSQL')
-    args = parser.parse_args()
+def _delimited(sql, at, quote, escapes):
+    index = at + 1
+    while index < len(sql):
+        if escapes and sql[index] == '\\' and index + 1 < len(sql):
+            index += 2
+            continue
+        if sql[index] == quote:
+            if index + 1 >= len(sql) or sql[index + 1] != quote:
+                return index + 1
+            index += 1
+        index += 1
+    return index
+
+
+def _block_comment(sql, at):
+    level, index = 1, at + 2
+    while index + 1 < len(sql):
+        if sql.startswith('/*', index):
+            level += 1
+            index += 2
+        elif sql.startswith('*/', index):
+            level -= 1
+            index += 2
+            if level == 0:
+                return index
+        else:
+            index += 1
+    return len(sql)
+
+
+def _dollar_quote(sql, at):
+    """End of a $$ or $tag$ body, or None when this $ starts a marker instead."""
+    index = at + 1
+    if index >= len(sql):
+        return None
+    if sql[index] != '$':
+        if not (sql[index].isalpha() or sql[index] == '_'):
+            return None
+        while index < len(sql) and (sql[index].isalnum() or sql[index] == '_'):
+            index += 1
+        if index == len(sql) or sql[index] != '$':
+            return None
+    tag = sql[at:index + 1]
+    close = sql.find(tag, index + 1)
+    return len(sql) if close < 0 else close + len(tag)
+
+
+def _skip(sql, index):
+    """Length of the masked run at index: a literal, a quoted name, a comment, or zero."""
+    quote = sql[index]
+    if quote in "'\"`":
+        return _delimited(sql, index, quote, False) - index
+    if quote == 'E' and sql.startswith("'", index + 1):
+        return _delimited(sql, index + 1, "'", True) - index
+    if sql.startswith('--', index):
+        end = sql.find('\n', index)
+        return len(sql) - index if end < 0 else end + 1 - index
+    if sql.startswith('/*', index):
+        return _block_comment(sql, index) - index
+    if quote == '$':
+        end = _dollar_quote(sql, index)
+        return 0 if end is None else end - index
+    return 0
+
+
+def retag(sql, render):
+    """Rewrite each real parameter marker through render(slot) and report the slots it used.
+
+    Literals, quoted names, comments and dollar-quoted bodies are masked, exactly as the
+    generator's scanner does, so '$1' in text and $9 in a comment stay data.
+    """
+    out, slots, index, highest = [], [], 0, 0
+    while index < len(sql):
+        span = _skip(sql, index)
+        if span:
+            out.append(sql[index:index + span])
+            index += span
+            continue
+        char = sql[index]
+        if char in '$?':
+            end = index + 1
+            while end < len(sql) and '0' <= sql[end] <= '9':
+                end += 1
+            if end > index + 1 or char == '?':
+                slot = int(sql[index + 1:end]) if end > index + 1 else min(highest + 1, 2 ** 64 - 1)
+                highest = max(slot, highest)
+                slots.append(slot)
+                out.append(render(slot))
+                index = end
+                continue
+        out.append(char)
+        index += 1
+    return ''.join(out), slots
+
+
+def first_word(sql):
+    index = 0
+    while index < len(sql):
+        span = _skip(sql, index)
+        if span:
+            index += span
+            continue
+        if sql[index].isalpha() or sql[index] == '_':
+            end = index
+            while end < len(sql) and (sql[end].isalnum() or sql[end] == '_'):
+                end += 1
+            return sql[index:end].lower()
+        index += 1
+    return ''
+
+
+def reconcile(query, slots, columns, accepts):
+    """Disagreements between one compiled contract and what an engine reported for it."""
+    errors = []
+    if sorted(set(slots)) != list(range(1, len(query['params']) + 1)):
+        errors.append(f"markers cover slots {sorted(set(slots))}, expected 1..{len(query['params'])}")
+    if len(columns) != len(query['columns']):
+        errors.append(f"expected {len(query['columns'])} result columns, got {len(columns)}")
+        return errors
+    for i, col in enumerate(query['columns']):
+        name, label, nullable = columns[i]
+        if name != col['name'] or (label is not None and not accepts(label, col['type'])):
+            errors.append(f"column {i+1} expected {col['name']} {col['type']}, got {name} {label}")
+        if nullable is True and not col['nullable']:
+            errors.append(f'{name} may return NULL')
+    return errors
+
+
+def libsqlite():
+    # find_library covers a linked development library; the versioned soname covers a runtime-only one.
+    for name in (ctypes.util.find_library('sqlite3'), 'libsqlite3.so.0',
+                 '/usr/lib/libsqlite3.dylib' if sys.platform == 'darwin' else 'libsqlite3.so'):
+        if not name:
+            continue
+        try:
+            sqlite = ct.CDLL(name)
+            break
+        except OSError:
+            continue
+    else:
+        raise ValueError('libsqlite3 not found')
+    ptr, string, integer = ct.c_void_p, ct.c_char_p, ct.c_int
+    for name, result, *arguments in [
+        ('open_v2', integer, string, ct.POINTER(ptr), integer, string), ('close', integer, ptr),
+        ('exec', integer, ptr, string, ct.c_void_p, ptr, ct.POINTER(string)), ('free', None, ct.c_void_p),
+        ('prepare_v2', integer, ptr, string, integer, ct.POINTER(ptr), ct.POINTER(string)),
+        ('finalize', integer, ptr), ('step', integer, ptr), ('errmsg', string, ptr),
+        ('column_count', integer, ptr), ('column_name', string, ptr, integer),
+        ('column_decltype', string, ptr, integer), ('column_table_name', string, ptr, integer),
+        ('column_origin_name', string, ptr, integer), ('column_text', string, ptr, integer),
+        ('bind_parameter_count', integer, ptr), ('libversion', string),
+    ]:
+        fn = getattr(sqlite, 'sqlite3_' + name)
+        fn.restype, fn.argtypes = result, arguments
+    return sqlite
+
+
+def sqlite_rows(sqlite, handle, statement):
+    step, rows = ct.c_void_p(), []
+    if sqlite.sqlite3_prepare_v2(handle, statement.encode(), -1, ct.byref(step), None) != 0:
+        raise ValueError(sqlite.sqlite3_errmsg(handle).decode())
+    try:
+        while sqlite.sqlite3_step(step) == 100:
+            rows.append([sqlite.sqlite3_column_text(step, i)
+                         for i in range(sqlite.sqlite3_column_count(step))])
+    finally:
+        sqlite.sqlite3_finalize(step)
+    return rows
+
+
+def sqlite_nullable(sqlite, handle):
+    """Base table -> columns whose values may be NULL, mirroring the pg_attribute scan."""
+    found = {}
+    for row in sqlite_rows(sqlite, handle,
+                           "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
+        table = row[0].decode()
+        info = sqlite_rows(sqlite, handle, f'PRAGMA table_xinfo("{table}")')
+        keyed = [line for line in info if line[5] not in (None, b'0')]
+        stored = set()
+        for line in info:
+            # An INTEGER PRIMARY KEY is the rowid alias: never NULL, though table_xinfo reports it as nullable.
+            rowid = (len(keyed) == 1 and keyed[0][1] == line[1] and keyed[0][5] == b'1'
+                     and (line[2] or b'').lower() == b'integer')
+            if line[6] == b'0' and line[3] != b'1' and not rowid:
+                stored.add(line[1].decode())
+        found[table] = stored
+    return found
+
+
+def describe_sqlite(groups, ddl):
+    sqlite = libsqlite()
+    root = Path(tempfile.mkdtemp(prefix='borm-sqlite.', dir='/tmp'))
+    handle = ct.c_void_p()
+    try:
+        if sqlite.sqlite3_open_v2(str(root / 'probe.sqlite3').encode(), ct.byref(handle), 0x2 | 0x4, None) != 0:
+            raise ValueError('sqlite3_open_v2 failed')
+        try:
+            for sql in ddl:
+                if b'\0' in sql.encode():
+                    raise ValueError('NUL in DDL')
+                fault = ct.c_char_p()
+                if sqlite.sqlite3_exec(handle, sql.encode(), None, None, ct.byref(fault)) != 0:
+                    message = fault.value.decode() if fault.value else 'DDL failed'
+                    sqlite.sqlite3_free(fault)
+                    raise ValueError(message)
+                sqlite.sqlite3_free(fault)
+            nullable = sqlite_nullable(sqlite, handle)
+            errors = []
+            for group in groups:
+                for query in group['queries']:
+                    label = f"{query['source']} ({query['name']})"
+                    statement, slots = retag(query['sql'], lambda slot: f'?{slot}')
+                    if '\0' in statement:
+                        errors.append(f'{label}: NUL in SQL')
+                        continue
+                    step = ct.c_void_p()
+                    if sqlite.sqlite3_prepare_v2(handle, statement.encode(), -1, ct.byref(step), None) != 0:
+                        errors.append(f'{label}: {sqlite.sqlite3_errmsg(handle).decode()}')
+                        continue
+                    columns = []
+                    for i in range(sqlite.sqlite3_column_count(step)):
+                        decltype = sqlite.sqlite3_column_decltype(step, i)
+                        table, origin = (sqlite.sqlite3_column_table_name(step, i),
+                                         sqlite.sqlite3_column_origin_name(step, i))
+                        # A column whose origin is a view is not a base column, so the engine says nothing about it.
+                        known = table and origin and table.decode() in nullable
+                        columns.append((sqlite.sqlite3_column_name(step, i).decode(),
+                                        None if decltype is None else decltype.decode(),
+                                        origin.decode() in nullable[table.decode()] if known else None))
+                    found = reconcile(query, slots, columns, lambda label, want: variant(label) == want)
+                    if found:
+                        errors.extend(f'{label}: {error}' for error in found)
+                    else:
+                        query['parameter_slots'] = slots
+                        for col, (_, decltype, _) in zip(query['columns'], columns):
+                            col.update(declared=decltype)
+                    sqlite.sqlite3_finalize(step)
+            if errors:
+                raise ValueError('\n'.join(errors))
+            sys.stderr.write(f"prepare: SQLite {sqlite.sqlite3_libversion().decode()} on {root.name}\n")
+            return groups
+        finally:
+            sqlite.sqlite3_close(handle)
+    finally:
+        if root.parent == Path('/tmp') and root.name.startswith('borm-sqlite.'):
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def mysql(statement):
+    """One mysql CLI session: a whole script on stdin, so session state survives between statements."""
+    socket = Path(os.environ['MYSQL_UNIX_PORT'])
+    if socket.parent.parent != Path('/tmp') or not socket.parent.name.startswith('borm-mysql.'):
+        raise ValueError('expected disposable instance')
+    result = subprocess.run(
+        ['mysql', '--no-defaults', '--protocol=SOCKET', f'--socket={socket}', f'--user={os.environ["MYSQL_USER"]}',
+         '-D', os.environ['MYSQL_DATABASE'], '--batch', '--raw', '--skip-column-names'],
+        input=statement, text=True, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or 'mysql client failed')
+    return result.stdout
+
+
+def describe_mysql(groups, ddl):
+    for sql in ddl:
+        if '\0' in sql:
+            raise ValueError('NUL in DDL')
+        mysql(sql + '\n')
+    errors = []
+    for index, group in enumerate(groups):
+        for query in group['queries']:
+            prepared, slots = retag(query['sql'], lambda slot: '?')
+            if first_word(prepared) in WRITES or not query['columns']:
+                checks = [f"PREPARE borm_p FROM '{prepared.replace(chr(39), chr(39) * 2)}';"]
+            else:
+                view = f'borm_probe_{index}'
+                values = retag(query['sql'], lambda slot: LITERALS.get(
+                    query['params'][slot - 1] if slot - 1 < len(query['params']) else '', 'NULL'))[0]
+                checks = [f"PREPARE borm_p FROM '{prepared.replace(chr(39), chr(39) * 2)}';",
+                          # A statement that ends in a -- comment needs its terminator on the next line.
+                          f"CREATE VIEW {view} AS {values}\n;", f'SHOW COLUMNS FROM {view};', f'DROP VIEW {view};']
+            mode = "SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'NO_BACKSLASH_ESCAPES');"
+            body = '\n'.join([mode] + checks) + '\n'
+            label = f"{query['source']} ({query['name']})"
+            try:
+                output = mysql(body)
+            except ValueError as error:
+                errors.append(f'{label}: {error}')
+                continue
+            lines = [row.split('\t') for row in output.splitlines() if row.strip()]
+            columns = [(row[0], row[1], row[2].upper() == 'YES') for row in lines if len(row) >= 3]
+            found = reconcile(query, slots, columns,
+                              lambda got, want: variant(got) == want or want in MYSQL_ALIASES
+                              and got in MYSQL_ALIASES[want])
+            if found:
+                errors.extend(f'{label}: {error}' for error in found)
+            else:
+                query['parameter_slots'] = slots
+                for col, (_, declared, _) in zip(query['columns'], columns):
+                    col.update(declared=declared)
+    if errors:
+        raise ValueError('\n'.join(errors))
+    return groups
+
+
+def generate(config):
     with tempfile.TemporaryDirectory() as tmp:
         generator = Path(tmp) / 'generator'
         subprocess.run(['blood', 'build', 'bf_gen.main', '-o', generator], cwd=ROOT, check=True, stdout=sys.stderr)
-        groups = json.loads(subprocess.check_output([generator, 'generate', '--describe', '--config', args.config]))['groups']
+        return json.loads(subprocess.check_output([generator, 'generate', '--describe', '--config', config]))['groups']
+
+
+def digest(groups):
+    return hashlib.sha256(json.dumps(groups, sort_keys=True).encode()).hexdigest()
+
+
+def load_manifest(path, engine):
+    cache = json.loads(path.read_text())
+    if not isinstance(cache, dict) or cache.get('version') != 1 or not cache.get('groups'):
+        raise ValueError('unreadable prepared manifest')
+    if cache.get('metadata_digest') != digest(cache['groups']):
+        raise ValueError('prepared manifest is not self-consistent')
+    cached = cache.get('engine', 'postgres')
+    if cached != engine:
+        raise ValueError(f"manifest was verified for {LABELS.get(cached, cached)}, not {LABELS[engine]}")
+    return cache['groups']
+
+
+def verify(request, payload, engine):
+    """Compile every query on a private, disposable database for the engine."""
+    if engine == 'sqlite':
+        return describe_sqlite(request['groups'], request['ddl'])
+    harness, worker = WORKERS[engine]
+    command = [ROOT / 'tools/database' / harness, sys.executable, __file__, worker]
+    return json.loads(subprocess.check_output(command, input=payload))
+
+
+def main():
+    if sys.argv[1:] == ['--worker']:
+        request = json.load(sys.stdin)
+        print(json.dumps(describe_postgres(request['groups'], [x.encode() for x in request['ddl']])))
+        return
+    if sys.argv[1:] == ['--worker-mysql']:
+        request = json.load(sys.stdin)
+        print(json.dumps(describe_mysql(request['groups'], request['ddl'])))
+        return
+    parser = argparse.ArgumentParser(prog='borm prepare', description=__doc__)
+    parser.add_argument('--config', type=Path, help='generator config to compile, for a fresh verification')
+    parser.add_argument('--group', action='append', default=[],
+                        help='verify a config group against this schema (repeatable, default all)')
+    parser.add_argument('--schema', required=True, action='append', type=Path,
+                        help='trusted DDL for --engine, in apply order')
+    parser.add_argument('--engine', choices=tuple(LABELS), default='postgres',
+                        help='disposable database to compile against (default: postgres)')
+    parser.add_argument('--migrate', action='append', type=Path, default=[],
+                        help='trusted migration SQL, rehearsed on the disposable database after --schema')
+    parser.add_argument('--manifest', type=Path,
+                        help='re-check a previous prepared cache against the migrated schema, writing nothing')
+    parser.add_argument('--out', type=Path, help='verified cache to write (default: borm.prepared.json)')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='repeat live verification and compare cache')
+    mode.add_argument('--offline', action='store_true', help='compare inputs with previous verification, no database')
+    args = parser.parse_args()
+    out = args.out or Path('borm.prepared.json')
+    if args.manifest:
+        if args.group:
+            raise ValueError('--manifest verifies the entire cache and cannot take --group')
+        if args.config or args.check or args.offline or args.out:
+            raise ValueError('--manifest re-checks a previous cache; drop --config, --check, --offline and --out')
+        groups = load_manifest(args.manifest, args.engine)
+        target = 'migrated' if args.migrate else 'recorded'
+    else:
+        if not args.config:
+            raise ValueError('needs --config for a fresh verification, or --manifest to re-check one')
+        groups = generate(args.config)
+        if args.group:
+            missing = set(args.group) - {g['group'] for g in groups}
+            if missing:
+                raise ValueError('unknown group: ' + ', '.join(sorted(missing)))
+            groups = [g for g in groups if g['group'] in args.group]
+        target = 'schema'
     count = sum(len(g['queries']) for g in groups)
     if not count:
         raise ValueError('no queries to verify')
-    request = {'groups': groups, 'ddl': [path.read_text() for path in args.schema]}
+    ddl = [path.read_text() for path in args.schema] + [path.read_text() for path in args.migrate]
+    request = {'groups': groups, 'ddl': ddl}
     payload = json.dumps(request, sort_keys=True).encode()
-    digest = hashlib.sha256(payload).hexdigest()
+    inputs = hashlib.sha256(payload).hexdigest()
     if args.offline:
-        cache = json.loads(args.out.read_text())
-        if not isinstance(cache, dict) or cache.get('version') != 1 or cache.get('inputs') != digest or not cache.get('groups'):
+        cache = json.loads(out.read_text())
+        if not isinstance(cache, dict) or cache.get('version') != 1 or cache.get('inputs') != inputs or not cache.get('groups'):
             raise ValueError('stale offline metadata')
-        if cache.get('metadata_digest') != hashlib.sha256(json.dumps(cache['groups'], sort_keys=True).encode()).hexdigest():
+        cached = cache.get('engine', 'postgres')
+        if cached != args.engine:
+            raise ValueError(f"cache was verified for {LABELS.get(cached, cached)}, not {LABELS[args.engine]}")
+        if cache.get('metadata_digest') != digest(cache['groups']):
             raise ValueError('stale offline metadata')
     else:
-        result = subprocess.check_output([ROOT/'tools/database/with-postgres', sys.executable, __file__, '--worker'], input=payload)
-        cache = {'version': 1, 'inputs': digest, 'groups': json.loads(result)}
-        cache['metadata_digest'] = hashlib.sha256(json.dumps(cache['groups'], sort_keys=True).encode()).hexdigest()
-        text = json.dumps(cache, indent=2, sort_keys=True) + '\n'
-        if args.check:
-            if args.out.read_text() != text:
-                raise ValueError('verified metadata changed')
-        else:
-            with tempfile.NamedTemporaryFile(mode='w', dir=args.out.parent, delete=False) as output:
-                output.write(text)
-            os.replace(output.name, args.out)
-    print(f"{count} queries checked ({'offline' if args.offline else 'PostgreSQL'})")
+        result = verify(request, payload, args.engine)
+        cache = {'version': 1, 'inputs': inputs, 'groups': result, 'engine': args.engine}
+        cache['metadata_digest'] = digest(cache['groups'])
+        if not args.manifest:
+            text = json.dumps(cache, indent=2, sort_keys=True) + '\n'
+            if args.check:
+                if out.read_text() != text:
+                    raise ValueError('verified metadata changed')
+            else:
+                with tempfile.NamedTemporaryFile(mode='w', dir=out.parent, delete=False) as output:
+                    output.write(text)
+                os.replace(output.name, out)
+    verb = f'queries re-checked against {target}' if args.manifest else 'queries checked'
+    print(f"{count} {verb} ({'offline' if args.offline else LABELS[args.engine]})")
 
 
 if __name__ == '__main__':

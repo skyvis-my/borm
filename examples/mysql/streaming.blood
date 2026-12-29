@@ -22,7 +22,7 @@ priv fn payload(index: u64, want: u64) -> Vec<u8> {
 
 /// The bodies a full read must hand back, in `id` order. `Row.cells` is deliberately the shape one
 /// entry of `ResultSet.rows` already has, so this compares directly against the buffered read.
-priv fn bodies(want: Vec<Option<u64>>) -> Vec<Option<Vec<u8>>> fails { std.Overflow, NotFound } {
+priv fn bodies(want: Vec<Option<u64>>) -> Vec<Option<Vec<u8>>> {
     let out: Vec<Option<Vec<u8>>> = []
     for i in 0..want.len() {
         if want[i] is .Some(n) { out.push(.Some(payload(i, n))) } else { out.push(.None) }
@@ -35,7 +35,7 @@ priv fn bodies(want: Vec<Option<u64>>) -> Vec<Option<Vec<u8>>> fails { std.Overf
 /// is the form that holds one row at a time and tells the server to drop the rest on a stop.
 priv fn stream_case(mut db: bf_mysql.Conn, config: bf_mysql.StreamConfig, want: Vec<Option<u64>>,
     every: Vec<Option<Vec<u8>>>, idle: Vec<Vec<Option<Vec<u8>>>>) needs { bf_mysql.Client }
-    fails { bf_mysql.Error, bf_mysql.Bad, std.Overflow, NotFound } {
+    fails { bf_mysql.Error, bf_mysql.Bad } {
     let keys: Vec<i64> = []
     let seen: Vec<Option<Vec<u8>>> = []
     let widths: Vec<u64> = []
@@ -89,7 +89,7 @@ priv fn stream_case(mut db: bf_mysql.Conn, config: bf_mysql.StreamConfig, want: 
         })?
     assert early == bf_mysql.StreamInfo { rows: 5, stopped: true }
     assert cut == [1, 2, 3, 4, 5]
-    assert held == bodies(want.slice(0, 5))?
+    assert held == bodies(want.slice(0, 5))
 
     // The stop's prefix is exactly the buffered prefix, so stopping reads the same rows `LIMIT` does.
     let first = db.run("SELECT `id`, `body` FROM bf_stream ORDER BY `id` LIMIT 5", [])?
@@ -179,7 +179,7 @@ priv fn stream_case(mut db: bf_mysql.Conn, config: bf_mysql.StreamConfig, want: 
 /// Large-row coverage over `bf_mysql.Conn.stream`, against the buffered `Conn.run` baseline the
 /// streamed rows have to agree with cell for cell, in both fetch shapes.
 priv fn stream_fixture(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
-    fails { bf_mysql.Error, bf_mysql.Bad, std.Overflow, NotFound } {
+    fails { bf_mysql.Error, bf_mysql.Bad } {
     let _ = db.run("DROP TABLE IF EXISTS bf_stream", [])?
     let _ = db.run("CREATE TABLE bf_stream (`id` BIGINT PRIMARY KEY, `body` LONGBLOB) ENGINE=InnoDB", [])?
     let want = spans()
@@ -192,7 +192,7 @@ priv fn stream_fixture(mut db: bf_mysql.Conn) needs { bf_mysql.Client }
         assert db.run("INSERT INTO bf_stream (`id`, `body`) VALUES (?, ?)", [.Int(i.to_i64() + 1), body])?.changes == 1
         if want[i] is .Some(n) { total += n }
     }
-    let every = bodies(want)?
+    let every = bodies(want)
 
     // Buffered baseline: the whole result at once, every payload byte for byte.
     let all = db.run("SELECT `id`, `body` FROM bf_stream ORDER BY `id`", [])?

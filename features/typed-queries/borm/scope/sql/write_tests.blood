@@ -1,0 +1,110 @@
+namespace borm
+
+priv fn declared_orders() -> bf_mutations.Table {
+    bf_mutations.Table {
+        name: "orders",
+        schema: .Some("app"),
+        columns: [
+            bf_mutations.Column { name: "id", kind: .Int },
+            bf_mutations.Column { name: "status", kind: .Text },
+            bf_mutations.Column { name: "total", kind: .Float },
+            bf_mutations.Column { name: "tenant_id", kind: .Text },
+            bf_mutations.Column { name: "deleted_at", kind: .Text, nullable: true }
+        ]
+    }
+}
+
+priv fn scoped_write(tenant: str) -> Scope fails { Error } {
+    Policy.for_tenant(Tenant.of("tenant_id", Value.text(tenant.clone()))?)
+        .deleting("deleted_at")?.visible()?
+}
+
+priv fn limited_to(move u: bf_mutations.Update, n: i64) -> bf_mutations.Update {
+    u.filter(bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "id", bf_mutations.Value.Int(n)))
+}
+
+test "a scoped update names the caller filter before the guard, in bind order" {
+    let u = limited_to(writable(), 41).set("status", bf_mutations.Value.Text("shipped"))
+    let q = scoped_write("t7")?.to_update_query(u, bf_mutations.Dialect.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"orders\" SET \"status\" = $1 WHERE \"id\" = $2 AND \"tenant_id\" = $3 AND \"deleted_at\" IS NULL"
+    assert q.binds == [
+        bf_mutations.Value.Text("shipped"),
+        bf_mutations.Value.Int(41),
+        bf_mutations.Value.Text("t7")
+    ]
+}
+
+priv fn writable() -> bf_mutations.Update {
+    bf_mutations.Update { table: declared_orders() }
+}
+
+priv fn purge_orders() -> bf_mutations.Delete {
+    bf_mutations.Delete { table: declared_orders() }
+}
+
+test "a scoped delete reaches strict build without a caller filter" {
+    let q = scoped_write("t7")?.to_delete_query(purge_orders(), bf_mutations.Dialect.Postgres)?
+    assert q.sql == "DELETE FROM \"app\".\"orders\" WHERE \"tenant_id\" = $1 AND \"deleted_at\" IS NULL"
+    assert q.binds == [bf_mutations.Value.Text("t7")]
+}
+
+test "an empty scope is refused instead of writing every row" {
+    let staged = Scope.empty().to_update(writable().set("status", bf_mutations.Value.Text("x")))?
+    let update = try staged.build_strict(bf_mutations.Dialect.Postgres)
+    assert update.err() == .Some(bf_mutations.BuildError.NoPredicate { table: "app.orders" })
+    let gone = try Scope.empty().to_delete(purge_orders())?.build_strict(bf_mutations.Dialect.Postgres)
+    assert gone.err() == .Some(bf_mutations.BuildError.NoPredicate { table: "app.orders" })
+    // all_rows grants a whole-table statement, so the scope has to be applied before it, not after.
+    let opted = limited_to(writable(), 41).confirm_all_rows().set("status", bf_mutations.Value.Text("x"))
+    assert opted.build_strict(bf_mutations.Dialect.Postgres)?.binds.len() == 2
+}
+
+test "a write on a declared table checks the columns a scope names" {
+    let cross_tenant = Policy.for_tenant(Tenant.of("org_id", Value.text("t7"))?).visible()?
+    let patch = limited_to(writable().set("status", bf_mutations.Value.Text("x")), 41)
+    let refused = try cross_tenant.to_update(patch)?.build_strict(bf_mutations.Dialect.Postgres)
+    assert refused.err() == .Some(bf_mutations.BuildError.UnknownColumn {
+        table: "app.orders", column: "org_id"
+    })
+}
+
+test "each dialect keeps its own placeholders for one scoped write" {
+    let u = limited_to(writable(), 41).set("total", bf_mutations.Value.Float(9.5))
+    let lite = scoped_write("t7")?.to_update_query(u, bf_mutations.Dialect.Sqlite)?
+    assert lite.sql == "UPDATE \"app\".\"orders\" SET \"total\" = ?1 WHERE \"id\" = ?2 AND \"tenant_id\" = ?3 AND \"deleted_at\" IS NULL"
+    let my = scoped_write("t7")?.to_update_query(u, bf_mutations.Dialect.Mysql)?
+    assert my.sql == "UPDATE `app`.`orders` SET `total` = ? WHERE `id` = ? AND `tenant_id` = ? AND `deleted_at` IS NULL"
+    assert my.binds == lite.binds
+}
+
+test "a membership guard becomes one in-list, and an empty one is never built" {
+    let s = Tenant.on("tenant_id")?.scope_within([Value.text("a"), Value.text("b")])?
+    let q = s.to_delete_query(purge_orders(), bf_mutations.Dialect.Postgres)?
+    assert q.sql == "DELETE FROM \"app\".\"orders\" WHERE \"tenant_id\" IN ($1, $2)"
+    assert q.binds == [bf_mutations.Value.Text("a"), bf_mutations.Value.Text("b")]
+    let none = try Tenant.on("tenant_id")?.scope_within([])
+    assert none.err() == .Some(Error.EmptyMembership { column: "tenant_id" })
+}
+
+test "a group of conditions carries into a write predicate with its parentheses" {
+    let shared = bf_mutations.Table {
+        name: "orders",
+        columns: [
+            bf_mutations.Column { name: "tenant_id", kind: .Text },
+            bf_mutations.Column { name: "owner_id", kind: .Int }
+        ]
+    }
+    let inner = Cond.any([Cond.eq("tenant_id", Value.text("t1"))?, Cond.eq("owner_id", Value.int(5))?])?
+    let q = Scope.of([Part.guard("tenant", inner)])?
+        .to_delete_query(bf_mutations.Delete { table: shared }, bf_mutations.Dialect.Postgres)?
+    assert q.sql == "DELETE FROM \"orders\" WHERE (\"tenant_id\" = $1 OR \"owner_id\" = $2)"
+    assert q.binds == [bf_mutations.Value.Text("t1"), bf_mutations.Value.Int(5)]
+}
+
+test "a scope's own binds are counted against the ceiling before anything is rendered" {
+    let s = scoped_write("t7")?.and(Scope.of([Part.default("tag", Cond.eq("tag", Value.text("x"))?)])?)?
+    assert s.bind_count() == 2
+    let u = limited_to(writable(), 41).set("status", bf_mutations.Value.Text("shipped"))
+    let tight = try s.to_update(u)?.build_strict_upto(bf_mutations.Dialect.Postgres, 3)
+    assert tight.err() == .Some(bf_mutations.BuildError.BindLimit { binds: 4, limit: 3 })
+}

@@ -16,8 +16,8 @@ pub fn Select.new<Row>(projections: Projections<Row>) -> Select<Row> {
 }
 
 /// Start a query whose select list is assembled at runtime, and whose row shape the caller asserts.
-/// Use this when the projected columns depend on a request; `Select.render` still reports the
-/// nullability of every slot.
+/// Use this when the projected columns depend on a request; `Select.render_typed` still reports the
+/// name and nullability of every slot.
 pub fn Select.dynamic<Row>(move slots: Vec<Slot>) -> Select<Row> {
     Select<Row> { query: Query { projections: slots } }
 }
@@ -35,7 +35,7 @@ pub fn Select.star<Row>(move s: Select<Row>, table: Option<str>) -> Select<Row> 
         .Some(name) => Fragment.ident(name).append(Fragment.sql(".*"))
         .None => Fragment.sql("*")
     }
-    s.query.projections.push(Slot { expr })
+    s.query.projections.push(Slot { expr, wildcard: true })
     s
 }
 
@@ -206,6 +206,147 @@ pub fn Select.into_query<Row>(move s: Select<Row>) -> Query {
 /// Render this query.
 pub fn Select.render<Row>(s: Select<Row>, dialect: Dialect) -> Statement fails { Error } {
     s.query.render(dialect)?
+}
+
+/// One select-list slot of a rendered statement: its position, the name and alias it answers under,
+/// and whether it can come back `NULL`.
+///
+/// `Select.render` keeps this information in its argument and then drops it: a `Statement` is SQL text
+/// plus parameters, so the nullability every `Projection` records stops at the string. These entries
+/// are what a caller reads a row against.
+@derive(Eq, Show)
+pub struct Column {
+    /// Position in the select list, counting from 0. A `Select.star` slot stands for a width this
+    /// package cannot know, so one entry here can cover any number of database columns.
+    pub index: u64
+    pub wildcard: bool = false
+    /// The name written after `AS`, when the caller wrote one.
+    pub alias: Option<str> = .None
+    /// The name the column answers under: `alias`, or the bare column of a plain identifier, or
+    /// `.None` when only the database can name it. A decoder plan repeats this name; see
+    /// [`TypedStatement.assert_matches`].
+    pub name: Option<str> = .None
+    /// `.Nullable` columns answer `NULL`, so they read back as `Option<T>`.
+    pub nullability: Nullability = .NotNull
+}
+
+/// A rendered statement that still knows the row shape `Row` it projects, so it can be handed to a
+/// decode step rather than only to a connection. `TypedStatement.matches` checks a row plan against it.
+pub struct TypedStatement<Row> {
+    pub stmt: Statement
+    /// One entry per select-list slot, in order.
+    pub columns: Vec<Column> = []
+}
+
+/// Render this query and carry `Row` past the SQL string, reporting every slot's name and nullability.
+///
+/// The statement is the one `Select.render` produces, so taking the typed path cannot change the SQL a
+/// query emits or the order of its binds.
+pub fn Select.render_typed<Row>(s: Select<Row>, dialect: Dialect) -> TypedStatement<Row> fails { Error } {
+    let stmt = s.query.render(dialect)?
+    let columns = Vec.with_capacity<Column>(s.query.projections.len())
+    let index: u64 = 0
+    for slot in s.query.projections {
+        columns.push(Column {
+            index,
+            wildcard: slot.wildcard,
+            alias: slot.alias.clone(),
+            name: slot.name(),
+            nullability: slot.nullability
+        })
+        index += 1
+    }
+    TypedStatement<Row> { stmt, columns }
+}
+
+/// Drop the row shape again, for a reader that takes only SQL and parameters.
+pub fn TypedStatement.into_statement<Row>(move t: TypedStatement<Row>) -> Statement {
+    t.stmt
+}
+
+/// Where a select list and the projections a caller decodes against disagree.
+///
+/// `want` is what the plan reads, `got` what this statement's select list answers under, so a message
+/// reads from the caller's own declaration toward the SQL that produced the row.
+@derive(Eq, Show)
+pub enum Mismatch {
+    /// The plan reads `want` columns, and the select list projects `got`.
+    Width { want: u64, got: u64 }
+    /// A slot standing for a width this package cannot name: `Select.star` on either side.
+    Wildcard { at: u64 }
+    /// Position `at` promises `got`, where the plan reads `want`.
+    Nullability { at: u64, want: Nullability, got: Nullability }
+    /// Position `at` answers under `got`, where the plan reads `want`. Two columns of one type written
+    /// in the other order is this fault at each position they moved between, which no type can report:
+    /// the pair's row shape is the same either way.
+    Name { at: u64, want: Option<str>, got: Option<str> }
+}
+
+/// The first disagreement between this statement's select list and `shape`, the typed projections a
+/// caller decodes its rows from, or `.None` when they agree.
+///
+/// `shape`'s `Row` is inferred from the projections themselves, so the question refuses a row shape the
+/// query does not project before it runs: a statement whose second column was nulled cannot be checked
+/// against a plan that reads that position as `str`, nor one that never nulled it against a plan reading
+/// `Option<str>`. `Select.render` hides both, because the `Statement` it returns carries no type for a
+/// plan to meet.
+///
+/// This is the part no type carries, and it is the same three facts a decoder checks the wire against
+/// before it reads a byte: width, the name each position answers under, and nullability. A name either
+/// side does not know cannot be contradicted — `Select.star`, `COUNT(*)` and any raw expression are
+/// named by the database alone — so a plan that reads such a position stays silent about it. Which
+/// database *type* arrives is not this package's to know: a projection names the type the caller decodes
+/// and a driver plan names the type the server was asked for, and only the driver can put the two
+/// together. The decoder side of that join is `bf_codecs.Plan.agrees`, which reads the width, name and
+/// nullability reported here against the columns the server described, and adds the type.
+pub fn TypedStatement.mismatch<Row>(
+    t: TypedStatement<Row>,
+    shape: Projections<Row>
+) -> Option<Mismatch> {
+    if t.columns.len() != shape.slots.len() {
+        return .Some(Mismatch.Width { want: shape.slots.len(), got: t.columns.len() })
+    }
+    for i in 0..shape.slots.len() {
+        let column = t.columns[i]
+        let slot = shape.slots[i]
+        if column.wildcard || slot.wildcard { return .Some(Mismatch.Wildcard { at: i }) }
+        if column.nullability != slot.nullability {
+            return .Some(Mismatch.Nullability {
+                at: i,
+                want: slot.nullability,
+                got: column.nullability
+            })
+        }
+        let want = slot.name()
+        let got: Option<str> = match column.name {
+            .Some(name) => .Some(name.clone())
+            .None => .None
+        }
+        if want.is_some() && got.is_some() && want != got {
+            return .Some(Mismatch.Name { at: i, want, got })
+        }
+    }
+    .None
+}
+
+/// As [`TypedStatement.mismatch`], failing with the disagreement instead of reporting it.
+pub fn TypedStatement.assert_matches<Row>(
+    t: TypedStatement<Row>,
+    shape: Projections<Row>
+) -> () fails { Mismatch } {
+    match t.mismatch(shape) {
+        .Some(bad) => fail bad
+        .None => ()
+    }
+}
+
+/// Does the select list this statement rendered agree with `shape`, the typed projections a caller
+/// decodes its rows from?
+///
+/// The yes-no reading of [`TypedStatement.mismatch`], for a caller that only branches; ask
+/// [`TypedStatement.assert_matches`] when the reason belongs in the failure.
+pub fn TypedStatement.matches<Row>(t: TypedStatement<Row>, shape: Projections<Row>) -> bool {
+    t.mismatch(shape).is_none()
 }
 
 /// Combine two predicates with `AND`, keeping a caller's absent filter absent.

@@ -319,6 +319,10 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error("harness error:", e.stack ?? e.message)
+  if (e.code === "ENOENT" && e.syscall === `spawn ${workerd}`) {
+    console.error(`Cannot find workerd at "${workerd}". Install workerd on PATH or set WORKERD to its executable path.`)
+  } else {
+    console.error("harness error:", e.stack ?? e.message)
+  }
   process.exit(2)
 })

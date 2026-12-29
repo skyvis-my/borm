@@ -23,7 +23,7 @@ priv fn fixture_manifest(n: u64, workload: str = "select_1", stmts: u64 = 1, tx:
                        ("typed", boolean(name != "pg_raw")), ("prepare", string("none"))]))
     }
     let sql: Vec<str> = Vec.filled(stmts, "SELECT 1")
-    obj([("tool", string("bf_bench")), ("git_sha", string("selftest")),
+    obj([("tool", string("bf_bench")), ("git_sha", string("selftest")), ("git_dirty", string("clean")),
          ("arms", array(move arms)), ("workloads", array([
              obj([("name", string(workload)), ("statements", uint(stmts)), ("tx", boolean(tx)),
                   ("binds", uint(0)), ("bind_types", strings([])), ("sql", strings(sql))])
@@ -259,6 +259,16 @@ priv fn stats_and_regression(mut results: Checks, gates: std.json.Value) fails {
     check(mut results, "WAL preparation differs from a legacy run", get(compare(warmed, clean, gates), "identity_drift").len() == 1)
     let orphan = compare(clean, ref, gates)
     check(mut results, "reference drift and missing blocks are surfaced", verdict(orphan, "INCONCLUSIVE") && get(orphan, "identity_drift").len() == 1 && get(orphan, "missing").len() == 1)
+    let edited = clean.clone()
+    let edit_id = get(clean, "identity")
+    put(mut edit_id, "git_dirty", string("dirty"))
+    put(mut edited, "identity", move edit_id)
+    let tree_drift = compare(edited, clean, gates)
+    check(mut results, "an edited tree at the reference commit counts as environment drift",
+          get(tree_drift, "identity_drift").len() == 1 && field(items(get(tree_drift, "identity_drift"))[0], "field") == "git_dirty")
+    check(mut results, "a modified tree warns beside the comparison without deciding its verdict",
+          verdict(tree_drift, "PASS") && names(get(tree_drift, "provenance_warnings")).len() == 1)
+    check(mut results, "the build line says when the tree was modified", render(edited).contains("[modified tree]"))
     let shown = clean.clone()
     put(mut shown, "comparison", move changed)
     check(mut results, "regression results render and fail the overall verdict", render(shown).contains("regression check") && worst("PASS", "FAIL") == "FAIL")

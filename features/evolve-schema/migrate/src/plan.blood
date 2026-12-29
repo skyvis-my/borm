@@ -21,7 +21,15 @@ priv struct Drift {
 }
 
 @derive(std.Json)
+priv struct RecoveryChoice {
+    migration_id: str
+    action: str
+    reason: str
+}
+
+@derive(std.Json)
 priv struct Status {
+    recovery: Vec<RecoveryChoice>
     dialect: str
     database: str
     initialized: bool
@@ -146,10 +154,19 @@ priv fn report_status(mut conn: Connection, files: [Migration], database: str) -
             _ => failed.push(row.clone()),
         }
     }
-    let needs_recovery = false
+    let recovery: Vec<RecoveryChoice> = []
     for row in rows {
-        if row.status != "applied" && !(conn.mysql && row.kind == "resumable") { needs_recovery = true }
+        let id = row.migration_id
+        if find_file(files, id) is .Some(i) {
+            if files[i].checksum != row.checksum {
+                recovery.push(RecoveryChoice { migration_id: id.clone(), action: "rechecksum", reason: "Accept the changed checksum only after verifying the edited SQL." })
+            }
+        }
+        if row.status == "applied" || (conn.mysql && row.kind == "resumable") { continue }
+        recovery.push(RecoveryChoice { migration_id: id.clone(), action: "retry", reason: "Inspect committed changes and confirm the migration can safely run again." })
+        recovery.push(RecoveryChoice { migration_id: id.clone(), action: "mark_applied", reason: "Only after verifying every intended change is already present." })
     }
+    let needs_recovery = !recovery.is_empty()
     let up_to_date = !needs_recovery && plan.pending.is_empty() && plan.drift.is_empty()
     Status {
         dialect: if conn.postgres { "postgres" } else if conn.mysql { "mysql" } else { "sqlite" },
@@ -158,6 +175,7 @@ priv fn report_status(mut conn: Connection, files: [Migration], database: str) -
         history_table: HISTORY_TABLE.clone(),
         up_to_date: up_to_date,
         needs_recovery: needs_recovery,
+        recovery,
         applied: applied,
         pending: plan.pending,
         failed: failed,

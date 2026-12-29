@@ -1,0 +1,268 @@
+namespace bf_gen
+
+/// A `-- @key args` comment line read from a `.sql` query input. `key_at` is the offset of the `@` and
+/// `args_at` the offset of the first argument byte, so a loader diagnostic quotes the author's own line
+/// instead of the file alone.
+priv struct Annotation {
+    key_at: u64
+    key: str
+    args: str
+    args_at: u64
+}
+
+/// One statement region of a `.sql` query input: the annotations ahead of its first SQL token, plus the
+/// statement text without its terminating `;`. `sql` is empty when the region carries no statement.
+priv struct SqlBlock {
+    annotations: Vec<Annotation> = []
+    sql: str = ""
+    sql_at: u64 = 0
+}
+
+pub fn is_sql_input(path: str) -> bool {
+    std.text.lower(path).ends_with(".sql")
+}
+
+/// Read a `.sql` query input as a list of query entries, so an annotated file and a JSON file feed the
+/// same compiler. Structure, names, slots and positions are checked here; SQL types and statement
+/// semantics stay in `resolve_type` and `compile_query`, so a file that loads cleanly still reports the
+/// usual `unknown_column` or `extra_placeholder` for a bad statement.
+pub fn read_sql_queries(input: Input, mut diags: Diagnostics) -> Vec<Query> {
+    let src = input.source
+    let names: Set<str> = Set.new()
+    let out: Vec<Query> = []
+    for block in sql_blocks(src, mut diags) {
+        if read_block(block, src, mut names, mut diags) is .Some(query) {
+            out.push(query)
+        }
+    }
+    out
+}
+
+/// Split the document at every `;` the SQL scanner leaves at paren depth zero, so a semicolon inside a
+/// string, a quoted identifier or a dollar-quoted body cannot end a statement, and hand the `-- @`
+/// comments the scanner skipped to the statement region they precede.
+priv fn sql_blocks(src: Source, mut diags: Diagnostics) -> Vec<SqlBlock> {
+    let scanned = scan(src.text)
+    let marks = collect_marks(src.text, scanned)
+    let regions: Vec<(u64, u64)> = []
+    for token in scanned.tokens {
+        if token.text == ";" && token.depth == 0 { regions.push((token.start, token.start + 1)) }
+    }
+    let consumed = if regions.is_empty() { 0 } else { regions[regions.len() - 1].1 }
+    if consumed < src.text.len() { regions.push((src.text.len(), src.text.len())) }
+    let blocks: Vec<SqlBlock> = []
+    let token_at: u64 = 0
+    let mark_at: u64 = 0
+    for span in regions {
+        let block = SqlBlock {}
+        let code_at: u64 = std.u64.MAX
+        while token_at < scanned.tokens.len() && scanned.tokens[token_at].start < span.1 {
+            if scanned.tokens[token_at].start < code_at { code_at = scanned.tokens[token_at].start }
+            token_at += 1
+        }
+        while mark_at < marks.len() && marks[mark_at].key_at < span.1 {
+            let mark = marks[mark_at].clone()
+            if code_at != std.u64.MAX && mark.key_at >= code_at {
+                diags.add("error", "annotation_inside_statement", "'-- @${mark.key}' sits inside the statement this region ends with ';'", src, .Some(mark.key_at), "annotations come before their own statement; end the previous statement with ';' and put '-- @${mark.key}' after it")
+            } else {
+                block.annotations.push(move mark)
+            }
+            mark_at += 1
+        }
+        if code_at == std.u64.MAX {
+            if !block.annotations.is_empty() { blocks.push(move block) }
+            continue
+        }
+        let (sql_at, sql_text) = trimmed_at(src.text, code_at, span.0)
+        block.sql_at = sql_at
+        block.sql = move sql_text
+        if !block.sql.is_empty() || !block.annotations.is_empty() { blocks.push(move block) }
+    }
+    blocks
+}
+
+/// Every `-- @` comment the scanner skipped. A `--` inside a token is data the scanner kept, so it can
+/// never be read as an annotation.
+priv fn collect_marks(text: str, scanned: Scan) -> Vec<Annotation> {
+    let out: Vec<Annotation> = []
+    let at: u64 = 0
+    for token in scanned.tokens {
+        marks_between(text, at, token.start, mut out)
+        at = token.start + token.text.len()
+    }
+    marks_between(text, at, text.len(), mut out)
+    out
+}
+
+priv fn marks_between(text: str, from: u64, to: u64, mut out: Vec<Annotation>) {
+    let i: u64 = from
+    while i < to {
+        let c = text.byte(i)
+        if c == 45 && i + 1 < to && text.byte(i + 1) == 45 {
+            let line_end = std.num.min(text.find_from("\n", i) ?? to, to)
+            let body: u64 = i + 2
+            while body < line_end && whitespace(text.byte(body)) { body += 1 }
+            if body < line_end && text.byte(body) == 64 {
+                out.push(parse_mark(text, body, line_end))
+            }
+            i = line_end
+        } else if c == 47 && i + 1 < to && text.byte(i + 1) == 42 {
+            i = std.num.min(block_comment(text, i), to)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn parse_mark(text: str, at: u64, stop: u64) -> Annotation {
+    let end: u64 = at + 1
+    while end < stop && !whitespace(text.byte(end)) { end += 1 }
+    let (args_at, args) = trimmed_at(text, end, stop)
+    Annotation { key_at: at, key: std.text.lower(text[at + 1..end]), args: move args, args_at: args_at }
+}
+
+priv fn trimmed_at(text: str, from: u64, to: u64) -> (u64, str) {
+    let start: u64 = from
+    while start < to && whitespace(text.byte(start)) { start += 1 }
+    let end: u64 = to
+    while end > start && whitespace(text.byte(end - 1)) { end -= 1 }
+    (start, text[start..end].clone())
+}
+
+/// Validate one statement region and turn it into a `Query` entry. Every error names the annotation
+/// line it came from and carries its own remedy, so the general one from `explain` never competes.
+priv fn read_block(block: SqlBlock, src: Source, mut names: Set<str>, mut diags: Diagnostics) -> Option<Query> {
+    for i in 0..block.annotations.len() {
+        if contains_word(annotation_keys(), block.annotations[i].key) { continue }
+        let mark = block.annotations[i]
+        let close = nearest(mark.key, annotation_keys())
+        let remedy = if close.is_empty() { "known annotations: ${std.text.join(annotation_keys(), ", ")}" } else { "did you mean '@${close[0]}'?" }
+        diags.add("error", "unknown_annotation", "'-- @${mark.key}' is not an annotation a .sql input reads", src, .Some(mark.key_at), remedy)
+    }
+    let query_index: u64 = std.u64.MAX
+    for i in 0..block.annotations.len() {
+        if block.annotations[i].key != "query" { continue }
+        if query_index == std.u64.MAX {
+            query_index = i
+        } else {
+            diags.add("error", "duplicate_query", "a second '-- @query ${block.annotations[i].args}' precedes one statement", src, .Some(block.annotations[i].key_at), "one '-- @query' line introduces each statement; end the previous statement with ';'")
+        }
+    }
+    if query_index == std.u64.MAX {
+        if block.sql.is_empty() {
+            let mark = block.annotations[0]
+            diags.add("error", "annotation_without_query", "'-- @${mark.key}' declares no statement to attach to", src, .Some(mark.key_at), "put '-- @query NAME' above it and the SQL below it")
+        } else {
+            diags.add("error", "statement_without_annotation", "a statement is not introduced by a '-- @query' line", src, .Some(block.sql_at), "every statement in a .sql query input is named: '-- @query NAME'")
+        }
+        return .None
+    }
+    let query = block.annotations[query_index]
+    let query_at = query.key_at
+    let name = query.args.clone()
+    if name.is_empty() {
+        diags.add("error", "missing_query_name", "a '-- @query' line declares no name", src, .Some(query_at), "'-- @query published_posts' names the entry, as a JSON \"name\" field does")
+        return .None
+    }
+    if block.sql.is_empty() {
+        diags.add("error", "missing_sql", "query '$name' has annotations but no statement", src, .Some(query_at), "write the SQL after '-- @query $name', terminated with ';'")
+        return .None
+    }
+    if query_index > 0 {
+        let mark = block.annotations[0]
+        diags.add("error", "annotation_out_of_order", "'-- @${mark.key}' precedes its '-- @query $name' line", src, .Some(mark.key_at), "'-- @query NAME' comes first, then the '@param', '@column' and '@note' lines that describe that statement")
+    }
+    if !names.insert(name.clone()) {
+        diags.add("error", "duplicate_query", "query '$name' is declared twice in ${src.path}", src, .Some(query_at), "'-- @query' names are unique in a group, because both would emit one q_$name.blood")
+    }
+    let params: Vec<Column> = []
+    let declarations: Vec<Column> = []
+    let param_names: Set<str> = Set.new()
+    let column_names: Set<str> = Set.new()
+    let highest: u64 = 0
+    for i in 0..block.annotations.len() {
+        if i == query_index { continue }
+        let mark = block.annotations[i]
+        if mark.key == "note" || mark.key == "query" { continue }
+        if mark.key != "param" && mark.key != "column" { continue }
+        let is_param = mark.key == "param"
+        let kind = if is_param { "parameter" } else { "projection" }
+        let .Some((column, slot)) = read_declaration(mark, kind, name, src, mut diags) else { continue }
+        if !is_param {
+            if !column_names.insert(column.name.clone()) {
+                diags.add("error", "duplicate_column", "projection '${column.name}' is declared twice in query '$name'", src, .Some(mark.key_at), "one '-- @column ${column.name}:TYPE' line per projected column")
+            } else {
+                declarations.push(column)
+            }
+            continue
+        }
+        let wanted = if slot == std.u64.MAX { highest + 1 } else { slot }
+        if wanted == 0 {
+            diags.add("error", "zero_slot", "parameter '${column.name}' of query '$name' declares slot 0", src, .Some(mark.key_at), "slots are numbered from 1, matching the '$$1' marker it binds")
+        } else if wanted <= highest {
+            diags.add("error", "duplicate_param", "parameter slot $wanted of query '$name' is declared twice", src, .Some(mark.key_at), "'-- @param' slots ascend by one, so the next one is '$$$${highest + 1}'")
+        } else if wanted > highest + 1 {
+            diags.add("error", "param_slot_gap", "parameter '${column.name}' of query '$name' declares slot $wanted and leaves slot ${highest + 1} undeclared", src, .Some(mark.key_at), "parameter slots run 1..$wanted with no gap, in the order the binder fills them")
+        } else if !param_names.insert(column.name.clone()) {
+            diags.add("error", "duplicate_param", "parameter '${column.name}' is declared twice in query '$name'", src, .Some(mark.key_at), "the binder names one argument per parameter, so the names must differ")
+        } else {
+            params.push(column)
+            highest = wanted
+        }
+    }
+    .Some(Query { name: name.clone(), sql: block.sql.clone(), params: move params, declarations: move declarations })
+}
+
+/// `-- @param [slot] name:type [null]` and `-- @column name:type [null]`. The slot is optional, and the
+/// type text keeps every colon and space after the first one, exactly as a JSON `"name:type"` shorthand
+/// does, so `"best:double precision null"` and `"level:enum:app.severity"` both read as one declaration.
+priv fn read_declaration(mark: Annotation, kind: str, owner: str, src: Source, mut diags: Diagnostics) -> Option<(Column, u64)> {
+    let args = mark.args.clone()
+    let declared = args.clone()
+    let decl_at = mark.args_at
+    let slot: u64 = std.u64.MAX
+    let dollar = !args.is_empty() && args.byte(0) == 36
+    let digits = if dollar { 1 } else { 0 }
+    if dollar || (!args.is_empty() && digit(args.byte(0))) {
+        let end: u64 = digits
+        while end < args.len() && digit(args.byte(end)) { end += 1 }
+        if end == digits || (end < args.len() && !whitespace(args.byte(end))) {
+            diags.add("error", "bad_annotation", "a '$kind' line of query '$owner' writes a slot as '${args[0..end]}'", src, .Some(mark.args_at), "'-- @param 2 min_age:integer' numbers the slot it declares")
+            return .None
+        }
+        slot = std.num.parse_u64(args[digits..end]) ?? std.u64.MAX
+        let (at, rest) = trimmed_at(args, end, args.len())
+        decl_at = mark.args_at + at
+        declared = move rest
+    }
+    if declared.is_empty() {
+        let code = if kind == "parameter" { "bad_param" } else { "bad_declared_column" }
+        let shape = if kind == "parameter" { "min_age:integer" } else { "total:bigint" }
+        diags.add("error", code, "'-- @${mark.key}' of query '$owner' declares no 'name:type'", src, .Some(mark.key_at), "'-- @${mark.key} $shape'")
+        return .None
+    }
+    let colon = declared.find(":") ?? declared.len()
+    let name = declared[0..colon].trim().clone()
+    let after = if colon < declared.len() { colon + 1 } else { declared.len() }
+    let (type_at, type_text) = trimmed_at(declared, after, declared.len())
+    let parts = words(type_text)
+    let nullable = !parts.is_empty() && parts[parts.len() - 1] == "null"
+    let typed = if nullable { parts.slice(0, parts.len() - 1) } else { parts }
+    if name.is_empty() {
+        let code = if kind == "parameter" { "missing_param_name" } else { "missing_column_name" }
+        let shape = if kind == "parameter" { "min_age" } else { "total" }
+        diags.add("error", code, "a '$kind' line of query '$owner' declares no name", src, .Some(decl_at), "'-- @${mark.key} $shape:TYPE'")
+        return .None
+    }
+    let location = "$kind $owner.$name"
+    if typed.is_empty() {
+        diags.add("error", "missing_type", "$location declares no type", src, .Some(decl_at + type_at), "'-- @${mark.key} $name:TYPE' names a SQL type such as bigint, text or timestamptz")
+        return .None
+    }
+    let logical = resolve_type(std.text.join(typed, " "), location, src, mut diags)
+    .Some((Column { name: move name, logical: move logical, nullable: if nullable { .Some(true) } else { .None } }, slot))
+}
+
+priv fn annotation_keys() -> Vec<str> {
+    ["query", "param", "column", "note"]
+}

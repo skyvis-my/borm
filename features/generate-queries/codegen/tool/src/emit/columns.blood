@@ -1,0 +1,591 @@
+namespace bf_gen
+
+/// The strong ID type one table's key would be called.
+priv fn id_type(table: str) -> str { "${pascal(table)}Id" }
+
+/// Where a table's primary key lives: the type that names it, the column it wraps, and that column's
+/// stored shape. Only a single-column key gets one, because a composite key has no single value to
+/// wrap, and a table with no primary key has nothing for other tables to point at.
+priv struct Identity {
+    key_type: str
+    column: str
+    stored: Logical
+}
+
+/// The identity map for a group that wraps no keys: every column then keeps the scalar its type maps to.
+priv fn no_identities() -> Map<str, Identity> { Map.new() }
+
+/// One entry per table a strong ID type can name, keyed by table name.
+priv fn identities(tables: [Table]) -> Map<str, Identity> {
+    let out: Map<str, Identity> = Map.new()
+    for table in tables {
+        if table.primary_key.len() != 1 { continue }
+        let column = table.primary_key[0].clone()
+        out.insert(table.name.clone(), Identity { key_type: id_type(table.name), column: column.clone(), stored: key_logical(table, column) })
+    }
+    out
+}
+
+/// The identity a column of a declared table carries: which table's key the column names, so the
+/// wrapper and the scalar under it come from one entry.
+priv fn identity_for(owned: Map<str, Identity>, table: Table, col: Column) -> Option<Identity> {
+    let from = column_identity(owned, table, col)
+    if from.is_empty() { return .None }
+    owned.lookup(from)
+}
+
+/// The identity one column carries: its own table's key, or the key of the table a single-column
+/// foreign points at. Empty means the column keeps the scalar type its SQL type maps to, which is right
+/// for a composite key, a foreign key to a table this group does not declare, and a key that points at a
+/// unique column rather than at the primary key.
+priv fn column_identity(owned: Map<str, Identity>, table: Table, col: Column) -> str {
+    if owned.lookup(table.name) is .Some(pk) && pk.column == col.name { return table.name.clone() }
+    for key in table.foreign_keys {
+        if key.columns.len() != 1 || key.ref_columns.len() != 1 || key.columns[0] != col.name { continue }
+        if owned.lookup(key.ref_table) is .Some(target) && target.column == key.ref_columns[0] {
+            return key.ref_table.clone()
+        }
+    }
+    ""
+}
+
+/// The strong ID type one column carries, empty when it stays scalar.
+priv fn column_key(owned: Map<str, Identity>, table: Table, col: Column) -> str {
+    let from = column_identity(owned, table, col)
+    if from.is_empty() { return "" }
+    id_type(from)
+}
+
+/// The `bf_select.Bind` arm one Blood type fills.
+priv fn bind_arm(logical: Logical) -> str {
+    match logical.blood {
+        "i64" => "I64",
+        "bool" => "Bool",
+        "f64" => "F64",
+        "Vec<u8>" => "Bytes",
+        _ => "Text"
+    }
+}
+
+/// True for a name both render layers quote: `bf_select.is_identifier` and `bf_expressions.Ident` accept
+/// a dot-free `[A-Za-z_][A-Za-z0-9_]*` of at most 128 bytes, and a longer or odder name would only fail
+/// at render, far from the schema entry that caused it.
+priv fn quotable(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 { return false }
+    if !ident_start(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !ident_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv struct ColumnShape {
+    field: str
+    table: str
+    name: str
+    nullable: bool
+    blood: str
+    key: str = ""
+}
+
+priv fn column_shape(owned: Map<str, Identity>, table: Table, col: Column) -> ColumnShape {
+    let key = column_key(owned, table, col)
+    ColumnShape {
+        field: blood_ident(col.name),
+        table: table.name.clone(),
+        name: col.name.clone(),
+        nullable: col.nullable ?? false,
+        blood: if key.is_empty() { col.logical.blood.clone() } else { key.clone() },
+        key: move key
+    }
+}
+
+/// One field of a generated struct: the name it carries in a model, the type it spells, and whether it is
+/// fixed-width, which is what decides `Copy`. A carried key is fixed-width when the scalar under it is,
+/// not because the wrapper has a short name.
+priv struct FieldShape {
+    name: str = ""
+    type_name: str
+    scalar: bool
+}
+
+/// The fields one table's model carries. With strong ids a primary or foreign key field is the table's
+/// key type, so a decoded row hands a key to a typed column instead of a bare integer.
+priv fn model_fields(owned: Map<str, Identity>, table: Table) -> Vec<FieldShape> {
+    let out: Vec<FieldShape> = []
+    for col in table.columns {
+        let nullable = col.nullable ?? false
+        let plain = FieldShape { name: blood_ident(col.name), type_name: col.logical.type_name(nullable), scalar: col.logical.scalar() }
+        match identity_for(owned, table, col) {
+            .Some(pk) => out.push(FieldShape { name: plain.name, type_name: carried_type(pk.key_type, nullable), scalar: pk.stored.scalar() }),
+            .None => out.push(move plain)
+        }
+    }
+    out
+}
+
+/// The identity a compiled projection names, read from the `table.column` origin the compiler recorded.
+/// Nothing else qualifies: an inferred expression carries source text here, and a column read through a
+/// CTE or a subquery has no declared table to name, so both keep the scalar their type maps to. A column
+/// whose stored type disagrees with the projection's is refused the wrapper rather than re-typed.
+priv fn projection_identity(owned: Map<str, Identity>, tables: [Table], proj: Projection) -> Option<Identity> {
+    if !proj.declared { return .None }
+    let .Some(pair) = split_origin(proj.origin) else { return .None }
+    let .Some(at) = table_named(tables, pair.0) else { return .None }
+    for col in tables[at].columns {
+        if col.name != pair.1 { continue }
+        if !agrees(col.logical, proj.logical) { return .None }
+        return identity_for(owned, tables[at], col)
+    }
+    .None
+}
+
+/// One projected field of a generated row struct, as the projection and its identity spell it.
+priv fn row_field(compiled: CompiledQuery, owned: Map<str, Identity>, tables: [Table], index: u64) -> FieldShape {
+    let proj = compiled.projections[index]
+    let plain = FieldShape { type_name: proj.logical.type_name(proj.nullable), scalar: proj.logical.scalar() }
+    match projection_identity(owned, tables, proj) {
+        .Some(pk) => FieldShape { type_name: carried_type(pk.key_type, proj.nullable), scalar: pk.stored.scalar() },
+        .None => plain
+    }
+}
+
+/// How a carried key spells in a struct: the wrapper itself, or an `Option` over it when the reference is
+/// nullable. The wrapper's own name already fixes the stored shape, so nothing else is needed here.
+priv fn carried_type(key: str, nullable: bool) -> str {
+    if nullable { "Option<$key>" } else { key.clone() }
+}
+
+/// The read one projected slot performs, as the expression that hands the field its key: the stored cell
+/// goes through the wrapper's `of`, and a nullable slot wraps only the value that arrived. Nothing when the
+/// projection names no key, which is the plain positional read the row already emitted.
+priv fn key_decode(owned: Map<str, Identity>, tables: [Table], proj: Projection, index: u64, label: str) -> Option<str> {
+    let .Some(pk) = projection_identity(owned, tables, proj) else { return .None }
+    let optional = if proj.nullable { "opt_" } else { "" }
+    let read = "row.$optional${pk.stored.method()}_at($index, ${blood_string(label)})?"
+    if proj.nullable {
+        return .Some("match $read { .Some(v) => .Some(${pk.key_type}.of(v)), .None => .None }")
+    }
+    .Some("${pk.key_type}.of($read)")
+}
+
+/// A `table.column` reference split into its two names, refusing anything that could not have come from a
+/// declared column of this group: an expression's source text, a subquery's alias, or an empty side.
+priv fn split_origin(origin: str) -> Option<(str, str)> {
+    let dot = origin.find(".") catch { std.NotFound { .. } => return .None }
+    let table = origin[0..dot].clone()
+    let column = origin[dot + 1..origin.len()].clone()
+    if !quotable(table) || !quotable(column) { return .None }
+    .Some((move table, move column))
+}
+
+/// The identity a `table.column` reference names, when the table is declared and that column carries one.
+priv fn identity_at(owned: Map<str, Identity>, tables: [Table], table: str, column: str) -> Option<Identity> {
+    if table.is_empty() || !quotable(table) { return .None }
+    let .Some(at) = table_named(tables, table) else { return .None }
+    for col in tables[at].columns {
+        if col.name == column { return identity_for(owned, tables[at], col) }
+    }
+    .None
+}
+
+/// What the statement says about one binder argument: the key it earns, the column it earned it from, or
+/// the two columns whose keys disagreed.
+priv struct SlotPin {
+    key: Option<Identity> = .None
+    column: str = ""
+    clash: Vec<str> = []
+}
+
+/// The key one binder argument carries. A slot earns one only where the statement reads it against the
+/// same key everywhere it appears, so a binder takes `UsersId` for `authors.id = $1 OR editors.id = $1`
+/// and for `id BETWEEN $1 AND $2` just as it does for one `=`. An occurrence this generator cannot read —
+/// a bare `?`, a marker outside `WHERE`, a column two joined tables both declare — leaves the slot on the
+/// scalar its declaration maps to, and two columns naming different keys refuse the group.
+priv fn slot_pin(owned: Map<str, Identity>, tables: [Table], compiled: CompiledQuery, slot: u64) -> SlotPin {
+    if slot == 0 || slot > compiled.query.params.len() { return SlotPin {} }
+    let pins = slot_pins(tables, compiled, slot)
+    if pins.is_empty() { return SlotPin {} }
+    let keys: Vec<(str, str)> = []
+    for pin in pins {
+        let column = "${pin.0}.${pin.1}"
+        if identity_at(owned, tables, pin.0, pin.1) is .Some(id) { keys.push((id.key_type.clone(), column)) }
+    }
+    // A slot the statement also reads against a column nobody claims as an identity is compared against
+    // more than keys, so claiming one of them would name part of what the argument has to be.
+    if keys.len() != pins.len() { return SlotPin {} }
+    for i in 1..keys.len() {
+        if keys[i].0 == keys[0].0 { continue }
+        return SlotPin { clash: [keys[0].1.clone(), keys[i].1.clone()] }
+    }
+    let first = pins[0]
+    SlotPin { key: identity_at(owned, tables, first.0, first.1), column: "${first.0}.${first.1}" }
+}
+
+/// The identity one binder argument carries, nothing when it stays a plain scalar.
+priv fn bound_identity(owned: Map<str, Identity>, tables: [Table], compiled: CompiledQuery, slot: u64) -> Option<Identity> {
+    slot_pin(owned, tables, compiled, slot).key
+}
+
+/// One binder argument: how it is taken, the type it spells in the signature, and the value the body hands
+/// to `out.push_*`. A slot the statement pins to a table key takes the key type and unwraps to the stored
+/// scalar, so the binder writes exactly the cell the column holds.
+priv struct Bound {
+    mode: str
+    name: str
+    type_name: str
+    method: str
+    value: str
+}
+
+priv fn bound_params(compiled: CompiledQuery, owned: Map<str, Identity>, tables: [Table]) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    let query = compiled.query
+    for i in 0..query.params.len() {
+        let param = query.params[i]
+        let name = blood_ident(param.name)
+        let optional = if param.nullable ?? false { "opt_" } else { "" }
+        match bound_identity(owned, tables, compiled, i + 1) {
+            .Some(pk) => {
+                // The wrapper is taken by value like any other non-`Copy` argument, but unwrapping reads it:
+                // `key_raw` hands back its own scalar, so the buffer receives a value the binder owns.
+                let mode = if pk.stored.scalar() { "" } else { "move " }
+                let value = if param.nullable ?? false {
+                    "match $name { .Some(v) => .Some(${pk.key_type}.raw(v)), .None => .None }"
+                } else {
+                    "${pk.key_type}.raw($name)"
+                }
+                out.push(Bound { mode: mode, name: name.clone(), type_name: carried_type(pk.key_type, param.nullable ?? false), method: "$optional${pk.stored.method()}", value: move value })
+            }
+            .None => {
+                let fixed = param.logical.scalar()
+                out.push(Bound { mode: if fixed { "" } else { "move " }, name: name.clone(), type_name: param.logical.type_name(param.nullable ?? false), method: "$optional${param.logical.method()}", value: if fixed { name.clone() } else { "move $name" } })
+            }
+        }
+    }
+    out
+}
+
+/// Refuse a group whose strong key filter declares a type the key does not store, or reads one slot
+/// against two tables' keys.
+///
+/// A binder that took `UsersId` while the entry declared `text` would hand the caller a wrapper whose
+/// scalar the server never stored, so the disagreement stops the group instead of being emitted. A slot
+/// the statement reads against two keys names no row of either, and leaving it a plain integer would keep
+/// that as a binder whose argument simply never matches. A slot that earns no wrapper is nobody's key,
+/// and its own declaration stays the only type it has.
+priv fn check_strong_params(owned: Map<str, Identity>, tables: [Table], queries: [CompiledQuery], mut diags: Diagnostics) {
+    for compiled in queries {
+        let src = Source { path: compiled.source.clone(), text: compiled.query.sql.clone(), context: "query '${compiled.query.name}'" }
+        for i in 0..compiled.query.params.len() {
+            let slot = i + 1
+            let param = compiled.query.params[i]
+            let pin = slot_pin(owned, tables, compiled, slot)
+            if pin.clash.len() == 2 {
+                diags.add("error", "conflicting_key_filter", "${src.context} binds slot $slot to both '${pin.clash[0]}' and '${pin.clash[1]}', which are keys of different tables",
+                    src, .None, "one argument cannot name a row of two tables: declare a separate parameter for each key column, or compare the slot against one of them")
+                continue
+            }
+            let .Some(pk) = pin.key else { continue }
+            if agrees(pk.stored, param.logical) { continue }
+            let column = if pin.column.is_empty() { "a key column" } else { "'${pin.column}'" }
+            diags.add("error", "strong_param_type_mismatch", "${src.context} filters slot $slot on $column, whose ${pk.key_type} stores ${pk.stored.variant}, but declares parameter '${param.name}' as ${param.logical.variant}",
+                src, .None, "the binder would take a key the column cannot hold: declare the parameter with the key column's type, or compare it against a column that carries no key so the slot stays scalar")
+        }
+    }
+}
+
+/// Every `table.column` the statement reads one slot against, in the order it appears, empty unless every
+/// marker occurrence is a plain read of exactly one declared column of a single table in this statement's
+/// own scope. One entry per occurrence, so a caller can tell a repeated read from a second opinion.
+priv fn slot_pins(tables: [Table], compiled: CompiledQuery, slot: u64) -> Vec<(str, str)> {
+    let scanned = scan(compiled.query.sql)
+    let tokens = scanned.tokens
+    let out: Vec<(str, str)> = []
+    let .Some(bound) = where_bounds(tokens) else { return out }
+    let uses = marker_positions(tokens, slot)
+    if uses.is_empty() { return out }
+    for i in 0..uses.len() {
+        let at = uses[i]
+        if at < bound.0 || at >= bound.1 { return [] }
+        let .Some(column) = occurrence_column(tokens, bound, at) else { return [] }
+        let hits = referenced_columns(tables, compiled, column.0, column.1)
+        if hits.len() != 1 { return [] }
+        let hit = hits[0]
+        out.push((hit.0.clone(), hit.1.clone()))
+    }
+    out
+}
+
+/// The slot a numbered marker names, nothing for a bare `?`. A bare marker takes the next slot by
+/// position, which is exactly the guess a typed binder should not rest on.
+priv fn marker_slot(text: str) -> Option<u64> {
+    if text.len() < 2 { return .None }
+    let lead = text.byte(0)
+    if lead != 36 && lead != 63 { return .None }
+    for i in 1..text.len() {
+        if !digit(text.byte(i)) { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text[1..text.len()])
+    parsed
+}
+
+/// Token index of every marker that names `slot` by number.
+priv fn marker_positions(tokens: [Token], slot: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..tokens.len {
+        if marker_slot(tokens[i].text) is .Some(n) && n == slot { out.push(i) }
+    }
+    out
+}
+
+/// `from..to` over the top-level WHERE clause, empty when the statement has none.
+priv fn where_bounds(tokens: [Token]) -> Option<(u64, u64)> {
+    let at = find_word(tokens, "where", 0)
+    if at >= tokens.len || tokens[at].depth != 0 { return .None }
+    .Some((at + 1, clause_end(tokens, at + 1)))
+}
+
+/// The column one marker occurrence is read against, and nothing when the occurrence says something else:
+/// an equality or ordering comparison in either direction, an element of an `IN` list of values, or an
+/// endpoint of a `BETWEEN`. Each shape asks the server for a value in the same column, which is all a
+/// wrapper needs; none of them claims the comparison selects one row.
+priv fn occurrence_column(tokens: [Token], bound: (u64, u64), at: u64) -> Option<(str, str)> {
+    if in_list_column(tokens, bound, at) is .Some(pair) { return .Some(pair) }
+    if between_column(tokens, bound, at) is .Some(pair) { return .Some(pair) }
+    comparison_column(tokens, bound, at)
+}
+
+/// The `[qualifier.]column` on the far side of the comparison operator next to a marker, on either side of
+/// it, so `$1 > users.id` names the same column as `users.id < $1`.
+///
+/// The scanner emits each operator character as its own token, so a two-character operator arrives as a
+/// pair and `>= $1` has to be read as one operator rather than a `=` with something odd before it.
+priv fn comparison_column(tokens: [Token], bound: (u64, u64), at: u64) -> Option<(str, str)> {
+    if tokens[at].depth != 0 { return .None }
+    if at >= bound.0 + 2 && operator_before(tokens, at) is .Some(open) {
+        if open <= bound.0 || !predicate_edge(tokens, bound, at + 1) { return .None }
+        return qualified_column(tokens, bound, open - 1)
+    }
+    if at + 1 < bound.1 && operator_after(tokens, at) is .Some(next) {
+        if at != bound.0 && !predicate_edge(tokens, bound, at - 1) { return .None }
+        let end = if next + 2 < bound.1 && tokens[next + 1].text == "." { next + 2 } else { next }
+        if !predicate_edge(tokens, bound, end + 1) { return .None }
+        return qualified_column(tokens, (next, bound.1), end)
+    }
+    .None
+}
+
+// Do not assign a column's identity to a marker inside arithmetic or a cast. A clause keyword ends the
+// predicate as far as this reader is concerned, so `WHERE id = $1 ORDER BY email` still pins the slot: what
+// follows `ORDER` belongs to another part of the statement, not to the comparison.
+priv fn predicate_edge(tokens: [Token], bound: (u64, u64), at: u64) -> bool {
+    if at >= bound.1 { return at == bound.1 }
+    bare_word(tokens[at], "and") || bare_word(tokens[at], "or") || (tokens[at].depth == 0 && from_stop(tokens[at].word))
+}
+
+/// The `[qualifier.]column` one token spells, refusing an operator, a literal, a nested name, or a column
+/// the marker is not being read against directly.
+priv fn qualified_column(tokens: [Token], bound: (u64, u64), side: u64) -> Option<(str, str)> {
+    if side < bound.0 || side >= bound.1 { return .None }
+    if !tokens[side].identifier || tokens[side].depth != 0 { return .None }
+    let qualifier = if side >= bound.0 + 2 && tokens[side - 1].text == "." && tokens[side - 2].identifier {
+        unquote(tokens[side - 2].text)
+    } else {
+        ""
+    }
+    let start = if qualifier.is_empty() { side } else { side - 2 }
+    if start != bound.0 && !predicate_edge(tokens, bound, start - 1) { return .None }
+    .Some((qualifier, unquote(tokens[side].text)))
+}
+
+/// Index of the first token of the comparison operator that ends just before `at`, nothing when the marker
+/// is not the right-hand side of a comparison.
+priv fn operator_before(tokens: [Token], at: u64) -> Option<u64> {
+    let span: u64 = 0
+    while span < 2 && at > span && contains_word(["<", ">", "=", "!"], tokens[at - 1 - span].text) {
+        span += 1
+    }
+    if span == 0 { return .None }
+    let op = ""
+    for i in at - span..at {
+        if tokens[i].depth != 0 { return .None }
+        op.push(tokens[i].text.clone())
+    }
+    if !comparison_operator(op) { return .None }
+    .Some(at - span)
+}
+
+/// Index just past the comparison operator that starts just after `at`, nothing when the marker is not the
+/// left-hand side of a comparison.
+priv fn operator_after(tokens: [Token], at: u64) -> Option<u64> {
+    let start = at + 1
+    let span: u64 = 0
+    while span < 2 && start + span < tokens.len && contains_word(["<", ">", "=", "!"], tokens[start + span].text) {
+        span += 1
+    }
+    if span == 0 { return .None }
+    let op = ""
+    for i in start..start + span {
+        if tokens[i].depth != 0 { return .None }
+        op.push(tokens[i].text.clone())
+    }
+    if !comparison_operator(op) { return .None }
+    .Some(start + span)
+}
+
+/// The column a marker is listed under in `col IN ($1, 7)`.
+///
+/// The list has to hang off a top-level `IN` and hold values, so a subquery list, a nested group or a list
+/// built from expressions leaves the slot unpinned: the marker there is one of many positions the server
+/// reaches, and nothing about it says which row the argument names.
+priv fn in_list_column(tokens: [Token], bound: (u64, u64), at: u64) -> Option<(str, str)> {
+    if tokens[at].depth != 1 || at < bound.0 + 2 { return .None }
+    let lead = tokens[at - 1].text
+    if lead != "(" && lead != "," { return .None }
+    let .Some(open) = list_open(tokens, at) else { return .None }
+    if open < bound.0 + 2 { return .None }
+    if !bare_word(tokens[open - 1], "in") || tokens[open - 1].depth != 0 { return .None }
+    let .Some(close) = close_group(tokens, open) else { return .None }
+    if !value_list(tokens, open + 1, close) { return .None }
+    qualified_column(tokens, bound, open - 2)
+}
+
+/// Index of the top-level `(` that holds the element at `at`, nothing when the marker sits inside no such
+/// group.
+priv fn list_open(tokens: [Token], at: u64) -> Option<u64> {
+    let i = at - 1
+    while i > 0 {
+        if tokens[i].text == "(" && tokens[i].depth == 0 { return .Some(i) }
+        i -= 1
+    }
+    .None
+}
+
+/// Whether everything between an `IN`'s parentheses is a marker, a literal or a comma, so the list carries
+/// values the binder fills rather than names it would have to resolve all over again.
+priv fn value_list(tokens: [Token], from: u64, to: u64) -> bool {
+    if to <= from { return false }
+    for i in from..to {
+        let text = tokens[i].text
+        if text == "," || marker_slot(text).is_some() || is_literal(tokens[i]) { continue }
+        return false
+    }
+    true
+}
+
+/// The column one endpoint of `col BETWEEN $1 AND $2` is bounded against, either endpoint.
+///
+/// The other end has to be a value, so a range measured against a second column reads as an expression
+/// rather than a request for one key.
+priv fn between_column(tokens: [Token], bound: (u64, u64), at: u64) -> Option<(str, str)> {
+    if tokens[at].depth != 0 || at < bound.0 + 2 { return .None }
+    if bare_word(tokens[at - 1], "between") && tokens[at - 1].depth == 0 {
+        if at + 2 >= bound.1 || !bare_word(tokens[at + 1], "and") || !range_value(tokens[at + 2]) || !predicate_edge(tokens, bound, at + 3) { return .None }
+        return qualified_column(tokens, bound, at - 2)
+    }
+    let trailing = at >= bound.0 + 4 && bare_word(tokens[at - 1], "and") && tokens[at - 1].depth == 0
+    let bounded = trailing && predicate_edge(tokens, bound, at + 1) && range_value(tokens[at - 2]) && bare_word(tokens[at - 3], "between") && tokens[at - 3].depth == 0
+    if trailing && bounded {
+        return qualified_column(tokens, bound, at - 4)
+    }
+    .None
+}
+
+/// The far end of a range: a marker or a literal, so the endpoint names a value rather than a column.
+priv fn range_value(t: Token) -> bool {
+    marker_slot(t.text).is_some() || is_literal(t)
+}
+
+/// Every `table.column` a reference in the statement's own scope could name: one per alias that matches the
+/// qualifier, plus one per column of the same name. Two entries means the reference is ambiguous, and an
+/// ambiguous reference binds to no key.
+priv fn referenced_columns(tables: [Table], compiled: CompiledQuery, qualifier: str, name: str) -> Vec<(str, str)> {
+    let candidates: Vec<str> = []
+    for ref in compiled.scope.refs {
+        if !qualifier.is_empty() && ref.alias != qualifier { continue }
+        if !ref.table.is_empty() { candidates.push(ref.table.clone()) }
+    }
+    // A write has no FROM scope, so its target table is the only one its filter can name.
+    if compiled.scope.refs.is_empty() && (qualifier.is_empty() || qualifier == compiled.write.target) {
+        candidates.push(compiled.write.target.clone())
+    }
+    let out: Vec<(str, str)> = []
+    for candidate in candidates {
+        let .Some(at) = table_named(tables, candidate) else { continue }
+        for col in tables[at].columns {
+            if col.name == name { out.push((candidate.clone(), name.clone())) }
+        }
+    }
+    out
+}
+
+/// `columns.blood`: one typed reference per declared column, grouped per table.
+///
+/// The emitted file declares no logic of its own beyond the optional key types: `borm_codegen.ColumnRef`
+/// carries the table, the column and the type, and its bridges hand a value to `bf_select` or
+/// `bf_expressions`. With `strong_ids`, primary and foreign keys are wrapped per table, so a comparison
+/// between two unrelated IDs stops compiling. The same map the models and the binders are typed from is
+/// passed in, so one group can never spell a key two ways.
+priv fn emit_columns(group: str, tables: [Table], inputs: str, owned: Map<str, Identity>) -> str {
+    let notes: Vec<str> = [
+        "A column reference is qualified, so it survives a join, and typed by what it reads as.",
+        "Field names follow models.blood: users.type_ still renders \"type\".",
+        "Nullable columns are read with `nulled`, which projects Option<T> and marks the slot nullable."
+    ]
+    if owned.len() > 0 {
+        notes.push("Key columns carry one distinct type per table, so an id cannot be compared to an unrelated id.")
+    }
+    let out = header(group, Header { title: "Schema-typed column references.", inputs: inputs.clone(), notes: notes })
+    for table in tables {
+        if table.columns.is_empty() { continue }
+        let shapes: Vec<ColumnShape> = []
+        for col in table.columns { shapes.push(column_shape(owned, table, col)) }
+        if owned.lookup(table.name) is .Some(pk) {
+            out.push(emit_identity(pk.key_type, table.name, pk.stored))
+        }
+        out.push("/// Column references for table '${table.name}'.\npub struct ${pascal(table.name)}Columns {\n")
+        for shape in shapes {
+            out.push("    pub ${shape.field}: borm_codegen.ColumnRef<${shape.blood}>\n")
+        }
+        out.push("}\n\n/// Every column of '${table.name}', as the schema declares it.\n")
+        out.push("pub const ${blood_ident(table.name)}: ${pascal(table.name)}Columns = ${pascal(table.name)}Columns {\n")
+        for shape in shapes {
+            out.push("    ${shape.field}: borm_codegen.ColumnRef<${shape.blood}> { table: ${blood_string(shape.table)}, name: ${blood_string(shape.name)}, nullable: ${shape.nullable} },\n")
+        }
+        out.push("}\n\n")
+    }
+    "${out.trim()}\n"
+}
+
+/// The stored Blood shape of one key column, so the wrapper holds exactly what the column reads as.
+priv fn key_logical(table: Table, column: str) -> Logical {
+    for col in table.columns {
+        if col.name == column { return col.logical.clone() }
+    }
+    Logical { variant: "Text", blood: "str" }
+}
+
+/// One strong ID type: a wrapper around the key's own scalar, comparable and orderable, convertible to a
+/// bind and to a bound expression, and deliberately not convertible to any other ID type.
+priv fn emit_identity(key: str, table: str, logical: Logical) -> str {
+    let stored = logical.blood.clone()
+    let arms = bind_arm(logical)
+    let carried = logical.scalar()
+    // A wrapper around `str` or bytes is not Copy, so every hand-off out of it clones.
+    let keep = if carried { "" } else { ".clone()" }
+    let out = "/// Key type for table '$table': wraps the ${stored} its primary key stores.\n"
+    out.push("/// A value of this type names a '$table' row and meets only columns typed as '$key',\n")
+    out.push("/// so a foreign key pointed at another table fails to compile rather than matching nothing.\n")
+    out.push(if carried { "@derive(Copy, Eq, Ord, Show)\n" } else { "@derive(Eq, Ord, Show)\n" })
+    out.push("pub struct $key {\n    pub value: $stored\n}\n\n")
+    out.push("/// Wrap a raw stored value into this key type.\n")
+    out.push("pub fn ${key}.of(value: $stored) -> $key { $key { value: value${keep} } }\n\n")
+    out.push("/// The stored scalar, for a generated binder or decoder that works in raw column values.\n")
+    out.push("pub fn ${key}.raw(id: $key) -> $stored { id.value${keep} }\n\n")
+    out.push("/// The key as a `bf_select` parameter.\n")
+    out.push("pub fn ${key}.bind(id: $key) -> bf_select.Bind { .$arms(id.value${keep}) }\n\n")
+    out.push("/// The key as a bound `bf_expressions` value, so a typed key can filter a typed column.\n")
+    out.push("impl bf_expressions.ToExpr for $key {\n    fn to_expr(x: $key) -> bf_expressions.Expr { bf_expressions.bind(x.value${keep}) }\n}\n\n")
+    out
+}

@@ -149,7 +149,7 @@ Versions were read from the files in `fixtures/`; "real" means Drizzle Kit wrote
 | 1.x entities | 8 | postgresql | hand-assembled from the real nested fixtures of the same database, ids kept |
 | 1.x entities | 9 | postgresql | derived (real rc.6 base + `concurrently` rows) |
 | 1.x entities | 10 | postgresql | real drizzle-kit 1.0.0-rc.6 output |
-| 1.x entities | 7 | sqlite | [Kit RC notices fixture](../../../fixtures/upstream/rc/sqlite), base snapshot only |
+| 1.x entities | 7 | sqlite | [Kit RC notices fixture](../../../tests/fixtures/upstream/rc/sqlite), base snapshot only |
 | 1.x entities | 8–10 | sqlite / mysql | unverified |
 
 ## Known gaps

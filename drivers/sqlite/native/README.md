@@ -1,8 +1,10 @@
 # Native SQLite
 
 Borm uses the pure Blood `bsqlite` engine for in-process queries. The workspace
-pins Blood 0.0.25. Run `make native` from the repository root for the package tests
-and the [catalog integration test](../../../examples/catalog/sqlite_tests.blood).
+pins Blood 0.0.25. Run `make toolchain` to prepare the
+[patched engine](../engine/README.md) on a fresh checkout. Then run `blood test -k bf_sqlite` for the
+package tests without a database server. Run `make native` for the full suite,
+including the [catalog integration test](../../../examples/catalog/sqlite_tests.blood).
 Run `make sqlite-native` to build and execute the [example](../../../examples/catalog/local.blood).
 
 The [parameter adapter](../adapter/params.blood) converts ordered `sql.Val`
@@ -64,7 +66,7 @@ assert Row.int(row, 1)? == 4_821
 | [dialect.blood](connection/dialect.blood) | `Dialect`, `Caps`, `Flavor`, quoting, placeholders, bind limits |
 | [d1.blood](d1.blood) | `D1Difference` table with `Evidence` per row |
 | [conn.blood](connection/conn.blood) | `Conn` (linear), `Exec`, transactions, savepoints, engine hatch |
-| `*_tests.blood` | 46 tests: params 14, value/row 13, dialect/D1 10, conn 9 |
+| `*_tests.blood` | Bindings, rows, dialects, connections, streaming, prepared statements and failure handling |
 
 `package.blood` declares `bsqlite` as the only dependency, with caps `Fs, Clock, Stdio,
 Env`; tests run under `std.sys.MemFs` except the file-backed one, which uses

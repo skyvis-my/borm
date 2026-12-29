@@ -71,15 +71,35 @@ pub linear struct Pool {
 
 /// Builds a pool for `url`, resetting each session in full (`Reset.All`) before reuse.
 ///
-/// Connections open lazily, on an acquire that finds no idle one.
+/// Connections open lazily, on an acquire that finds no idle one. The URL is not read here, so a
+/// malformed one surfaces on the first `acquire`, mixed in with the network failures; use
+/// `Pool.open_checked` to reject it at construction.
 pub fn Pool.open(url: str, config: pool.Config) -> Pool fails { pool.Error } {
     Pool.open_reset(url, config, move Reset.All)?
 }
 
-/// Builds a pool for `url` under an explicit session-reset `policy`. See `Reset`.
+/// Builds a pool for `url` under an explicit session-reset `policy`. See `Reset`, `Pool.open_checked_reset`.
 pub fn Pool.open_reset(url: str, config: pool.Config, move policy: Reset) -> Pool fails { pool.Error } {
     let inner: pool.Pool<pg.Conn> = pool.Pool.new(config)?
     Pool { inner, url: url.clone(), reset: policy, created: 0, broken: 0, reset_failures: 0 }
+}
+
+/// Builds a pool for `url` like `Pool.open`, after parsing the URL, so a malformed connection string
+/// fails at construction instead of on the first `acquire`.
+///
+/// Only the URL is checked: no name is resolved and no socket is opened, so connections still open
+/// lazily and a well-formed URL for a server that is down builds a pool exactly as `Pool.open` does.
+pub fn Pool.open_checked(url: str, config: pool.Config) -> Pool fails { pool.Error, pg.Error } {
+    Pool.open_checked_reset(url, config, move Reset.All)?
+}
+
+/// Builds a pool for `url` under an explicit session-reset `policy`, checking the URL first. See
+/// `Pool.open_checked`, `Pool.open_reset`, `Reset`.
+pub fn Pool.open_checked_reset(url: str, config: pool.Config, move policy: Reset) -> Pool fails { pool.Error, pg.Error } {
+    // The parsed config is dropped on purpose: `acquire` opens through `connect(url)`, which parses
+    // again. Only the rejection is wanted here, so no second copy of the target is kept on the pool.
+    let _ = pg.Config.from_url(url)?
+    Pool.open_reset(url, config, move policy)?
 }
 
 /// Checks out a connection, opening one when the idle set is empty.

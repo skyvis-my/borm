@@ -7,11 +7,22 @@ priv fn check_row(id: i64, move email: str) fails { borm_codegen.DecodeError } {
     assert user.email == "o'brien@example.test"
 }
 
-pub fn main() fails { bf_codecs.Bad, NotFound, pg.Error, std.Malformed, bf_sqlite.Error, borm_codegen.DecodeError } {
+priv const sample: str = "TABLE users(id bigint, email text); INSERT INTO users VALUES (42, 'o''brien@example.test'), (43, 'other@example.test');"
+
+priv fn sample_email() -> str fails { pg.Error } {
     let params = borm_codegen.Params.with_capacity(1)
     borm_codegen.gen.lite.bind_by_email(mut params, "o'brien@example.test")
     let .Text { v } = params.view()[0] else { fail pg.Error.Codec("expected email") }
-    let fixture = "TABLE users(id bigint, email text); INSERT INTO users VALUES (42, 'o''brien@example.test'), (43, 'other@example.test');"
+    v.clone()
+}
+
+pub fn quickstart() fails { pg.Error, bf_sqlite.Error, borm_codegen.DecodeError } {
+    sqlite_read(sample_email()?, sample)?
+}
+
+pub fn main() fails { bf_codecs.Bad, NotFound, pg.Error, std.Malformed, bf_sqlite.Error, borm_codegen.DecodeError } {
+    let v = sample_email()?
+    let fixture = sample
     provide { std.sys.Host } {
         // Stream three batches through the generated decoder. Keep only the sum.
         let stmt = bf_postgres.Stmt.of("SELECT n::bigint AS id, 'a@example.test'::text AS email FROM generate_series(1,5) n") catch {
@@ -69,6 +80,10 @@ pub fn main() fails { bf_codecs.Bad, NotFound, pg.Error, std.Malformed, bf_sqlit
         let .Some(email) = result.rows[0][1] else { fail pg.Error.Codec("null email") }
         check_row(pg.decode_i64(std.text.from_utf8_slice(key)?)?, std.text.from_utf8_slice(email)?.clone())?
     }
+    sqlite_read(v, fixture)?
+}
+
+priv fn sqlite_read(v: str, fixture: str) fails { bf_sqlite.Error, borm_codegen.DecodeError } {
     provide { std.sys.MemFs } {
         let db = bf_sqlite.Conn.open_memory()?
         defer bf_sqlite.Conn.close(move db)

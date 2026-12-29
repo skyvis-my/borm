@@ -1,0 +1,258 @@
+namespace borm
+
+/// A scope problem, reported before any statement is built.
+///
+/// Every arm stops a statement rather than weakening one, so none of them carries a fallback.
+@derive(Eq, Show)
+pub enum Error {
+    /// A name is not a bare identifier or a dotted path of them.
+    BadColumn { column: str }
+    /// A membership test with no members matches no row; name the members or drop the test on purpose.
+    EmptyMembership { column: str }
+    /// An `all` or `any` group with no arms.
+    EmptyGroup { group: str }
+    /// Two parts of one scope carry the same name, so dropping one by name would be ambiguous.
+    DuplicatePart { name: str }
+    /// No part of the scope has that name.
+    UnknownPart { name: str, present: Vec<str> }
+    /// A guard was dropped, negated or put under an `OR`, each of which lets rows that fail it back in.
+    GuardNotDroppable { name: str }
+    GuardNotNegatable { name: str }
+    GuardInDisjunction { name: str }
+    /// A tenant boundary was declared but no identity arrived, so there is nothing to bind.
+    UnboundTenant { column: str }
+    /// A tenant identity is already pinned, so a multi-tenant list would widen the request.
+    TenantAlreadyBound { column: str }
+    /// A soft delete or a restore was asked of a policy that names no deletion column.
+    NoTombstone
+    /// The layer has no shape for the condition, so carrying it over would silently return more
+    /// rows. `instead` names what to write there instead.
+    Unexpressible { layer: str, part: str, column: str, instead: str }
+    /// A tenant identity arrived as empty text or empty bytes, which is an unauthenticated request
+    /// dressed up as a tenant rather than a boundary.
+    EmptyIdentity { column: str }
+    /// The statement has a shape the guard cannot reach, so applying it would look like a scoped
+    /// statement while part of it reads unrestricted. `clause` names the shape, `why` the reach.
+    Unscopeable { clause: str, why: str }
+    /// A write opted in to addressing every row, which no tenant-bound statement may do.
+    WholeTableWrite { table: str }
+    /// The caller already constrained the tenant column to an identity this request is not. ANDed
+    /// with the guard it matches no row, so it reports as an empty result rather than as the bug.
+    TenantReassigned { column: str, bound: Value, found: Value }
+}
+
+/// Whether a part of a scope may be relaxed.
+@derive(Copy, Eq, Show)
+pub enum Strength {
+    /// An authorization boundary — a tenant, an owner. It cannot be dropped, negated, or left
+    /// unbound, and a layer that cannot express it refuses the statement.
+    Guard
+    /// A visibility default — hidden rows, a closed period. A caller may drop it by name.
+    Default
+}
+
+/// One named condition of a scope.
+///
+/// The name is what a caller relaxes by (`dropped("hidden")`) and what a failure reports, so two
+/// parts of one scope may not share it.
+@derive(Eq, Show)
+pub struct Part {
+    pub name: str
+    pub cond: Cond
+    pub strength: Strength
+}
+
+/// A part that a caller may drop by name.
+pub fn Part.default(name: str, cond: Cond) -> Part {
+    Part { name: name.clone(), cond: cond.clone(), strength: Strength.Default }
+}
+
+/// A part that no caller may drop.
+pub fn Part.guard(name: str, cond: Cond) -> Part {
+    Part { name: name.clone(), cond: cond.clone(), strength: Strength.Guard }
+}
+
+pub fn Part.is_guard(p: Part) -> bool { p.strength is .Guard }
+
+pub fn Part.bind_count(p: Part) -> u64 { p.cond.bind_count() }
+
+/// A reusable visibility policy for one set of rows: conditions AND-joined, each with a name and a
+/// strength.
+///
+/// A scope is not a `WHERE` clause. It is the description of a boundary, which a query, an update, a
+/// delete and each level of an eager relation read then render in their own shape. Building it once
+/// and applying it everywhere is what keeps the child rows of a relation read inside the tenant the
+/// parent rows were read inside.
+@derive(Eq, Show)
+pub struct Scope {
+    pub parts: Vec<Part> = []
+}
+
+/// No restriction at all. Applying this to a statement is a no-op, so a caller that means "the whole
+/// table" says so with the name instead of an empty scope.
+pub fn Scope.empty() -> Scope { Scope {} }
+
+pub fn Scope.of(move parts: Vec<Part>) -> Scope fails { Error } {
+    let out = Scope {}
+    for p in parts {
+        out.push(p.clone())?
+    }
+    out
+}
+
+/// A one-part scope holding a default.
+pub fn Scope.with_default(move s: Scope, name: str, move cond: Cond) -> Scope {
+    let out = s
+    out.add(Part.default(name, cond))
+    out
+}
+
+/// A one-part scope holding a guard.
+pub fn Scope.with_guard(move s: Scope, name: str, move cond: Cond) -> Scope {
+    let out = s
+    out.add(Part.guard(name, cond))
+    out
+}
+
+/// Append a part without checking its name. `push` is the checked form.
+priv fn Scope.add(mut s: Scope, move p: Part) {
+    s.parts.push(p)
+}
+
+priv fn Scope.push(mut s: Scope, move p: Part) -> () fails { Error } {
+    if s.has(p.name) { fail Error.DuplicatePart { name: p.name.clone() } }
+    s.parts.push(p)
+}
+
+/// `self AND other`, keeping both sides' part names.
+pub fn Scope.and(move s: Scope, other: Scope) -> Scope fails { Error } {
+    let out = s
+    for p in other.parts {
+        out.push(p.clone())?
+    }
+    out
+}
+
+/// `self OR other`, as one default part.
+///
+/// A guard cannot join an `OR`: `tenant = $1 OR workspace = $2` lets rows of any tenant through
+/// whenever the second test holds, which is the opposite of what a guard means. Negate a scope with
+/// `negated` if that is the intent, or keep the disjunction inside one part with `Cond.any`.
+pub fn Scope.or(s: Scope, other: Scope) -> Scope fails { Error } {
+    for p in s.parts {
+        if p.is_guard() { fail Error.GuardInDisjunction { name: p.name.clone() } }
+    }
+    for p in other.parts {
+        if p.is_guard() { fail Error.GuardInDisjunction { name: p.name.clone() } }
+    }
+    let left = s.arms()
+    let right = other.arms()
+    if left.is_empty() || right.is_empty() { fail Error.EmptyGroup { group: "any" } }
+    let group = Cond.any([Cond.all(left)?, Cond.all(right)?])?
+    let name = s.joined_name(other)
+    Scope { parts: [Part.default(name, group)] }
+}
+
+/// The whole scope under `NOT`, as one default part named `name`.
+///
+/// Guards refuse to be negated for the same reason they refuse an `OR`: `NOT (tenant = $1)` is a
+/// cross-tenant read.
+pub fn Scope.negated(s: Scope, name: str) -> Scope fails { Error } {
+    for p in s.parts {
+        if p.is_guard() { fail Error.GuardNotNegatable { name: p.name.clone() } }
+    }
+    let arms = s.arms()
+    if arms.is_empty() { fail Error.EmptyGroup { group: "all" } }
+    Scope { parts: [Part.default(name, Cond.not(Cond.all(arms)?))] }
+}
+
+/// The scope without the named part. Refuses a guard: relaxing tenancy has to be a different
+/// decision, not a missing line.
+pub fn Scope.dropped(s: Scope, name: str) -> Scope fails { Error } {
+    let out: Vec<Part> = []
+    let seen: bool = false
+    for p in s.parts {
+        if p.name == name {
+            if p.is_guard() { fail Error.GuardNotDroppable { name: name.clone() } }
+            seen = true
+            continue
+        }
+        out.push(p.clone())
+    }
+    if !seen { fail Error.UnknownPart { name: name.clone(), present: s.names() } }
+    Scope { parts: out }
+}
+
+/// The scope with every use of the column path `from` spelled as `to`.
+pub fn Scope.renamed(s: Scope, from: str, move to: str) -> Scope {
+    Scope { parts: s.parts.map { p => Part { cond: Cond.renamed(p.cond, from.clone(), to.clone()), ..p.clone() } } }
+}
+
+pub fn Scope.is_empty(s: Scope) -> bool { s.parts.is_empty() }
+
+pub fn Scope.has(s: Scope, name: str) -> bool {
+    s.parts.any { p => p.name == name }
+}
+
+pub fn Scope.get(s: Scope, name: str) -> Option<Part> {
+    s.parts.find { p => p.name == name }
+}
+
+pub fn Scope.names(s: Scope) -> Vec<str> {
+    s.parts.map { p => p.name.clone() }
+}
+
+pub fn Scope.guards(s: Scope) -> Vec<str> {
+    s.parts.filter { p => p.is_guard() }.map { p => p.name.clone() }
+}
+
+pub fn Scope.defaults(s: Scope) -> Vec<str> {
+    s.parts.filter { p => !p.is_guard() }.map { p => p.name.clone() }
+}
+
+/// Parts in the order they were added, which is the order their binds reach a statement.
+pub fn Scope.conds(s: Scope) -> Vec<Cond> {
+    s.parts.map { p => p.cond.clone() }
+}
+
+priv fn Scope.arms(s: Scope) -> Vec<Cond> { s.conds() }
+
+/// How many parameters the whole scope contributes to a statement.
+pub fn Scope.bind_count(s: Scope) -> u64 {
+    let total: u64 = 0
+    for p in s.parts {
+        total += p.bind_count()
+    }
+    total
+}
+
+/// Every column the scope tests, in order, without repeats. A caller checks this against the table
+/// or alias it is scoping.
+pub fn Scope.columns(s: Scope) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.parts {
+        for column in p.cond.columns() {
+            if !out.contains(column) { out.push(column.clone()) }
+        }
+    }
+    out
+}
+
+pub fn Scope.has_guard(s: Scope, name: str) -> bool {
+    match s.get(name) {
+        .Some(p) => p.is_guard(),
+        .None => false,
+    }
+}
+
+priv fn Scope.joined_name(s: Scope, other: Scope) -> str {
+    "${s.hint()}_or_${other.hint()}"
+}
+
+/// A label for a generated part name, and for failures that would otherwise only say "a scope".
+pub fn Scope.hint(s: Scope) -> str {
+    if s.parts.is_empty() { return "empty" }
+    let first = s.parts[0].name.clone()
+    if s.parts.len() == 1 { return first }
+    "${first}+${s.parts.len()}"
+}

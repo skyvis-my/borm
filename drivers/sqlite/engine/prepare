@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Materialize patched engine sources without changing Blood's shared cache."""
+from pathlib import Path
+import hashlib
+import shutil
+import subprocess
+import tempfile
+
+here = Path(__file__).resolve().parent
+manifests = [here / 'upstream' / name for name in ('package.blood', 'package.lock')]
+patch = here / 'correlation.patch'
+inputs = [Path(__file__), patch, *manifests]
+version = hashlib.sha256(b''.join(p.read_bytes() for p in inputs)).hexdigest()
+stamp = here / 'src/.version'
+if stamp.exists() and stamp.read_text() == version and (here / 'adapter/src/layer.blood').exists():
+    raise SystemExit(0)
+
+# Isolate the upstream lock from the workspace member of the same name.
+with tempfile.TemporaryDirectory() as tmp:
+    for manifest in manifests:
+        shutil.copyfile(manifest, Path(tmp) / manifest.name)
+    subprocess.run(['blood', 'pkg', 'fetch', '--frozen'], cwd=tmp, check=True)
+    outputs = {'bsqlite': here / 'src', 'sql.sqlite': here / 'adapter/src'}
+    for name in outputs:
+        info = subprocess.check_output(['blood', 'pkg', 'info', name], cwd=tmp, text=True)
+        source = Path(next(line.split('cached: ', 1)[1] for line in info.splitlines() if 'cached: ' in line))
+        for path in source.rglob('*.blood'):
+            if path.name == 'package.blood' or path.name.endswith('_tests.blood'):
+                continue
+            target = Path(tmp) / name / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            text = path.read_text()
+            if name == 'sql.sqlite':
+                text = text.replace('namespace sql.sqlite', 'namespace bf_sqlite_layer')
+            target.write_text(text)
+    subprocess.run(['patch', '-s', '-p1', '-i', str(patch)], cwd=Path(tmp) / 'bsqlite', check=True)
+    # Publish only after both packages and the patch have succeeded.
+    for name, dest in outputs.items():
+        staged = Path(tmp) / name
+        for path in dest.rglob('*.blood'):
+            if not (staged / path.relative_to(dest)).exists():
+                path.unlink()
+        for path in staged.rglob('*.blood'):
+            target = dest / path.relative_to(staged)
+            if not target.exists() or target.read_bytes() != path.read_bytes():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+stamp.write_text(version)

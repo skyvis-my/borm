@@ -1,0 +1,206 @@
+namespace borm
+
+/// A comparison whose SQL all three builders spell the same way.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+/// The operator in a `bf_select` fragment. Each layer keeps its own spelling of `Ne` (`!=` and
+/// `<>`), so mapping to the layer's enum takes the tested text with it.
+pub fn Op.to_select(op: Op) -> bf_select.CompareOp {
+    match op {
+        .Eq => bf_select.CompareOp.Eq
+        .Ne => bf_select.CompareOp.Ne
+        .Lt => bf_select.CompareOp.Lt
+        .Le => bf_select.CompareOp.Le
+        .Gt => bf_select.CompareOp.Gt
+        .Ge => bf_select.CompareOp.Ge
+    }
+}
+
+pub fn Op.to_write(op: Op) -> bf_mutations.Op {
+    match op {
+        .Eq => bf_mutations.Op.Eq
+        .Ne => bf_mutations.Op.Ne
+        .Lt => bf_mutations.Op.Lt
+        .Le => bf_mutations.Op.Le
+        .Gt => bf_mutations.Op.Gt
+        .Ge => bf_mutations.Op.Ge
+    }
+}
+
+pub fn Op.to_relation(op: Op) -> bf_relations.BinOp {
+    match op {
+        .Eq => bf_relations.BinOp.Eq
+        .Ne => bf_relations.BinOp.Ne
+        .Lt => bf_relations.BinOp.Lt
+        .Le => bf_relations.BinOp.Le
+        .Gt => bf_relations.BinOp.Gt
+        .Ge => bf_relations.BinOp.Ge
+    }
+}
+
+/// Whether the bound members are the rows to keep or the rows to exclude.
+@derive(Copy, Eq, Show)
+pub enum Membership {
+    In
+    NotIn
+}
+
+pub fn Membership.is_in(m: Membership) -> bool { m is .In }
+
+/// One test a scope makes on a row.
+///
+/// The shape is deliberately smaller than the expression surface: every arm has to reach a SELECT,
+/// an UPDATE or DELETE, and a batched child read without changing meaning, and an arm that cannot is
+/// refused by the layer instead of quietly weakened. Raw SQL has no arm here for the same reason —
+/// a fragment cannot be re-qualified for another table, and its placeholders would have to be
+/// renumbered against a statement whose bind order the scope does not own.
+@derive(Eq, Show)
+pub enum Cond {
+    /// `column <op> ?`, one bind.
+    Cmp { column: str, op: Op, value: Value }
+    /// `column IN (?, …)` or `NOT IN (…)`, one bind per member.
+    Member { column: str, membership: Membership, values: Vec<Value> }
+    /// `column IS NULL`, or `IS NOT NULL` when `negated`. No binds.
+    Null { column: str, negated: bool = false }
+    /// Every arm holds.
+    All(Vec<Cond>)
+    /// At least one arm holds.
+    Any(Vec<Cond>)
+    /// `NOT (…)` over one condition.
+    Not(Cond)
+}
+
+/// `column = value`.
+pub fn Cond.eq(column: str, move v: Value) -> Cond fails { Error } {
+    Cond.cmp(Op.Eq, column, v)?
+}
+
+/// `column <op> value`.
+pub fn Cond.cmp(op: Op, column: str, move v: Value) -> Cond fails { Error } {
+    check_column(column)?
+    .Cmp { column: column.clone(), op, value: v }
+}
+
+/// `column IN (…)`. An empty member list matches no row, which is a different statement from the
+/// one a caller with an empty allowlist probably means, so it is refused rather than guessed at.
+pub fn Cond.within(column: str, move vs: Vec<Value>) -> Cond fails { Error } {
+    Cond.member_of(Membership.In, column, vs)?
+}
+
+/// `column NOT IN (…)`.
+pub fn Cond.outside(column: str, move vs: Vec<Value>) -> Cond fails { Error } {
+    Cond.member_of(Membership.NotIn, column, vs)?
+}
+
+priv fn Cond.member_of(membership: Membership, column: str, move vs: Vec<Value>) -> Cond fails { Error } {
+    check_column(column)?
+    if vs.is_empty() { fail Error.EmptyMembership { column: column.clone() } }
+    .Member { column: column.clone(), membership, values: vs }
+}
+
+/// `column IS NULL`.
+pub fn Cond.is_null(column: str) -> Cond fails { Error } {
+    check_column(column)?
+    .Null { column: column.clone() }
+}
+
+/// `column IS NOT NULL`.
+pub fn Cond.is_not_null(column: str) -> Cond fails { Error } {
+    check_column(column)?
+    .Null { column: column.clone(), negated: true }
+}
+
+/// An `AND` of conditions. An empty group would answer "no restriction" for `All` and "matches
+/// nothing" for `Any`, two opposite meanings for one call, so both refuse it.
+pub fn Cond.all(move cs: Vec<Cond>) -> Cond fails { Error } {
+    if cs.is_empty() { fail Error.EmptyGroup { group: "all" } }
+    .All(cs)
+}
+
+/// An `OR` of conditions.
+pub fn Cond.any(move cs: Vec<Cond>) -> Cond fails { Error } {
+    if cs.is_empty() { fail Error.EmptyGroup { group: "any" } }
+    .Any(cs)
+}
+
+pub fn Cond.not(move c: Cond) -> Cond {
+    .Not(c)
+}
+
+/// How many parameters this condition contributes to whatever statement carries it.
+pub fn Cond.bind_count(c: Cond) -> u64 {
+    match c {
+        .Cmp { .. } => 1,
+        .Member { values, .. } => values.len(),
+        .Null { .. } => 0,
+        .All(cs) | .Any(cs) => sum_binds(cs.view_of()),
+        .Not(inner) => inner.bind_count(),
+    }
+}
+
+priv fn sum_binds(cs: [Cond]) -> u64 {
+    let total: u64 = 0
+    for c in cs {
+        total += c.bind_count()
+    }
+    total
+}
+
+/// Every column path the condition names, in the order they appear, without repeating one.
+pub fn Cond.columns(c: Cond) -> Vec<str> {
+    let out: Vec<str> = []
+    gather_columns(c, mut out)
+    out
+}
+
+priv fn gather_columns(c: Cond, mut out: Vec<str>) {
+    match c {
+        .Cmp { column, .. } => { out.push(column.clone()) }
+        .Member { column, .. } => { out.push(column.clone()) }
+        .Null { column, .. } => { out.push(column.clone()) }
+        .All(cs) => {
+            for inner in cs { gather_columns(inner, mut out) }
+        }
+        .Any(cs) => {
+            for inner in cs { gather_columns(inner, mut out) }
+        }
+        .Not(inner) => { gather_columns(inner, mut out) }
+    }
+}
+
+/// The condition with each use of the column path `from` spelled as `to`. This is how one scope
+/// reaches a joined query (`o.tenant_id`) and a plain one (`tenant_id`) without a second copy.
+pub fn Cond.renamed(c: Cond, from: str, move to: str) -> Cond {
+    match c {
+        .Cmp { column, op, value } => .Cmp {
+            column: swapped(column, from, to), op, value: value.clone()
+        }
+        .Member { column, membership, values } => .Member {
+            column: swapped(column, from, to), membership, values: values.clone()
+        }
+        .Null { column, negated } => .Null {
+            column: swapped(column, from, to), negated
+        }
+        .All(cs) => .All(cs.map { c => Cond.renamed(c, from.clone(), to.clone()) })
+        .Any(cs) => .Any(cs.map { c => Cond.renamed(c, from.clone(), to.clone()) })
+        .Not(inner) => .Not(Cond.renamed(inner, from, to.clone()))
+    }
+}
+
+priv fn swapped(column: str, from: str, to: str) -> str {
+    if column == from { to.clone() } else { column.clone() }
+}
+
+/// A column name must be a bare identifier or a dotted path of them, which is what the SELECT
+/// renderer quotes part by part. Anything else could reach the statement as text.
+priv fn check_column(column: str) fails { Error } {
+    if !bf_select.is_identifier(column) { fail Error.BadColumn { column: column.clone() } }
+}

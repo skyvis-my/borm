@@ -81,15 +81,22 @@ pub fn Scope.transaction<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from 
 ///
 /// Inlined rather than assembled from smaller closure-taking functions, because a block-taking
 /// `@inline` callee cannot forward its closure parameter. `defer` covers every exit after `Db.begin`,
-/// including a failing `SET TRANSACTION` follow-up and a failing `Db.commit`, so a transaction cannot
-/// be left open. The scope the body receives carries a generation token that the same `defer` retires,
-/// so a copy which outlives the transaction is refused instead of being aimed at whatever transaction
-/// reuses its id.
+/// including a failing `SET TRANSACTION` follow-up and a failing `Db.commit`, so a transaction is never
+/// left unmentioned. The scope the body receives carries a generation token that the same `defer`
+/// retires, so a copy which outlives the transaction is refused instead of being aimed at whatever
+/// transaction reuses its id.
 ///
-/// The three ways `s` can already be pointing at a transaction are settled before `Db.begin`, so a
-/// refusal never reaches the engine: a poisoned transaction answers `Error.TxAborted`, a scope that
-/// outlived its transaction answers `Error.TxEnded`, and one that still names a live transaction — or a
-/// connection that already holds one — answers `Error.AlreadyInTx`.
+/// A rollback the driver refuses is the one exit this guard cannot clean up. The body's error stays the
+/// outcome — it is the reason the unit of work stopped, and the cleanup error would hide it — while the
+/// driver's answer is recorded for `tx_uncertain` and for every later `Error.TxUncertain`, and the
+/// record is kept rather than released, so neither a new transaction nor a surviving scope is dispatched
+/// against a connection whose transaction state is unknown.
+///
+/// The ways `s` can already be pointing at a transaction are settled before `Db.begin`, so a refusal
+/// never reaches the engine: a poisoned transaction answers `Error.TxAborted`, a scope that outlived its
+/// transaction answers `Error.TxEnded`, a transaction this wiring could not roll back answers
+/// `Error.TxUncertain`, and one that still names a live transaction — or a connection that already holds
+/// one — answers `Error.AlreadyInTx`.
 @inline
 pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fails E) -> T needs { TxState, sql.Db, InteractiveTx } fails { Error, sql.Error, E } {
     Scope.require_direct(s)?
@@ -103,8 +110,12 @@ pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fai
     let handle: Tx = Tx { scope: inner, id: tx_id, stamp: 1u64, prefix: prefix, done: false }
     defer {
         let Tx { scope: _, id, stamp: _, prefix: _, done } = move handle
-        if !done { let _ = (try sql.Db.rollback(id)).ok() }
-        TxState.finish(id)
+        if done { TxState.finish(id) } else {
+            match try sql.Db.rollback(id) {
+                .Ok(_) => TxState.finish(id),
+                .Err(err) => TxState.abandon(id, err),
+            }
+        }
     }
     if o.set_statement(s.dialect())? is .Some(stmt) {
         Scope.run(inner, Sql.literal(stmt))?
@@ -114,6 +125,19 @@ pub fn tx_at<T>(s: Scope, o: BeginOptions, body: |mut Tx| -> T from { body } fai
     sql.Db.commit(handle.id)?
     handle.done = true
     out
+}
+
+/// The transaction this wiring could not roll back, and what the driver answered when it tried, for as
+/// long as that record is held. `.None` means every unit of work here ended, or was settled.
+///
+/// A `transaction` that fails this way still reports the error its body was carrying, so this is how a
+/// caller learns it was the connection that could not be trusted — and therefore should not be handed to
+/// the next unit of work. See `Error.TxUncertain` for settling the record.
+pub fn tx_uncertain() -> Option<(u64, sql.Error)> needs { TxState } {
+    if TxState.active() is .Some(open) {
+        if TxState.uncertain(open) is .Some(reason) { return .Some((open, reason)) }
+    }
+    Option.None
 }
 
 /// The scope whose statements run inside this transaction.

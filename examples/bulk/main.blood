@@ -1,0 +1,173 @@
+/// The fixture, and the three writes this example compares: a dispatched `COPY` plan, a dispatched
+/// chunked-`INSERT` plan, and the native driver bulk insert.
+///
+/// The tables are synthetic and example-prefixed, created and dropped by the run, so the whole program
+/// needs nothing but the disposable cluster `tools/database/with-postgres` starts.
+namespace bulk_example
+
+/// The plan-variant fixture: a plain insert reaches `COPY`.
+priv const COPY_TABLE: str = "bf_bulk_example_copy"
+
+/// The declined-plan fixture: a `RETURNING` is what moves a PostgreSQL write to chunked `INSERT`s.
+priv const CHUNKED_TABLE: str = "bf_bulk_example_chunked"
+
+/// The reference fixture: the same rows with the native bulk API.
+priv const DIRECT_TABLE: str = "bf_bulk_example_direct"
+
+/// Binds one statement may carry on the chunked path. Six columns a row means one row per statement, so
+/// the plan hands back several chunks and `needs_transaction` asks for the wrap.
+priv const CHUNK_BINDS: u64 = 6u64
+
+/// The declared columns, so the builder checks names, nullability and kinds before a driver sees a
+/// statement. Every one of them exists to carry a value the `COPY` payload has to survive.
+priv fn columns() -> Vec<bf_mutations.Column> {
+    [
+        bf_mutations.Column { name: "id", kind: .Int }
+        bf_mutations.Column { name: "label", kind: .Text }
+        bf_mutations.Column { name: "flag", kind: .Bool }
+        bf_mutations.Column { name: "score", kind: .Float, nullable: true }
+        bf_mutations.Column { name: "note", kind: .Text, nullable: true }
+        bf_mutations.Column { name: "payload", kind: .Blob, nullable: true }
+    ]
+}
+
+/// The write's column list, in the order the rows fill it and the order the `COPY` payload names.
+priv fn names() -> Vec<str> { ["id", "label", "flag", "score", "note", "payload"] }
+
+/// The target table, schema-qualified on purpose: the plan then renders `COPY "pg_temp"."<t>" (…)`, the
+/// spelling `bf_postgres.copy_rows` would quote as a single identifier, which is why `apply` sends the
+/// statement through `bf_postgres.copy_in` instead of rebuilding it.
+priv fn target(table: str) -> bf_mutations.Table {
+    bf_mutations.Table { name: table.clone(), schema: .Some("pg_temp"), columns: columns() }
+}
+
+/// Eight rows covering the cases a bulk path can get wrong: an empty string beside an explicit `NULL`, a
+/// tab, a newline, a backslash, an embedded quote, non-ASCII text, both signs of float, and a binary
+/// payload with a `%` and a backslash byte in it.
+priv fn rows() -> Vec<Vec<bf_mutations.Value>> {
+    [
+        [.Int(1), .Text("plain"), .Bool(true), .Float(1.5), .Text("note"), .Blob([0x41u8, 0x25u8])],
+        [.Int(2), .Text(""), .Bool(false), .Float(0.0), .Null, .Null],
+        [.Int(3), .Text("a\tb"), .Bool(true), .Float(-2.25), .Text("line\nbreak"), .Blob([0x5cu8])],
+        [.Int(4), .Text("back\\slash"), .Bool(false), .Null, .Text(""), .Blob([0x00u8, 0x41u8])],
+        [.Int(5), .Text("O'Brien"), .Bool(true), .Float(1000000.0), .Text("✓ tick"), .Null],
+        [.Int(6), .Text("cr\rat"), .Bool(false), .Float(0.1), .Null, .Blob([0x7fu8, 0x80u8])],
+        [.Int(7), .Text("tab\there"), .Bool(true), .Float(-0.5), .Text("vertical feed"), .Null],
+        [.Int(8), .Text("form feed"), .Bool(false), .Float(3.14159), .Text("nul-less"), .Blob([0xe2u8, 0x88u8, 0x91u8])]
+    ]
+}
+
+/// The disposable cluster this example writes to, or `.None` when it is not configured.
+///
+/// Only the shape `tools/database/with-postgres` hands out is accepted, because the example drops and
+/// recreates tables: `BF_PG_TEST_URL` is the fixture database the workspace test run exports, and
+/// `BORM_TEST_URL` is the cluster `make bulk-plan` starts. An ordinary database stays unreachable.
+priv fn test_url() -> Option<str> needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("BF_PG_TEST_URL") ?? std.sys.Env.var("BORM_TEST_URL") ?? ""
+    if raw.starts_with("postgres://borm:") && raw.contains("@127.0.0.1:") && raw.ends_with("?sslmode=disable") {
+        .Some(raw)
+    } else {
+        .None
+    }
+}
+
+/// Connection-local tables disappear when the example disconnects.
+priv fn create(mut conn: pg.Conn, table: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let ddl: str = "CREATE TEMP TABLE $table (id bigint NOT NULL PRIMARY KEY, label text NOT NULL, flag boolean NOT NULL, score double precision, note text, payload bytea)"
+    let _ = bf_postgres.raw(mut conn, ddl) catch { err => fail .Driver(err) }
+}
+
+priv fn drop(mut conn: pg.Conn, table: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = bf_postgres.raw(mut conn, "DROP TABLE IF EXISTS pg_temp.$table") catch { err => fail .Driver(err) }
+}
+
+/// Every stored row, in the server's own text rendering, ordered by `id`. Comparing these is what proves
+/// the dispatched plan wrote the same values as the row-by-row path, not merely the same number of rows:
+/// the columns are chosen so each one exercises a different way an encoding could quietly differ.
+priv fn snapshot(mut conn: pg.Conn, table: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let res: pg.QueryResult = bf_postgres.query_sql(mut conn, "SELECT id, label, flag, score, note, payload FROM pg_temp.$table ORDER BY id", [])?
+    res.rows
+}
+
+/// What the run measured, printed as one JSON line.
+@derive(Copy, std.Json)
+pub struct Summary {
+    /// Rows each path wrote.
+    pub rows: u64,
+    /// Calls the `COPY` plan reported and paid: one, for one statement.
+    pub copy_round_trips: u64,
+    /// Calls the chunked plan cost: one per chunk, plus the `BEGIN` and `COMMIT` this caller wrapped them
+    /// in, which the plan's own count does not include.
+    pub chunked_round_trips: u64,
+    /// Statement count for the native bulk insert.
+    pub direct_round_trips: u64,
+    /// Rows each path reported back.
+    pub copy_inserted: u64
+    pub chunked_inserted: u64
+    pub direct_inserted: u64
+    /// True when all three tables hold byte-identical rows.
+    pub identical: bool
+}
+
+/// Plan, dispatch, and compare — the check `bf_mutations` leaves to the caller.
+///
+/// Three paths, three tables. The plain insert plans to `.Copy` and goes out in one statement. The same
+/// rows with `RETURNING` are declined to `.MultiValue` and, at `CHUNK_BINDS` to a statement, come back as
+/// one chunk per row that `apply` holds inside a transaction. The reference path uses
+/// `bf_postgres.bulk_insert`. All three have to leave the same stored text in the same number of rows.
+pub fn demo(mut conn: pg.Conn) -> Summary needs { std.sys.Net, std.sys.Poll } fails { Error, bf_mutations.BuildError, pg.Error } {
+    create(mut conn, COPY_TABLE)?
+    create(mut conn, CHUNKED_TABLE)?
+    create(mut conn, DIRECT_TABLE)?
+    let copied: Applied = apply(mut conn, bf_mutations.Insert {
+        table: target(COPY_TABLE)
+        cols: names()
+        rows: rows()
+    }.plan(.Postgres)?)?
+    let chunked: Applied = apply(mut conn, bf_mutations.Insert {
+        table: target(CHUNKED_TABLE)
+        cols: names()
+        rows: rows()
+        returning: .Only(["id"])
+    }.plan_upto(.Postgres, bf_mutations.BulkLimits { binds: CHUNK_BINDS, statements: 0 })?)?
+    assert copied.method == .Copy && chunked.method == .MultiValue && chunked.wrapped
+    let params: Vec<Vec<pg.Param>> = []
+    for row in rows() { params.push(params_of(row)) }
+    let baseline = bf_postgres.bulk_insert(mut conn, DIRECT_TABLE, names(), move params)?
+    let direct = baseline.inserted
+    let unsupported = bf_mutations.Insert { table: target(COPY_TABLE), cols: names(), rows: rows() }
+    let sqlite = unsupported.plan(.Sqlite)?
+    assert (try apply(mut conn, sqlite)) is .Err(.NotPostgres(.PreparedLoop))
+    assert (try apply(mut conn, .AtomicBatch { batches: [] })) is .Err(.NotPostgres(.AtomicBatch))
+    let written: u64 = rows().len()
+    let stored: Vec<Vec<Option<Vec<u8>>>> = snapshot(mut conn, COPY_TABLE)?
+    let identical: bool = stored == snapshot(mut conn, CHUNKED_TABLE)? && stored == snapshot(mut conn, DIRECT_TABLE)?
+    drop(mut conn, COPY_TABLE)?
+    drop(mut conn, CHUNKED_TABLE)?
+    drop(mut conn, DIRECT_TABLE)?
+    Summary {
+        rows: written,
+        copy_round_trips: copied.round_trips,
+        chunked_round_trips: chunked.round_trips + if chunked.wrapped { 2u64 } else { 0u64 },
+        direct_round_trips: baseline.plan.statements,
+        copy_inserted: copied.inserted,
+        chunked_inserted: chunked.inserted,
+        direct_inserted: direct,
+        identical
+    }
+}
+
+/// Connect to the disposable cluster, run `demo`, and print the counts as one JSON line.
+pub fn main() fails { Error, bf_mutations.BuildError, pg.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let url: str = test_url() ?? fail pg.Error.Config("bulk plan example: point BF_PG_TEST_URL or BORM_TEST_URL at a disposable cluster (tools/database/with-postgres --tcp, or make bulk-plan)")
+        let conn = bf_postgres.connect(url)?
+        defer conn.close()
+        let summary: Summary = demo(mut conn)?
+        assert summary.identical
+        assert summary.copy_inserted == summary.rows
+        assert summary.chunked_inserted == summary.rows
+        assert summary.direct_inserted == summary.rows
+        std.sys.Stdio.write_out(std.json.encode(summary))?
+    }
+}

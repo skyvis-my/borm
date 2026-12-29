@@ -28,10 +28,14 @@ to exercise generated DDL on a disposable server.
 A value is the whole schema: `Db` owns `Vec`s in declaration order and no map, so equality, ordering and
 `std.Json` output are all defined. Nothing is inferred at run time.
 
+`Table.add_column` stores a copy, so a field set on the caller's column after the call never reaches the
+table. Apply settings before adding, or name them in the constructor: `Column.optional(name, type)` and
+`Column.defaulted(name, type, default)` carry the two that usually need applying.
+
 ## Public API
 
-Constructors (`Db.new`, `Table.new`, `Column.new`, the `ColumnType.*` family, `Index.new`, `ForeignKey.to`,
-…), the mutators on them, and:
+Constructors (`Db.new`, `Table.new`, `Column.new`, `Column.optional`, `Column.defaulted`,
+`Index.new`, `ForeignKey.to`, the `ColumnType.*` family, …), the mutators on them, and:
 
 - `Db.validate(dialect) fails { Error }` / `Db.problems(db, dialect) -> Vec<Error>` — every reason the
   schema would be refused, in declaration order

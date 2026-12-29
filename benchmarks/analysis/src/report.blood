@@ -10,8 +10,10 @@ priv struct Options {
     min_rounds: Option<u64> = .None
     json: str = ""
     compare: str = ""
+    reference: str = ""
     quiet: bool = false
     selftest: bool = false
+    regression: bool = false
     help: bool = false
 }
 
@@ -169,7 +171,7 @@ priv fn analyze(move records: Vec<Record>, manifest: std.json.Value, gates: std.
         if flag(block, "gated") { verdict = worst(verdict, field(block, "verdict")) }
     }
     let identity = object()
-    for key in ["tool", "git_sha", "blood", "postgres", "host", "seed", "rounds", "iterations", "warmup",
+    for key in ["tool", "git_sha", "git_dirty", "blood", "postgres", "host", "seed", "rounds", "iterations", "warmup",
                 "arm_shift", "wal_prepared", "pool_max_size", "users", "orders_per_user", "wide_rows", "bulk_rows", "tx_statements"] {
         put(mut identity, key, get(manifest, key))
     }
@@ -200,11 +202,34 @@ priv fn comparable(report: std.json.Value) -> Vec<std.json.Value> {
     out
 }
 
+/// A commit identifies a run's sources only when that tree was unmodified, so a dirty or unrecorded
+/// side can carry code no SHA names. The comparison says so instead of implying that a reader could
+/// check both sides out again.
+priv fn collect_tree_warning(mut warnings: Vec<str>, side: str, id: std.json.Value) {
+    let state = field(id, "git_dirty")
+    if state == "clean" { return }
+    let sha = field(id, "git_sha")
+    let build = if sha.is_empty() || sha == "unknown" { "" } else { " at $sha" }
+    if state == "dirty" {
+        warnings.push("$side run was built from a modified tree$build; the commit does not identify its sources")
+        return
+    }
+    warnings.push("$side run does not record its tree state$build; its sources may be uncommitted")
+}
+
+priv fn provenance_warnings(current: std.json.Value, previous: std.json.Value) -> Vec<str> {
+    let warnings: Vec<str> = []
+    collect_tree_warning(mut warnings, "current", get(current, "identity"))
+    collect_tree_warning(mut warnings, "reference", get(previous, "identity"))
+    warnings
+}
+
 priv fn compare(current: std.json.Value, previous: std.json.Value, gates: std.json.Value) -> std.json.Value {
     let drift: Vec<std.json.Value> = []
     let a = get(current, "identity")
     let b = get(previous, "identity")
-    for key in ["git_sha", "postgres", "blood", "host", "seed", "rounds", "iterations", "arm_shift", "wal_prepared"] {
+    let warnings = provenance_warnings(current, previous)
+    for key in ["git_sha", "git_dirty", "postgres", "blood", "host", "seed", "rounds", "iterations", "arm_shift", "wal_prepared"] {
         let now = get(a, key)
         let was = get(b, key)
         // Older reports lack run controls. Surface a change to a nondefault profile.
@@ -257,7 +282,8 @@ priv fn compare(current: std.json.Value, previous: std.json.Value, gates: std.js
     let missing: Vec<str> = []
     for (arm, workload) in prior.keys_view() { missing.push("$arm $workload") }
     let report = obj([("verdict", string(if changes.is_empty() { "INCONCLUSIVE" } else { verdict })),
-                      ("identity_drift", array(move drift)), ("missing", strings(missing))])
+                      ("identity_drift", array(move drift)), ("provenance_warnings", strings(warnings)),
+                      ("missing", strings(missing))])
     if changes.is_empty() { put(mut report, "reasons", strings(["no overlapping arm blocks to compare"])) }
     put(mut report, "changes", array(move changes))
     report

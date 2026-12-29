@@ -1,0 +1,193 @@
+namespace bf_gen
+
+/// The sample tables, read once, so a compile helper carries no JSON failure of its own.
+priv fn write_tables() -> Vec<Table> {
+    let raw = r#"{"tables":[{"name":"people","columns":[{"name":"id","type":"integer","nullable":false},"name text null"]},{"name":"dogs","columns":["owner bigint","tag bytea"]}]}"#
+    let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
+    let diags = Diagnostics {}
+    read_tables(Input { source: Source { path: "tables" }, root: move root }, mut diags)
+}
+
+/// One write, compiled against the sample tables with whatever authorization the entry declares.
+priv fn compile_write(sql: str, all_rows: bool, mut diags: Diagnostics) -> Option<CompiledQuery> {
+    let query = Query { name: "write", sql: sql.clone(), params: [], declarations: [], all_rows: all_rows }
+    compile_query(query, write_tables(), "queries", mut diags)
+}
+
+test "an unfiltered write needs the entry's authorization, not just a WHERE-shaped clause" {
+    let diags = Diagnostics {}
+    assert compile_write("UPDATE people SET name = 'x'", false, mut diags).is_none()
+    assert diags.items[0].code == "unsupported_clause"
+    assert diags.errors == 1
+    assert diags.render().contains(r#""all_rows": true"#)
+    let .Some(armed) = compile_write("UPDATE people SET name = 'x'", true, mut diags) else {
+        assert false
+        return
+    }
+    assert armed.write.target == "people"
+    assert armed.write.statement == "update"
+    assert diags.errors == 1
+    let counts = Diagnostics {}
+    assert compile_write("DELETE FROM people RETURNING id", false, mut counts).is_none()
+    assert counts.items[0].code == "unsupported_clause"
+    let .Some(emptied) = compile_write("DELETE FROM people RETURNING id", true, mut counts) else {
+        assert false
+        return
+    }
+    assert emptied.write.statement == "delete"
+    assert emptied.projections.len() == 1
+    assert counts.errors == 1
+}
+
+test "a filter no row can fail is refused with its own words and position" {
+    let diags = Diagnostics {}
+    let query = Query {
+        name: "rename_all",
+        sql: "UPDATE people\n  SET name = 'x'\n  WHERE 1 = 1",
+        params: [],
+        declarations: []
+    }
+    assert compile_query(query, write_tables(), "queries", mut diags).is_none()
+    assert diags.errors == 1
+    let item = diags.items[0]
+    assert item.code == "tautological_filter"
+    assert item.message.contains("'1 = 1'")
+    assert item.line == 3
+    assert item.column == 9
+    assert item.context == "query 'rename_all'"
+    assert diags.render().contains("narrow the filter")
+}
+
+test "every shape the schema and literals already fix is a whole-table write" {
+    let cases = [
+        "DELETE FROM people WHERE id = id",
+        "UPDATE people SET name = 'x' WHERE 1 = 1",
+        "UPDATE people SET name = 'x' WHERE 1=1",
+        "UPDATE people SET name = 'x' WHERE TRUE",
+        "UPDATE people SET name = 'x' WHERE true",
+        "UPDATE people SET name = 'x' WHERE NOT false",
+        "UPDATE people SET name = 'x' WHERE 2 > 1",
+        "UPDATE people SET name = 'x' WHERE 1 <> 2",
+        "UPDATE people SET name = 'x' WHERE 'a' = 'a'",
+        "UPDATE people SET name = 'x' WHERE (1 = 1)",
+        "UPDATE people SET name = 'x' WHERE ((true))",
+        "UPDATE people SET name = 'x' WHERE id = 7 OR 1 = 1",
+        "UPDATE people SET name = 'x' WHERE (id = 7 AND name IS NULL) OR true",
+        "UPDATE people SET name = 'x' WHERE 1 = 1 OR id = 7",
+        "DELETE FROM people WHERE 1 = 1",
+        "DELETE FROM people WHERE id = 1 OR id = 2 OR 1 = 1",
+        "DELETE FROM people WHERE true RETURNING id"
+    ]
+    for sql in cases {
+        let diags = Diagnostics {}
+        assert compile_write(sql, false, mut diags).is_none()
+        assert diags.errors == 1
+        assert diags.items[0].code == "tautological_filter"
+        let armed = compile_write(sql, true, mut diags)
+        if armed is .Some(built) {
+            assert built.write.target == "people"
+        } else {
+            assert false
+        }
+        assert diags.errors == 1
+    }
+}
+
+test "a filter that can still exclude a row stays compiled" {
+    let scoped = [
+        "UPDATE people SET name = 'x' WHERE id = 1",
+        "UPDATE people SET name = 'x' WHERE id = 1 AND 1 = 1",
+        "UPDATE people SET name = 'x' WHERE id = 1 AND (2 >= 2)",
+        "UPDATE people SET name = 'x' WHERE id = 1 AND (name IS NULL OR id = 2)",
+        "UPDATE people SET name = 'x' WHERE name = name",
+        "UPDATE people SET name = 'x' WHERE NULL = NULL",
+        "UPDATE people SET name = 'x' WHERE 1 = 2",
+        "UPDATE people SET name = 'x' WHERE 'a' = 'b'",
+        "UPDATE people SET name = 'x' WHERE false = true",
+        "UPDATE people SET name = 'x' WHERE id IS NOT NULL",
+        "UPDATE people SET name = 'x' WHERE name LIKE 'a%'",
+        "UPDATE people SET name = 'x' WHERE id IN (1, 2)",
+        "UPDATE people SET name = 'x' WHERE id = 1 OR id = 2",
+        "DELETE FROM people WHERE id = 1",
+        "DELETE FROM people WHERE 1 = 1 AND id = 2"
+    ]
+    for sql in scoped {
+        let diags = Diagnostics {}
+        let found = compile_write(sql, false, mut diags)
+        if found is .Some(compiled) {
+            assert compiled.write.target == "people"
+        } else {
+            assert diags.items.is_empty()
+            assert false
+        }
+        assert diags.items.is_empty()
+    }
+}
+
+test "the quoted word true is a name, the quoted text true is a literal" {
+    let diags = Diagnostics {}
+    assert compile_write("UPDATE people SET name = 'x' WHERE \"true\" = 't'", false, mut diags).is_some()
+    assert diags.items.is_empty()
+    let quoted = Diagnostics {}
+    assert compile_write("UPDATE people SET name = 'x' WHERE 'true' = 'true'", false, mut quoted).is_none()
+    assert quoted.items[0].code == "tautological_filter"
+}
+
+test "a query entry reads its grant and refuses one that is not a boolean" {
+    let cases: [(str, bool, str)] = [
+        (r#"{"queries":[{"name":"wipe","sql":"DELETE FROM people","all_rows":true}]}"#, true, ""),
+        (r#"{"queries":[{"name":"wipe","sql":"DELETE FROM people"}]}"#, false, ""),
+        (r#"{"queries":[{"name":"wipe","sql":"DELETE FROM people","all_rows":"yes"}]}"#, false, "bad_all_rows"),
+        (r#"{"queries":[{"name":"wipe","sql":"DELETE FROM people","all_rows":1}]}"#, false, "bad_all_rows"),
+        (r#"{"queries":[{"name":"wipe","sql":"DELETE FROM people","note":"all_rows belongs on the entry"}]}"#, false, "")
+    ]
+    for case in cases {
+        let diags = Diagnostics {}
+        let input = Input { source: Source { path: "queries.json" }, root: std.json.Value.parse(case.0)? }
+        let queries = read_queries(input, mut diags)
+        assert queries[0].all_rows == case.1
+        if case.2.is_empty() {
+            assert diags.errors == 0
+        } else {
+            assert diags.errors == 1
+            assert diags.items[0].code == case.2
+            assert diags.render().contains("leave it out and let the filter scope the write")
+        }
+    }
+}
+
+test "a grant on a statement it cannot scope is reported, and on a write it is honoured" {
+    for sql in ["SELECT id FROM people WHERE id = 1", "INSERT INTO people (id) VALUES (7)"] {
+        let diags = Diagnostics {}
+        let query = Query { name: "granted", sql: sql.clone(), params: [], declarations: [], all_rows: true }
+        assert compile_query(query, write_tables(), "queries", mut diags).is_some()
+        assert diags.errors == 0
+        assert diags.warnings == 1
+        assert diags.items[0].code == "unused_all_rows"
+        assert diags.render().contains("has no write to scope")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/tables", r#"{"tables":[{"name":"people","columns":[{"name":"id","type":"integer","nullable":false},"name text null"]}]}"#)?
+        std.sys.write_text("/queries", r#"[
+            {"name":"read","sql":"SELECT id FROM people WHERE id = 1","all_rows":true},
+            {"name":"rename","sql":"UPDATE people SET name = 'x' WHERE id = 1"},
+            {"name":"wipe","sql":"DELETE FROM people","all_rows":true}]"#)?
+        assert run(["generate", "--group", "demo", "--tables", "/tables", "--queries", "/queries", "--out", "/out", "--json"]) == 0
+        let report = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert field(report, "errors").as_u64() == .Some(0)
+        assert std.sys.Fs.read_text("/out/q_wipe.blood")?.contains("DELETE FROM people")
+        assert std.sys.Fs.exists("/out/q_rename.blood")?
+    }
+}
+
+test "a tautological write stops its group and the CLI names the query" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/tables", r#"{"tables":[{"name":"people","columns":[{"name":"id","type":"integer","nullable":false},"name text null"]}]}"#)?
+        std.sys.write_text("/queries", r#"[{"name":"rename_all","sql":"UPDATE people SET name = 'x' WHERE 1 = 1"}]"#)?
+        assert run(["generate", "--group", "demo", "--tables", "/tables", "--queries", "/queries", "--out", "/out"]) == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error[tautological_filter]")
+        assert err.contains("query 'rename_all'")
+        assert !(std.sys.Fs.exists("/out/q_rename_all.blood")?)
+    }
+}

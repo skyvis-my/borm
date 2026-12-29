@@ -37,7 +37,7 @@ All from the environment, so one binary serves every run shape.
 | `BF_STREAM_ROUNDS` / `BF_STREAM_ITERATIONS` / `BF_STREAM_WARMUP` | `3` / `20` / `3` | repeats; warmup cells are run but not recorded |
 | `BF_STREAM_SEED` | `20261229` | seeds the data and the per-round arm rotation |
 | `BF_STREAM_OUT` | `build/stream` | record directory |
-| `BF_PG_VERSION`, `BF_BLOOD_VERSION`, `BF_STREAM_HOST`, `BF_STREAM_GIT_SHA` | unset | provenance copied into the manifest |
+| `BF_PG_VERSION`, `BF_BLOOD_VERSION`, `BF_STREAM_HOST`, `BF_STREAM_GIT_SHA`, `BF_STREAM_GIT_DIRTY` | unset | provenance copied into the manifest; `bench-stream` sets the tree state from `git status` |
 
 ## Output
 

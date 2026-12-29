@@ -38,9 +38,21 @@ priv fn next_slot(mut p: TextParams) -> u64 {
     i
 }
 
+/// Widest decimal rendering of an `i64`, `-9223372036854775808`.
+priv const INT_BYTES: u64 = 20
+
 @inline
-priv fn take_buffer(mut p: TextParams, i: u64) -> Vec<u8> {
-    let buf = p.slots[i].bytes.take() ?? (p.spare.take() ?? Vec.new<u8>())
+priv fn fresh_buffer(capacity: u64) -> Vec<u8> {
+    // An empty payload stays in the unallocated form `push_text("")` binds as.
+    if capacity == 0 { Vec.new<u8>() } else { Vec.with_capacity<u8>(capacity) }
+}
+
+/// Payload buffer for slot `i`: the slot's own previous bytes, then the
+/// displaced spare, then a buffer sized for `capacity`. Sizing the last case
+/// keeps a slot's first payload to one allocation instead of a growth run.
+@inline
+priv fn take_buffer(mut p: TextParams, i: u64, capacity: u64) -> Vec<u8> {
+    let buf = p.slots[i].bytes.take() ?? (p.spare.take() ?? fresh_buffer(capacity))
     buf.clear()
     buf
 }
@@ -52,7 +64,7 @@ pub fn TextParams.push_int(mut p: TextParams, value: i64) {
         if p.first_int == .Some(value) { return }
         p.first_int = .Some(value)
     }
-    let buf = take_buffer(mut p, i)
+    let buf = take_buffer(mut p, i, INT_BYTES)
     buf.push_i64(value)
     p.slots[i].bytes = .Some(move buf)
 }
@@ -61,7 +73,7 @@ pub fn TextParams.push_int(mut p: TextParams, value: i64) {
 pub fn TextParams.push_text(mut p: TextParams, value: str) {
     let i = next_slot(mut p)
     if i == 0 { p.first_int = .None }
-    let buf = take_buffer(mut p, i)
+    let buf = take_buffer(mut p, i, value.len())
     buf.push_str(value)
     p.slots[i].bytes = .Some(move buf)
 }
@@ -81,7 +93,7 @@ pub fn TextParams.push_null(mut p: TextParams) {
 pub fn TextParams.push_bool(mut p: TextParams, value: bool) {
     let i = next_slot(mut p)
     if i == 0 { p.first_int = .None }
-    let buf = take_buffer(mut p, i)
+    let buf = take_buffer(mut p, i, 1u64)
     buf.push(if value { 't' } else { 'f' })
     p.slots[i].bytes = .Some(move buf)
 }

@@ -24,6 +24,9 @@ pub enum Why {
     Null
     /// The value is `NULL` where a plan declares `NOT NULL`.
     NotNull
+    /// The column the server named for this position is not the one the plan reads: `col` is what
+    /// arrived, `note` the name the plan asked for.
+    Name
     /// The cell carries an OID the requested kind does not cover: `kind`, `got`.
     Kind
     /// This kind has no codec in this wire `format`.
@@ -127,6 +130,7 @@ pub fn Bad.code(b: Bad) -> str {
         Why.NoColumn => "out_of_range"
         Why.Null => "null"
         Why.NotNull => "not_null"
+        Why.Name => "name"
         Why.Kind => "kind"
         Why.Format => "format"
         Why.Short => "truncated"
@@ -215,6 +219,12 @@ priv fn push_detail(mut out: std.bytes.Bytes, b: Bad) {
         }
         Why.NotNull => {
             out.push_str("the value is NULL where the plan says NOT NULL")
+        }
+        Why.Name => {
+            out.push_str("expected the column named ")
+            push_quoted(mut out, b.note)
+            out.push_str(", got ")
+            push_quoted(mut out, b.col)
         }
         Why.Kind => {
             out.push_str("expected ${Kind.name(b.kind)}, got ${oid_label(b.oid)}")
@@ -323,6 +333,13 @@ priv fn push_span(mut out: std.bytes.Bytes, head: str, b: Bad) {
     if b.len > 0 {
         out.push_str(" ..${b.offset + b.len}")
     }
+}
+
+/// A name in quotes, so an empty or spaced one still reads as one word.
+priv fn push_quoted(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    out.push_str(text)
+    out.push_byte('"')
 }
 
 /// Render with the position a caller already knows, for a codec that has none.

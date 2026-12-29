@@ -29,6 +29,7 @@ priv const MYSQL_METHODS: [str; 5] = ["i64", "bool", "f64", "text", "bytes"]
 
 /// One projected column, as the generated check describes it.
 priv struct MysqlSlot {
+    key: str = ""
     field: str
     label: str
     codes: Vec<u32> = []
@@ -68,7 +69,7 @@ priv struct MysqlPart {
 /// What `--mysql` emits for these queries: one entry per query that returns columns, and the readers
 /// those columns need. A projection's duplicate field names are reported by [`emit_query`] for the same
 /// query, so this builds the plan against a throwaway sink rather than saying it twice.
-priv fn mysql_plan(queries: [CompiledQuery]) -> MysqlPlan {
+priv fn mysql_plan(queries: [CompiledQuery], owned: Map<str, Identity>, tables: [Table]) -> MysqlPlan {
     let diags = Diagnostics {}
     let plan = MysqlPlan {}
     for compiled in queries {
@@ -83,7 +84,12 @@ priv fn mysql_plan(queries: [CompiledQuery]) -> MysqlPlan {
             let p = compiled.projections[i]
             let method = p.logical.method()
             if !plan.methods.contains(method) { plan.methods.push(method.clone()) }
+            let key = match projection_identity(owned, tables, p) {
+                .Some(pk) => pk.key_type.clone()
+                .None => ""
+            }
             entry.slots.push(MysqlSlot {
+                key: move key,
                 field: fields[i].clone(),
                 label: p.label.clone(),
                 codes: mysql_codes(p.logical),
@@ -177,7 +183,15 @@ priv fn mysql_query_text(entry: MysqlEntry) -> str {
     for i in 0..entry.slots.len() {
         let slot = entry.slots[i]
         let optional = if slot.nullable { "opt_" } else { "" }
-        out.push("        ${slot.field}: mysql_${optional}${slot.method}_at(mut cells, $i, ${blood_string(slot.label)})?,\n")
+        let read = "mysql_${optional}${slot.method}_at(mut cells, $i, ${blood_string(slot.label)})?"
+        let value = if slot.key.is_empty() {
+            read.clone()
+        } else if slot.nullable {
+            "match $read { .Some(v) => .Some(${slot.key}.of(v)), .None => .None }"
+        } else {
+            "${slot.key}.of($read)"
+        }
+        out.push("        ${slot.field}: $value,\n")
     }
     out.push("    }\n}\n\n")
     out.push("/// Checks the descriptor, then decodes the row: the whole promise '$row' makes about a MySQL\n")

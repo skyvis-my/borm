@@ -1,0 +1,25 @@
+namespace bf_gen
+
+test "text functions preserve missing values through nested calls and replacements" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let fields = shape_of("SELECT lower(trim(p.name)) AS clean, upper(coalesce(p.name, 'guest')) AS present, replace('abc', 'a', p.name) AS changed FROM people p", mut diags, tables)
+    assert diags.items.is_empty()
+    assert fields.len() == 3
+    for field in fields { assert field.logical.variant == "Text" }
+    assert fields[0].nullable && !fields[1].nullable && fields[2].nullable
+    for sql in ["SELECT lower(p.id) AS bad FROM people p", "SELECT replace(p.name, 'x') AS bad FROM people p"] {
+        let probe = Diagnostics {}
+        assert shape_of(sql, mut probe, tables).is_empty()
+        assert probe.items[0].code == "unresolved_projection"
+    }
+}
+
+test "double aggregates preserve width but allow empty groups and window frames" {
+    let diags = Diagnostics {}
+    let tables = canonical_tables(mut diags)?
+    let fields = shape_of("SELECT sum(n.area) AS total, avg(n.ratio) OVER (ORDER BY n.seq) AS running FROM notices n", mut diags, tables)
+    assert diags.items.is_empty()
+    assert fields.len() == 2
+    for field in fields { assert field.logical.variant == "DoublePrecision" && field.nullable }
+}

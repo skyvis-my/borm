@@ -14,6 +14,7 @@ pub struct LoaderRun {
     pub trees: Vec<Loaded>
     pub stats: Stats
     pub audit: Audit
+    pub cost: Cost
 }
 
 pub fn LoaderRun.clean(r: LoaderRun) -> bool { r.audit.clean() }
@@ -21,9 +22,14 @@ pub fn LoaderRun.clean(r: LoaderRun) -> bool { r.audit.clean() }
 /// Drives one eager plan: derives each level's keys from the rows above it, hands back the
 /// statements to run, takes the rows in, and reports the round trips it saw. It never opens a
 /// connection, so the same path works against a driver, a mock, or a fixture.
+///
+/// A plan on `Strategy.Joined` has one statement slot: `queries(0)` returns the whole plan, the rows
+/// fed back to slot 0 are split into levels when the run finishes, and feeding any other slot is a
+/// mistake rather than a second read.
 pub struct Loader {
     priv plan: Plan
     priv dialect: Dialect
+    priv joined: bool
     priv fed: Vec<Vec<Row>>
     priv issued: Vec<u64>
     priv budgets: Vec<u64>
@@ -32,7 +38,8 @@ pub struct Loader {
 }
 
 pub fn Loader.new(move plan: Plan, dialect: Dialect) -> Loader {
-    let n = plan.stage_count()
+    let joined = plan.strategy() is .Joined
+    let n = if joined { 1 } else { plan.stage_count() }
     let fed: Vec<Vec<Row>> = []
     let issued: Vec<u64> = []
     let keys: Vec<Vec<Key>> = []
@@ -42,20 +49,22 @@ pub fn Loader.new(move plan: Plan, dialect: Dialect) -> Loader {
         keys.push([])
     }
     let ceiling: u64 = if dialect is .Sqlite { 32766 } else { 65535 }
-    Loader { plan, dialect, fed, budgets: issued.clone(), issued, keys, ceiling }
+    Loader { plan, dialect, joined, fed, budgets: issued.clone(), issued, keys, ceiling }
 }
 
 pub fn Loader.dialect_of(l: Loader) -> Dialect { l.dialect }
 
+/// How many statement slots this run has: one for a joined plan, one per level batched.
 pub fn Loader.stage_count(l: Loader) -> u64 { l.fed.len() }
 
-/// The deduplicated parent keys a level filters on, in parent row order. A parent whose key is
-/// null is left out, because SQL never matches a null with `IN`.
+/// The deduplicated parent keys a level filters on, in parent row order. A parent whose key is null is
+/// left out, because SQL never matches a null with `IN`. A joined plan derives none: its one statement
+/// carries every level, so nothing keys anything.
 pub fn Loader.keys_for(l: Loader, index: u64) -> Vec<Key> fails { RelationsError } {
     let .Some(stage) = l.plan.stage_at(index) else {
         fail RelationsError.UnknownStage { index }
     }
-    if stage.is_root() { return [] }
+    if stage.is_root() || l.joined { return [] }
     let parents = l.fed[stage.parent].view_of()
     let out: Vec<Key> = []
     let seen = Set.new<str>()
@@ -77,7 +86,18 @@ pub fn Loader.bind_limit(l: Loader) -> u64 { l.ceiling }
 
 /// Keys are deduplicated before splitting so one parent's rows stay together.
 /// Feed the concatenated results of all statements once for this stage.
+/// A joined plan answers only slot 0, with the one statement that carries every level.
 pub fn Loader.queries(mut l: Loader, index: u64) -> Vec<Query> fails { RelationsError } {
+    if l.joined {
+        if index > 0 { fail RelationsError.UnknownStage { index } }
+        let query = l.plan.joined_query(l.dialect)?
+        if query.binds.len() > l.ceiling {
+            fail RelationsError.BindBudgetExceeded { path: [], limit: l.ceiling }
+        }
+        if l.issued[index] == 0 { l.budgets[index] = 1 }
+        l.issued[index] += 1
+        return [query]
+    }
     let .Some(stage) = l.plan.stage_at(index) else {
         fail RelationsError.UnknownStage { index }
     }
@@ -171,11 +191,40 @@ pub fn Loader.audit(l: Loader) -> Audit {
     audit_levels(l.plan, l.row_counts(), l.issued(), l.budgets.view_of())
 }
 
-/// Nested rows for the whole plan, plus the round-trip report.
+/// Nested rows for the whole plan, plus the round-trip and row report. A joined run splits its one
+/// result set into levels here, so `cost` shows both the trip it saved and the columns it repeated.
 pub fn Loader.finish(l: Loader) -> LoaderRun fails { RelationsError } {
-    LoaderRun {
-        trees: l.plan.assemble(l.fed)?,
-        stats: l.stats(),
-        audit: l.audit(),
+    let stats = l.stats()
+    let audit = l.audit()
+    if l.joined {
+        let levels = l.plan.levels_from_joined(l.fed[0].view_of())?
+        let needed: u64 = 0
+        for i in 0..levels.len() {
+            let .Some(stage) = l.plan.stage_at(i) else { break }
+            needed += levels[i].len() * stage.columns.len()
+        }
+        let cost = Cost {
+            strategy: .Joined,
+            levels: l.plan.stage_count(),
+            statements: stats.queries,
+            rows_read: stats.rows,
+            values_sent: stats.rows * l.plan.width(),
+            values_needed: needed,
+        }
+        return LoaderRun { trees: l.plan.assemble(levels)?, stats, audit, cost }
     }
+    let needed: u64 = 0
+    for i in 0..l.fed.len() {
+        let .Some(stage) = l.plan.stage_at(i) else { break }
+        needed += l.fed[i].len() * stage.columns.len()
+    }
+    let cost = Cost {
+        strategy: .Batched,
+        levels: l.plan.stage_count(),
+        statements: stats.queries,
+        rows_read: stats.rows,
+        values_sent: needed,
+        values_needed: needed,
+    }
+    LoaderRun { trees: l.plan.assemble(l.fed)?, stats, audit, cost }
 }

@@ -1,0 +1,52 @@
+namespace bf_cli_checks
+
+/// The recovery guidance a developer follows after a failed file: every action it names has to
+/// parse, an unconfirmed retry has to change nothing, and the confirmed one has to clear the state.
+/// The MySQL-only wording is asserted by apps/cli/tests/mysql/migrations.
+fn recovery_guidance(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, Mismatch, NotFound } {
+    init(p)?
+    write(p, "migrations/0000_core.sql", "CREATE TABLE units (id INTEGER PRIMARY KEY, name TEXT);\n")?
+    let _ = json_run(p, 0, ["migrate"])?
+
+    let asking = text_run(p, 2, ["recover"])?
+    expect(asking.stderr.contains("--migration-id"), "the recover usage message omits --migration-id")?
+    for action in ["retry", "mark_applied", "rechecksum"] {
+        expect(asking.stderr.contains(action), "the recover usage message omits $action")?
+    }
+    let _ = text_run(p, 2, ["recover", "--action", "retry"])?
+
+    write(p, "migrations/0001_broken.sql", "CREATE TABLE fills (id INTEGER);\n--> statement-breakpoint\nINSERT INTO nowhere VALUES (1);\n")?
+    let _ = json_run(p, 1, ["migrate"])?
+    let stuck = json_run(p, 0, ["status"])?
+    expect(stuck.encode().contains("0001_broken.sql"), "status omitted the failed file")?
+    expect(stuck.get("recovery")?.get("needsRecovery")?.as_bool() == .Some(true), "a failed file did not ask for recovery")?
+    expect(sqlite(p, "dev.db", "SELECT status FROM _borm_migrations WHERE migration_id = '0001_broken'")? == "failed", "the failure was not recorded in history")?
+
+    let unconfirmed = json_run(p, 5, ["recover", "--migration-id", "0001_broken", "--action", "retry"])?
+    expect(unconfirmed.encode().contains("--yes"), "the recovery refusal does not name --yes")?
+    expect(sqlite(p, "dev.db", "SELECT status FROM _borm_migrations WHERE migration_id = '0001_broken'")? == "failed", "an unconfirmed retry rewrote migration history")?
+
+    for action in ["retry", "mark_applied", "rechecksum"] {
+        let probe = json_run(p, 1, ["recover", "--migration-id", "9999_absent", "--action", action.clone(), "--yes"])?
+        expect(!probe.encode().contains("recovery action must be"), "recover rejected --action $action, which the guidance names")?
+    }
+    let bogus = json_run(p, 1, ["recover", "--migration-id", "9999_absent", "--action", "advance", "--yes"])?
+    expect(bogus.encode().contains("recovery action must be"), "recover accepted an action the migration runner rejects")?
+
+    let retried = json_run(p, 0, ["recover", "--migration-id", "0001_broken", "--action", "retry", "--yes"])?
+    expect(retried.encode().contains("0001_broken"), "retry did not report the id it resolved")?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM _borm_migrations WHERE migration_id = '0001_broken'")? == "0", "retry left the failed history row in place")?
+    let reopened = json_run(p, 4, ["status", "--exit-code"])?
+    expect(reopened.get("counts")?.get("pending")?.as_u64() == .Some(1), "the recovered file was not pending again")?
+    write(p, "migrations/0001_broken.sql", "CREATE TABLE fills (id INTEGER);\n")?
+    let _ = json_run(p, 0, ["migrate"])?
+    expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name = 'fills'")? == "1", "the recovered file did not apply once repaired")?
+
+    write(p, "migrations/0002_partial.sql", "CREATE TABLE accepted (id INTEGER);\n--> statement-breakpoint\nINSERT INTO nowhere VALUES (1);\n")?
+    let _ = json_run(p, 1, ["migrate"])?
+    let _ = json_run(p, 0, ["recover", "--migration-id", "0002_partial", "--action", "mark_applied", "--yes"])?
+    let accepted = json_run(p, 0, ["status"])?
+    expect(accepted.get("recovery")?.get("needsRecovery")?.as_bool() == .Some(false), "mark_applied left the file awaiting recovery")?
+    expect(accepted.get("counts")?.get("applied")?.as_u64() == .Some(3), "mark_applied did not record the file as applied")?
+}

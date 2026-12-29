@@ -1,5 +1,10 @@
 namespace bf_mutations
 
+/// The remedy `NoPredicate` carries, spelled once so the assertions below compare the whole error.
+priv fn scope_fix() -> str {
+    r#"add a filter, e.g. Predicate.cmp(.Eq, "id", Value.Int(1)), or opt in with confirm_all_rows()"#
+}
+
 test "a strict update refuses a statement that names no rows" {
     let got = try Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))] }.build_strict(.Postgres)
     assert got.err() == .Some(BuildError.NoPredicate { table: "app.users" })
@@ -54,4 +59,33 @@ test "a strict build still honours an explicit bind ceiling" {
     let tight = try Delete { table: users(), filters: [Predicate.list(.In, "id", ids.clone())] }.build_strict_upto(.Postgres, 3)
     assert tight.err() == .Some(BuildError.BindLimit { binds: 4, limit: 3 })
     assert Delete { table: users(), filters: [Predicate.list(.In, "id", ids)] }.build_strict(.Postgres)?.binds.len() == 4
+}
+
+test "the scope failure names both ways to narrow the statement" {
+    let gone = try Delete { table: users() }.build_strict(.Postgres)
+    assert gone.err() == .Some(BuildError.NoPredicate { table: "app.users", instead: scope_fix() })
+    let lit = try Delete { table: anonymous() }.build_strict(.Sqlite)
+    assert lit.err() == .Some(BuildError.NoPredicate { table: "audit", instead: scope_fix() })
+    let shown = std.text.show(try Delete { table: users() }.build_strict(.Postgres))
+    assert shown.contains("Predicate.cmp")
+    assert shown.contains("confirm_all_rows")
+    assert shown.contains("app.users")
+}
+
+test "every strict entry point carries the remedy" {
+    let u = try Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))] }.build_strict(.Mysql)
+    assert u.err() == .Some(BuildError.NoPredicate { table: "app.users", instead: scope_fix() })
+    let c = try Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))] }.build_strict_upto(.Postgres, 1)
+    assert c.err() == .Some(BuildError.NoPredicate { table: "app.users", instead: scope_fix() })
+    let d = try Delete { table: users() }.build_strict_upto(.Sqlite, 1)
+    assert d.err() == .Some(BuildError.NoPredicate { table: "app.users", instead: scope_fix() })
+}
+
+test "an unfiltered delete still fails, and the remedy is the only thing added" {
+    let dl = Delete { table: users() }
+    let got = try dl.build_strict(.Postgres)
+    assert got.err() == .Some(BuildError.NoPredicate { table: "app.users", instead: scope_fix() })
+    assert dl.all_rows == false
+    assert dl.build(.Postgres)?.sql == "DELETE FROM \"app\".\"users\""
+    assert dl.confirm_all_rows().build_strict(.Postgres)?.sql == "DELETE FROM \"app\".\"users\""
 }

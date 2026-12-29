@@ -28,8 +28,27 @@ integers, booleans, reals, text and bytes. For a mutation use
 `insert_id`. A read buffers all rows in projection order. Each cell is
 `Option<Vec<u8>>` with SQL NULL represented by `.None`, binary data as
 bytes, and numbers as text. Use `begin()`, `commit()` and `rollback()` on the
-same connection. Errors include the server or client error number when
-available. Stored procedures with multiple result sets are outside this API.
+same connection. Stored procedures with multiple result sets are outside this API.
+
+## Error numbers
+
+A server or client failure arrives as `Error.Database(code)`, where the code is
+the number MySQL reported and nothing else. `Error.message()` renders a
+diagnostic that names it — `ER_DUP_ENTRY (1062): the write would duplicate a
+unique key` — and `Error.code()` hands back the number. Ask `fault_of(code)` for
+the `Fault` a number names, `Fault.name()` for the symbol MySQL uses,
+`Fault.message()` for the fixed words this package chose for it, and
+`Fault.code()` for the number a name carries. A number this table does not name
+keeps its number and gains no name, so a newer server code is still reportable.
+
+The driver reads `mysql_errno` and never `mysql_error`, because the text MySQL
+attaches to these failures quotes the account, host, socket path, database,
+table, column, key or offending value. No message from this package carries any
+of those, so a caller can log why a statement failed without logging what it was
+connecting to. When you need the server's own wording, ask the server.
+
+Run `blood test error_tests.blood` from this directory for the mapping and its
+guarantees. It needs no server: only `make mysql-native` starts one.
 
 Each read returns the name, type number and flags for every result column in
 `columns`. The driver reads these after execution so the types reflect bound

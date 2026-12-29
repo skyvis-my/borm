@@ -1,13 +1,13 @@
 .PHONY: check layout native toolchain
 check: CATALOG_FLAGS = --inspect
-check: layout native cli-check generated-check sqlite-native oracle acceptance-build catalog compound roundtrip migration-check fixtures eager host-check
-	tools/verify/negative
+check: layout native cli-check generated-check sqlite-native oracle acceptance-build catalog bulk-plan compound roundtrip migration-check fixtures eager host-check
+	tests/scripts/negative.sh --native
 
 layout:
 	tools/maintenance/check-layout
 
 native: ddl
-	BORM_D1_GENERATED=build/notices.sqlite.sql tools/database/with-postgres --tcp tools/verify/test-native
+	BORM_D1_GENERATED=build/notices.sqlite.sql tools/database/with-postgres --tcp tools/verify/postgres native
 	blood check
 	blood lint
 	mkdir -p build
@@ -19,6 +19,7 @@ toolchain:
 		"blood 0.0.25"|"blood 0.0.25 "*) ;; \
 		*) echo "Borm requires Blood 0.0.25. Found $$version" >&2; exit 1 ;; \
 	esac
+	@drivers/sqlite/engine/prepare
 
 .PHONY: checks-build acceptance-build cli-build generator-build oracle
 checks-build: toolchain
@@ -40,11 +41,19 @@ generator-build: toolchain
 oracle: checks-build
 	tools/database/with-postgres ./build/flow-checks oracle
 
-.PHONY: catalog
-catalog: toolchain ddl checks-build
+.PHONY: catalog catalog-tools bulk-plan
+catalog-tools:
+	@tools/database/with-postgres --tcp --check-tools
+
+catalog: catalog-tools toolchain ddl checks-build
 	mkdir -p build
 	blood build catalog.main -o build/catalog
-	tools/database/with-postgres --tcp tools/verify/catalog $(CATALOG_FLAGS)
+	tools/database/with-postgres --tcp tools/verify/postgres catalog $(CATALOG_FLAGS)
+
+bulk-plan: catalog-tools toolchain
+	mkdir -p build
+	blood build bulk_example.main -o build/bulk-plan
+	tools/database/with-postgres --tcp ./build/bulk-plan
 
 .PHONY: pg-matrix
 pg-matrix: cli-build acceptance-build checks-build toolchain generated-build ddl eager-build host-build
@@ -71,7 +80,7 @@ ddl: toolchain
 
 .PHONY: introspection
 introspection: toolchain
-	tools/database/with-postgres --tcp tools/verify/test-native -k bf_introspect
+	tools/database/with-postgres --tcp tools/verify/postgres native -k bf_introspect
 
 .PHONY: d1-admin
 d1-admin: ddl
@@ -85,7 +94,7 @@ eager-build: toolchain
 eager: eager-build checks-build
 	blood build catalog.ranked.main -o build/ranked
 	./build/ranked | ./build/flow-checks ranked
-	tools/database/with-postgres --tcp tools/verify/relations
+	tools/database/with-postgres --tcp tools/verify/postgres relations
 
 .PHONY: host-build host-check
 host-build: toolchain
@@ -111,23 +120,23 @@ sqlite-native: toolchain
 
 .PHONY: schema-diff
 schema-diff: toolchain
-	tools/database/with-postgres --tcp tools/verify/test-native -k bf_diff
+	tools/database/with-postgres --tcp tools/verify/postgres native -k bf_diff
 
 .PHONY: migrations fixtures
 .PHONY: migration-check
 migrations: migration-check
-	tools/database/with-postgres --tcp tools/verify/test-native -k bf_migrate
+	tools/database/with-postgres --tcp tools/verify/postgres native -k bf_migrate
 
 migration-check: ddl acceptance-build
 	tools/database/with-postgres --tcp ./build/acceptance migrations
 
 fixtures: toolchain
 	mkdir -p build
-	testing/scripts/negative.sh
+	tests/scripts/negative.sh
 	blood build bf_testing.examples.onboarding.main -o build/onboarding
 	blood build bf_testing.examples.d1_stand_in.main -o build/d1-stand-in
 	./build/d1-stand-in
-	tools/database/with-postgres --tcp tools/verify/run-fixture
+	tools/database/with-postgres --tcp tools/verify/postgres run-fixture
 
 .PHONY: compare-pg
 compare-pg: toolchain
@@ -154,6 +163,8 @@ generated-build: toolchain
 
 codegen: generated-check
 	blood test -k bf_gen
+	blood test examples/generated
+	features/generate-queries/codegen/negative/negative.sh
 
 .PHONY: generated-check
 generated-check: generated-build generator-build
@@ -162,10 +173,11 @@ generated-check: generated-build generator-build
 
 .PHONY: cli-check
 cli-check: cli-build acceptance-build
+	tools/verify/test-launcher
 	tools/verify/test-impact
 	blood build bf_cli_checks.main -o build/cli-checks
 	./build/cli-checks
-	tools/database/with-postgres --tcp tools/verify/acceptance cli_flow
+	tools/database/with-postgres --tcp tools/verify/postgres acceptance cli_flow
 
 .PHONY: parity-pg
 parity-pg: toolchain
@@ -204,12 +216,15 @@ bench-build: toolchain
 benchmark: bench-build
 	tools/database/with-postgres --tcp benchmarks/scripts/benchmark
 
-.PHONY: bench-matrix bench-d1 bench-resources
+.PHONY: bench-matrix bench-gate bench-d1 bench-resources
 .PHONY: bench-pipeline
 bench-pipeline: bench-build
 	rm -f build/pipeline/summary.md
 	BF_BENCH_ROUNDS=$${BF_BENCH_ROUNDS:-8} benchmarks/matrix --pipeline
 	python3 benchmarks/scripts/pipeline-report
+
+bench-gate: BENCH_REPORT_FLAGS = --gate
+bench-gate: bench-matrix
 
 bench-matrix: bench-build
 	benchmarks/matrix
@@ -217,12 +232,12 @@ bench-matrix: bench-build
 	./build/reports summary >build/workloads.md
 	blood build bf_analysis.main --release -o build/analysis
 	./build/analysis selftest --dir build/bench-19
-	benchmarks/scripts/bench-reports
+	benchmarks/scripts/bench-reports $(BENCH_REPORT_FLAGS)
 
 bench-d1: D1_BUILD_FLAGS = --release
 bench-d1: d1-wasm
 	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node drivers/d1/js/harness.mjs
-	python3 -B testing/scripts/d1_timings.py build/d1-samples.json >build/d1-summary.json
+	python3 -B tests/scripts/d1_timings.py build/d1-samples.json >build/d1-summary.json
 
 bench-resources: toolchain
 	mkdir -p build
@@ -248,12 +263,13 @@ mysql-push: cli-build
 .PHONY: prepare-check dialect-matrix matrix-tests
 prepare-check: toolchain
 	tools/verify/test-prepare
+	tools/verify/test-prepare-dialects
 
 matrix-tests:
-	python3 -B -m unittest discover -s testing/scripts
+	python3 -B -m unittest discover -s tests/scripts
 
 dialect-matrix:
-	python3 -B testing/scripts/dialect_matrix.py $(MATRIX_FLAGS)
+	python3 -B tests/scripts/dialect_matrix.py $(MATRIX_FLAGS)
 
 .PHONY: cert-d1 cert-sqlite cert-mysql
 cert-d1: cli-build d1-wasm generated-check
@@ -261,7 +277,7 @@ cert-d1: cli-build d1-wasm generated-check
 	tools/database/cert-d1
 
 cert-sqlite: toolchain
-	python3 -B testing/scripts/cert_sqlite.py
+	python3 -B tests/scripts/cert_sqlite.py
 
 cert-mysql: generator-build
 	build/generator generate --group lite --tables features/generate-queries/codegen/fixtures/blog.tables.json --queries features/generate-queries/codegen/fixtures/lite.queries.json --out build/cert-mysql --mysql
@@ -276,11 +292,15 @@ certify-local:
 	$(MAKE) bench-d1
 	tools/maintenance/local-evidence
 
-.PHONY: chaos chaos-pg chaos-sqlite
+.PHONY: chaos chaos-pg chaos-sqlite chaos-migrations
 chaos: chaos-pg
+	$(MAKE) chaos-migrations
 	$(MAKE) chaos-sqlite
 	$(MAKE) mysql-native
 	$(MAKE) d1-worker
+
+chaos-migrations: cli-build
+	tools/database/with-postgres --tcp tools/verify/postgres chaos-migrations
 
 chaos-pg: bench-build
 	benchmarks/matrix --chaos

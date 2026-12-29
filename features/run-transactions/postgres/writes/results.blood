@@ -14,14 +14,32 @@ pub struct Returned {
 
 /// One RETURNING id, version, count tuple. Reject partial or ambiguous results.
 pub fn returned(result: pg.QueryResult) -> Option<Returned> {
-    if result.rows.len() != 1 || result.rows[0].len() != 3 { return .None }
+    if result.rows.len() != 1 || result.rows[0].len() != 3 || result.fields.len() != 3 { return .None }
     let id = cell(result,0,0) ?? return .None
     if id.is_empty() { return .None }
-    let version = whole(cell(result,0,1) ?? return .None) ?? return .None
-    let count = whole(cell(result,0,2) ?? return .None) ?? return .None
+    let version = counter(result,1) ?? return .None
+    let count = counter(result,2) ?? return .None
     .Some(Returned { id, version, count })
 }
 
+/// A count read off the column the server says it is, from the one row [[returned]] verified. Digits
+/// alone do not prove a count: a `text` slot carries whatever the row stored and a `double precision`
+/// one past 2^53 prints the rounded double (9007199254740993 comes back as `9007199254740992`), so
+/// either can hand this decoder a number no counter ever reached — and a version read that way approves
+/// a write against a row that never held it. Text format only.
+priv fn counter(result: pg.QueryResult, col: u64) -> Option<u64> {
+    if col >= result.fields.len() || result.fields[col].format != 0u16 { return .None }
+    if !counting(result.fields[col].type_oid) { return .None }
+    exact(cell(result,0,col) ?? return .None)
+}
+
+/// The types whose text form names an exact count: `smallint`, `integer`, `bigint`, `numeric`.
+priv fn counting(oid: u32) -> bool {
+    oid == pg.INT2 || oid == pg.INT4 || oid == pg.INT8 || oid == pg.NUMERIC
+}
+
+/// An unsigned decimal integer, exactly as written. A numeric column that carries scale is what
+/// [[exact]] reads.
 pub fn whole(text: str) -> Option<u64> {
     if text.is_empty() { return .None }
     let total: u64 = 0
@@ -33,6 +51,21 @@ pub fn whole(text: str) -> Option<u64> {
         total = total * 10 + step
     }
     .Some(total)
+}
+
+/// The whole number a `numeric` column holds. Declared scale survives into the text, so the same count
+/// arrives as `5` or as `5.00` and both mean five. A fraction with any non-zero digit in it is refused:
+/// rounding, truncating or shifting `5.99` onto six would read a count the row never carried.
+pub fn exact(text: str) -> Option<u64> {
+    let parts = text.split(".")
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let units = whole(parts[0]) ?? return .None
+    if parts.len() == 2 {
+        let scaled = parts[1]
+        if scaled.is_empty() { return .None }
+        for at in 0..scaled.len() { if scaled.byte(at) != '0' { return .None } }
+    }
+    .Some(units)
 }
 
 test "whole takes decimal digits and refuses every other spelling" {
@@ -62,4 +95,30 @@ test "whole reads a widened column, never a signed one" {
     assert whole("00000000000000000000001") == .Some(1)
     assert whole("-0").is_none()
     assert whole("+0").is_none()
+}
+
+test "exact folds a scaled zero fraction and refuses every rounding" {
+    assert exact("5") == .Some(5)
+    assert exact("5.0") == .Some(5)
+    assert exact("5.0000") == .Some(5)
+    assert exact("0.00") == .Some(0)
+    assert exact("007.00") == .Some(7)
+    assert exact("18446744073709551615.00") == .Some(std.u64.MAX)
+    // Rounding, truncation and exponent folding are all refusals here, not fallbacks.
+    for text in ["5.5", "5.01", "5.99", "1.000000000000000000001", "18446744073709551616.00",
+        "18446744073709551615.5", "-5.00", "+5.00", "5.", ".50", "1.2.3", "5,000.00", "5.0 ", " 5.0",
+        "1e1", "1E1", "NaN", "Infinity", "-Infinity", "5.0.0", ""] {
+        assert exact(text).is_none()
+    }
+}
+
+test "counting reads exact decimal types and nothing else" {
+    for oid in [pg.INT2, pg.INT4, pg.INT8, pg.NUMERIC] {
+        assert counting(oid)
+    }
+    // Floats round past the integer range, text stores any spelling, and an identifier is not a count.
+    for oid in [pg.FLOAT4, pg.FLOAT8, pg.TEXT, pg.VARCHAR, pg.CHAR, pg.BYTEA, pg.BOOL, pg.OID, pg.UUID,
+        pg.DATE, pg.TIMESTAMP, pg.TIMESTAMPTZ, pg.INTERVAL, pg.JSON, pg.JSONB, pg.INT8_ARRAY] {
+        assert !counting(oid)
+    }
 }

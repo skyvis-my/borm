@@ -9,22 +9,27 @@ pub fn codec_columns(result: pg.QueryResult) -> Vec<bf_codecs.Column> {
     columns
 }
 
+priv fn text_fault(why: bf_codecs.Why, detail: str) -> pg.Error {
+    let bad = bf_codecs.Bad { why }
+    pg.Error.Codec("bf_postgres.text: [${bf_codecs.Bad.code(bad)}] $detail")
+}
+
 /// Borrow one required field from a text-format pg row without building an intermediate record.
 @inline
 priv fn required_bytes(row: Vec<Option<Vec<u8>>>, at: u64) -> [u8] fails { pg.Error } {
     match row.get_view(at) {
         .Some(cell) => match cell {
             .Some(data) => data.view_of(),
-            .None => fail pg.Error.Codec("null in required column $at"),
+            .None => fail text_fault(.Null, "null in required column $at"),
         },
-        .None => fail pg.Error.Codec("missing column $at"),
+        .None => fail text_fault(.NoColumn, "missing column $at"),
     }
 }
 
 @inline
 pub fn text_i64(row: Vec<Option<Vec<u8>>>, at: u64) -> i64 fails { pg.Error } {
     let src = required_bytes(row, at)?
-    bf_codecs.try_text_i64(src) ?? fail pg.Error.Codec("invalid integer at column $at")
+    bf_codecs.try_text_i64(src) ?? fail text_fault(.Lexical, "invalid integer at column $at")
 }
 
 @inline
@@ -34,13 +39,13 @@ pub fn text_bool(row: Vec<Option<Vec<u8>>>, at: u64) -> bool fails { pg.Error } 
         if src[0] == 't' { return true }
         if src[0] == 'f' { return false }
     }
-    fail pg.Error.Codec("invalid boolean at column $at")
+    fail text_fault(.Lexical, "invalid boolean at column $at")
 }
 
 @inline
 pub fn text_str(row: Vec<Option<Vec<u8>>>, at: u64) -> str fails { pg.Error } {
     let src = required_bytes(row, at)?
-    std.text.from_utf8_slice(src) catch { e => fail pg.Error.Codec("invalid UTF-8 at column $at") }
+    std.text.from_utf8_slice(src) catch { e => fail text_fault(.Utf8, "invalid UTF-8 at column $at") }
 }
 
 /// Read the last needed column of an owned row, transferring its byte buffer
@@ -54,11 +59,11 @@ pub fn into_text_str(move row: Vec<Option<Vec<u8>>>, at: u64) -> str fails { pg.
 /// The slot becomes null even when UTF-8 validation fails.
 @inline
 pub fn take_text_str(mut row: Vec<Option<Vec<u8>>>, at: u64) -> str fails { pg.Error } {
-    if at >= row.len() { fail pg.Error.Codec("missing column $at") }
+    if at >= row.len() { fail text_fault(.NoColumn, "missing column $at") }
     let cell = row[at].take()
     match move cell {
-        .Some(data) => std.Vec.into_str(move data) catch { e => fail pg.Error.Codec("invalid UTF-8 at column $at") },
-        .None => fail pg.Error.Codec("null in required column $at"),
+        .Some(data) => std.Vec.into_str(move data) catch { e => fail text_fault(.Utf8, "invalid UTF-8 at column $at") },
+        .None => fail text_fault(.Null, "null in required column $at"),
     }
 }
 

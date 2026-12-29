@@ -1,0 +1,83 @@
+namespace bf_select
+
+/// `n` lowercase letters, for the identifier length boundary.
+priv fn alias_letters(n: u64) -> str {
+    let s: str = ""
+    for _ in 0u64..n {
+        std.text.push_byte(mut s, 'a')
+    }
+    s
+}
+
+/// `parts` end to end, so a test can name the whole statement it expects.
+priv fn joined(parts: Vec<str>) -> str {
+    std.text.join(parts, "")
+}
+
+/// Render, and report the error instead of the statement.
+priv fn alias_failure<Row>(s: Select<Row>, dialect: Dialect) -> Option<Error> {
+    try {
+        s.render(dialect)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+test "the select limit is the one the sql package validates against" {
+    let at = alias_letters(MAX_IDENT_LEN)
+    let over = alias_letters(MAX_IDENT_LEN + 1u64)
+    assert MAX_IDENT_LEN == 128u64
+    assert is_identifier(at)
+    assert !is_identifier(over)
+    // Each dotted part is capped on its own, so one long segment sinks the chain.
+    assert is_identifier(joined(["users.", at]))
+    assert !is_identifier(joined(["users.", over]))
+}
+
+test "a table alias is accepted at the limit and refused one byte above" {
+    let at = alias_letters(MAX_IDENT_LEN)
+    let ok = Select.new(row1(column<i64>("id"))).from_aliased("users", at.clone()).render(.Postgres)?
+    assert ok.sql == joined(["SELECT \"id\" FROM \"users\" AS \"", at, "\""])
+    let over = alias_letters(MAX_IDENT_LEN + 1u64)
+    assert alias_failure(
+        Select.new(row1(column<i64>("id"))).from_aliased("users", over.clone()),
+        .Postgres
+    ) == .Some(Error.BadIdentifier { name: over.clone() })
+    let joined_alias = Select.new(row1(column<i64>("id")))
+        .from_table("users")
+        .join(.Inner, Source.aliased("orders", over), .Some(equal(column<i64>("id"), column<i64>("user_id"))))
+    assert alias_failure(joined_alias, .Sqlite) == .Some(Error.BadIdentifier { name: over })
+}
+
+test "a projection alias is accepted at the limit and refused one byte above" {
+    let at = alias_letters(MAX_IDENT_LEN)
+    let named = Select.new(row1(column<i64>("id").aliased(at.clone()))).from_table("users").render(.Mysql)?
+    assert named.sql == joined(["SELECT `id` AS `", at, "` FROM `users`"])
+    let over = alias_letters(MAX_IDENT_LEN + 1u64)
+    assert alias_failure(
+        Select.new(row1(column<i64>("id").aliased(over.clone()))).from_table("users"),
+        .Mysql
+    ) == .Some(Error.BadIdentifier { name: over.clone() })
+
+}
+
+test "an aggregate alias takes the same boundary" {
+    let at = alias_letters(MAX_IDENT_LEN)
+    let wide: Grouped<(i64, i64)> = Grouped.new<(i64, i64), i64>(grouping1(column<i64>("tenant")))
+        .from_table("runs")
+        .append(count_all().aliased(at.clone()))
+    assert wide.render(.Sqlite)?.sql ==
+        joined(["SELECT \"tenant\", COUNT(*) AS \"", at, "\" FROM \"runs\" GROUP BY \"tenant\""])
+    let over = alias_letters(MAX_IDENT_LEN + 1u64)
+    let tall: Grouped<(i64, i64)> = Grouped.new<(i64, i64), i64>(grouping1(column<i64>("tenant")))
+        .from_table("runs")
+        .append(count_all().aliased(over.clone()))
+    let seen: Option<Error> = try {
+        tall.render(.Sqlite)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert seen == .Some(Error.BadIdentifier { name: over })
+}

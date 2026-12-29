@@ -64,6 +64,7 @@ pub fn Diagnostics.error(mut d: Diagnostics, code: str, message: str, src: Sourc
 }
 
 pub fn Diagnostics.render(d: Diagnostics) -> str {
+    let known = remedies()
     let out = ""
     for item in d.items {
         out.push("${item.severity}[${item.code}]: ${item.message}\n")
@@ -78,8 +79,9 @@ pub fn Diagnostics.render(d: Diagnostics) -> str {
         } else if !item.file.is_empty() {
             out.push("  --> ${item.file}\n")
         }
-        if !item.hint.is_empty() {
-            out.push("  hint: ${item.hint}\n")
+        let hint = if item.hint.is_empty() { known.get(item.code) ?? "" } else { item.hint.clone() }
+        if !hint.is_empty() {
+            out.push("  hint: $hint\n")
         }
     }
     out
@@ -120,12 +122,18 @@ priv fn shared_characters(a: str, b: str) -> u64 {
     prev[b.len()]
 }
 
-// Stable codes and their remedies, displayed by the explain command.
+// Stable codes and their remedies, displayed by the explain command and reused by render for a
+// diagnostic whose call site had nothing more specific to say.
 pub fn remedies() -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     out.insert("ambiguous_column", "an unqualified column exists in more than one table in scope")
+    out.insert("annotation_inside_statement", "a -- @ annotation appears inside the statement text of a .sql query input, where the loader reads it as SQL data rather than an annotation")
+    out.insert("annotation_out_of_order", "a -- @param or -- @column line comes before the -- @query line that names the statement it belongs to")
+    out.insert("annotation_without_query", "a .sql query input has an annotation with no -- @query line and no statement following it")
     out.insert("anonymous_subquery", "a FROM subquery has no alias, so its columns cannot be qualified")
     out.insert("bad_alias", "a projection alias is not usable as a Blood identifier source")
+    out.insert("bad_all_rows", "a query entry's \"all_rows\" is not a boolean; true is what authorizes a whole-table write")
+    out.insert("bad_annotation", "the text after a .sql annotation key is not the shape that key takes")
     out.insert("bad_column", "a column entry has a field of the wrong JSON type")
     out.insert("bad_column_list", "a table's \"columns\" is not a list")
     out.insert("bad_column_ref", "a qualified column reference is malformed")
@@ -135,9 +143,10 @@ pub fn remedies() -> Map<str, str> {
     out.insert("bad_group_name", "a group name would not be a legal namespace segment, so it cannot become one")
     out.insert("bad_input_list", "a tables or queries file is not a list of entry objects")
     out.insert("bad_json", "the file is not valid JSON, or is JSON of a shape the input contract does not allow")
+    out.insert("bad_key", "a key is not the shape bf_schema exports: a key lists column names as strings, and a foreign key also names \"referencedTable\" and \"referencedColumns\"")
     out.insert("bad_param", "a parameter entry has the wrong shape")
     out.insert("bad_param_list", "a query's \"params\" is not a list")
-    out.insert("bad_query_entry", "a query entry is not an object")
+    out.insert("bad_query_entry", "the queries list holds an entry that is not a query object with \"name\" and \"sql\"")
     out.insert("bad_schema_version", "the schema document declares a version this build cannot read; the field is missing, non-numeric, or not the version bf_schema exports")
     out.insert("bad_table_entry", "a table entry is not an object with a name and a columns list")
     out.insert("duplicate_column", "two columns of one table have the same name")
@@ -167,11 +176,24 @@ pub fn remedies() -> Map<str, str> {
     out.insert("no_select_list", "the statement has no SELECT list the tool can read")
     out.insert("not_utf8", "inputs must be UTF-8 text")
     out.insert("output_drift", "--check found output that does not match its inputs; nothing was written")
+    out.insert("param_slot_gap", "a -- @param line in a .sql query input skips a slot, so the binder would have no type for one marker")
     out.insert("pg_wire_unsupported", "a projection has no pinned wire type, so --pg-wire skips the query rather than emit a half-decoded row; the cell-based decode_pg_* is still written")
     out.insert("projection_nullability_mismatch", "a declared nullability disagrees with the one derived from the schema and its joins")
     out.insert("projection_type_mismatch", "a declared output column type disagrees with the one derived from the schema")
+    out.insert("repositories_need_write_models", "repositories insert and patch through the change-set structs `write_models` emits, so a group that asks for repositories needs write models too")
+    out.insert("repository_without_key", "no table in the group declares a \"primaryKey\", so every generated repository offers reads and inserts but no key lookup, patch or delete")
+    out.insert("recursive_shape_mismatch", "the arms of a set operation, including a recursive CTE's anchor and its recursive term, project a different number of columns")
+    out.insert("recursive_type_mismatch", "an arm of a set operation projects a column whose type the anchor arm's column cannot widen into")
     out.insert("star_without_table", "SELECT * cannot be expanded because the query has no resolvable FROM table")
+    out.insert("tautological_filter", "an UPDATE or DELETE filters with a predicate no row can fail, which addresses every row; narrow it or declare \"all_rows\": true on the entry")
+    out.insert("sql_not_tables", "a .sql file was listed as a tables input, but the annotated SQL format carries query statements only")
+    out.insert("star_without_table", "SELECT * cannot be expanded because the query has no resolvable FROM table")
+    out.insert("statement_without_annotation", "a statement in a .sql query input has no -- @query line, so the tool has no name to generate a query from")
+    out.insert("conflicting_key_filter", "one parameter compares keys from different tables, so it cannot carry one strong identity")
+    out.insert("strong_param_type_mismatch", "a parameter a query filters a strong key column with is declared as a type that key does not store, so the generated binder would take a key the column cannot hold")
+    out.insert("unknown_annotation", "a -- @ key in a .sql query input is one the loader does not read")
     out.insert("unknown_column", "a projected column is in no table in the query's FROM scope")
+    out.insert("unknown_key_column", "a table's \"primaryKey\" names a column the table does not declare")
     out.insert("unknown_output", "--print named a file this group does not render; the available names are listed")
     out.insert("unknown_table_alias", "a qualified column names an alias that is not in the FROM scope")
     out.insert("unknown_target_table", "a write targets a table the input never declared, so nothing can be checked against it")
@@ -179,16 +201,18 @@ pub fn remedies() -> Map<str, str> {
     out.insert("unlabeled_projection", "a projected expression has no name the tool can use, so it needs an alias")
     out.insert("unreadable_file", "the file exists but could not be read")
     out.insert("unreadable_manifest", "the incremental manifest could not be parsed, so everything is rewritten")
+    out.insert("unquotable_name", "a table or column name cannot be quoted as an identifier, so a column reference for it would only fail when a query renders")
     out.insert("unresolved_projection", "a projection is an expression the tool cannot type without a database, so its type must be declared")
     out.insert("unresolved_table", "a FROM/JOIN reference names no declared table and is not a CTE or subquery the tool can see")
     out.insert("unsupported_clause", "a write is shaped in a way the compiler would bake without reading: a second table, an expression target, or a clause it does not walk")
-    out.insert("unsupported_join", "the query uses a join form whose nullability the tool cannot derive (FULL, NATURAL, or a join without a condition it can read)")
+    out.insert("unsupported_join", "the query uses NATURAL JOIN, whose columns the tool cannot pair with a declared key; LEFT, RIGHT and FULL outer joins are inferred")
     out.insert("unsupported_statement", "the statement is neither a static SELECT nor an INSERT, UPDATE or DELETE the tool compiles")
     out.insert("unsupported_type", "the declared SQL type has no Blood representation; the build stops rather than inventing one")
     out.insert("unsupported_value", "a write takes a column value from something the compiler cannot bind: a subquery or an empty entry")
+    out.insert("unused_all_rows", "\"all_rows\" authorizes a whole-table UPDATE or DELETE; the entry is neither, so the key scopes nothing")
     out.insert("unused_parameter", "a declared parameter is never referenced by a marker")
     out.insert("values_arity_mismatch", "a VALUES row carries a different number of values than the statement lists columns")
-    out.insert("write_failed", "rendering succeeded but the file could not be written")
+    out.insert("write_failed", "rendering succeeded, so the filesystem refused the output file, the directory it needed, or the manifest")
     out.insert("write_type_mismatch", "a parameter bound into a write column has a type the column does not agree with")
     out.insert("zero_slot", "a marker numbered 0 exists; slots are 1-based in both dialects")
     out

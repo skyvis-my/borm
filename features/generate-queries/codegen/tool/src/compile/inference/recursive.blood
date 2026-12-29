@@ -1,0 +1,156 @@
+namespace bf_gen
+
+// WITH entries and FROM subqueries are statements in their own right, so the generator types them by
+// compiling them, not by asking the database. A body written as a set operation — which is what every
+// recursive CTE is — has to agree with itself arm to arm before it can hand the outer query anything.
+
+/// One `name [(labels)] AS [[NOT] MATERIALIZED] ( ... )` definition in a WITH list, with the indices of
+/// the group's own parentheses.
+priv struct Cte {
+    name: str
+    labels: Vec<str>
+    open: u64
+    close: u64
+}
+
+/// Every entry of a top-level WITH list, in source order. `read_scope` needs the names, and
+/// `select_scope` needs each body's range.
+priv fn read_ctes(tokens: [Token]) -> Vec<Cte> {
+    let out: Vec<Cte> = []
+    if tokens.len() < 2 || tokens[0].word != "with" { return out }
+    let i: u64 = 1
+    while i < tokens.len {
+        let tok = tokens[i]
+        if tok.depth != 0 {
+            i += 1
+            continue
+        }
+        if tok.word == "recursive" || tok.text == "," {
+            i += 1
+            continue
+        }
+        if !tok.identifier || contains_word(["select", "insert", "update", "delete"], tok.word) { break }
+        let name = unquote(tok.text)
+        i += 1
+        let labels: Vec<str> = []
+        if i < tokens.len && tokens[i].text == "(" {
+            let .Some(at) = close_group(tokens, i) else { break }
+            let parts = item_ranges(tokens, i + 1, at, tokens[i + 1].depth)
+            for part in parts {
+                if part.1 - part.0 == 1 && tokens[part.0].identifier { labels.push(unquote(tokens[part.0].text)) }
+            }
+            i = at + 1
+        }
+        if i >= tokens.len || tokens[i].word != "as" { break }
+        i += 1
+        if i < tokens.len && contains_word(["not", "materialized"], tokens[i].word) { i += 1 }
+        if i < tokens.len && tokens[i].word == "materialized" { i += 1 }
+        if i >= tokens.len || tokens[i].text != "(" { break }
+        let .Some(close) = close_group(tokens, i) else { break }
+        out.push(Cte { name: move name, labels: move labels, open: i, close: close })
+        i = close + 1
+    }
+    out
+}
+
+/// The ranges of each arm of a set operation, split at top-level UNION, INTERSECT or EXCEPT. A body
+/// with no set operator is one arm covering the whole list.
+priv fn set_arms(tokens: [Token]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len {
+        if tokens[i].depth == 0 && contains_word(["union", "intersect", "except"], tokens[i].word) {
+            out.push((start, i))
+            let next = i + 1
+            i = if next < tokens.len && tokens[next].word == "all" { next + 1 } else { next }
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push((start, tokens.len))
+    out
+}
+
+priv fn body_text(tokens: [Token], open: u64, close: u64, src: Source) -> str {
+    if close >= tokens.len || open + 1 >= close { return "" }
+    src.text[tokens[open + 1].start..tokens[close].start].clone()
+}
+
+/// One SELECT of a set operation, compiled into its projection list against `env`.
+priv fn compile_arm(name: str, labels: [str], tokens: [Token], from: u64, to: u64, body: str, env: [Table], src: Source, mut diags: Diagnostics) -> Option<Vec<Projection>> {
+    let slice = tokens[from..to]
+    if find_word(slice, "select", 0) >= slice.len() { return .None }
+    let sub = Source { path: src.path.clone(), text: body.clone(), context: name.clone() }
+    let scope = read_scope(slice, env, sub, mut diags)
+    let inherited: Vec<str> = []
+    for label in labels { inherited.push(label.clone()) }
+    let query = Query { inherited_labels: move inherited, name: name.clone(), sql: body.clone(), params: [], declarations: [] }
+    read_projections(query, slice, scope, env, sub, mut diags)
+}
+
+/// Every arm yields the anchor's columns: the same count, and a type each later arm can widen into.
+/// `offset` points into the outer statement, which is the only text a positioned diagnostic may quote.
+priv fn arms_agree(name: str, ordinal: u64, anchor: [Projection], next: [Projection], offset: Option<u64>, src: Source, mut diags: Diagnostics) -> bool {
+    if anchor.len() != next.len() {
+        diags.add("error", "recursive_shape_mismatch", "${src.context} gives '$name' ${anchor.len()} column(s) in its anchor arm but ${next.len()} in arm $ordinal", src, offset, "each arm of a UNION lists the same columns in the same order")
+        return false
+    }
+    for i in 0..anchor.len() {
+        if agrees(anchor[i].logical, next[i].logical) { continue }
+        diags.add("error", "recursive_type_mismatch", "${src.context} gives '$name' column '${anchor[i].label}' as ${anchor[i].logical.variant} in its anchor arm but ${next[i].logical.variant} in arm $ordinal", src, offset, "the server refuses the statement too; cast the later arm's value to the anchor's type")
+        return false
+    }
+    true
+}
+
+/// The type a set operation yields for one column: the wider rung of one family, since the server
+/// coerces every arm to it. Two types with no common rung keep the anchor's, which `arms_agree` has
+/// already accepted or refused.
+priv fn widen(a: Logical, b: Logical) -> Logical {
+    if a == b { return a.clone() }
+    let rung = family(a)
+    if rung.is_empty() || rung != family(b) { return a.clone() }
+    if family_rank(a) >= family_rank(b) { a.clone() } else { b.clone() }
+}
+
+/// Derive the columns of one WITH entry or FROM subquery. Its first arm fixes the labels and the types,
+/// so an optional `labels` list renames the anchor's projections the way the SQL's own column list
+/// does, and a later arm that widens a column to nullable through an outer join widens the entry too.
+/// A recursive entry is compiled against a provisional table of its own anchor, since that is the only
+/// way its self-reference can resolve without a database. A body this cannot type at all yields nothing
+/// and reports nothing: the outer query then falls back to its own `columns` declaration.
+priv fn derive_columns(name: str, labels: [str], body: str, env: [Table], self_ref: bool, offset: Option<u64>, src: Source, mut diags: Diagnostics) -> Option<Vec<Column>> {
+    let scanned = scan(body)
+    let tokens = scanned.tokens
+    let arms = set_arms(tokens)
+    if arms.len() == 0 || arms[0].1 <= arms[0].0 { return .None }
+    let probe = Diagnostics {}
+    let .Some(anchor) = compile_arm(name, labels, tokens, arms[0].0, arms[0].1, body, env, src, mut probe) else { return .None }
+    if probe.errors > 0 || probe.warnings > 0 { return .None }
+    let columns: Vec<Column> = []
+    for i in 0..anchor.len() {
+        let field = anchor[i]
+        let label = if i < labels.len() { labels[i].clone() } else { field.label.clone() }
+        columns.push(Column { name: move label, logical: field.logical.clone(), nullable: .Some(field.nullable) })
+    }
+    if arms.len() < 2 { return .Some(columns) }
+    let wider: Vec<Table> = []
+    for table in env { wider.push(table.clone()) }
+    if self_ref { wider.push(Table { name: name.clone(), columns: columns.clone() }) }
+    let names: Vec<str> = []
+    for col in columns { names.push(col.name.clone()) }
+    for k in 1..arms.len() {
+        let arm = Diagnostics {}
+        let .Some(next) = compile_arm(name, names, tokens, arms[k].0, arms[k].1, body, wider, src, mut arm) else { return .None }
+        if arm.errors > 0 || arm.warnings > 0 { return .None }
+        if !arms_agree(name, k + 1, anchor, next, offset, src, mut diags) { return .None }
+        for i in 0..columns.len() {
+            let prior = columns[i].nullable ?? false
+            columns[i].nullable = .Some(prior || next[i].nullable)
+            columns[i].logical = widen(columns[i].logical, next[i].logical)
+        }
+    }
+    .Some(columns)
+}

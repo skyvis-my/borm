@@ -68,6 +68,17 @@ pub enum Error {
     /// or rolled back. The driver may hand the same id to its next transaction, so a scope that only
     /// carried the id would silently join a transaction its caller never opened.
     TxEnded { tx_id: u64 },
+    /// The driver refused to roll transaction `tx_id` back, so whether it is still open is unknown and
+    /// nothing further is sent on this wiring in its name: statements routed into it and a new
+    /// `transaction` answer here, the second because a `BEGIN` would land inside the transaction nobody
+    /// can clean up any more. `reason` is what the driver answered the rollback with. Settle it by
+    /// discarding the connection and releasing the record with `TxState.finish`, or by rolling back
+    /// `tx_id` again and calling `TxState.finish` once the driver accepts it.
+    ///
+    /// Statements aimed at the connection rather than at `tx_id` still run: a driver that retired the
+    /// connection on the refused rollback has a healthy wiring behind it, and this layer cannot tell that
+    /// case from one where the transaction outlived the call.
+    TxUncertain { tx_id: u64, reason: sql.Error },
     /// A row lock was asked for on a statement the dialect cannot lock, such as one that does not
     /// begin with `SELECT` or `WITH`.
     LockOnNonQuery { at: u64 },

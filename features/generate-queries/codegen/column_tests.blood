@@ -1,0 +1,82 @@
+namespace borm_codegen
+
+// Tests for the bridges `column.blood` hands a generated `columns.blood` to: what a column reference gives
+// each render layer, what it keeps out of the statement, and what it reports instead of rendering when a
+// name cannot be quoted. `gen/blog` and `gen/ids` repeat these calls on real schema names, so the shapes
+// asserted here are the shapes the generator relies on.
+
+priv fn uid() -> ColumnRef<i64> { ColumnRef<i64> { table: "users", name: "id" } }
+
+priv fn author_id() -> ColumnRef<i64> { ColumnRef<i64> { table: "posts", name: "author_id" } }
+
+priv fn email() -> ColumnRef<str> { ColumnRef<str> { table: "users", name: "email" } }
+
+test "a column pair renders qualified in each dialect's own quoting" {
+    let p = uid().equals(author_id())?
+    assert p.render(bf_expressions.Dialect.Postgres)?.sql == "\"users\".\"id\" = \"posts\".\"author_id\""
+    assert p.render(bf_expressions.Dialect.Sqlite)?.sql == "\"users\".\"id\" = \"posts\".\"author_id\""
+    assert p.render(bf_expressions.Dialect.Mysql)?.sql == "`users`.`id` = `posts`.`author_id`"
+    // Comparing two columns binds nothing: both sides are identifiers, so there is no value to send.
+    assert p.render(bf_expressions.Dialect.Postgres)?.binds.is_empty()
+}
+
+test "the operators come from bf_select so both layers agree on them" {
+    let cases: [(bf_select.CompareOp, str)] = [
+        (.Eq, "="), (.Ne, "<>"), (.Lt, "<"), (.Le, "<="), (.Gt, ">"), (.Ge, ">=")
+    ]
+    let seen: Vec<str> = []
+    for pair in cases {
+        let sql = uid().compare_with(author_id(), pair.0)?.render(bf_expressions.Dialect.Postgres)?.sql
+        assert sql.contains(pair.1)
+        seen.push(sql)
+    }
+    // Six operators, six distinct statements: nothing collapsed onto one spelling.
+    assert seen.len() == 6
+    assert seen[0] != seen[2]
+    assert seen[2] != seen[3]
+    assert seen[4] != seen[5]
+}
+
+test "a null test quotes the column and binds nothing" {
+    let is_null = email().is_null()?.render(bf_expressions.Dialect.Postgres)?
+    assert is_null.sql == "\"users\".\"email\" IS NULL"
+    assert is_null.binds.is_empty()
+    let not_null = email().is_not_null()?.render(bf_expressions.Dialect.Postgres)?
+    assert not_null.sql == "\"users\".\"email\" IS NOT NULL"
+    assert not_null.binds.is_empty()
+}
+
+test "a name neither layer quotes is refused at the call, not rendered as a hole" {
+    // `bf_gen` refuses to emit a column module for a name like this, so only a hand-built reference reaches
+    // the failure. It surfaces as the same error `bf_expressions.column_of` raises, rather than as a
+    // statement with the column missing from it.
+    let odd = ColumnRef<i64> { table: "users", name: "order by" }
+    // The failure names the reason: the same one `bf_expressions.column_of` gives for this name.
+    let probed = try odd.expr()
+    assert probed.is_err()
+    let reason = match probed { .Ok { value } => value.error(), .Err { error } => Option.Some(error) }
+    assert reason == .Some(bf_expressions.Error.InvalidIdentifier)
+    assert (try odd.equals(uid())).is_err()
+    assert (try odd.is_null()).is_err()
+    // A column the layers do accept builds, and has nothing to report.
+    let good = uid().equals(author_id())?
+    assert good.error() == .None
+}
+
+test "a projection keeps the qualification and the nullability the schema declared" {
+    let plain = uid().projection()
+    assert plain.slot.nullability == bf_select.Nullability.NotNull
+    let nulled = uid().nulled()
+    assert nulled.slot.nullability == bf_select.Nullability.Nullable
+    let typed = bf_select.Select.new(bf_select.row1(nulled)).from_table("users").render_typed(.Postgres)?
+    assert typed.stmt.sql.contains("\"users\".\"id\"")
+    assert plain.slot.alias.is_none()
+}
+
+test "the reference names one column of one table and nothing else" {
+    assert uid() == ColumnRef<i64> { table: "users", name: "id", nullable: false }
+    assert uid() != ColumnRef<i64> { table: "users", name: "id", nullable: true }
+    assert uid() != ColumnRef<i64> { table: "posts", name: "id" }
+    assert uid().table == "users"
+    assert author_id().name == "author_id"
+}

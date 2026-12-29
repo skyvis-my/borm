@@ -1,0 +1,29 @@
+namespace borm.sql_driver
+
+/// Bind database kinds to a checked projection. The statement supplies SQL labels and nullability.
+/// Reuse the returned plan for every row of this statement via Plan.bridge.
+pub fn decoder_plan<Row>(
+    stmt: bf_select.TypedStatement<Row>,
+    shape: bf_select.Projections<Row>,
+    kinds: [bf_codecs.Kind]
+) -> bf_codecs.Plan fails { bf_select.Mismatch } {
+    stmt.assert_matches(shape)?
+    if stmt.columns.len() != kinds.len() {
+        fail bf_select.Mismatch.Width { want: kinds.len(), got: stmt.columns.len() }
+    }
+    let slots = Vec.with_capacity<bf_codecs.Spec>(kinds.len())
+    for i in 0..kinds.len() {
+        let col = stmt.columns[i]
+        let label = col.name.clone() ?? ""
+        slots.push(bf_codecs.Spec { label, kind: kinds[i], nullable: col.nullability is .Nullable })
+    }
+    bf_codecs.Plan.of(move slots)
+}
+
+test "the bridge carries SQL labels and nullable slots into the driver plan" {
+    let stmt = bf_select.Select.new(bf_select.row2(bf_select.column<i64>("id"), bf_select.column<str>("note").nulled()))
+        .from_table("items").render_typed(.Postgres)?
+    let shape = bf_select.row2(bf_select.column<i64>("id"), bf_select.column<str>("note").nulled())
+    let plan = decoder_plan(stmt, shape, [bf_codecs.Kind.Int64, bf_codecs.Kind.Text])?
+    assert plan.slots == [bf_codecs.Spec.required("id", .Int64), bf_codecs.Spec.optional("note", .Text)]
+}

@@ -57,6 +57,7 @@ pub fn compile_query(query: Query, tables: [Table], path: str, mut diags: Diagno
         }
     }
     let kind = statement_kind(scanned.tokens)
+    unused_all_rows(query, kind, src, mut diags)
     if !kind.is_empty() {
         let .Some((projections, write)) = read_mutation(query, scanned.tokens, kind, tables, scanned.markers, src, mut diags) else { return .None }
         return .Some(CompiledQuery {
@@ -161,12 +162,9 @@ priv fn read_scope(tokens: [Token], tables: [Table], src: Source, mut diags: Dia
     let from = find_word(tokens, "from", selected)
     if from == tokens.len { return out }
     let ctes: Set<str> = Set.new()
-    if selected > 0 && tokens[0].word == "with" {
-        for i in 1..selected {
-            if tokens[i].depth == 0 && tokens[i].identifier && tokens[i + 1].word == "as" {
-                ctes.insert(unquote(tokens[i].text))
-            }
-        }
+    if selected > 0 {
+        let definitions = read_ctes(tokens)
+        for cte in definitions { ctes.insert(cte.name.clone()) }
     }
     let i = from + 1
     let join = ""
@@ -187,12 +185,11 @@ priv fn read_scope(tokens: [Token], tables: [Table], src: Source, mut diags: Dia
             continue
         }
         if join_word(tok.word) {
-            if tok.word == "full" || tok.word == "natural" {
-                let kind = std.text.upper(tok.word)
-                diags.add("error", "unsupported_join", "${src.context} uses a $kind JOIN, which the compiler cannot assign nullability to", src, .Some(tok.start), "rewrite with LEFT JOIN, or declare each column's nullability under columns")
+            if tok.word == "natural" {
+                diags.add("error", "unsupported_join", "${src.context} uses a NATURAL JOIN, which pairs columns the compiler cannot see", src, .Some(tok.start), "name the key with ON, or declare each column's nullability under columns")
                 return out
             }
-            if tok.word == "left" || tok.word == "right" { join = tok.word.clone() }
+            if contains_word(["left", "right", "full"], tok.word) { join = tok.word.clone() }
             i += 1
             continue
         }
@@ -242,9 +239,10 @@ priv fn read_scope(tokens: [Token], tables: [Table], src: Source, mut diags: Dia
             }
             table = ""
         }
-        if join == "left" {
+        if join == "left" || join == "full" {
             out.nullable.insert(alias.clone())
-        } else if join == "right" {
+        }
+        if join == "right" || join == "full" {
             for ref in out.refs { out.nullable.insert(ref.alias.clone()) }
         }
         out.refs.push(Reference { alias: move alias, table: move table })
@@ -359,6 +357,8 @@ priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Ta
     if label.is_empty() {
         if !path.is_empty() {
             label = path[path.len() - 1].clone()
+        } else if out.len() < query.inherited_labels.len() && !(count >= 2 && tokens[count - 1].identifier && tokens[count - 2].text == ")") {
+            label = query.inherited_labels[out.len()].clone()
         } else if count >= 2 && tokens[count - 1].identifier {
             label = unquote(tokens[count - 1].text)
             path = plain_path(tokens[0..count - 1])
@@ -369,7 +369,7 @@ priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Ta
             return false
         }
     }
-    if !path.is_empty() {
+    if !path.is_empty() && !literal_word(tokens[0..end]) {
         let qualifier = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
         let column_name = path[path.len() - 1]
         let unresolved = false
@@ -385,6 +385,7 @@ priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Ta
     }
     let inferred = diags.errors
     if infer_expression(tokens[0..end], label, scope, tables, src, offset, mut diags) is .Some(proj) {
+        if diags.errors > inferred { return false }
         if !validate_projection(proj, query, src, mut consumed, mut diags) { return false }
         out.push(move proj)
         return true
@@ -397,7 +398,7 @@ priv fn read_projection(tokens: [Token], query: Query, scope: Scope, tables: [Ta
             consumed.insert(label.clone())
             let declared = column.nullable ?? false
             if loosened && !declared {
-                diags.add("error", "projection_nullability_mismatch", "${src.context} declares column '$label' not null, but '$qualifier.$label' arrives through an outer join that can miss a row", src, offset, "make it nullable, or join with INNER instead of LEFT/RIGHT")
+                diags.add("error", "projection_nullability_mismatch", "${src.context} declares column '$label' not null, but '$qualifier.$label' arrives through an outer join that can miss a row", src, offset, "make it nullable, or join with INNER instead of LEFT, RIGHT or FULL")
                 return false
             }
             let origin = if qualifier.is_empty() { label.clone() } else { "$qualifier.$label" }
@@ -498,16 +499,30 @@ priv struct Operand {
     logical: Logical
     known: bool
     nullable: bool
+    /// A bare numeric literal: it has no type of its own, so it takes the type of whatever it is
+    /// combined with, and it is never NULL.
+    numeric: bool = false
+    /// `NULL`, `TRUE`, `FALSE`, or a number past every integer type: a literal with no shape that also
+    /// takes no partner's. A `CASE` or `COALESCE` arm that is a NULL one contributes nullability only.
+    keyword: bool = false
 }
 
 priv fn no_logical() -> Logical { Logical { variant: "", blood: "" } }
 
-priv fn count_logical() -> Logical { Logical { variant: "BigInt", blood: "i64" } }
+priv fn bigint_logical() -> Logical { Logical { variant: "BigInt", blood: "i64" } }
+
+priv fn count_logical() -> Logical { bigint_logical() }
+
+priv fn float_logical() -> Logical { Logical { variant: "DoublePrecision", blood: "f64" } }
 
 priv fn text_logical() -> Logical { Logical { variant: "Text", blood: "str" } }
 
 priv fn untyped(nullable: bool) -> Operand {
     Operand { logical: no_logical(), known: false, nullable: nullable }
+}
+
+priv fn literal_operand() -> Operand {
+    Operand { logical: no_logical(), known: false, nullable: false, numeric: true }
 }
 
 priv fn origin_text(tokens: [Token], src: Source) -> str {
@@ -528,14 +543,7 @@ priv fn is_call(tokens: [Token]) -> bool {
 }
 
 priv fn operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Operand {
-    if tokens.len() == 1 && !tokens[0].identifier {
-        let text = tokens[0].text
-        if text.starts_with("'") { return Operand { logical: text_logical(), known: true, nullable: false } }
-        if decimal_digits(text) { return untyped(false) }
-    }
-    if tokens.len() == 2 && tokens[0].text == "-" && !tokens[1].identifier && decimal_digits(tokens[1].text) {
-        return untyped(false)
-    }
+    if literal_shape(tokens) is .Some(shape) { return shape }
     let path = plain_path(tokens)
     if path.is_empty() { return untyped(true) }
     let qualifier = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
@@ -567,39 +575,29 @@ priv fn operands(tokens: [Token], scope: Scope, tables: [Table], src: Source, of
     let start: u64 = 0
     for i in 0..tokens.len() {
         if tokens[i].depth == base && tokens[i].text == "," {
-            out.push(operand(tokens[start..i], scope, tables, src, offset, mut diags))
+            out.push(expression_operand(tokens[start..i], scope, tables, src, offset, mut diags))
             start = i + 1
         }
     }
-    out.push(operand(tokens[start..tokens.len()], scope, tables, src, offset, mut diags))
+    out.push(expression_operand(tokens[start..tokens.len()], scope, tables, src, offset, mut diags))
     out
 }
 
+/// Dispatches one projection expression to the shape rule that reads its shape. A shape none of them
+/// can settle leaves the projection to the query's own `columns` declaration.
 priv fn infer_expression(tokens: [Token], label: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Option<Projection> {
     let origin = origin_text(tokens, src)
-    if is_call(tokens) {
-        let callee = std.text.lower(tokens[0].word)
-        if !contains_word(["count", "min", "max", "coalesce"], callee) { return .None }
-        let args = operands(tokens[2..tokens.len() - 1], scope, tables, src, offset, mut diags)
-        if callee == "count" {
-            return .Some(Projection { label: label.clone(), logical: count_logical(), nullable: false, origin: move origin })
+    if tokens.len() == 0 { return .None }
+    let base = tokens[0].depth
+    for i in 1..tokens.len() {
+        if tokens[i].depth == base && tokens[i].word == "over" {
+            return infer_window(tokens[0..i], tokens[i + 1..tokens.len()], label, scope, tables, src, offset, origin, mut diags)
         }
-        if callee == "min" || callee == "max" {
-            if args.len() != 1 || !args[0].known { return .None }
-            return .Some(Projection { label: label.clone(), logical: args[0].logical.clone(), nullable: true, origin: move origin })
-        }
-        if args.len() < 2 { return .None }
-        let logical = no_logical()
-        let nullable = true
-        for arg in args {
-            if !arg.known || (!logical.variant.is_empty() && logical != arg.logical) { return .None }
-            if logical.variant.is_empty() && arg.known { logical = arg.logical.clone() }
-            if !arg.nullable { nullable = false }
-        }
-        if logical.variant.is_empty() { return .None }
-        return .Some(Projection { label: label.clone(), logical: move logical, nullable: nullable, origin: move origin })
     }
-    .None
+    if infer_portable(tokens, label, scope, tables, src, offset, origin, mut diags) is .Some(proj) { return .Some(proj) }
+    if is_case(tokens) { return infer_case(tokens, label, scope, tables, src, offset, origin, mut diags) }
+    if is_call(tokens) { return infer_call(tokens, label, scope, tables, src, offset, origin, mut diags) }
+    infer_arithmetic(tokens, label, scope, tables, src, offset, origin, mut diags)
 }
 
 priv fn validate_projection(proj: Projection, query: Query, src: Source, mut consumed: Set<str>, mut diags: Diagnostics) -> bool {
@@ -710,8 +708,9 @@ priv fn write_scope(alias: str, table: str) -> Scope {
 priv fn read_mutation(query: Query, tokens: [Token], kind: str, tables: [Table], markers: [Marker], src: Source, mut diags: Diagnostics) -> Option<(Vec<Projection>, Mutation)> {
     if kind == "insert" { return read_insert(query, tokens, tables, markers, src, mut diags) }
     let guard = word_end(tokens, 1, ["where", "returning"])
-    if guard >= tokens.len || tokens[guard].word != "where" {
-        refuse(tokens, guard, src, "requires a WHERE predicate", "use the mutation builder with explicit all-row confirmation for unfiltered writes", mut diags)
+    let filtered = guard < tokens.len && tokens[guard].word == "where"
+    if !filtered && !query.all_rows {
+        refuse(tokens, guard, src, "requires a WHERE predicate", r#"filter the rows the write may touch, or declare "all_rows": true on the query entry; the mutation builder reaches the same scope with confirm_all_rows()"#, mut diags)
         return .None
     }
     if kind == "update" { return read_update(query, tokens, tables, markers, src, mut diags) }
@@ -825,7 +824,7 @@ priv fn read_write_columns(tokens: [Token], at: u64, to: u64, table: Table, subj
             return .None
         }
         let name = unquote(tokens[s].text)
-        let .Some(_) = check_write_column(table, name.clone(), tokens[s].start, subject, mut seen, src, mut diags) else { return .None }
+        let .Some(_) = check_write_column(table, name, tokens[s].start, subject, mut seen, src, mut diags) else { return .None }
         out.push(move name)
     }
     .Some(move out)
@@ -849,7 +848,7 @@ priv fn read_assignments(query: Query, tokens: [Token], at: u64, to: u64, table:
             return .None
         }
         let name = unquote(tokens[s].text)
-        let .Some(col) = check_write_column(table, name.clone(), tokens[s].start, subject, mut seen, src, mut diags) else { return .None }
+        let .Some(col) = check_write_column(table, name, tokens[s].start, subject, mut seen, src, mut diags) else { return .None }
         let right = s + 2
         for j in right..e {
             if tokens[j].word == "select" {
@@ -1017,6 +1016,7 @@ priv fn read_update(query: Query, tokens: [Token], tables: [Table], markers: [Ma
     let .Some(cols) = read_assignments(query, tokens, at + 1, to, table, markers, "sets", src, mut diags) else { return .None }
     let next = to
     if next < tokens.len && tokens[next].word == "where" {
+        if !whole_table_filter(query, table, tokens, next, src, mut diags) { return .None }
         if !stray_filter(tokens, next + 1, src, mut diags) { return .None }
         next = clause_end(tokens, next + 1)
     } else if next < tokens.len && tokens[next].text != ";" && tokens[next].word != "returning" {
@@ -1041,6 +1041,7 @@ priv fn read_delete(query: Query, tokens: [Token], tables: [Table], src: Source,
         return .None
     }
     if next < tokens.len && tokens[next].word == "where" {
+        if !whole_table_filter(query, table, tokens, next, src, mut diags) { return .None }
         if !stray_filter(tokens, next + 1, src, mut diags) { return .None }
         next = clause_end(tokens, next + 1)
     }

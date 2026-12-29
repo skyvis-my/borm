@@ -1,0 +1,291 @@
+namespace bf_mutations
+
+/// One data-modifying statement inside a `WITH` clause.
+///
+/// These are the package's own builders, so a stage carries every check one of them runs standing alone:
+/// resolved columns, bound kinds, the dialect gates, and — for an update or a delete — the scope rule of
+/// `build_strict`, because a stage inside a chain is exactly a statement whose filter list arrived from
+/// elsewhere.
+pub enum WriteStep {
+    Insert(Insert)
+    Update(Update)
+    Delete(Delete)
+}
+
+/// One `WITH` entry: the alias the rest of the statement reads the returned rows through, and the write
+/// that fills it.
+pub struct CteStage {
+    pub name: str
+    pub step: WriteStep
+}
+
+/// The final insert of a chain: it takes the rows the last stage returned and writes them again, here.
+///
+/// `cols` and `from` are paired by position — target column `cols[i]` receives returned column `from[i]` —
+/// which is what lets the chain check both halves: `cols` against the target table, including the coverage
+/// a NOT NULL column without a default demands, and `from` against the last stage's `RETURNING`. A rename
+/// is therefore a pair of names rather than SQL text, and there is no select statement for a caller to get
+/// wrong. `mode` is absent on purpose: `INSERT OR REPLACE` is SQLite syntax, and SQLite takes no
+/// data-modifying `WITH`.
+pub struct CteInsert {
+    pub table: Table
+    /// The target's columns, in the order the statement fills them.
+    pub cols: Vec<str> = []
+    /// Which returned column feeds each entry of `cols`; the two lists are the same length.
+    pub from: Vec<str> = []
+    pub conflict: Option<Conflict> = .None
+    pub returning: Returning = .Omit
+}
+
+/// How a chain ends. Either way it reads the columns the *last* stage returned, so a chain whose tail wants
+/// a different stage's rows puts that stage last.
+pub enum CteTail {
+    /// `SELECT <output> FROM <last alias> [WHERE <filters>]` — hand the changed rows back. An empty
+    /// `output` is `*`, which is the same list the stage's `RETURNING` gave.
+    Read { output: Vec<str> = [], filters: Vec<Predicate> = [] }
+    /// `INSERT INTO t (cols) SELECT from FROM <last alias> [ON CONFLICT ..] [RETURNING ..]` — move the
+    /// changed rows into another table instead of returning them.
+    Relocate(CteInsert)
+}
+
+/// A composed PostgreSQL write:
+/// `WITH a AS (<write> RETURNING ..), b AS (<write> RETURNING ..) SELECT .. FROM b`.
+///
+/// One statement, one round trip, and the rows a stage wrote are available to the stages after it without
+/// a read that could see somebody else's commit: every stage runs against the same snapshot, which is the
+/// property a `DELETE`-then-`INSERT` move needs and no sequence of separate statements has.
+///
+/// Binds stay in placeholder order across the whole text. Each stage is rendered by the builder that owns
+/// it, numbered from one, then shifted by the binds already committed (`Query.renumbered`), so the numbers
+/// in the finished statement are a function of the stage order rather than of anything a caller wrote.
+/// `sql` still depends on statement shape only, so `Query.prepared` caches a chain the same way it caches
+/// a plain insert.
+///
+/// `RETURNING` is what makes the composition typed rather than textual: a stage's returned list is resolved
+/// against its table, so the tail reads a relation with names *and* kinds. A column the stage did not
+/// return is `UnknownColumn` naming the alias, and a value bound against a returned column is checked
+/// against its kind like any other column. Ask `projection()` for the row shape a built chain hands back.
+///
+/// There is no `chunks`: cutting a chain apart would change which rows the tail sees, because a later
+/// statement in a transaction observes an earlier one's writes. Raise the ceiling with `build_upto` instead,
+/// or push it into a stage's own row list with `Insert.chunks`.
+pub struct WriteCte {
+    /// The `WITH` entries, in the order they run and the order their binds appear.
+    pub stages: Vec<CteStage> = []
+    /// How the statement ends. The default hands the last stage's rows back unchanged.
+    pub tail: CteTail = .Read {}
+}
+
+/// Append one stage, after the stages already listed.
+pub fn WriteCte.then(move w: WriteCte, name: str, move step: WriteStep) -> WriteCte {
+    w.stages.push(CteStage { name: name.clone(), step: move step })
+    w
+}
+
+/// Render the whole chain as one statement. Fails `BindLimit` when a stage, or the chain together, needs
+/// more binds than one statement allows.
+pub fn WriteCte.build(w: WriteCte, d: Dialect) -> Query fails { BuildError } {
+    WriteCte.build_upto(w, d, d.params_limit())?
+}
+
+/// Render the chain under a caller's own bind ceiling. Each stage is built against the binds the chain has
+/// left, so a `BindLimit` names the ceiling in force where it hit, and the total never passes `limit`.
+pub fn WriteCte.build_upto(w: WriteCte, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    // The capability is refused before anything is resolved, so a chain written for a server that cannot
+    // run it reports the missing feature rather than a column error for a statement with nowhere to run.
+    if !d.supports(.WriteCte) { fail .Unsupported { dialect: d, feature: .WriteCte } }
+    if w.stages.len() == 0 { fail .EmptyCte }
+    check_aliases(w.stages)?
+    let sql: str = "WITH "
+    let binds: Vec<Value> = []
+    for k in 0..w.stages.len() {
+        if k > 0 { sql.push(", ") }
+        write_stage(mut sql, mut binds, d, w.stages[k], limit - binds.len())?
+    }
+    sql.push(" ")
+    write_tail(mut sql, mut binds, d, w.tail, w.source()?, limit)?
+    Query { sql, binds }
+}
+
+/// The relation the tail reads: the last stage's alias, carrying the names and kinds its `RETURNING` lists.
+priv fn WriteCte.source(w: WriteCte) -> Table fails { BuildError } {
+    if w.stages.len() == 0 { fail .EmptyCte }
+    let last = w.stages[w.stages.len() - 1]
+    Table { name: last.name.clone(), schema: .None, columns: stage_columns(last)? }
+}
+
+/// The columns and kinds the built statement hands back, in the order its final clause returns them.
+///
+/// A `.Read` tail returns the last stage's returned columns, narrowed and reordered by `output`; a
+/// `.Relocate` tail returns the final insert's `RETURNING` instead, because those are the rows the caller
+/// gets. An empty result means the shape is not known here — the stage wrote a table that declares no
+/// columns, or the relocate insert asks for nothing back — and a table whose columns are declared cannot
+/// resolve to an empty list except by `.Omit`.
+pub fn WriteCte.projection(w: WriteCte) -> Vec<Column> fails { BuildError } {
+    match w.tail {
+        .Read { output, .. } => {
+            let source = w.source()?
+            if output.len() == 0 { return source.columns.clone() }
+            let out: Vec<Column> = []
+            for name in output {
+                check_column(source, name)?
+                match source.lookup(name) {
+                    .Some(i) => out.push(source.columns[i].clone()),
+                    .None => {},
+                }
+            }
+            out
+        }
+        .Relocate(insert) => insert.returning.columns(insert.table)?,
+    }
+}
+
+/// Append one stage as a `WITH "alias" AS (…)` entry, continuing the bind numbering.
+priv fn write_stage(mut sql: str, mut binds: Vec<Value>, d: Dialect, stage: CteStage, room: u64) fails { BuildError } {
+    // Rendered before it is shifted: the stage's own numbering is dense by construction, and its text is
+    // only appended once the shift has confirmed that, so a stage that does not number its binds leaves the
+    // chain unchanged rather than half written.
+    let q = stage_query(stage.step, d, room)?
+    let moved = q.renumbered(d, binds.len())?
+    sql.push(d.quote(stage.name)?)
+    sql.push(" AS (")
+    sql.push(moved.sql)
+    sql.push(")")
+    std.Vec.append_move(mut binds, moved.binds)
+}
+
+/// Render a stage with the builder that owns it, against the binds the chain has left.
+priv fn stage_query(step: WriteStep, d: Dialect, room: u64) -> Query fails { BuildError } {
+    match step {
+        .Insert(i) => i.build_upto(d, room)?,
+        .Update(u) => u.build_strict_upto(d, room)?,
+        .Delete(dl) => dl.build_strict_upto(d, room)?,
+    }
+}
+
+/// A stage's `RETURNING`, resolved against its table.
+///
+/// `.Omit` is refused rather than read as "no columns": a data-modifying CTE runs whether or not anything
+/// selects from it, so a stage that returns nothing is a write the rest of the statement cannot see, and
+/// the chain would silently hand the tail an empty relation to name.
+priv fn stage_columns(stage: CteStage) -> Vec<Column> fails { BuildError } {
+    match stage.step {
+        .Insert(i) => returned(i.returning, i.table, stage.name)?,
+        .Update(u) => returned(u.returning, u.table, stage.name)?,
+        .Delete(dl) => returned(dl.returning, dl.table, stage.name)?,
+    }
+}
+
+priv fn returned(r: Returning, t: Table, alias: str) -> Vec<Column> fails { BuildError } {
+    if r is .Omit { fail .CteWithoutReturning { name: alias.clone() } }
+    r.columns(t)?
+}
+
+/// Resolve a `RETURNING` clause to the columns it hands back, with their kinds.
+///
+/// `.All` expands to the table's declared list in declaration order, which is the order the server returns
+/// `*` in. `.Only` is checked for repeats and for names the table does not carry, then resolved in the
+/// order the clause lists them, since `RETURNING "b", "a"` returns `b` first. An empty result means the
+/// table declares no columns, so the shape is the caller's to know — the same reading `Table` gives for an
+/// undeclared column list.
+pub fn Returning.columns(r: Returning, t: Table) -> Vec<Column> fails { BuildError } {
+    match r {
+        .Omit => []
+        .All => [c.clone() for c in t.columns]
+        .Only(names) => {
+            check_unique(names)?
+            let out: Vec<Column> = []
+            for name in names {
+                check_column(t, name)?
+                match t.lookup(name) {
+                    .Some(i) => out.push(t.columns[i].clone()),
+                    .None => {},
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Refuse an alias that is empty, or shared by two stages: the second would hide the first, and a chain
+/// that reads `x` would not say which write it means.
+priv fn check_aliases(stages: [CteStage]) fails { BuildError } {
+    for i in 0..stages.len() {
+        if stages[i].name.len() == 0 { fail .EmptyIdent }
+        for j in i + 1..stages.len() {
+            if stages[i].name == stages[j].name { fail .DuplicateCte { name: stages[i].name.clone() } }
+        }
+    }
+}
+
+priv fn write_tail(mut sql: str, mut binds: Vec<Value>, d: Dialect, tail: CteTail, source: Table, limit: u64) fails { BuildError } {
+    match tail {
+        .Read { output, filters } => write_cte_read(mut sql, mut binds, d, source, output, filters, limit)?,
+        .Relocate(insert) => write_cte_relocate(mut sql, mut binds, d, insert, source, limit)?,
+    }
+}
+
+/// `SELECT <output> FROM <alias> [WHERE <filters>]`, the read half of the composition.
+///
+/// The alias is a table here in every way that matters to the builders: `output` is checked against its
+/// columns and each filter's binds against their kinds, so the tail of a chain is typed by the `RETURNING`
+/// of the stage above it rather than by the caller's memory for it.
+priv fn write_cte_read(mut sql: str, mut binds: Vec<Value>, d: Dialect, source: Table, output: [str], filters: [Predicate], limit: u64) fails { BuildError } {
+    let needed: u64 = binds.len() + filters_bind_count(filters)
+    if needed > limit { fail .BindLimit { binds: needed, limit } }
+    sql.push("SELECT ")
+    if output.len() == 0 {
+        sql.push("*")
+    } else {
+        check_unique(output)?
+        for name in output {
+            check_column(source, name)?
+        }
+        push_idents(mut sql, d, output)?
+    }
+    sql.push(" FROM ")
+    sql.push(source.qualified(d)?)
+    write_filters(mut sql, mut binds, d, source, filters)?
+}
+
+/// The final insert, rendered as the insert-select it is: the chain writes its `source` from the alias and
+/// the columns it hands on, then `InsertSelect` owns the target list, the conflict clause and the
+/// `RETURNING`, numbered from the binds the stages already took.
+priv fn write_cte_relocate(mut sql: str, mut binds: Vec<Value>, d: Dialect, insert: CteInsert, source: Table, limit: u64) fails { BuildError } {
+    if insert.from.len() != insert.cols.len() {
+        fail .CteMapShape { expected: insert.cols.len(), found: insert.from.len() }
+    }
+    for name in insert.from {
+        check_column(source, name)?
+    }
+    // The alias is typed, so a move is checked like a bound value rather than trusted: `cols[i]` receives
+    // what `from[i]` holds, under the same widening a `Value` gets. Nullability is left alone because a
+    // stage can well return a null it never stores in the required column.
+    for i in 0..insert.cols.len() {
+        match insert.table.kind_of(insert.cols[i]) {
+            .Some(want) => match source.kind_of(insert.from[i]) {
+                .Some(found) => if !want.accepts(found) {
+                    fail .TypeMismatch { column: insert.cols[i].clone(), expected: want, found }
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    let list: str = ""
+    push_idents(mut list, d, insert.from)?
+    let sel = InsertSelect {
+        table: insert.table.clone()
+        cols: insert.cols.clone()
+        source: Query { sql: "SELECT ${list} FROM ${source.qualified(d)?}", binds: [] }
+        mode: .Plain
+        conflict: insert.conflict.clone()
+        returning: insert.returning.clone()
+    }
+    let q = sel.build_upto(d, limit - binds.len())?
+    // The insert builds its own numbered run from one, exactly as a stage does, so its conflict clause and
+    // `RETURNING` are shifted by the binds the stages already took. Without this the tail repeats `$1`.
+    let moved = q.renumbered(d, binds.len())?
+    sql.push(moved.sql)
+    std.Vec.append_move(mut binds, moved.binds)
+}

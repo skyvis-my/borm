@@ -87,7 +87,7 @@ test "a canonical bf_schema document imports types, nullability and defaults" {
     assert columns[5].logical.expression() == "borm_codegen.LogicalType.Decimal { precision: 10, scale: 2 }"
     assert columns[6].logical.variant == "BigInt"
     assert columns[7].nullable == .Some(false)
-    let text = emit_models("notices", tables, "notices.json")
+    let text = emit_models("notices", tables, "notices.json", no_identities())
     assert text.contains("pub ratio: Option<f64>")
     assert text.contains("pub level: str")
     assert text.contains(r#"default: .Some("'A'")"#)
@@ -146,7 +146,7 @@ test "compile and emit a new schema with outer joins, aliases, stars, parameters
     assert !compiled.projections[3].nullable
     assert compiled.postgres.ends_with(r"p.id = $1")
     assert compiled.sqlite.ends_with("p.id = ?1")
-    let text = emit_query("pets", compiled, "queries", mut diags)
+    let text = emit_query("pets", compiled, "queries", no_identities(), tables, mut diags)
     assert text.contains("pub struct MatchPetsRow")
     assert text.contains("pub tag: Option<Vec<u8>>")
     assert text.contains(r#"row.opt_bytes_at(2, "tag")?"#)
@@ -178,7 +178,7 @@ test "refused queries retain distinct causes" {
         ("SELECT id FROM people WHERE id = $0", "zero_slot"),
         ("SELECT id FROM people WHERE id = $1 AND id = ?", "mixed_placeholder_style"),
         ("SELECT id FROM people WHERE id = ?4", "extra_placeholder"),
-        ("SELECT p.id FROM people p FULL JOIN dogs d ON p.id = d.owner", "unsupported_join"),
+        ("SELECT p.id FROM people p NATURAL JOIN dogs d", "unsupported_join"),
         ("SELECT missing.* FROM people", "unknown_table_alias"),
         ("SELECT count(id) FROM people", "unlabeled_projection"),
         ("SELECT custom_fn(id) AS total FROM people", "unresolved_projection"),
@@ -249,6 +249,39 @@ test "explain suggests close codes and omits distant names" {
     assert close[0] == "unknown_column"
     assert all.contains(close[0])
     assert nearest("zzzzzzzzzzzzzzzz", all.keys_view()).is_empty()
+}
+
+test "a diagnostic with no specific hint shows the remedy explain would print" {
+    let diags = Diagnostics {}
+    let input = Input { source: Source { path: "people.json" }, root: std.json.Value.parse(r#"{"tables":[{"columns":["id integer"]}]}"#)? }
+    let _tables = read_tables(input, mut diags)
+    assert diags.items[0].code == "missing_table_name"
+    let remedy = remedies().get("missing_table_name") ?? ""
+    assert !remedy.is_empty()
+    let text = diags.render()
+    assert text.contains("hint: $remedy")
+    assert text.split("  hint:").len() == 2
+}
+
+test "a specific hint stays intact and its code remedy is not appended" {
+    let diags = Diagnostics {}
+    diags.add("error", "unknown_column", "query 'typo' projects column naem", Source { path: "queries.json", context: "query 'typo'" }, .None, "did you mean name")
+    let text = diags.render()
+    assert text.contains("hint: did you mean name")
+    assert !text.contains("no table in the query's FROM scope")
+    let bare = Diagnostics {}
+    bare.error("unknown_column", "query 'typo' projects column naem", Source { path: "queries.json", context: "query 'typo'" })
+    assert bare.render().contains("hint: ${remedies().get("unknown_column") ?? ""}")
+}
+
+test "the CLI reports a remedy for an input entry it has no specific hint for" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/tables.json", r#"{"tables":[{"columns":["id integer"]}]}"#)?
+        assert run(["generate", "--group", "demo", "--tables", "/tables.json", "--out", "/out", "--quiet"]) == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("error[missing_table_name]")
+        assert err.contains(r#"hint: a table entry has no "name""#)
+    }
 }
 
 test "CLI keeps successful config groups after diagnostics in another group" {

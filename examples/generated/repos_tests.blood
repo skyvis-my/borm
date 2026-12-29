@@ -1,0 +1,172 @@
+namespace generated_probe
+
+/// The caller's half of a generated repository. `borm_codegen.gen.blog` names no driver, so a
+/// `Runner` is where one enters: it holds the connection the caller already has, turns the
+/// statement's binds into that driver's values, and hands rows back as positional cells.
+priv linear struct SqliteRunner {
+    pub db: bf_sqlite.Conn
+}
+
+priv fn sqlite_bind(move v: bf_mutations.Value) -> bf_sqlite.Value {
+    match move v {
+        .Null => .Null
+        .Bool(b) => bf_sqlite.Value.bool(b)
+        .Int(i) => bf_sqlite.Value.int(i)
+        .Float(f) => bf_sqlite.Value.real(f)
+        .Decimal(s) => bf_sqlite.Value.text(s)
+        .Text(s) => bf_sqlite.Value.text(s)
+        .Json(s) => bf_sqlite.Value.text(s)
+        .Blob(b) => bf_sqlite.Value.blob(b)
+    }
+}
+
+/// A cell in the shape the generated decoder reads. SQLite reports the storage class it used,
+/// so an `Int` column arrives as `I64` and text as `Text`. SQLite has no boolean class, which is
+/// why this probe stays on tables without one: a boolean column needs the declared type, and a
+/// runner that only sees a statement does not have it.
+priv fn codegen_cell(at: u64, move v: bf_sqlite.Value) -> borm_codegen.Value fails { borm_codegen.gen.blog.RepoError } {
+    match move v {
+        .Null => .Null
+        .Int(i) => .I64 { v: i }
+        .Real(f) => .F64 { v: f }
+        .Blob(b) => .Bytes { v: b }
+        .Text(b) => {
+            let text = std.text.from_utf8(b) catch {
+                std.Malformed { .. } => fail borm_codegen.gen.blog.RepoError.Driver {
+                    message: "text cell at position $at is not UTF-8"
+                }
+            }
+            .Text { v: move text }
+        }
+    }
+}
+
+priv fn codegen_row(move row: bf_sqlite.Row) -> borm_codegen.Row fails { borm_codegen.gen.blog.RepoError } {
+    let cells: Vec<borm_codegen.Value> = []
+    for i in 0..row.values.len() {
+        cells.push(codegen_cell(i, row.values[i].clone())?)
+    }
+    borm_codegen.Row.new(cells)
+}
+
+priv fn driver_error(move message: str) -> borm_codegen.gen.blog.RepoError {
+    borm_codegen.gen.blog.RepoError.Driver { message: move message }
+}
+
+impl borm_codegen.gen.blog.Runner for SqliteRunner {
+    fn dialect(r: Self) -> bf_mutations.Dialect { .Sqlite }
+
+    fn rows(mut r: Self, move q: bf_mutations.Query) -> Vec<borm_codegen.Row> fails { borm_codegen.gen.blog.RepoError } {
+        provide { std.sys.MemFs } {
+            let binds: Vec<bf_sqlite.Value> = []
+            for v in move q.binds { binds.push(sqlite_bind(move v)) }
+            let result = if q.sql.starts_with("SELECT") { try r.db.all(q.sql, binds) } else { try r.db.returning(q.sql, binds) }
+            let set = match move result {
+                .Ok(rows) => rows
+                .Err(err) => fail driver_error(err.message())
+            }
+            let out: Vec<borm_codegen.Row> = []
+            for i in 0..set.rows.len() {
+                out.push(codegen_row(set.rows[i].clone())?)
+            }
+            out
+        }
+    }
+
+    fn affects(mut r: Self, move q: bf_mutations.Query) -> u64 fails { borm_codegen.gen.blog.RepoError } {
+        provide { std.sys.MemFs } {
+            let binds: Vec<bf_sqlite.Value> = []
+            for v in move q.binds { binds.push(sqlite_bind(move v)) }
+            let done = r.db.run(q.sql, binds) catch {
+                err => fail driver_error(err.message())
+            }
+            if done.changes < 0 { return 0 }
+            done.changes.to_u64()
+        }
+    }
+}
+
+priv fn prepare(mut db: bf_sqlite.Conn) needs { std.sys.Fs } fails { bf_sqlite.Error } {
+    let _ = db.script("""
+        CREATE TABLE tags (name TEXT NOT NULL, id INTEGER PRIMARY KEY);
+        CREATE TABLE post_tags (post_id INTEGER NOT NULL, tag_id INTEGER NOT NULL);
+    """)?
+}
+
+test "a generated repository runs typed CRUD through the caller's runner" {
+    provide { std.sys.MemFs } {
+        let db = bf_sqlite.Conn.open_memory()?
+        prepare(mut db) catch {
+            e => {
+                bf_sqlite.Conn.close(move db)
+                fail e
+            }
+        }
+        let tags = borm_codegen.gen.blog.TagsRepo.new(SqliteRunner { db: move db })
+        defer {
+            let SqliteRunner { db: connection } = borm_codegen.gen.blog.TagsRepo.into_runner(move tags)
+            bf_sqlite.Conn.close(move connection)
+        }
+
+        let inserted = borm_codegen.gen.blog.TagsRepo.insert(mut tags, borm_codegen.gen.blog.TagsInsert {
+            id: 7,
+            name: "blood"
+        })?
+        assert inserted.id == 7
+        assert inserted.name == "blood"
+
+        let .Some(found) = borm_codegen.gen.blog.TagsRepo.by_key(mut tags, borm_codegen.gen.blog.TagsKey { id: 7 })? else {
+            assert false
+            return
+        }
+        assert found.name == "blood"
+        let missing = borm_codegen.gen.blog.TagsRepo.by_key(mut tags, borm_codegen.gen.blog.TagsKey { id: 404 })?
+        assert missing.is_none()
+
+        let .Some(patched) = borm_codegen.gen.blog.TagsRepo.patch(mut tags, borm_codegen.gen.blog.TagsKey { id: 7 },
+            borm_codegen.gen.blog.TagsPatch { name: .Some("typed-queries") })? else {
+            assert false
+            return
+        }
+        assert patched.id == 7
+        assert patched.name == "typed-queries"
+
+        assert borm_codegen.gen.blog.TagsRepo.count(mut tags)? == 1
+        borm_codegen.gen.blog.TagsRepo.insert(mut tags, borm_codegen.gen.blog.TagsInsert { id: 8, name: "codegen" })?
+        let every = borm_codegen.gen.blog.TagsRepo.read_all(mut tags)?
+        assert every.len() == 2
+        assert every[0].name == "typed-queries" && every[1].name == "codegen"
+
+        assert borm_codegen.gen.blog.TagsRepo.remove(mut tags, borm_codegen.gen.blog.TagsKey { id: 7 })? == 1
+        assert borm_codegen.gen.blog.TagsRepo.count(mut tags)? == 1
+    }
+}
+
+test "a keyless table keeps reads, inserts and counts" {
+    provide { std.sys.MemFs } {
+        let db = bf_sqlite.Conn.open_memory()?
+        prepare(mut db) catch {
+            e => {
+                bf_sqlite.Conn.close(move db)
+                fail e
+            }
+        }
+        let links = borm_codegen.gen.blog.PostTagsRepo.new(SqliteRunner { db: move db })
+        defer {
+            let SqliteRunner { db: connection } = borm_codegen.gen.blog.PostTagsRepo.into_runner(move links)
+            bf_sqlite.Conn.close(move connection)
+        }
+        borm_codegen.gen.blog.PostTagsRepo.insert(mut links, borm_codegen.gen.blog.PostTagsInsert {
+            post_id: 1,
+            tag_id: 7
+        })?
+        borm_codegen.gen.blog.PostTagsRepo.insert(mut links, borm_codegen.gen.blog.PostTagsInsert {
+            post_id: 2,
+            tag_id: 7
+        })?
+        let rows = borm_codegen.gen.blog.PostTagsRepo.read_all(mut links)?
+        assert rows.len() == 2
+        assert rows[0].post_id == 1 && rows[1].tag_id == 7
+        assert borm_codegen.gen.blog.PostTagsRepo.count(mut links)? == 2
+    }
+}

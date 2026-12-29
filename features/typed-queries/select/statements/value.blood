@@ -67,6 +67,12 @@ pub enum Error {
     BindCountMismatch { params: u64, binds: u64 }
     /// A keyset cursor has one value per key column, and both must be present.
     CursorLengthMismatch { keys: u64, values: u64 }
+    /// A `seek_named` cursor is addressed by key name, so every key needs one with `SeekKey.named`.
+    UnnamedSeekKey { index: u64 }
+    /// Two `seek_named` keys carry the same name, which would answer for both with one cursor value.
+    DuplicateSeekKey { name: str }
+    /// A `seek_named` key names a value the cursor does not carry.
+    MissingCursorValue { name: str }
     /// Keyset comparison against `NULL` never matches, so a cursor value may not be one unless its
     /// key names where `NULL` sorts.
     NullCursorValue { index: u64 }
@@ -83,7 +89,13 @@ pub enum Error {
     MixedSetPrecedence { earlier: SetKind, later: SetKind }
 }
 
-/// True for a bare identifier, or dot-separated bare identifiers such as `public.users.id`.
+/// Maximum byte length of one identifier part, matching `sql.MAX_IDENT_LEN` that
+/// `bf_expressions.Ident` validates against. A longer name is refused rather than rendered, so the
+/// two packages reject the same alias at the same boundary.
+pub const MAX_IDENT_LEN: u64 = 128u64
+
+/// True for a bare identifier, or dot-separated bare identifiers such as `public.users.id`. Each
+/// part must be at most `MAX_IDENT_LEN` bytes.
 pub fn is_identifier(name: str) -> bool {
     if name.is_empty() { return false }
     for part in name.split(".") {
@@ -93,7 +105,7 @@ pub fn is_identifier(name: str) -> bool {
 }
 
 priv fn ident_part(part: str) -> bool {
-    if part.is_empty() { return false }
+    if part.is_empty() || part.len() > MAX_IDENT_LEN { return false }
     let head = part.byte(0)
     if !(head == '_' || (head >= 'a' && head <= 'z') || (head >= 'A' && head <= 'Z')) { return false }
     for i in 1..part.len() {

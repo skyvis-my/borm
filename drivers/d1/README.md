@@ -53,6 +53,7 @@ the JS side can tell the difference apart from a wasted allocation.
 ## Building and testing
 
 From the repository root, put `wasm-ld`, Node.js and `workerd` on PATH.
+Alternatively, set `WORKERD` to the absolute path of the workerd executable.
 Alternatively, set `WORKERD` to the executable path. The local binding
 was tested with Node.js 25.9.0 and workerd 2026-12-23.
 

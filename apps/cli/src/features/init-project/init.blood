@@ -39,6 +39,19 @@ priv fn example(dialect: str) -> std.json.Value fails { Error } {
     """, "example")?
 }
 
+/// Config files that already claim the root, each paired with how to clear it.
+priv fn blockers(root: str, config: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let found: Vec<(str, str)> = []
+    let previous = std.path.join(root, "borm.config.json")
+    if exists(previous) {
+        found.push((previous, "Edit that config or rename it to borm.json."))
+    }
+    if exists(config) {
+        found.push((config.clone(), "Re-run with --force to replace the config, or edit it directly."))
+    }
+    found
+}
+
 pub fn init(args: Args) -> Report needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let root = resolve(cwd()?, args.pick("dir", "."))
     let db = args.opt("db-url")
@@ -56,31 +69,40 @@ pub fn init(args: Args) -> Report needs { std.sys.Fs, std.sys.Process } fails { 
     let create_example = !args.has("no-example")
     let created: Vec<str> = []
     let skipped: Vec<str> = []
-    if args.has("dry-run") {
+    let preview = args.has("dry-run")
+    let blocked: Vec<(str, str)> = if args.has("force") { [] } else { blockers(root, config) }
+    if !blocked.is_empty() {
+        let names: Vec<str> = []
+        let records: Vec<std.json.Value> = []
+        let hint: str = ""
+        for entry in blocked {
+            names.push(entry.0.clone())
+            records.push(object([("path", string(entry.0)), ("hint", string(entry.1))]))
+            if hint.is_empty() { hint = entry.1.clone() }
+        }
+        let listed = std.text.join(names, ", ")
+        let message = if names.len() == 1 { "$listed already exists" } else { "$listed already exist" }
+        fail confirm(message, hint, object([("dryRun", boolean(preview)), ("conflicts", array(records))]))
+    }
+    if preview {
         let targets: Vec<str> = [config.clone()]
-        if create_example { targets.push(example_path.clone()) }
-        targets.push("$migrations/")
-        targets.push("$meta/")
+        if exists(example_path) { skipped.push(example_path.clone()) }
+        else if create_example { targets.push(example_path.clone()) }
+        for name in ["_journal.json", "README"] {
+            let path = std.path.join(meta, name)
+            if exists(path) { skipped.push(path.clone()) } else { targets.push(path.clone()) }
+        }
         return report(object([
             ("dryRun", boolean(true)), ("root", string(root)), ("dialect", string(dialect)),
             ("wouldWrite", strings(targets)), ("created", strings(created)), ("skipped", strings(skipped)),
         ]), "would initialize $root ($dialect)\n")
-    }
-    for name in ["borm.config.json"] {
-        let previous = std.path.join(root, name)
-        if exists(previous) && !args.has("force") {
-            fail confirm("$previous already exists", "Edit that config or rename it to borm.json.", .Null)
-        }
-    }
-    if exists(config) && !args.has("force") {
-        fail confirm("$config already exists", "Re-run with --force to replace the config, or edit it directly.", .Null)
     }
     let root_parts = root.split("/")
     let project_name = args.pick("name", root_parts[root_parts.len() - 1])
     let settings = object([
         ("dialect", string(dialect)), ("schema", strings([schema.clone()])), ("out", string(folder)),
         ("dbEnv", string("BORM_DB_URL")), ("projectName", string(project_name)),
-        ("snapshotVersion", unsigned(7)), ("allowDestructive", boolean(false)),
+        ("snapshotVersion", unsigned(SNAPSHOT_VERSION)), ("allowDestructive", boolean(false)),
         ("studio", object([("host", string("127.0.0.1")), ("port", unsigned(4929))])),
     ])
     let doc = if db.is_empty() { settings } else { with_fields(settings, [("db", string(db))]) }

@@ -1,0 +1,172 @@
+namespace borm
+
+/// The part name a hidden-rows default is registered under when the table does not name it.
+pub const DELETED_PART: str = "deleted"
+
+/// A table's soft-delete marker: the column that holds it, and the scope part that hides marked rows.
+///
+/// Only the column is declared, never a type. `deleted_at` timestamps and `deleted` flags are both
+/// `Deletion`, because what a scope needs is the test `column IS NULL` and what a write needs is the
+/// value the caller stamps. The stamp's type is checked against the table by `bf_mutations`.
+@derive(Eq, Show)
+pub struct Deletion {
+    pub column: str
+    /// The name this policy's hidden-rows part answers to, so `Scope.dropped` can relax it by name.
+    pub part: str = DELETED_PART
+}
+
+/// A table whose rows are hidden by `<column> IS NULL`.
+pub fn Deletion.on(column: str) -> Deletion fails { Error } {
+    check_column(column)?
+    Deletion { column: column.clone() }
+}
+
+pub fn Deletion.named(move d: Deletion, move part: str) -> Deletion {
+    Deletion { part, ..d }
+}
+
+/// The default that keeps marked rows out of a read: `column IS NULL`.
+///
+/// A default and not a guard. Reading tombstones is a legitimate request — an undo list, an audit
+/// view, a restore — and hiding it behind an error would push callers to bypass the scope. The guard
+/// beside it, the tenant, is not droppable for that reason.
+pub fn Deletion.hiding(d: Deletion) -> Part fails { Error } {
+    Part.default(d.part.clone(), Cond.is_null(d.column)?)
+}
+
+/// The part that addresses only marked rows: `column IS NOT NULL`.
+pub fn Deletion.showing(d: Deletion) -> Part fails { Error } {
+    Part.default(d.part.clone(), Cond.is_not_null(d.column)?)
+}
+
+/// What a request may see in one table: the tenant boundary, and how the table marks rows gone.
+///
+/// One policy feeds all four read and write paths, which is the point: a `SELECT` that hides deleted
+/// rows of one tenant and an `UPDATE` that stamps them have to agree, and they agree because both
+/// render the same `Scope`.
+@derive(Eq, Show)
+pub struct Policy {
+    pub tenant: Option<Tenant> = .None
+    pub deletion: Option<Deletion> = .None
+}
+
+/// A policy for a tenant-owned table. A pending `Tenant` is allowed here: the failure surfaces when a
+/// statement is built, which is where the missing identity was supposed to be filled in.
+pub fn Policy.for_tenant(move t: Tenant) -> Policy {
+    Policy { tenant: .Some(t) }
+}
+
+/// A policy for a table no tenant owns — a catalogue, a plan, a feature flag.
+///
+/// This is the only way to read or write without a guard, and it says so at the call site. A policy
+/// built here still fails closed on the deletion side, and a query rendering path checks its guards
+/// with `Scope.covers` rather than trusting that one was intended.
+pub fn Policy.global() -> Policy { Policy {} }
+
+/// The table marks deleted rows in `column`.
+pub fn Policy.deleting(move p: Policy, column: str) -> Policy fails { Error } {
+    p.deletion = .Some(Deletion.on(column)?)
+    p
+}
+
+pub fn Policy.with_deletion(move p: Policy, move d: Deletion) -> Policy {
+    p.deletion = .Some(d)
+    p
+}
+
+pub fn Policy.with_tenant(move p: Policy, move t: Tenant) -> Policy {
+    p.tenant = .Some(t)
+    p
+}
+
+/// The tenant guard alone: reads that are allowed to see deleted rows, once, by name.
+pub fn Policy.tenant_guard(p: Policy) -> Scope fails { Error } {
+    match p.tenant {
+        .Some(t) => t.scope()?,
+        .None => Scope.empty(),
+    }
+}
+
+/// Live rows of this request's tenant. The name callers should reach for first.
+pub fn Policy.visible(p: Policy) -> Scope fails { Error } {
+    let scope = p.tenant_guard()?
+    match p.deletion {
+        .Some(d) => scope.and(Scope.of([d.hiding()?])?)?,
+        .None => scope,
+    }
+}
+
+/// The same rows plus the tombstones: `visible` with the hidden-rows default dropped by name.
+///
+/// Going through `dropped` is what makes this the explicit choice it has to be. The tenant guard is
+/// still there — relaxing visibility into deleted rows is not a licence to read another tenant — and
+/// a policy with no deletion column returns the guard unchanged rather than failing.
+pub fn Policy.including_deleted(p: Policy) -> Scope fails { Error } {
+    let scope = p.visible()?
+    match p.deletion {
+        .Some(d) => scope.dropped(d.part)?,
+        .None => scope,
+    }
+}
+
+/// Only the tombstones, for an undo list or a purge job.
+pub fn Policy.only_deleted(p: Policy) -> Scope fails { Error } {
+    let scope = p.tenant_guard()?
+    let d = p.tombstone()?
+    scope.and(Scope.of([d.showing()?])?)?
+}
+
+/// The tenant guard and the deletion default, as separate named parts, for a caller that composes them
+/// into a wider scope itself.
+pub fn Policy.parts(p: Policy) -> Vec<Part> fails { Error } {
+    let out: Vec<Part> = []
+    match p.tenant {
+        .Some(t) => out.push(t.part()?),
+        .None => {}
+    }
+    match p.deletion {
+        .Some(d) => out.push(d.hiding()?),
+        .None => {}
+    }
+    out
+}
+
+/// Stamp the rows a caller named instead of removing them.
+///
+/// The `SET` lands first, so the stamp is the statement's first bind; the caller's own filters follow,
+/// then the scope's guard and its `deleted_at IS NULL`. Addressing already-stamped rows is refused by
+/// that last part, which keeps the first deletion time intact and turns a repeated delete into a
+/// statement that changes nothing rather than one that reports a row it did not hide.
+pub fn Policy.marking(p: Policy, move at: Value, move u: bf_mutations.Update) -> bf_mutations.Update fails { Error } {
+    let d = p.tombstone()?
+    let stamped = d.to_update(at, move u)
+    let live = p.visible()?
+    live.to_update(move stamped)?
+}
+
+/// Undo a soft delete: clear the marker on the rows this request already deleted.
+///
+/// `SET deleted_at = NULL` is a `bf_mutations.Value.Null`, which is a write target rather than a
+/// condition bind, so the no-null rule on `borm.Value` does not reach it.
+pub fn Policy.restoring(p: Policy, move u: bf_mutations.Update) -> bf_mutations.Update fails { Error } {
+    let d = p.tombstone()?
+    let cleared = Deletion.to_restored(move u, d)
+    let gone = p.only_deleted()?
+    gone.to_update(move cleared)?
+}
+
+/// Remove rows for good, still inside the tenant and still only from the live set.
+///
+/// A purge of tombstones is `Policy.only_deleted` applied to a `bf_mutations.Delete`; the guard is the
+/// same one either way.
+pub fn Policy.purging(p: Policy, move gone: bf_mutations.Delete) -> bf_mutations.Delete fails { Error } {
+    let live = p.visible()?
+    live.to_delete(move gone)?
+}
+
+priv fn Policy.tombstone(p: Policy) -> Deletion fails { Error } {
+    match p.deletion {
+        .Some(d) => d.clone(),
+        .None => fail Error.NoTombstone
+    }
+}

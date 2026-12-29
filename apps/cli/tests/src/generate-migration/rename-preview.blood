@@ -1,0 +1,109 @@
+namespace bf_cli_checks
+
+priv const RENAME_BASE: str = """
+{"dialect":"sqlite","tables":[
+{"name":"users","columns":[{"name":"id","type":"text","nullable":false},{"name":"email","type":"text","nullable":false},{"name":"name","type":"text","nullable":true}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]},
+{"name":"orders","columns":[{"name":"id","type":"text","nullable":false},{"name":"userId","type":"text","nullable":false},{"name":"total","type":"numeric","nullable":false}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]}
+]}
+"""
+
+// `users` is replaced by two tables with identical columns, so the candidate pair is
+// tied, and `orders` swaps one column name for another of the same type.
+priv const RENAME_TARGET: str = """
+{"dialect":"sqlite","tables":[
+{"name":"members","columns":[{"name":"id","type":"text","nullable":false},{"name":"email","type":"text","nullable":false},{"name":"name","type":"text","nullable":true}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]},
+{"name":"tellers","columns":[{"name":"id","type":"text","nullable":false},{"name":"email","type":"text","nullable":false},{"name":"name","type":"text","nullable":true}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]},
+{"name":"orders","columns":[{"name":"id","type":"text","nullable":false},{"name":"userId","type":"text","nullable":false},{"name":"amount","type":"numeric","nullable":false}],"primaryKey":["id"],"indexes":[],"foreignKeys":[]}
+]}
+"""
+
+priv fn rename_ops(steps: std.json.Value) -> Vec<str> fails { NotFound } {
+    let out: Vec<str> = []
+    for i in 0..steps.len() {
+        out.push(steps.at(i)?.get("operation")?.as_str() ?? "")
+    }
+    out
+}
+
+priv fn rename_candidate(advice: std.json.Value, source: str) -> std.json.Value fails { Mismatch, NotFound } {
+    let candidates = advice.get("candidates")?
+    for i in 0..candidates.len() {
+        let item = candidates.at(i)?
+        if item.get("from")?.as_str() == .Some(source.clone()) { return item }
+    }
+    fail Mismatch { detail: "no rename suggestion for '$source': ${advice.encode()}" }
+}
+
+/// A preview lists the rename candidates the planner scored, so a reviewer can see the
+/// rename a dropping plan might mean. Candidates stay advisory: a rename reaches the
+/// plan only when the user selects that exact pair with --rename or --renames.
+fn rename_preview(p: Project) needs { std.sys.Process, std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, Mismatch, NotFound } {
+    init(p)?
+    write(p, "schema/0001_core.json", RENAME_BASE)?
+    let _ = json_run(p, 0, ["generate", "--name", "base"])?
+    let _ = json_run(p, 0, ["migrate"])?
+    write(p, "schema/0001_core.json", RENAME_TARGET)?
+
+    let preview = json_run(p, 0, ["plan"])?
+    let advice = preview.get("renameSuggestions")?
+    expect(advice.get("total")?.as_u64() == .Some(2), "the preview listed ${advice.encode()} candidates")?
+    expect(advice.get("selected")?.as_u64() == .Some(0), "a preview counted a rename nobody selected")?
+    expect(advice.get("advisory")?.as_u64() == .Some(2), "an unselected rename stopped being advisory")?
+    let tied = rename_candidate(advice, "users")?
+    expect(tied.get("kind")?.as_str() == .Some("table"), "the tied table rename was not kind table")?
+    expect(tied.get("to")?.as_str() == .Some("members"), "the tied rename did not name its best candidate")?
+    expect(tied.get("ambiguous")?.as_bool() == .Some(true), "two identical tables did not make a rename ambiguous")?
+    expect(tied.get("recommended")?.as_bool() == .Some(false), "an ambiguous rename was marked recommended")?
+    expect(tied.get("selected")?.as_bool() == .Some(false), "an ambiguous rename was reported as applied")?
+    expect(tied.get("alternatives")?.len() == 1, "the tied alternative was hidden from the preview")?
+    expect(tied.get("select")?.as_str() == .Some("--rename users:members"), "the table suggestion gave no selectable flag")?
+    let column = rename_candidate(advice, "total")?
+    expect(column.get("kind")?.as_str() == .Some("column"), "the renamed column was not listed as a column candidate")?
+    expect(column.get("table")?.as_str() == .Some("orders"), "the column candidate named another table")?
+    expect(column.get("select")?.as_str() == .Some("--rename orders.total:amount"), "the column suggestion gave no qualified flag")?
+    let planned = rename_ops(preview.get("steps")?)?
+    expect(!planned.contains("rename_table"), "a preview renamed a table that was never selected")?
+    expect(!planned.contains("rename_column"), "a preview renamed a column that was never selected")?
+    expect(planned.contains("drop_table"), "an unselected rename did not stay a destructive drop")?
+
+    let human = text_run(p, 0, ["plan"])?
+    expect(human.stdout.contains("rename review: 2 suggestion(s) not applied"), "the preview text omitted the rename review")?
+    expect(human.stdout.contains("(ambiguous)"), "the preview text hid the ambiguous pair")?
+    expect(human.stdout.contains("select with --rename orders.total:amount"), "the preview text omitted how to select a rename")?
+    let sql = text_run(p, 0, ["plan", "--sql-only"])?
+    expect(!sql.stdout.contains("rename review"), "rename advice leaked into --sql-only output")?
+    expect(!sql.stdout.contains("RENAME TO `users`"), "--sql-only renamed a table on its own")?
+
+    let dry = json_run(p, 0, ["generate", "--name", "probe", "--dry-run"])?
+    expect(dry.get("renameSuggestions")?.get("advisory")?.as_u64() == .Some(2), "a generation preview lost the rename review")?
+    expect((try dry.get("written")).is_err(), "a generation preview reported written files")?
+    expect(!exists(p, "migrations/0001_probe.sql")?, "a generation preview wrote a migration")?
+    expect(!exists(p, "migrations/meta/0001_snapshot.json")?, "a generation preview wrote a snapshot")?
+
+    let chosen = json_run(p, 0, ["plan", "--rename", "users:members"])?
+    expect(rename_candidate(chosen.get("renameSuggestions")?, "users")?.get("selected")?.as_bool() == .Some(true),
+        "a selected table rename was not marked selected")?
+    expect(chosen.get("renameSuggestions")?.get("advisory")?.as_u64() == .Some(1), "selecting a table also counted the column rename")?
+    let chosen_ops = rename_ops(chosen.get("steps")?)?
+    expect(chosen_ops.contains("rename_table"), "the selected table rename never reached the plan")?
+    expect(!chosen_ops.contains("rename_column"), "selecting a table rename renamed a column too")?
+
+    let rival = json_run(p, 0, ["plan", "--rename", "users:tellers"])?
+    expect(rename_candidate(rival.get("renameSuggestions")?, "users")?.get("selected")?.as_bool() == .Some(false),
+        "renaming to the tied alternative was reported as the suggested pair")?
+    expect(rename_ops(rival.get("steps")?).contains("rename_table"), "the selected alternative rename never reached the plan")?
+
+    let selected = "{\"tables\":{\"users\":\"members\"},\"columns\":{\"orders\":{\"total\":\"amount\"}}}"
+    write(p, "selected.json", selected)?
+    let file = json_run(p, 0, ["plan", "--renames", "selected.json"])?
+    expect(file.get("renameSuggestions")?.get("selected")?.as_u64() == .Some(2), "a renames file did not mark its pairs selected")?
+    expect(file.get("renameSuggestions")?.get("advisory")?.as_u64() == .Some(0), "pairs from a renames file stayed advisory")?
+    let file_ops = rename_ops(file.get("steps")?)?
+    expect(file_ops.contains("rename_table") && file_ops.contains("rename_column"), "renames from a file never reached the plan")?
+
+    let wrote = json_run(p, 0, ["generate", "--name", "final"])?
+    expect(wrote.get("written")?.get("sql")?.as_str().is_some(), "a generation wrote no migration")?
+    expect(wrote.get_view("renameSuggestions").is_none(), "the write path gained rename advice it does not review")?
+    expect(read(p, "migrations/0001_final.sql")?.contains("DROP TABLE `users`"), "the written migration dropped a table the preview called destructive")?
+}

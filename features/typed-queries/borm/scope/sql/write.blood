@@ -1,0 +1,92 @@
+namespace borm
+
+/// A scope as write filters.
+///
+/// One `Predicate` per part, in part order. `bf_mutations` AND-joins the filter list, so this keeps
+/// each part addressable in the rendered `WHERE` instead of folding the scope into one opaque group,
+/// and it means an empty scope leaves no filter at all — which the strict builders below refuse rather
+/// than turn into a whole-table write.
+pub fn Scope.to_predicates(s: Scope) -> Vec<bf_mutations.Predicate> fails { Error } {
+    let out: Vec<bf_mutations.Predicate> = []
+    for p in s.parts {
+        out.push(predicate_of(p.cond)?)
+    }
+    out
+}
+
+priv fn predicate_of(c: Cond) -> bf_mutations.Predicate fails { Error } {
+    match c {
+        .Cmp { column, op, value } => bf_mutations.Predicate.cmp(op.to_write(), column, value.to_write()),
+        .Member { column, membership, values } => {
+            let op = if membership.is_in() { bf_mutations.ListOp.In } else { bf_mutations.ListOp.NotIn }
+            let bound = values.map { v => v.to_write() }
+            bf_mutations.Predicate.list(op, column.clone(), bound)
+        }
+        .Null { column, negated } => {
+            if negated { bf_mutations.Predicate.is_not_null(column) }
+            else { bf_mutations.Predicate.is_null(column) }
+        }
+        .All(cs) => {
+            let parts: Vec<bf_mutations.Predicate> = []
+            for inner in cs {
+                parts.push(predicate_of(inner)?)
+            }
+            bf_mutations.Predicate.And(parts)
+        }
+        .Any(cs) => {
+            let parts: Vec<bf_mutations.Predicate> = []
+            for inner in cs {
+                parts.push(predicate_of(inner)?)
+            }
+            bf_mutations.Predicate.Or(parts)
+        }
+        .Not(inner) => bf_mutations.Predicate.not(predicate_of(inner)?)
+    }
+}
+
+/// AND the scope into an update's filters, after whatever the caller already put there.
+pub fn Scope.to_update(s: Scope, move u: bf_mutations.Update) -> bf_mutations.Update fails { Error } {
+    let out = u
+    for p in s.to_predicates()? {
+        out = move out.filter(p.clone())
+    }
+    out
+}
+
+/// AND the scope into a delete's filters.
+pub fn Scope.to_delete(s: Scope, move d: bf_mutations.Delete) -> bf_mutations.Delete fails { Error } {
+    let out = d
+    for p in s.to_predicates()? {
+        out = move out.filter(p.clone())
+    }
+    out
+}
+
+/// Render a scoped update through `build_strict`, so a scope with no parts fails instead of emitting
+/// an unfiltered `UPDATE`.
+///
+/// The SET list is written before the filters, so a soft delete's tombstone value is the first bind
+/// and the scope's values follow in part order.
+pub fn Scope.to_update_query(s: Scope, u: bf_mutations.Update, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    let scoped = s.to_update(u.clone())?
+    scoped.build_strict(d)?
+}
+
+/// Render a scoped delete through `build_strict`.
+pub fn Scope.to_delete_query(s: Scope, d_: bf_mutations.Delete, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    let scoped = s.to_delete(d_.clone())?
+    scoped.build_strict(d)?
+}
+
+/// The update that hides a row without removing it: `SET <column> = $1`, scoped by the caller's
+/// filters plus the scope handed in. Pair it with `Deletion.hiding` so the row is only stamped once
+/// and the statement cannot address a row that is already gone.
+pub fn Deletion.to_update(d: Deletion, move at: Value, move u: bf_mutations.Update) -> bf_mutations.Update {
+    move u.set(d.column, at.to_write())
+}
+
+/// The update that undoes a soft delete: `SET <column> = ` a bound NULL. Use it under `Deletion.showing`,
+/// which addresses only rows that are marked, so restoring is not a no-op dressed as a success.
+pub fn Deletion.to_restored(move u: bf_mutations.Update, d: Deletion) -> bf_mutations.Update {
+    move u.set(d.column, bf_mutations.Value.Null)
+}

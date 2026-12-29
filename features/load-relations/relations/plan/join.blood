@@ -1,0 +1,267 @@
+namespace bf_relations
+
+/// How a plan turns its levels into statements. Both strategies assemble the same trees; they trade
+/// round trips against rows the server hands back.
+///
+/// `Batched` reads one level per round trip and never sends a row twice. `Joined` reads every level in
+/// one round trip and sends a level's columns once for each row it rides with below its ancestors.
+@derive(Copy, Eq, Hash, Show)
+pub enum Strategy {
+    Batched
+    Joined
+}
+
+pub fn Strategy.name(s: Strategy) -> str {
+    match s {
+        .Batched => "batched",
+        .Joined => "joined",
+    }
+}
+
+/// Round trips a plan with `levels` levels costs under this strategy, before any level comes back
+/// empty. `Plan.cost` and the audit price the plan, and the run that actually happened.
+pub fn Strategy.statements(s: Strategy, levels: u64) -> u64 {
+    match s {
+        .Batched => levels,
+        .Joined => if levels == 0 { 0 } else { 1 },
+    }
+}
+
+/// Why a level cannot ride the joined statement.
+@derive(Copy, Eq, Show)
+pub enum JoinRefusal {
+    /// A per-parent row cap needs a lateral join, which the three servers spell differently.
+    PerParentLimit
+    /// No declared unique key sits inside the projection, so repeated rows cannot be told apart.
+    MissingIdentity
+    /// An ordering column the projection dropped is not in the joined result to sort by.
+    OrderNotProjected
+}
+
+pub fn JoinRefusal.name(r: JoinRefusal) -> str {
+    match r {
+        .PerParentLimit => "per_parent_limit",
+        .MissingIdentity => "missing_identity",
+        .OrderNotProjected => "order_not_projected",
+    }
+}
+
+/// The table alias for one level, and the joined result column for one of its projected columns. The
+/// level index keeps a table that appears twice in a plan, and any column it shares with another
+/// level, apart on the way back in.
+pub fn level_alias(index: u64) -> str { "bf_$index" }
+
+pub fn column_alias(index: u64, column: str) -> str { "bf_${index}_$column" }
+
+/// The declared unique key that identifies a level's rows, when its projection carries one.
+priv fn identity_of(schema: Schema, stage: Stage) -> Option<Vec<str>> {
+    let .Some(table) = schema.table(stage.table) else { return .None }
+    table.covered_key(stage.columns.view_of())
+}
+
+priv fn check_joined_stage(schema: Schema, stage: Stage) -> () fails { RelationsError } {
+    if stage.per_parent() {
+        fail RelationsError.NotJoinable { path: stage.path.clone(), reason: JoinRefusal.PerParentLimit }
+    }
+    if identity_of(schema, stage).is_none() {
+        fail RelationsError.NotJoinable { path: stage.path.clone(), reason: JoinRefusal.MissingIdentity }
+    }
+    for term in stage.order.view_of() {
+        if !stage.columns.contains(term.column) {
+            fail RelationsError.NotJoinable { path: stage.path.clone(), reason: JoinRefusal.OrderNotProjected }
+        }
+    }
+}
+
+/// Refuse a plan whose levels the joined statement cannot carry back intact. Checked when the strategy
+/// is chosen, when a level is added, and again before the statement is rendered.
+pub fn Plan.check_joinable(p: Plan) -> () fails { RelationsError } {
+    for i in 0..p.stages.len() {
+        let .Some(stage) = p.stage_at(i) else { break }
+        check_joined_stage(p.schema, stage)?
+    }
+}
+
+/// True when `Plan.joined_query` would render this plan.
+pub fn Plan.joinable(p: Plan) -> bool {
+    let outcome = try p.check_joinable()
+    outcome.is_ok()
+}
+
+/// Choose how the plan runs. A level planned afterwards is refused when it would not fit the strategy
+/// already chosen, so the choice never silently changes what a plan costs.
+pub fn Plan.with_strategy(move p: Plan, strategy: Strategy) -> Plan fails { RelationsError } {
+    if strategy is .Joined { p.check_joinable()? }
+    p.strategy = strategy
+    p
+}
+
+pub fn Plan.strategy(p: Plan) -> Strategy { p.strategy }
+
+/// The whole plan as one statement: the root read, with every level left joined onto it in plan order.
+/// Bind in statement order. A root limit goes inside a derived table, because `LIMIT` over joined rows would count
+/// parent-and-child pairs rather than parents.
+pub fn Plan.joined_query(p: Plan, move dialect: Dialect) -> Query fails { RelationsError } {
+    p.check_joinable()?
+    let root = p.root()
+    let sql = Sql.new(dialect)
+    sql.raw("SELECT ")
+    render_joined_columns(p, mut sql, dialect)
+    sql.raw(" FROM ")
+    let tid = table_ident(p.schema, root.table, dialect)
+    if root.limit is .Some(n) {
+        render_root_select(p, mut sql, root, tid, dialect)
+        sql.raw(" LIMIT ")
+        sql.raw(std.text.show(n))
+        sql.raw(") AS ")
+        sql.raw(level_alias(0))
+    } else {
+        sql.raw(tid)
+        sql.raw(" AS ")
+        sql.raw(level_alias(0))
+    }
+    for i in 1..p.stages.len() {
+        let .Some(stage) = p.stage_at(i) else { break }
+        sql.raw(" LEFT JOIN ")
+        sql.raw(table_ident(p.schema, stage.table, dialect))
+        sql.raw(" AS ")
+        sql.raw(level_alias(i))
+        sql.raw(" ON ")
+        render_join_on(mut sql, stage, dialect)
+    }
+    if root.limit.is_none() {
+        render_joined_filters(mut sql, root, level_alias(0), dialect)
+    }
+    render_joined_order(p, mut sql, dialect)
+    sql.into_query(root.table.clone(), [])
+}
+
+/// Every projected column of every level, once each, aliased by level. This is the shape the rows are
+/// split back out of, so it stays a concatenation of the batched projections.
+priv fn render_joined_columns(p: Plan, mut sql: Sql, d: Dialect) {
+    let first = true
+    for i in 0..p.stages.len() {
+        let .Some(stage) = p.stage_at(i) else { break }
+        for col in stage.columns.view_of() {
+            if !first { sql.raw(", ") }
+            first = false
+            sql.raw("${level_alias(i)}.${d.quote_ident(col)}")
+            sql.raw(" AS ")
+            sql.raw(d.quote_ident(column_alias(i, col)))
+        }
+    }
+}
+
+/// The root read on its own, so its filter, order and limit apply to parent rows before any level is
+/// multiplied onto them.
+priv fn render_root_select(p: Plan, mut sql: Sql, root: Stage, table: str, d: Dialect) {
+    sql.raw("(SELECT ")
+    for i in 0..root.columns.len() {
+        if i > 0 { sql.raw(", ") }
+        sql.raw(d.quote_ident(root.columns[i]))
+    }
+    sql.raw(" FROM ")
+    sql.raw(table)
+    render_joined_filters(mut sql, root, table, d)
+    if !root.order.is_empty() {
+        sql.raw(" ORDER BY ")
+        render_order(mut sql, root, table, d)
+    }
+}
+
+priv fn render_joined_filters(mut sql: Sql, stage: Stage, table: str, d: Dialect) {
+    if stage.filters.is_empty() { return }
+    sql.raw(" WHERE ")
+    let first = true
+    for f in stage.filters.view_of() {
+        if !first { sql.raw(" AND ") }
+        first = false
+        render_filter(mut sql, table, f, d)
+    }
+}
+
+/// One level's join condition: the parent columns the planner retained against the child columns that
+/// match them, one equality per pair. The level is left joined, so a parent with no match keeps its own
+/// row and reads back nulls for this level.
+priv fn render_join_on(mut sql: Sql, stage: Stage, d: Dialect) {
+    let parent = level_alias(stage.parent)
+    let own = level_alias(stage.index)
+    for i in 0..stage.parent_keys.len() {
+        if i > 0 { sql.raw(" AND ") }
+        sql.raw(qualified(d, parent, stage.parent_keys[i]))
+        sql.raw(" = ")
+        sql.raw(qualified(d, own, stage.own_keys[i]))
+    }
+    // Keep the parent even if every matching child is hidden by its policy.
+    for f in stage.filters.view_of() {
+        sql.raw(" AND ")
+        render_filter(mut sql, own, f, d)
+    }
+}
+
+/// Sort the joined rows so each level's rows arrive in the order the batched statements would have
+/// returned them: ancestors first, then the level's own ordering, then its identity, so the sequence is
+/// stable whatever plan the server picks.
+priv fn render_joined_order(p: Plan, mut sql: Sql, d: Dialect) {
+    let wrote = false
+    for i in 0..p.stages.len() {
+        let .Some(stage) = p.stage_at(i) else { break }
+        let .Some(identity) = identity_of(p.schema, stage) else { continue }
+        let written: Vec<str> = []
+        for term in stage.order.view_of() {
+            sql.raw(if wrote { ", " } else { " ORDER BY " })
+            wrote = true
+            sql.raw("${level_alias(i)}.${d.quote_ident(term.column)} ${term.direction.sql()}")
+            written.push(term.column.clone())
+        }
+        for col in identity.view_of() {
+            if written.contains(col) { continue }
+            sql.raw(if wrote { ", " } else { " ORDER BY " })
+            wrote = true
+            sql.raw("${level_alias(i)}.${d.quote_ident(col)} ASC")
+        }
+    }
+}
+
+/// Split the rows one joined statement returned back into the per-level rows `Plan.assemble` takes.
+///
+/// A level's rows are its distinct identities in first-appearance order: the join repeats a parent's
+/// columns once for every row beneath it, and the declared key says which repeats are the same row. A
+/// level that matched nothing comes back null in every one of its columns and contributes no row, so a
+/// parent keeps an empty child list rather than a row of nulls.
+pub fn Plan.levels_from_joined(p: Plan, rows: [Row]) -> Vec<Vec<Row>> fails { RelationsError } {
+    let out: Vec<Vec<Row>> = []
+    for i in 0..p.stages.len() {
+        let .Some(stage) = p.stage_at(i) else {
+            fail RelationsError.UnknownStage { index: i }
+        }
+        check_joined_stage(p.schema, stage)?
+        let .Some(identity) = identity_of(p.schema, stage) else {
+            fail RelationsError.NotJoinable { path: stage.path.clone(), reason: JoinRefusal.MissingIdentity }
+        }
+        let list: Vec<Row> = []
+        let seen = Set.new<str>()
+        for row in rows {
+            let key: Vec<Value> = []
+            for col in identity.view_of() {
+                key.push(row.at(column_alias(i, col)))
+            }
+            if !stage.is_root() && all_null(key.view_of()) { continue }
+            if !seen.insert(key_tag(key.view_of())) { continue }
+            let values: Vec<Value> = []
+            for col in stage.columns.view_of() {
+                values.push(row.at(column_alias(i, col)))
+            }
+            list.push(Row.new(stage.table.clone(), stage.columns.clone(), values))
+        }
+        out.push(list)
+    }
+    out
+}
+
+priv fn all_null(key: [Value]) -> bool {
+    for value in key {
+        if !value.is_null() { return false }
+    }
+    true
+}

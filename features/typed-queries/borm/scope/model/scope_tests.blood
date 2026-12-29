@@ -1,0 +1,106 @@
+namespace borm
+
+priv fn tenant_of(id: str) -> Cond fails { Error } {
+    Cond.eq("tenant_id", Value.text(id.clone()))?
+}
+
+priv fn live_rows() -> Cond fails { Error } {
+    Cond.is_null("deleted_at")?
+}
+
+test "a scope keeps part order and counts every bind it will contribute" {
+    let s = (Scope.empty()
+        .with_guard(TENANT_PART, tenant_of("t7")?)
+        .with_default("workspace", Cond.eq("workspace_id", Value.int(3))?))
+        .with_default("fresh", Cond.cmp(Op.Gt, "updated_at", Value.text("2026-01-01"))?)
+    assert s.names() == [TENANT_PART, "workspace", "fresh"]
+    assert s.bind_count() == 3
+    assert s.guards() == [TENANT_PART]
+    assert s.defaults() == ["workspace", "fresh"]
+    assert s.columns() == ["tenant_id", "workspace_id", "updated_at"]
+}
+
+test "composing scopes ANDs their parts and refuses a repeated name" {
+    let left = Scope.of([Part.default("a", live_rows()?)])?
+    let right = Scope.of([Part.guard("b", tenant_of("t1")?)])?
+    let both = left.clone().and(right)?
+    assert both.names() == ["a", "b"]
+    assert both.bind_count() == 1
+    assert both.has_guard("b")
+    let clash = try left.and(Scope.of([Part.default("a", live_rows()?)])?)
+    assert clash.err() == .Some(Error.DuplicatePart { name: "a" })
+}
+
+test "an or-scope holds both sides as one default part" {
+    let owner = Scope.of([Part.default("owner", Cond.eq("owner_id", Value.int(9))?)]).and(
+        Scope.of([Part.default("shared", Cond.eq("shared", Value.flag(true))?)])?)?
+    let wide = owner.or(Scope.of([Part.default("public", Cond.is_null("owner_id")?)]))?
+    assert wide.names().len() == 1
+    assert !wide.has_guard(wide.names()[0])
+    assert wide.bind_count() == 2
+    match wide.get(wide.names()[0]) {
+        .Some(p) => assert p.cond is .Any(_)
+        .None => std.test.fail_msg("the composed part is missing")
+    }
+}
+
+test "a guard cannot be widened by or, dropped, or negated" {
+    let guarded = Tenant.of("tenant_id", Value.text("t1"))?.scope()?
+    let open = Scope.of([Part.default("extra", live_rows()?)])?
+    let joined = try guarded.or(open)
+    assert joined.err() == .Some(Error.GuardInDisjunction { name: TENANT_PART })
+    let removed = try guarded.dropped(TENANT_PART)
+    assert removed.err() == .Some(Error.GuardNotDroppable { name: TENANT_PART })
+    let flipped = try guarded.negated("not_mine")
+    assert flipped.err() == .Some(Error.GuardNotNegatable { name: TENANT_PART })
+    assert guarded.names() == [TENANT_PART]
+}
+
+test "dropping a default part is a named, single removal" {
+    let policy = (Scope.empty()
+        .with_guard(TENANT_PART, tenant_of("t1")?)
+        .with_default(DELETED_PART, live_rows()?))
+    assert policy.dropped(DELETED_PART)?.names() == [TENANT_PART]
+    let absent = try policy.dropped("closed")
+    assert absent.err() == .Some(Error.UnknownPart { name: "closed", present: [TENANT_PART, DELETED_PART] })
+}
+
+test "negating a default-only scope inverts every part" {
+    let open = (Scope.empty()
+        .with_default("live", live_rows()?))
+        .with_default("public", Cond.eq("visible", Value.flag(true))?)
+    let flipped = open.negated("hidden")?
+    assert flipped.names() == ["hidden"]
+    assert flipped.bind_count() == 1
+    match flipped.get("hidden") {
+        .Some(p) => assert p.cond is .Not(_)
+        .None => std.test.fail_msg("no negated part")
+    }
+}
+
+test "renaming reaches a guard nested inside a group" {
+    let inner = Cond.any([tenant_of("t1")?, live_rows()?])?
+    let s = Scope.of([Part.default("either", inner)])?
+    let moved = s.renamed("tenant_id", "orders.tenant_id")
+    assert moved.columns() == ["orders.tenant_id", "deleted_at"]
+    assert s.columns() == ["tenant_id", "deleted_at"]
+}
+
+test "a condition refuses an empty list, an empty group and a name that is not an identifier" {
+    let empty = try Cond.within("tenant_id", [])
+    assert empty.err() == .Some(Error.EmptyMembership { column: "tenant_id" })
+    let group = try Cond.all([])
+    assert group.err() == .Some(Error.EmptyGroup { group: "all" })
+    let any = try Cond.any([])
+    assert any.err() == .Some(Error.EmptyGroup { group: "any" })
+    let injection = try Cond.eq("id; DROP TABLE users", Value.int(1))
+    assert injection.err() == .Some(Error.BadColumn { column: "id; DROP TABLE users" })
+    let quoted = try Cond.is_null(r#""a""#)
+    assert quoted.err() is .Some(Error.BadColumn { .. })
+}
+
+test "a dotted column path is accepted once, and stays one column" {
+    let s = Scope.of([Part.guard("t", Cond.eq("o.tenant_id", Value.text("t1"))?)])?
+    assert s.columns() == ["o.tenant_id"]
+    assert s.bind_count() == 1
+}

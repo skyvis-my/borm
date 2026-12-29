@@ -86,3 +86,15 @@ pub fn Tenancy.assert_allows(t: Tenancy, row_tenant: str) -> () fails { TenancyE
         fail .CrossTenant { want: t.tenant.clone(), got: row_tenant.clone() }
     }
 }
+
+/// Migration SQL for a text tenant key. A restrictive policy intersects every
+/// permissive policy, so this never grants access by itself. Run in a transaction.
+pub fn tenant_policy_sql(schema: str, table: str, column: str) -> str fails { TenancyError, pg.Error } {
+    check_identifier(schema)?
+    check_identifier(table)?
+    check_identifier(column)?
+    let target = std.text.join([pg.quote_ident(schema)?, pg.quote_ident(table)?], ".")
+    let key = pg.quote_ident(column)?
+    let guard = "$key = NULLIF(pg_catalog.current_setting('app.tenant_id', true), '')"
+    "ALTER TABLE $target ENABLE ROW LEVEL SECURITY; ALTER TABLE $target FORCE ROW LEVEL SECURITY; CREATE POLICY borm_tenant_boundary ON $target AS RESTRICTIVE FOR ALL TO PUBLIC USING ($guard) WITH CHECK ($guard)"
+}

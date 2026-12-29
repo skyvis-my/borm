@@ -81,11 +81,15 @@ fails { std.sys.IoError, Mismatch, NotFound } {
     expect(sqlite(p, "dev.db", "SELECT id FROM members")? == "123", "a declared table rename lost data")?
 
     write(p, "schema/0001_core.json", EMPTY)?
-    let _ = json_run(p, 5, ["push"])?
+    let refused = json_run(p, 5, ["push"])?
+    expect((try refused.get("sql")).is_err(), "a push that stopped before preparing SQL reported a script")?
     let _ = json_run(p, 5, ["push", "--allow-destructive", "--fail-on-destructive"])?
-    let _ = json_run(p, 0, ["push", "--dry-run"])?
+    let preview = json_run(p, 0, ["push", "--dry-run"])?
+    let previewed = preview.get("sql")?.as_str() ?? ""
+    expect(previewed.contains("DROP TABLE `members`"), "a preview reported a script without the statement it would run")?
     expect(sqlite(p, "dev.db", "SELECT id FROM members")? == "123", "a refused or previewed push deleted the table")?
-    let _ = json_run(p, 0, ["push", "--allow-destructive", "--no-verify"])?
+    let authorized = json_run(p, 0, ["push", "--allow-destructive", "--no-verify"])?
+    expect((authorized.get("sql")?.as_str() ?? "") == previewed, "push applied a different script than its preview reported")?
     expect(sqlite(p, "dev.db", "SELECT count(*) FROM sqlite_master WHERE name = 'members'")? == "0", "authorized push did not apply the requested removal")?
 
     // Adding a reference must validate rows already in the table, even when

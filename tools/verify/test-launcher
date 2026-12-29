@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Check cold and warm launcher behavior without rebuilding the actual workspace."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    for package in ("apps/cli/src", "apps/cli/tests/src", "drivers/mysql/client",
+                    "drivers/sqlite/native", "drivers/sqlite/engine", "features/evolve-schema/migrate",
+                    "features/evolve-schema/diff", "features/inspect-schema/snapshots",
+                    "features/inspect-schema/introspect", "bin"):
+        (root / package).mkdir(parents=True)
+    launcher = root / "bin/borm"
+    shutil.copy("bin/borm", launcher)
+    prepare = root / "drivers/sqlite/engine/prepare"
+    prepare.write_text("#!/bin/sh\necho prepared >> preparations\n")
+    prepare.chmod(0o755)
+    os.utime(prepare, (1, 1))
+    compiler = root / "bin/blood"
+    compiler.write_text("""#!/bin/sh
+echo built >> count
+printf '#!/bin/sh\\necho borm\\n' > "$4"
+""")
+    compiler.chmod(0o755)
+    manifest = root / "apps/cli/package.blood"
+    manifest.touch()
+    os.utime(manifest, (1, 1))
+    env = dict(os.environ, PATH=f"{root}/bin:{os.environ['PATH']}")
+
+    def check(builds):
+        result = subprocess.run([launcher, "--version"], cwd=root, env=env,
+                                capture_output=True, check=True)
+        assert not result.stderr and result.stdout == b"borm\n", result
+        assert len((root / "preparations").read_text().splitlines()) == builds
+        assert len((root / "count").read_text().splitlines()) == builds
+
+    # The checkout command must resolve the helper relative to the launcher
+    # and reject extra arguments without falling through to the native CLI.
+    shutil.copy("bin/quickstart", root / "bin/quickstart")
+    for args, expected in ((["--help"], 0), (["--unknown"], 2)):
+        result = subprocess.run([launcher, "quickstart", *args], env=env, capture_output=True)
+        assert result.returncode == expected and b"Usage: bin/borm quickstart" in result.stdout, result
+    assert not (root / "count").exists()
+    check(1)
+    (root / "apps/cli/tests/src/check.blood").touch()
+    check(1)
+    for count, source in enumerate((root / "features/evolve-schema/migrate/file.blood", manifest,
+                                    root / "drivers/sqlite/engine/correlation.patch"), 2):
+        source.touch()
+        os.utime(source, (count * 100, count * 100))
+        os.utime(root / "build/borm", (count * 100 - 1, count * 100 - 1))
+        check(count)
+        check(count)

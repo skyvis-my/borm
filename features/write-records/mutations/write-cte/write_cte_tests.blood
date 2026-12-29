@@ -1,0 +1,432 @@
+namespace bf_mutations
+
+/// The table a chain moves rows into. Its names differ from the source's on purpose: the tail pairs them
+/// by name, so a move says which returned column fills which column rather than trusting position.
+priv fn archive() -> Table {
+    Table {
+        name: "archive"
+        schema: .Some("app")
+        columns: [
+            Column { name: "ref", kind: .Int },
+            Column { name: "mail", kind: .Text },
+        ]
+    }
+}
+
+priv fn cte_names(cols: [Column]) -> str {
+    let out: Vec<str> = []
+    for c in cols {
+        let kind = match c.kind {
+            .Bool => "Bool"
+            .Int => "Int"
+            .Float => "Float"
+            .Decimal => "Decimal"
+            .Text => "Text"
+            .Blob => "Blob"
+            .Json => "Json"
+        }
+        let label = "${c.name}:${kind}"
+        if c.nullable { out.push("${label}?") } else { out.push(label) }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn one_id() -> Predicate {
+    Predicate.cmp(.Eq, "id", Value.Int(7))
+}
+
+/// The stage a chain starts with: remove the row a caller named, and hand back its key and address.
+priv fn moved_stage() -> CteStage {
+    CteStage {
+        name: "moved"
+        step: .Delete(Delete { table: users(), filters: [one_id()], returning: .Only(["id", "email"]) })
+    }
+}
+
+priv fn touched_stage() -> CteStage {
+    CteStage {
+        name: "touched"
+        step: .Update(Update {
+            table: users()
+            sets: [Assignment.raw("score", "\"score\" + 1")]
+            filters: [Predicate.cmp(.Gt, "score", Value.Int(0))]
+            returning: .All
+        })
+    }
+}
+
+priv fn fresh_stage() -> CteStage {
+    CteStage {
+        name: "fresh"
+        step: .Insert(Insert {
+            table: users()
+            cols: ["id", "email"]
+            rows: [[Value.Int(1), Value.Text("a@b.c")]]
+            returning: .Only(["id", "nick"])
+        })
+    }
+}
+
+priv fn moved_chain() -> WriteCte {
+    WriteCte { stages: [moved_stage()], tail: .Read { output: ["email", "id"] } }
+}
+
+priv fn relocate_chain() -> WriteCte {
+    WriteCte {
+        stages: [moved_stage()]
+        tail: .Relocate(CteInsert {
+            table: archive()
+            cols: ["ref", "mail"]
+            from: ["id", "email"]
+            conflict: .Some(.DoUpdate {
+                target: .Columns(["ref"])
+                sets: [Assignment.excluded("mail")]
+                check: .Some(Predicate.cmp(.Gt, "ref", Value.Int(0)))
+            })
+            returning: .Only(["ref"])
+        })
+    }
+}
+
+/// `DO NOTHING` over the expression index `lower(email)`.
+priv fn expr_nothing() -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a@b.c")]]
+        conflict: .Some(.DoNothing(.Expressions { exprs: ["lower(\"email\")"], predicate: .None }))
+        returning: .Only(["id"])
+    }
+}
+
+priv fn upsert_expr(move target: ConflictTarget, move check: Option<Predicate>) -> Insert {
+    Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a@b.c")]]
+        conflict: .Some(.DoUpdate { target: move target, sets: [Assignment.excluded("email")], check: move check })
+    }
+}
+
+test "a chain renders one statement whose tail reads the last alias" {
+    let q = moved_chain().build(.Postgres)?
+    assert q.sql == "WITH \"moved\" AS (DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 RETURNING \"id\", \"email\") SELECT \"email\", \"id\" FROM \"moved\""
+    assert q.binds == [Value.Int(7)]
+    assert q.prepared() == Prepared { sql: q.sql.clone(), params: 1 }
+}
+
+test "later stages continue the bind run instead of restarting it" {
+    let q = WriteCte { stages: [moved_stage(), touched_stage()] }.build(.Postgres)?
+    assert q.sql == "WITH \"moved\" AS (DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 RETURNING \"id\", \"email\"), \"touched\" AS (UPDATE \"app\".\"users\" SET \"score\" = \"score\" + 1 WHERE \"score\" > $2 RETURNING *) SELECT * FROM \"touched\""
+    assert q.binds == [Value.Int(7), Value.Int(0)]
+    for i in 1..=q.binds.len() {
+        assert q.sql.contains(Dialect.Postgres.placeholder(i))
+    }
+    assert q.sql.contains(Dialect.Postgres.placeholder(q.binds.len() + 1)) == false
+}
+
+test "the tail is numbered after the stages and filters the alias by kind" {
+    let q = WriteCte {
+        stages: [moved_stage(), touched_stage()]
+        tail: .Read { output: ["email", "id"], filters: [Predicate.cmp(.Lt, "score", Value.Int(3)), Predicate.is_null("nick")] }
+    }.build(.Postgres)?
+    assert q.sql == "WITH \"moved\" AS (DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 RETURNING \"id\", \"email\"), \"touched\" AS (UPDATE \"app\".\"users\" SET \"score\" = \"score\" + 1 WHERE \"score\" > $2 RETURNING *) SELECT \"email\", \"id\" FROM \"touched\" WHERE \"score\" < $3 AND \"nick\" IS NULL"
+    assert q.binds == [Value.Int(7), Value.Int(0), Value.Int(3)]
+}
+
+test "an insert stage keeps its upsert clause inside the WITH entry" {
+    let q = WriteCte {
+        stages: [CteStage {
+            name: "up"
+            step: .Insert(Insert {
+                table: users()
+                cols: ["id", "email", "nick"]
+                rows: [[Value.Int(9), Value.Text("a@b.c"), Value.Text("n")]]
+                conflict: .Some(.DoUpdate {
+                    target: .Columns(["id"])
+                    sets: [Assignment.excluded("nick")]
+                    check: .Some(Predicate.cmp(.Gt, "score", Value.Int(0)))
+                })
+                returning: .Only(["id", "nick"])
+            })
+        }]
+        tail: .Read { output: ["nick"] }
+    }.build(.Postgres)?
+    assert q.sql == "WITH \"up\" AS (INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"nick\") VALUES ($1, $2, $3) ON CONFLICT (\"id\") DO UPDATE SET \"nick\" = excluded.\"nick\" WHERE \"users\".\"score\" > $4 RETURNING \"id\", \"nick\") SELECT \"nick\" FROM \"up\""
+    assert q.binds == [Value.Int(9), Value.Text("a@b.c"), Value.Text("n"), Value.Int(0)]
+}
+
+test "chain text depends on shape, so one prepared statement serves every row" {
+    let first = WriteCte { stages: [CteStage { name: "moved", step: .Delete(Delete { table: users(), filters: [Predicate.cmp(.Eq, "id", Value.Int(7))], returning: .Only(["id", "email"]) }) }] }
+    let second = WriteCte { stages: [CteStage { name: "moved", step: .Delete(Delete { table: users(), filters: [Predicate.cmp(.Eq, "id", Value.Int(8))], returning: .Only(["id", "email"]) }) }] }
+    assert first.build(.Postgres)?.sql == second.build(.Postgres)?.sql
+    assert first.build(.Postgres)?.binds != second.build(.Postgres)?.binds
+    assert Query.prepared(first.build(.Postgres)?) == Query.prepared(second.build(.Postgres)?)
+    // A different alias list is a different shape, and so a different prepared statement.
+    let renamed = WriteCte { stages: [CteStage { name: "gone", step: .Delete(Delete { table: users(), filters: [Predicate.cmp(.Eq, "id", Value.Int(7))], returning: .Only(["id", "email"]) }) }] }
+    assert renamed.build(.Postgres)?.sql != first.build(.Postgres)?.sql
+}
+
+test "projection reports the columns and kinds the statement hands back" {
+    assert cte_names(moved_chain().projection()?) == "email:Text,id:Int"
+    assert cte_names(WriteCte { stages: [moved_stage()] }.projection()?) == "id:Int,email:Text"
+    assert cte_names(WriteCte { stages: [moved_stage(), touched_stage()] }.projection()?) == "id:Int,email:Text,nick:Text?,score:Float?,meta:Json?"
+    let nick = WriteCte { stages: [fresh_stage()], tail: .Read { output: ["nick"] } }.projection()?
+    assert cte_names(nick) == "nick:Text?"
+    // A relocate returns what the final insert returned, because those are the rows the caller gets.
+    assert cte_names(relocate_chain().projection()?) == "ref:Int"
+    let bare = WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["ref", "mail"], from: ["id", "email"] }) }
+    assert bare.projection()?.len() == 0
+}
+
+test "the tail reads the alias by name, so an unreturned column is refused" {
+    let missing = try WriteCte { stages: [moved_stage()], tail: .Read { output: ["nick"] } }.build(.Postgres)
+    assert missing.err() == .Some(BuildError.UnknownColumn { table: "moved", column: "nick" })
+    let mistyped = try WriteCte { stages: [moved_stage()], tail: .Read { filters: [Predicate.cmp(.Eq, "email", Value.Int(1))] } }.build(.Postgres)
+    assert mistyped.err() == .Some(BuildError.TypeMismatch { column: "email", expected: Kind.Text, found: Kind.Int })
+    let twice = try WriteCte { stages: [moved_stage()], tail: .Read { output: ["id", "id"] } }.build(.Postgres)
+    assert twice.err() == .Some(BuildError.DuplicateColumn { column: "id" })
+    // `score` is a column of `users`; it is not a column of an alias that returned only two names.
+    let outside = try WriteCte { stages: [moved_stage()], tail: .Read { filters: [Predicate.cmp(.Gt, "score", Value.Int(1))] } }.build(.Postgres)
+    assert outside.err() == .Some(BuildError.UnknownColumn { table: "moved", column: "score" })
+    let empty_pair = try WriteCte { stages: [moved_stage()], tail: .Read { output: [] } }.build(.Postgres)
+    assert empty_pair.err().is_none()
+}
+
+test "a stage that returns everything types the whole row for the tail" {
+    let q = WriteCte {
+        stages: [touched_stage()]
+        tail: .Read { output: ["email"], filters: [Predicate.cmp(.Lt, "score", Value.Int(3))] }
+    }.build(.Postgres)?
+    assert q.sql == "WITH \"touched\" AS (UPDATE \"app\".\"users\" SET \"score\" = \"score\" + 1 WHERE \"score\" > $1 RETURNING *) SELECT \"email\" FROM \"touched\" WHERE \"score\" < $2"
+    assert q.binds == [Value.Int(0), Value.Int(3)]
+    let list = WriteCte { stages: [touched_stage()], tail: .Read { filters: [Predicate.list(.In, "email", [Value.Text("a"), Value.Text("b")])] } }.build(.Postgres)?
+    assert list.sql == "WITH \"touched\" AS (UPDATE \"app\".\"users\" SET \"score\" = \"score\" + 1 WHERE \"score\" > $1 RETURNING *) SELECT * FROM \"touched\" WHERE \"email\" IN ($2, $3)"
+    assert list.binds == [Value.Int(0), Value.Text("a"), Value.Text("b")]
+}
+
+test "a relocate tail names both ends of the move" {
+    let q = relocate_chain().build(.Postgres)?
+    assert q.sql == "WITH \"moved\" AS (DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 RETURNING \"id\", \"email\") INSERT INTO \"app\".\"archive\" (\"ref\", \"mail\") SELECT \"id\", \"email\" FROM \"moved\" ON CONFLICT (\"ref\") DO UPDATE SET \"mail\" = excluded.\"mail\" WHERE \"archive\".\"ref\" > $2 RETURNING \"ref\""
+    assert q.binds == [Value.Int(7), Value.Int(0)]
+    let plain = WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["ref", "mail"], from: ["id", "email"] }) }.build(.Postgres)?
+    assert plain.sql == "WITH \"moved\" AS (DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 RETURNING \"id\", \"email\") INSERT INTO \"app\".\"archive\" (\"ref\", \"mail\") SELECT \"id\", \"email\" FROM \"moved\""
+    assert plain.binds.len() == 1
+    // Two stages: the tail reads the second one, which is where its column names come from.
+    let pair = WriteCte { stages: [moved_stage(), touched_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["ref", "mail"], from: ["id", "email"] }) }.build(.Postgres)?
+    assert pair.sql.ends_with("WHERE \"score\" > $2 RETURNING *) INSERT INTO \"app\".\"archive\" (\"ref\", \"mail\") SELECT \"id\", \"email\" FROM \"touched\"")
+    assert pair.binds.len() == 2
+}
+
+test "a move that cannot name both ends is refused before it is rendered" {
+    let short = try WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["ref"], from: [] }) }.build(.Postgres)
+    assert short.err() == .Some(BuildError.CteMapShape { expected: 1, found: 0 })
+    let unknown = try WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["ref", "mail"], from: ["id", "nope"] }) }.build(.Postgres)
+    assert unknown.err() == .Some(BuildError.UnknownColumn { table: "moved", column: "nope" })
+    // `mail` is text and the returned `id` is an integer: the same widening rule a bound value follows.
+    let swapped = try WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["mail", "ref"], from: ["id", "email"] }) }.build(.Postgres)
+    assert swapped.err() == .Some(BuildError.TypeMismatch { column: "mail", expected: Kind.Text, found: Kind.Int })
+    let uncovered = try WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: users(), cols: ["email"], from: ["email"] }) }.build(.Postgres)
+    assert uncovered.err() == .Some(BuildError.MissingRequired { column: "id" })
+    let bad_return = try WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["ref", "mail"], from: ["id", "email"], returning: .Only(["nope"]) }) }.build(.Postgres)
+    assert bad_return.err() == .Some(BuildError.UnknownColumn { table: "app.archive", column: "nope" })
+    // `DO NOTHING` needs no arbiter, so it composes like the rest of the chain and continues the bind run.
+    let no_target = WriteCte { stages: [moved_stage()], tail: .Relocate(CteInsert { table: archive(), cols: ["ref", "mail"], from: ["id", "email"], conflict: .Some(.DoNothing(.Any)) }) }.build(.Postgres)?
+    assert no_target.sql.ends_with("INSERT INTO \"app\".\"archive\" (\"ref\", \"mail\") SELECT \"id\", \"email\" FROM \"moved\" ON CONFLICT DO NOTHING")
+    assert no_target.binds.len() == 1
+}
+
+test "a stage has to return the rows the chain reads" {
+    let bare = try WriteCte { stages: [CteStage { name: "x", step: .Delete(Delete { table: users(), filters: [one_id()] }) }] }.build(.Postgres)
+    assert bare.err() == .Some(BuildError.CteWithoutReturning { name: "x" })
+    // `.Omit` is a `Returning` default, so an insert written without one is refused for the same reason.
+    let omit = try WriteCte { stages: [CteStage { name: "x", step: .Insert(Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Text("a")]] }) }] }.build(.Postgres)
+    assert omit.err() == .Some(BuildError.CteWithoutReturning { name: "x" })
+    // A stage whose own RETURNING names an unknown column is reported against its table, not the alias.
+    let wrong = try WriteCte { stages: [CteStage { name: "x", step: .Delete(Delete { table: users(), filters: [one_id()], returning: .Only(["nope"]) }) }] }.build(.Postgres)
+    assert wrong.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+}
+
+test "an update or delete stage is scoped like a strict write" {
+    let unscoped = WriteCte { stages: [CteStage { name: "all", step: .Update(Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], returning: .All }) }] }
+    let got = try unscoped.build(.Postgres)
+    assert got.err() == .Some(BuildError.NoPredicate { table: "app.users" })
+    let opted = WriteCte { stages: [CteStage { name: "all", step: .Update(Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], all_rows: true, returning: .All }) }] }
+    assert opted.build(.Postgres)?.sql == "WITH \"all\" AS (UPDATE \"app\".\"users\" SET \"nick\" = $1 RETURNING *) SELECT * FROM \"all\""
+    assert (try WriteCte { stages: [CteStage { name: "all", step: .Delete(Delete { table: users(), returning: .All }) }] }.build(.Postgres)).err() == .Some(BuildError.NoPredicate { table: "app.users" })
+    // An insert has no scope to check, which is why the same chain builds for it.
+    assert WriteCte { stages: [fresh_stage()] }.build(.Postgres)?.binds.len() == 2
+}
+
+test "a chain names one alias per stage" {
+    assert (try WriteCte { stages: [] }.build(.Postgres)).err() == .Some(BuildError.EmptyCte)
+    assert (try WriteCte { stages: [moved_stage(), moved_stage()] }.build(.Postgres)).err() == .Some(BuildError.DuplicateCte { name: "moved" })
+    let blank = WriteCte { stages: [CteStage { name: "", step: .Delete(Delete { table: users(), filters: [one_id()], returning: .All }) }] }
+    assert (try blank.build(.Postgres)).err() == .Some(BuildError.EmptyIdent)
+    // A quoted alias needs no care from the caller, mixed case included.
+    let odd = WriteCte { stages: [CteStage { name: "Moved Rows", step: .Delete(Delete { table: users(), filters: [one_id()], returning: .Only(["id"]) }) }] }
+    assert odd.build(.Postgres)?.sql == "WITH \"Moved Rows\" AS (DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 RETURNING \"id\") SELECT * FROM \"Moved Rows\""
+    let quoted = WriteCte { stages: [CteStage { name: "a\"b", step: .Delete(Delete { table: users(), filters: [one_id()], returning: .Only(["id"]) }) }] }
+    assert quoted.build(.Postgres)?.sql.starts_with("WITH \"a\"\"b\" AS (")
+}
+
+test "only PostgreSQL runs a data-modifying WITH, and that is refused first" {
+    assert Dialect.Postgres.supports(.WriteCte)
+    assert Dialect.Sqlite.supports(.WriteCte) == false
+    assert Dialect.Mysql.supports(.WriteCte) == false
+    assert (try moved_chain().build(.Sqlite)).err() == .Some(BuildError.Unsupported { dialect: .Sqlite, feature: .WriteCte })
+    assert (try relocate_chain().build(.Mysql)).err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .WriteCte })
+    assert (try WriteCte { stages: [] }.build(.Sqlite)).err() == .Some(BuildError.Unsupported { dialect: .Sqlite, feature: .WriteCte })
+    // A chain that is wrong in several ways still reports the server that cannot run it at all.
+    let broken = WriteCte { stages: [CteStage { name: "", step: .Delete(Delete { table: users(), returning: .Omit }) }] }
+    assert (try broken.build(.Mysql)).err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .WriteCte })
+    assert (try broken.build(.Postgres)).err() == .Some(BuildError.EmptyIdent)
+    let unknown_stage = WriteCte { stages: [CteStage { name: "x", step: .Delete(Delete { table: users(), filters: [Predicate.cmp(.Eq, "nope", Value.Int(1))], returning: .All }) }] }
+    assert (try unknown_stage.build(.Sqlite)).err() == .Some(BuildError.Unsupported { dialect: .Sqlite, feature: .WriteCte })
+    assert (try unknown_stage.build(.Postgres)).err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+}
+
+test "each stage is built against the binds the chain has left" {
+    let one = WriteCte { stages: [moved_stage()] }
+    assert one.build_upto(.Postgres, 1)?.binds.len() == 1
+    assert (try one.build_upto(.Postgres, 0)).err() == .Some(BuildError.BindLimit { binds: 1, limit: 0 })
+    let two = WriteCte { stages: [moved_stage(), CteStage { name: "gone", step: .Delete(Delete { table: users(), filters: [Predicate.cmp(.Eq, "id", Value.Int(8))], returning: .Only(["id"]) }) }] }
+    assert two.build_upto(.Postgres, 2)?.binds.len() == 2
+    assert (try two.build_upto(.Postgres, 1)).err() == .Some(BuildError.BindLimit { binds: 1, limit: 0 })
+    let tail_bound = WriteCte { stages: [moved_stage()], tail: .Read { filters: [Predicate.cmp(.Lt, "id", Value.Int(1))] } }
+    assert (try tail_bound.build_upto(.Postgres, 1)).err() == .Some(BuildError.BindLimit { binds: 2, limit: 1 })
+    assert tail_bound.build(.Postgres)?.binds == [Value.Int(7), Value.Int(1)]
+    let relocate_bound = WriteCte {
+        stages: [moved_stage()]
+        tail: .Relocate(CteInsert { table: archive(), cols: ["ref", "mail"], from: ["id", "email"], conflict: .Some(.DoUpdate { target: .Columns(["ref"]), sets: [Assignment.set("mail", Value.Text("x"))], check: .None }) })
+    }
+    assert relocate_bound.build(.Postgres)?.binds == [Value.Int(7), Value.Text("x")]
+    assert (try relocate_bound.build_upto(.Postgres, 1)).err() == .Some(BuildError.BindLimit { binds: 1, limit: 0 })
+    // The row list a stage carries is where a chain's bind pressure belongs, not in a split.
+    let wide = WriteCte { stages: [CteStage { name: "bulk", step: .Insert(Insert { returning: .Only(["id"]), ..many_rows(4) }) }] }
+    assert wide.build(.Postgres)?.binds.len() == 8
+    assert (try wide.build_upto(.Postgres, 7)).err() == .Some(BuildError.BindLimit { binds: 8, limit: 7 })
+}
+
+test "returning columns resolve to a named and typed list" {
+    assert cte_names(Returning.Omit.columns(users())?) == ""
+    assert cte_names(Returning.All.columns(users())?) == "id:Int,email:Text,nick:Text?,score:Float?,meta:Json?"
+    assert cte_names(Returning.Only(["meta", "id"]).columns(users())?) == "meta:Json?,id:Int"
+    assert (try Returning.Only(["nope"]).columns(users())).err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
+    assert (try Returning.Only(["id", "id"]).columns(users())).err() == .Some(BuildError.DuplicateColumn { column: "id" })
+    // An undeclared table has no shape to report, and nothing to check a tail against either.
+    assert cte_names(Returning.All.columns(anonymous())?) == ""
+    let blind = WriteCte {
+        stages: [CteStage { name: "wrote", step: .Insert(Insert { table: anonymous(), cols: ["whatever"], rows: [[Value.Int(1)]], returning: .All }) }]
+        tail: .Read { output: ["anything"], filters: [Predicate.cmp(.Eq, "else", Value.Int(2))] }
+    }
+    assert blind.build(.Postgres)?.sql == "WITH \"wrote\" AS (INSERT INTO \"audit\" (\"whatever\") VALUES ($1) RETURNING *) SELECT \"anything\" FROM \"wrote\" WHERE \"else\" = $2"
+    assert blind.projection()?.len() == 0
+}
+
+test "an expression conflict target wraps each entry in its own parentheses" {
+    let pg = expr_nothing().build(.Postgres)?
+    assert pg.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT ((lower(\"email\"))) DO NOTHING RETURNING \"id\""
+    assert pg.binds == [Value.Int(1), Value.Text("a@b.c")]
+    let lite = expr_nothing().build(.Sqlite)?
+    assert lite.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES (?1, ?2) ON CONFLICT ((lower(\"email\"))) DO NOTHING RETURNING \"id\""
+    assert lite.binds == pg.binds
+    let pair = upsert_expr(.Expressions { exprs: ["lower(\"email\")", "coalesce(\"nick\", \"email\")"], predicate: .None }, .Some(Predicate.cmp(.Gt, "score", Value.Int(0)))).build(.Postgres)?
+    assert pair.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT ((lower(\"email\")), (coalesce(\"nick\", \"email\"))) DO UPDATE SET \"email\" = excluded.\"email\" WHERE \"users\".\"score\" > $3"
+    assert pair.binds == [Value.Int(1), Value.Text("a@b.c"), Value.Int(0)]
+}
+
+test "an index predicate narrows the arbiter and binds nothing" {
+    let q = upsert_expr(.Expressions { exprs: ["lower(\"email\")"], predicate: .Some("\"email\" IS NOT NULL") }, .Some(Predicate.cmp(.Gt, "score", Value.Int(0)))).build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT ((lower(\"email\"))) WHERE \"email\" IS NOT NULL DO UPDATE SET \"email\" = excluded.\"email\" WHERE \"users\".\"score\" > $3"
+    assert q.binds == [Value.Int(1), Value.Text("a@b.c"), Value.Int(0)]
+    assert q.prepared().params == 3
+    // The two WHERE clauses are different things, and both survive in one statement.
+    let guarded = upsert_expr(.Columns(["id"]), .Some(Predicate.cmp(.Gt, "score", Value.Int(0)))).build(.Postgres)?
+    assert guarded.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\") VALUES ($1, $2) ON CONFLICT (\"id\") DO UPDATE SET \"email\" = excluded.\"email\" WHERE \"users\".\"score\" > $3"
+    assert guarded.binds.len() == 3
+}
+
+test "an expression arbiter is constant SQL, like every other raw fragment" {
+    let dollar = try upsert_expr(.Expressions { exprs: ["lower(email) = $1"], predicate: .None }, .None).build(.Postgres)
+    assert dollar.err() == .Some(BuildError.RawPlaceholder { sql: "lower(email) = $1" })
+    let mark = try upsert_expr(.Expressions { exprs: ["lower(email = ?)"], predicate: .None }, .None).build(.Sqlite)
+    assert mark.err() == .Some(BuildError.RawPlaceholder { sql: "lower(email = ?)" })
+    let guard = try upsert_expr(.Expressions { exprs: ["lower(email)"], predicate: .Some("id = $2") }, .None).build(.Postgres)
+    assert guard.err() == .Some(BuildError.RawPlaceholder { sql: "id = $2" })
+    let empty = try upsert_expr(.Expressions { exprs: [], predicate: .None }, .None).build(.Postgres)
+    assert empty.err() == .Some(BuildError.NoColumns)
+    let blank = try upsert_expr(.Expressions { exprs: [""], predicate: .None }, .None).build(.Postgres)
+    assert blank.err() == .Some(BuildError.EmptyIdent)
+    let blank_guard = try upsert_expr(.Expressions { exprs: ["lower(\"email\")"], predicate: .Some("") }, .None).build(.Postgres)
+    assert blank_guard.err() == .Some(BuildError.EmptyIdent)
+    let mysql = try upsert_expr(.Expressions { exprs: ["lower(email)"], predicate: .None }, .None).build(.Mysql)
+    assert mysql.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .ConflictExpression })
+    assert Dialect.Postgres.supports(.ConflictExpression)
+    assert Dialect.Sqlite.supports(.ConflictExpression)
+}
+
+test "an expression arbiter is not a column list, so no duplicate-key scan runs over it" {
+    let columns = Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a")], [Value.Int(1), Value.Text("b")]]
+        conflict: .Some(.DoUpdate { target: .Columns(["id"]), sets: [Assignment.excluded("email")], check: .None })
+    }
+    assert (try columns.build(.Postgres)).err() == .Some(BuildError.DuplicateConflictKeys { row: 1, other: 0, keys: [Value.Int(1)] })
+    // The arbiter is compared to an index definition, so which stored rows collide is not decidable here:
+    // the very rows `Columns(["id"])` refused above pass, because an expression is not a column list.
+    let exprs = Insert {
+        table: users()
+        cols: ["id", "email"]
+        rows: [[Value.Int(1), Value.Text("a")], [Value.Int(1), Value.Text("b")]]
+        conflict: .Some(.DoUpdate {
+            target: .Expressions { exprs: ["id % 2"], predicate: .None }
+            sets: [Assignment.excluded("email")]
+            check: .None
+        })
+    }
+    assert (try exprs.build(.Postgres)).is_ok()
+    assert exprs.build(.Postgres)?.binds.len() == 4
+    // `DO UPDATE` still requires an arbiter, and an expression is one.
+    assert (try Insert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Text("a")]], conflict: .Some(.DoUpdate { target: .Any, sets: [Assignment.excluded("email")], check: .None }) }.build(.Postgres)).err() == .Some(BuildError.TargetRequired { dialect: .Postgres })
+    // `BulkUpsert` keeps its named-column contract, so an expression arbiter stays an `Insert` choice.
+    assert (try BulkUpsert { table: users(), cols: ["id", "email"], rows: [[Value.Int(1), Value.Text("a")], [Value.Int(1), Value.Text("b")]], keys: ["id"], take: ["email"] }.build(.Postgres)).err() == .Some(BuildError.DuplicateConflictKeys { row: 1, other: 0, keys: [Value.Int(1)] })
+}
+
+test "an expression arbiter composes into a chain like any other conflict clause" {
+    let chain = WriteCte {
+        stages: [CteStage {
+            name: "up"
+            step: .Insert(Insert {
+                table: users()
+                cols: ["id", "email", "nick"]
+                rows: [[Value.Int(9), Value.Text("A@B.C"), Value.Text("n")]]
+                conflict: .Some(.DoUpdate {
+                    target: .Expressions { exprs: ["lower(\"email\")"], predicate: .Some("\"email\" IS NOT NULL") }
+                    sets: [Assignment.excluded("nick")]
+                    check: .Some(Predicate.cmp(.Gt, "score", Value.Int(0)))
+                })
+                returning: .Only(["id", "email", "nick"])
+            })
+        }]
+        tail: .Read { output: ["email", "nick"], filters: [Predicate.cmp(.Lt, "id", Value.Int(10))] }
+    }
+    let q = chain.build(.Postgres)?
+    assert q.sql == "WITH \"up\" AS (INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"nick\") VALUES ($1, $2, $3) ON CONFLICT ((lower(\"email\"))) WHERE \"email\" IS NOT NULL DO UPDATE SET \"nick\" = excluded.\"nick\" WHERE \"users\".\"score\" > $4 RETURNING \"id\", \"email\", \"nick\") SELECT \"email\", \"nick\" FROM \"up\" WHERE \"id\" < $5"
+    assert q.binds == [Value.Int(9), Value.Text("A@B.C"), Value.Text("n"), Value.Int(0), Value.Int(10)]
+    // Nullability reaches the tail from the declared column, through the stage's `RETURNING` list.
+    assert cte_names(chain.projection()?) == "email:Text,nick:Text?"
+    // A chain the server cannot run is refused before the arbiter is even looked at.
+    assert (try WriteCte { stages: [CteStage { name: "up", step: .Insert(expr_nothing()) }] }.build(.Sqlite)).err() == .Some(BuildError.Unsupported { dialect: .Sqlite, feature: .WriteCte })
+}
+
+test "then appends stages in the order they run" {
+    let chain = WriteCte {}
+        .then("moved", .Delete(Delete { table: users(), filters: [one_id()], returning: .Only(["id", "email"]) }))
+        .then("touched", .Update(Update { table: users(), sets: [Assignment.raw("score", "\"score\" + 1")], filters: [Predicate.cmp(.Gt, "score", Value.Int(0))], returning: .All }))
+    let q = chain.build(.Postgres)?
+    assert q.sql == "WITH \"moved\" AS (DELETE FROM \"app\".\"users\" WHERE \"id\" = $1 RETURNING \"id\", \"email\"), \"touched\" AS (UPDATE \"app\".\"users\" SET \"score\" = \"score\" + 1 WHERE \"score\" > $2 RETURNING *) SELECT * FROM \"touched\""
+    assert chain.projection()?.len() == 5
+    assert q.binds == [Value.Int(7), Value.Int(0)]
+}

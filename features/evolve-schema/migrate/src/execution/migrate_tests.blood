@@ -69,34 +69,42 @@ test "sqlite applies in order baselines and reports drift" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "2_records.sql", "CREATE TABLE events (id integer);\n")?
         write_file(path, "10_insert.sql", "INSERT INTO events VALUES (1);\n")?
-        let before = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let before = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert !before.initialized
         assert before.pending == ["2_records", "10_insert"]
+        for key in ["target", "migration_id", "action", "timeuot"] {
+            let invalid = try run("apply", db_target, path, "{\"$key\":\"2_records\"}")
+            assert invalid is .Err(Error.Usage(_))
+        }
         assert !std.sys.Fs.exists(url)?
-        let first = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let first = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert first.batch == 1
         assert first.applied.len() == 2
         assert first.applied[0].migration_id == "2_records"
         assert first.applied[1].migration_id == "10_insert"
-        let replay = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let replay = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert replay.applied.is_empty()
         assert replay.skipped == ["2_records", "10_insert"]
         assert test_sql(url, "SELECT count(*) FROM events")? == "1"
         write_file(path, "10_insert.sql", "INSERT INTO events VALUES (1); -- revised\n")?
-        let drift = try run("apply", "sqlite", url, path, "{}")
+        let drift = try run("apply", db_target, path, "{}")
         assert drift is .Err(Error.Drift(_))
-        let accepted = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"rechecksum\"}")?)?
+        let changed = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
+        assert changed.needs_recovery
+        assert changed.recovery[0].action == "rechecksum"
+        let accepted = std.json.decode<Vec<str>>(run("recover", db_target, path, "{\"action\":\"rechecksum\"}")?)?
         assert accepted == ["10_insert"]
         write_file(path, "3_older.sql", "SELECT 1;\n")?
-        let older = try run("apply", "sqlite", url, path, "{}")
+        let older = try run("apply", db_target, path, "{}")
         assert older is .Err(Error.OutOfOrder(_))
-        let adopted = std.json.decode<BaselineResult>(run("baseline", "sqlite", url, path, "{\"target\":\"3_older\"}")?)?
+        let adopted = std.json.decode<BaselineResult>(run("baseline", db_target, path, "{\"target\":\"3_older\"}")?)?
         assert adopted.baselined == ["3_older"]
         assert adopted.already == ["2_records"]
         assert adopted.pending.is_empty()
-        let after = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let after = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert after.up_to_date
         assert after.applied[0].started_at.ends_with("+00:00")
         assert after.applied[0].started_at.len() == 29
@@ -109,20 +117,25 @@ test "sqlite failed atomic migration rolls back and retries" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_atomic.sql", "-- setup\nCREATE TABLE kept (value text);\nINSERT INTO kept VALUES ('a;b');\nSELECT * FROM missing;")?
-        let result = try run("apply", "sqlite", url, path, "{}")
+        let result = try run("apply", db_target, path, "{}")
         let .Err(Error.Failure(reason)) = result else {
             assert false
             return
         }
         assert reason.contains("statement 3 (line 4)")
         assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='kept'")? == "0"
-        let broken = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let broken = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert broken.failed.len() == 1
         assert broken.needs_recovery
+        assert broken.recovery.len() == 2
+        assert broken.recovery[0].migration_id == "1_atomic"
+        assert broken.recovery[0].action == "retry"
+        assert broken.recovery[1].action == "mark_applied"
         assert broken.interrupted.is_empty()
         write_file(path, "1_atomic.sql", "CREATE TABLE kept (value text); INSERT INTO kept VALUES ('a;b');")?
-        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied.len() == 1
         assert test_sql(url, "SELECT value FROM kept")? == "a;b"
         assert test_sql(url, "SELECT attempts FROM _borm_migrations")? == "2"
@@ -135,15 +148,16 @@ test "sqlite nontransactional recovery preserves partial effects" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_partial.sql", "-- borm: non_transactional\nCREATE TABLE partial_effect (n int);\nSELECT * FROM missing;")?
-        let broken = try run("apply", "sqlite", url, path, "{}")
+        let broken = try run("apply", db_target, path, "{}")
         assert broken is .Err(Error.Failure(_))
         assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='partial_effect'")? == "1"
-        let blocked = try run("apply", "sqlite", url, path, "{}")
+        let blocked = try run("apply", db_target, path, "{}")
         assert blocked is .Err(Error.RecoveryRequired(_))
-        let resolved = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"mark_applied\",\"migration_id\":\"1_partial\"}")?)?
+        let resolved = std.json.decode<Vec<str>>(run("recover", db_target, path, "{\"action\":\"mark_applied\",\"migration_id\":\"1_partial\"}")?)?
         assert resolved == ["1_partial"]
-        let after = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let after = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert after.up_to_date
         assert after.applied[0].kind == "versioned"
     }
@@ -155,6 +169,7 @@ test "sqlite backfill commits cursor and changes together" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
         write_file(path, "2_fill.sql", """
             -- borm: resumable
@@ -163,17 +178,17 @@ test "sqlite backfill commits cursor and changes together" {
             UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
             """)?
-        let partial = try run("apply", "sqlite", url, path, "{\"max_passes\":1}")
+        let partial = try run("apply", db_target, path, "{\"max_passes\":1}")
         assert partial is .Err(Error.BackfillNotConverged(_))
-        let mid = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let mid = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert mid.backfills[0].cursor == "1"
         assert mid.backfills[0].passes == 1
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
-        let resume = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let resume = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert resume.applied[0].resumed
         assert resume.applied[0].passes == .Some(3)
         assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
-        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let status = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert status.backfills.is_empty()
         assert status.up_to_date
     }
@@ -188,6 +203,7 @@ test "sqlite refuses an edited unfinished backfill and keeps resuming the untouc
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
         let fill = """
             -- borm: resumable
@@ -197,31 +213,31 @@ test "sqlite refuses an edited unfinished backfill and keeps resuming the untouc
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
             """
         write_file(path, "2_fill.sql", fill)?
-        let partial = try run("apply", "sqlite", url, path, "{\"max_passes\":1}")
+        let partial = try run("apply", db_target, path, "{\"max_passes\":1}")
         assert partial is .Err(Error.BackfillNotConverged(_))
-        let mid = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let mid = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert mid.backfills[0].cursor == "1"
         assert mid.backfills[0].passes == 1
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
         write_file(path, "2_fill.sql", fill.replace("visits + 1", "visits + 5"))?
-        let revision = try run("apply", "sqlite", url, path, "{}")
+        let revision = try run("apply", db_target, path, "{}")
         let .Err(Error.Drift(reason)) = revision else {
             assert false
             return
         }
         assert reason.contains("unfinished backfill 2_fill")
         // An explicit retry must not detach the committed cursor from its checksum.
-        let _ = run("recover", "sqlite", url, path, "{\"action\":\"retry\",\"migration_id\":\"2_fill\"}")?
-        assert (try run("apply", "sqlite", url, path, "{}")) is .Err(Error.Drift(_))
+        let _ = run("recover", db_target, path, "{\"action\":\"retry\",\"migration_id\":\"2_fill\"}")?
+        assert (try run("apply", db_target, path, "{}")) is .Err(Error.Drift(_))
         write_file(path, "2_fill.sql", fill.replace("-- borm: resumable\n", ""))?
-        let downgraded = try run("apply", "sqlite", url, path, "{}")
+        let downgraded = try run("apply", db_target, path, "{}")
         assert downgraded is .Err(Error.Drift(_))
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
-        let held = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let held = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert held.backfills[0].cursor == "1"
         assert held.backfills[0].passes == 1
         write_file(path, "2_fill.sql", fill)?
-        let resume = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let resume = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert resume.applied[0].resumed
         assert resume.applied[0].passes == .Some(3)
         assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
@@ -235,6 +251,7 @@ test "sqlite recovers a rechecksummed backfill that lost its resumable directive
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0);")?
         let fill = """
             -- borm: resumable
@@ -244,21 +261,21 @@ test "sqlite recovers a rechecksummed backfill that lost its resumable directive
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 2;
             """
         write_file(path, "2_fill.sql", fill)?
-        let partial = try run("apply", "sqlite", url, path, "{\"max_passes\":1}")
+        let partial = try run("apply", db_target, path, "{\"max_passes\":1}")
         assert partial is .Err(Error.BackfillNotConverged(_))
         write_file(path, "2_fill.sql", fill.replace("-- borm: resumable\n", ""))?
-        let drifted = try run("apply", "sqlite", url, path, "{}")
+        let drifted = try run("apply", db_target, path, "{}")
         assert drifted is .Err(Error.Drift(_))
-        let accepted = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"rechecksum\"}")?)?
+        let accepted = std.json.decode<Vec<str>>(run("recover", db_target, path, "{\"action\":\"rechecksum\"}")?)?
         assert accepted == ["2_fill"]
-        let replay = try run("apply", "sqlite", url, path, "{}")
+        let replay = try run("apply", db_target, path, "{}")
         let .Err(Error.RecoveryRequired(reason)) = replay else {
             assert false
             return
         }
         assert reason.contains("2_fill")
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
-        let resolved = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"mark_applied\",\"migration_id\":\"2_fill\"}")?)?
+        let resolved = std.json.decode<Vec<str>>(run("recover", db_target, path, "{\"action\":\"mark_applied\",\"migration_id\":\"2_fill\"}")?)?
         assert resolved == ["2_fill"]
         assert test_sql(url, "SELECT count(*) FROM _borm_backfill_progress")? == "0"
     }
@@ -278,26 +295,27 @@ test "sqlite rejects a resumable file with no cursor update before any write" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
-        let _ = run("apply", "sqlite", url, path, "{}")?
+        let _ = run("apply", db_target, path, "{}")?
         write_file(path, "2_fill.sql", """
             -- borm: resumable
             -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
             """)?
-        let rejected = try run("apply", "sqlite", url, path, "{}")
+        let rejected = try run("apply", db_target, path, "{}")
         let .Err(error) = rejected else {
             assert false
             return
         }
         assert message(error).contains("2_fill")
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "0"
-        let held = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let held = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert held.applied.len() == 1
         assert held.applied[0].migration_id == "1_setup"
         assert held.pending.contains("2_fill")
         assert held.backfills.is_empty()
-        assert (try run("apply", "sqlite", url, path, "{}")).is_err()
+        assert (try run("apply", db_target, path, "{}")).is_err()
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "0"
         write_file(path, "2_fill.sql", """
             -- borm: resumable
@@ -306,10 +324,10 @@ test "sqlite rejects a resumable file with no cursor update before any write" {
             UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
             """)?
-        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied[0].migration_id == "2_fill"
         assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
-        let done = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let done = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert done.up_to_date
         assert done.backfills.is_empty()
     }
@@ -321,11 +339,12 @@ test "sqlite rejects a commented cursor update in a resumable file" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
-        let _ = run("apply", "sqlite", url, path, "{}")?
+        let _ = run("apply", db_target, path, "{}")?
         let cursor = "UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;"
         write_file(path, "2_fill.sql", "-- borm: resumable\n-- borm: cursor=0\nUPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;\n-- $cursor\n")?
-        let line = try run("apply", "sqlite", url, path, "{}")
+        let line = try run("apply", db_target, path, "{}")
         let .Err(line_error) = line else {
             assert false
             return
@@ -333,13 +352,13 @@ test "sqlite rejects a commented cursor update in a resumable file" {
         assert message(line_error).contains("2_fill")
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "0"
         write_file(path, "2_fill.sql", "-- borm: resumable\n-- borm: cursor=0\nUPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;\n/* $cursor */\n")?
-        let block = try run("apply", "sqlite", url, path, "{}")
+        let block = try run("apply", db_target, path, "{}")
         assert block is .Err(_)
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "0"
-        let held = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let held = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert held.backfills.is_empty()
         write_file(path, "2_fill.sql", "-- borm: resumable\n-- borm: cursor=0\nUPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;\n$cursor\n")?
-        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied[0].migration_id == "2_fill"
         assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
     }
@@ -351,11 +370,12 @@ test "sqlite rejects a cursor update quoted as a string in a resumable file" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); CREATE TABLE audit (note text); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
-        let _ = run("apply", "sqlite", url, path, "{}")?
+        let _ = run("apply", db_target, path, "{}")?
         let fill = "-- borm: resumable\n-- borm: cursor=0\nUPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;"
         write_file(path, "2_fill.sql", "$fill\nINSERT INTO audit VALUES ('UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id');\n")?
-        let rejected = try run("apply", "sqlite", url, path, "{}")
+        let rejected = try run("apply", db_target, path, "{}")
         let .Err(error) = rejected else {
             assert false
             return
@@ -363,11 +383,11 @@ test "sqlite rejects a cursor update quoted as a string in a resumable file" {
         assert message(error).contains("2_fill")
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "0"
         assert test_sql(url, "SELECT count(*) FROM audit")? == "0"
-        let held = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let held = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert held.pending.contains("2_fill")
         assert held.backfills.is_empty()
         write_file(path, "2_fill.sql", "$fill\nUPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1\nWHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;\n")?
-        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied[0].migration_id == "2_fill"
         assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
         assert test_sql(url, "SELECT count(*) FROM audit")? == "0"
@@ -380,16 +400,17 @@ test "sqlite timeout rolls back the unit and records the error" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_timeout.sql", """
             -- borm: timeout=100ms
             CREATE TABLE interrupted (n int);
             WITH RECURSIVE slow(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM slow WHERE x < 100000000)
             INSERT INTO interrupted SELECT x FROM slow;
             """)?
-        let result = try run("apply", "sqlite", url, path, "{\"timeout\":20}")
+        let result = try run("apply", db_target, path, "{\"timeout\":20}")
         assert result is .Err(Error.StatementTimeout(_))
         assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='interrupted'")? == "0"
-        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let status = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert status.failed.len() == 1
     }
 }
@@ -400,6 +421,7 @@ test "sqlite rebuild preserves children and rolls back a failed foreign key chec
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "0_setup.sql", """
             -- borm: non_transactional
             PRAGMA foreign_keys = ON;
@@ -421,7 +443,7 @@ test "sqlite rebuild preserves children and rolls back a failed foreign key chec
             """
         write_file(path, "1_swap.sql", swap)?
         write_file(path, "2_invalid.sql", swap.replace("SELECT id FROM", "SELECT id + 1 FROM"))?
-        let result = try run("apply", "sqlite", url, path, "{}")
+        let result = try run("apply", db_target, path, "{}")
         let .Err(Error.Failure(reason)) = result else {
             assert false
             return
@@ -439,16 +461,17 @@ test "sqlite advisory guard times out without letting a second run change histor
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE example (id int);")?
         let guard = open("$url.borm.lock", false, false)?
         defer { close(move guard) }
         configure(mut guard, 100)?
         begin(mut guard)?
-        let outcome = try run("apply", "sqlite", url, path, "{\"lock_timeout\":0.05}")
+        let outcome = try run("apply", db_target, path, "{\"lock_timeout\":0.05}")
         assert outcome is .Err(Error.LockTimeout(_))
         assert !std.sys.Fs.exists(url)?
         exec(mut guard, "COMMIT")?
-        let result = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let result = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert result.applied.len() == 1
     }
 }
@@ -467,6 +490,7 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
         defer { close(move conn) }
         let label = "bf_mig_${std.sys.Process.pid()}"
         let scoped = if url.contains("?") { "$url&options=-csearch_path%3D$label" } else { "$url?options=-csearch_path%3D$label" }
+        let db_target = Target { dialect: "postgres", url: scoped.clone() }
         exec(mut conn, "CREATE SCHEMA $label")?
         defer {
             exec(mut conn, "DROP SCHEMA $label CASCADE") catch { e => std.sys.Stdio.eprintln("migration test cleanup: ${message(e)}") }
@@ -476,7 +500,7 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
             INSERT INTO marks VALUES (1), (1);
             """)?
         advisory_lock(mut conn, 100)?
-        let locked = try run("apply", "postgres", scoped, path, "{\"lock_timeout\":0.05}")
+        let locked = try run("apply", db_target, path, "{\"lock_timeout\":0.05}")
         assert locked is .Err(Error.LockTimeout(_))
         assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label'")? == "0"
         exec(mut conn, "SELECT pg_advisory_unlock(6619810462113878974)")?
@@ -485,7 +509,7 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
             CREATE TABLE rolled_back(id integer);
             SELECT pg_sleep(1);
             """)?
-        let timed = try run("apply", "postgres", scoped, path, "{}")
+        let timed = try run("apply", db_target, path, "{}")
         assert timed is .Err(Error.StatementTimeout(_))
         assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label' AND table_name = 'rolled_back'")? == "0"
         write_file(path, "2_timeout.sql", "CREATE TABLE rolled_back(id integer);")?
@@ -493,16 +517,16 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
             -- borm: concurrent_index
             CREATE UNIQUE INDEX CONCURRENTLY one_mark ON marks(id);
             """)?
-        let broken = try run("apply", "postgres", scoped, path, "{}")
+        let broken = try run("apply", db_target, path, "{}")
         assert broken is .Err(Error.Failure(_))
-        let blocked = try run("apply", "postgres", scoped, path, "{}")
+        let blocked = try run("apply", db_target, path, "{}")
         assert blocked is .Err(Error.RecoveryRequired(_))
         assert query(mut conn, "SELECT indisvalid FROM pg_index WHERE indexrelid = '$label.one_mark'::regclass")? == "f"
-        let recovered = std.json.decode<Vec<str>>(run("recover", "postgres", scoped, path, "{\"action\":\"retry\"}")?)?
+        let recovered = std.json.decode<Vec<str>>(run("recover", db_target, path, "{\"action\":\"retry\"}")?)?
         assert recovered == ["3_idx"]
         assert query(mut conn, "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = '$label' AND indexname = 'one_mark'")? == "0"
         exec(mut conn, "DELETE FROM $label.marks")?
-        let applied = std.json.decode<ApplyResult>(run("apply", "postgres", scoped, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied.len() == 1
         assert query(mut conn, "SELECT indisvalid FROM pg_index WHERE indexrelid = '$label.one_mark'::regclass")? == "t"
         write_file(path, "4_fill.sql", """
@@ -512,10 +536,10 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
             UPDATE _borm_backfill_progress SET cursor = (:cursor::integer + 1)::text
             WHERE migration_id = :migration_id AND :cursor::integer < 3;
             """)?
-        let fill = std.json.decode<ApplyResult>(run("apply", "postgres", scoped, path, "{}")?)?
+        let fill = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert fill.applied[0].passes == .Some(4)
         assert query(mut conn, "SELECT COUNT(*) FROM $label.marks")? == "3"
-        let status = std.json.decode<Status>(run("status", "postgres", scoped, path, "{}")?)?
+        let status = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert status.up_to_date
     }
 }
@@ -526,8 +550,9 @@ test "sqlite finish failure rolls back completion and cursor deletion together" 
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE items (id int, visits int); INSERT INTO items VALUES (1,0);")?
-        let _ = run("apply", "sqlite", url, path, "{}")?
+        let _ = run("apply", db_target, path, "{}")?
         let _ = test_sql(url, """
             CREATE TRIGGER fail_finish BEFORE DELETE ON _borm_backfill_progress
             BEGIN SELECT RAISE(ABORT, 'finish refused'); END;
@@ -538,14 +563,14 @@ test "sqlite finish failure rolls back completion and cursor deletion together" 
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
             UPDATE _borm_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id;
             """)?
-        let failed = try run("apply", "sqlite", url, path, "{}")
+        let failed = try run("apply", db_target, path, "{}")
         assert failed is .Err(_)
-        let blocked = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let blocked = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert blocked.failed[0].migration_id == "2_fill"
         assert blocked.backfills[0].cursor == "1"
         assert test_sql(url, "SELECT visits FROM items")? == "1"
         let _ = test_sql(url, "DROP TRIGGER fail_finish")?
-        let result = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let result = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert result.applied[0].resumed
         assert test_sql(url, "SELECT visits FROM items")? == "1"
         assert test_sql(url, "SELECT count(*) FROM _borm_backfill_progress")? == "0"
@@ -558,10 +583,11 @@ test "sqlite discovery rejects ambiguous and malformed migrations before writing
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, ".1_ignored.sql", "this is not SQL")?
         write_file(path, "01_init.sql", "SELECT 1;")?
         write_file(path, "1_duplicate.sql", "SELECT 2;")?
-        let ambiguous = try run("apply", "sqlite", url, path, "{}")
+        let ambiguous = try run("apply", db_target, path, "{}")
         let .Err(Error.Source(duplicate)) = ambiguous else {
             assert false
             return
@@ -570,11 +596,11 @@ test "sqlite discovery rejects ambiguous and malformed migrations before writing
         assert !std.sys.Fs.exists(url)?
         std.sys.Fs.remove(dir.join("1_duplicate.sql")?)?
         write_file(path, "wrong.sql", "SELECT 2;")?
-        let malformed = try run("apply", "sqlite", url, path, "{}")
+        let malformed = try run("apply", db_target, path, "{}")
         assert malformed is .Err(Error.Source(_))
         assert !std.sys.Fs.exists(url)?
         std.sys.Fs.remove(dir.join("wrong.sql")?)?
-        let source = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let source = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert source.pending == ["01_init"]
     }
 }
@@ -585,27 +611,38 @@ test "sqlite recovery retry and missing-file drift use the recorded ledger" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_setup.sql", "CREATE TABLE source (id int);")?
         write_file(path, "2_partial.sql", "-- borm: non_transactional\nCREATE TABLE partial (id int); SELECT * FROM absent;")?
-        let failed = try run("apply", "sqlite", url, path, "{}")
+        let failed = try run("apply", db_target, path, "{}")
         assert failed is .Err(Error.Failure(_))
-        let refused = try run("baseline", "sqlite", url, path, "{}")
+        let refused = try run("baseline", db_target, path, "{}")
         assert refused is .Err(Error.RecoveryRequired(_))
         let target = "{\"action\":\"retry\",\"migration_id\":\"2_partial\"}"
-        let retried = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, target)?)?
+        let retried = std.json.decode<Vec<str>>(run("recover", db_target, path, target)?)?
         assert retried == ["2_partial"]
-        let repeated = try run("recover", "sqlite", url, path, target)
+        let repeated = try run("recover", db_target, path, target)
         assert repeated is .Err(Error.Usage(_))
         write_file(path, "2_partial.sql", "-- borm: non_transactional\nCREATE TABLE IF NOT EXISTS partial (id int); INSERT INTO partial VALUES (1);")?
-        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied[0].migration_id == "2_partial"
         std.sys.Fs.remove(dir.join("1_setup.sql")?)?
-        let missing = try run("apply", "sqlite", url, path, "{}")
+        let missing = try run("apply", db_target, path, "{}")
         assert missing is .Err(Error.Drift(_))
-        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let status = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert status.drift[0].kind == "missing_file"
-        let allowed = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{\"allow_drift\":true}")?)?
+        let allowed = std.json.decode<ApplyResult>(run("apply", db_target, path, "{\"allow_drift\":true}")?)?
         assert allowed.applied.is_empty()
         assert test_sql(url, "SELECT count(*) FROM partial")? == "1"
     }
+}
+
+test "migration targets normalize native dialects and refuse remote D1" {
+    for name in ["postgres", "postgresql"] {
+        assert Target.from(name, "postgresql://localhost/test")?.dialect == "postgres"
+    }
+    assert (try Target.from("postgres", "not-a-url")) is .Err(Error.Usage(_))
+    assert (try Target.from("d1", "remote")) is .Err(Error.Usage(_))
+    assert (try Target.from("sqlite", "sqlite://")) is .Err(Error.Usage(_))
+    assert (try Target.from("mysql", "mysql://user:password@localhost/test")) is .Err(Error.Usage(_))
 }

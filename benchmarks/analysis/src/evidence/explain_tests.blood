@@ -1,0 +1,21 @@
+namespace bf_analysis
+
+test "a recorded access path can change without changing the SQL" {
+    let pair = text_pair("explain", [string("Seq Scan")], [string("Index Scan")])
+    assert parts_moved(obj([("explain", move pair)])) == ["explain"]
+    assert joined([string("a,b"), string("c")]) != joined([string("a"), string("b,c")])
+}
+
+test "an extra statement and a timing shift fail independently" {
+    let gates = fixture_gates(budget_gates()?)
+    let contract = query_contract(gates)
+    let times: Vec<u64> = Vec.filled(32, 100000)
+    let reference = side_of("reference", "before", grid(times), fixture_manifest(32), gates, Options {})?
+    let extra = side_of("current", "after", grid(times, [], "select_1", 2), fixture_manifest(32, "select_1", 2), gates, Options {})?
+    let slower = side_of("current", "after", grid(Vec.filled(32, 150000)), fixture_manifest(32), gates, Options {})?
+    let count_report = regress(extra, reference, gates, contract)
+    assert field(get(count_report, "statements"), "verdict") == "FAIL"
+    let timing_report = regress(slower, reference, gates, contract)
+    assert field(get(timing_report, "statements"), "verdict") == "PASS"
+    assert field(get(timing_report, "timings"), "verdict") == "FAIL"
+}

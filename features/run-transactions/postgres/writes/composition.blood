@@ -1,0 +1,97 @@
+namespace bf_pg_tx
+
+/// PostgreSQL expressions and relation fragments are trusted application code.
+/// Supply request data only through parameters. All stages share one bind space.
+pub enum Clause {
+    From(str)
+    Using(str)
+    Filter(str)
+    Group(str)
+    Having(str)
+    Order(str)
+    Limit(str)
+    Offset(str)
+    Lock(str)
+    Set(str)
+    Values(str)
+    Source(str)
+    Conflict(str)
+    Returning(str)
+    Union(str)
+}
+
+pub enum Operation {
+    Select(str)
+    Insert(str)
+    Update(str)
+    Delete(str)
+    Call { schema: str, name: str, arguments: Vec<str>, as_text: bool }
+}
+
+pub struct Body {
+    pub operation: Operation
+    pub clauses: Vec<Clause> = []
+}
+
+pub struct Stage {
+    pub name: str
+    pub materialized: bool = false
+    pub body: Body
+}
+
+pub struct Plan {
+    pub recursive: bool = false
+    pub stages: Vec<Stage> = []
+    pub body: Body
+}
+
+priv fn render_body(body: Body) -> Option<str> {
+    let parts: Vec<str> = []
+    match body.operation {
+        .Select(fields) => parts.push("SELECT $fields"),
+        .Insert(target) => parts.push("INSERT INTO $target"),
+        .Update(target) => parts.push("UPDATE $target"),
+        .Delete(target) => parts.push("DELETE FROM $target"),
+        .Call { schema, name, arguments, as_text } => {
+            if !simple_ident(schema) || !simple_ident(name) { return .None }
+            let args = std.text.join(arguments,", ")
+            let suffix = if as_text { "::text" } else { "" }
+            parts.push("SELECT $schema.$name($args)$suffix")
+        }
+    }
+    for clause in body.clauses {
+        let part = match clause {
+            .From(v) => "FROM $v",
+            .Using(v) => "USING $v",
+            .Filter(v) => "WHERE $v",
+            .Group(v) => "GROUP BY $v",
+            .Having(v) => "HAVING $v",
+            .Order(v) => "ORDER BY $v",
+            .Limit(v) => "LIMIT $v",
+            .Offset(v) => "OFFSET $v",
+            .Lock(v) => "FOR $v",
+            .Set(v) => "SET $v",
+            .Values(v) => "VALUES $v",
+            .Source(v) => "SELECT $v",
+            .Conflict(v) => "ON CONFLICT $v",
+            .Returning(v) => "RETURNING $v",
+            .Union(v) => "UNION $v"
+        }
+        parts.push(part)
+    }
+    .Some(std.text.join(parts," "))
+}
+
+/// Render the stages and final operation as one statement on the caller's lease.
+pub fn compose(plan: Plan, move params: Vec<pg.Param>) -> Option<Bound> {
+    let stages: Vec<str> = []
+    for stage in plan.stages {
+        if !simple_ident(stage.name) { return .None }
+        let hint = if stage.materialized { " MATERIALIZED" } else { "" }
+        let query = render_body(stage.body) ?? return .None
+        stages.push("${stage.name} AS$hint ($query)")
+    }
+    let final_sql = render_body(plan.body) ?? return .None
+    let prefix = if stages.is_empty() { "" } else { let joined = std.text.join(stages,", "); if plan.recursive { "WITH RECURSIVE $joined " } else { "WITH $joined " } }
+    .Some(Bound { sql: "$prefix$final_sql", params: move params })
+}

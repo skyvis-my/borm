@@ -235,3 +235,157 @@ test "seek requires its own ordering and cannot combine with offset" {
     let mixed = try base.offset(5).seek([SeekKey.asc(column<i64>("id"))], [], 10)
     assert mixed.err() == .Some(Error.ConflictingPagination)
 }
+
+test "a named cursor is read in key order, not the order its values were set" {
+    let created = column<i64>("created_at")
+    let id = column<i64>("id")
+    let keys: Vec<SeekKey> = [SeekKey.asc(created).named("created_at"), SeekKey.desc(id).named("id")]
+    let by_name = Select.new(row2(created, id))
+        .from_table("users")
+        .seek_named(
+            keys,
+            SeekCursor.new().set("id", Bind.U64(11)).set("created_at", Bind.I64(4000)),
+            10
+        )?
+        .render(.Postgres)?
+    assert by_name.sql ==
+        r#"SELECT "created_at", "id" FROM "users" WHERE ("created_at" > $1) OR (("created_at" = $2) AND ("id" < $3)) ORDER BY "created_at" ASC, "id" DESC LIMIT 10"#
+    assert by_name.binds == [Bind.I64(4000), Bind.I64(4000), Bind.U64(11)]
+    let by_position = Select.new(row2(created, id))
+        .from_table("users")
+        .seek(keys, [Bind.I64(4000), Bind.U64(11)], 10)?
+        .render(.Postgres)?
+    assert by_name.sql == by_position.sql
+    assert by_name.binds == by_position.binds
+}
+
+test "an empty named cursor is the first page" {
+    let a = column<i64>("a")
+    let b = column<i64>("b")
+    let page = Select.new(row2(a, b))
+        .from_table("t")
+        .seek_named([SeekKey.asc(a).named("a"), SeekKey.desc(b).named("b")], SeekCursor.new(), 5)?
+        .render(.Postgres)?
+    assert page.sql == r#"SELECT "a", "b" FROM "t" ORDER BY "a" ASC, "b" DESC LIMIT 5"#
+    assert page.binds.is_empty()
+}
+
+test "a named cursor cannot leave a key without a value" {
+    let keys: Vec<SeekKey> = [SeekKey.asc(column<i64>("a")).named("a"), SeekKey.asc(column<i64>("b")).named("b")]
+    let missing: Option<Error> = try {
+        Select.new(row1(column<i64>("id")))
+            .from_table("t")
+            .seek_named(keys, SeekCursor.new().set("a", Bind.I64(1)), 10)?
+            .None
+    } catch {
+        err => .Some(err)
+    }
+    assert missing == .Some(Error.MissingCursorValue { name: "b" })
+    let shifted: Option<Error> = try {
+        Select.new(row1(column<i64>("id")))
+            .from_table("t")
+            .seek_named(keys, SeekCursor.new().set("b", Bind.I64(1)), 10)?
+            .None
+    } catch {
+        err => .Some(err)
+    }
+    assert shifted == .Some(Error.MissingCursorValue { name: "a" })
+}
+
+test "seek_named requires a name on every key, first page included" {
+    let trailing: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek_named(
+            [SeekKey.asc(column<i64>("a")).named("a"), SeekKey.asc(column<i64>("b"))],
+            SeekCursor.new().set("a", Bind.I64(1)).set("b", Bind.I64(2)),
+            10
+        )?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert trailing == .Some(Error.UnnamedSeekKey { index: 1 })
+    let first: Option<Error> = try {
+        Select.new(row1(column<i64>("id")))
+            .from_table("t")
+            .seek_named([SeekKey.asc(column<i64>("a"))], SeekCursor.new(), 10)?
+            .None
+    } catch {
+        err => .Some(err)
+    }
+    assert first == .Some(Error.UnnamedSeekKey { index: 0 })
+}
+
+test "two keys cannot answer to one name" {
+    let clash: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek_named(
+            [SeekKey.asc(column<i64>("a")).named("id"), SeekKey.desc(column<i64>("b")).named("id")],
+            SeekCursor.new().set("id", Bind.I64(1)),
+            10
+        )?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert clash == .Some(Error.DuplicateSeekKey { name: "id" })
+}
+
+test "a named cursor value no key carries is refused" {
+    let stale: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek_named(
+            [SeekKey.asc(column<i64>("a")).named("a"), SeekKey.asc(column<i64>("b")).named("b")],
+            SeekCursor.new().set("a", Bind.I64(1)).set("b", Bind.I64(2)).set("updated_at", Bind.I64(3)),
+            10
+        )?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert stale == .Some(Error.CursorLengthMismatch { keys: 2, values: 3 })
+}
+
+test "a named cursor keeps the rules for a null value" {
+    let refused: Option<Error> = try {
+        Select.new(row1(column<i64>("id"))).from_table("t").seek_named(
+            [SeekKey.asc(column<i64>("a")).named("a"), SeekKey.asc(column<i64>("b")).named("b")],
+            SeekCursor.new().set("b", Bind.Null).set("a", Bind.I64(1)),
+            10
+        )?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert refused == .Some(Error.NullCursorValue { index: 1 })
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek_named(
+            [SeekKey.asc(column<i64>("a")).named("a").nulls(.First)],
+            SeekCursor.new().set("a", Bind.Null),
+            10
+        )?
+        .render(.Postgres)?
+    assert page.sql == r#"SELECT "id" FROM "t" WHERE "a" IS NOT NULL ORDER BY "a" ASC NULLS FIRST LIMIT 10"#
+    assert page.binds.is_empty()
+}
+
+test "setting a name twice replaces its value" {
+    let cursor = SeekCursor.new().set("a", Bind.I64(1)).set("a", Bind.I64(9))
+    assert cursor.len() == 1
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek_named([SeekKey.asc(column<i64>("a")).named("a")], cursor, 3)?
+        .render(.Sqlite)?
+    assert page.sql == r#"SELECT "id" FROM "t" WHERE "a" > ?1 ORDER BY "a" ASC LIMIT 3"#
+    assert page.binds == [Bind.I64(9)]
+}
+
+test "seek_named reports seek's own refusals" {
+    let base = Select.new(row1(column<i64>("id"))).from_table("users")
+    let empty = try base.clone().seek_named([], SeekCursor.new().set("a", Bind.I64(1)), 10)
+    assert empty.err() == .Some(Error.MissingSeekKeys)
+    let mixed = try base.offset(5).seek_named(
+        [SeekKey.asc(column<i64>("id")).named("id")],
+        SeekCursor.new().set("id", Bind.I64(1)),
+        10
+    )
+    assert mixed.err() == .Some(Error.ConflictingPagination)
+}

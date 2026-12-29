@@ -103,3 +103,83 @@ test "repeated first integers survive resets and invalidate on every type change
     p.push_int(std.i64.MAX)
     assert p.params()[0].bytes == .Some(std.bytes.of_str("9223372036854775807"))
 }
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..n { out.push(s) }
+    out
+}
+
+/// Fills two slots that have never held a payload with 512 bytes each. The caller
+/// reserved the slots vector, so the only heap growth is the payloads themselves:
+/// one allocation each. A buffer that started empty doubled toward 512 instead.
+@budget(max_heap_allocs: 2)
+priv fn fill_cold_texts(mut p: TextParams, value: str) {
+    p.push_text(value)
+    p.push_text(value)
+}
+
+test "a slot's first payload is allocated at its size" {
+    let pad: str = repeat_str("payload ", 64u64)
+    let wider: str = repeat_str("payload ", 96u64)
+    assert pad.len() == 512u64
+    let p = TextParams.new()
+    p.reset_for(2)
+    fill_cold_texts(mut p, pad)
+    assert p.params().len() == 2
+    assert p.params()[0].bytes == .Some(std.bytes.of_str(pad))
+    assert p.params()[1].bytes == .Some(std.bytes.of_str(pad))
+    // A first payload sized to fit must still make room for a longer one later.
+    p.reset()
+    p.push_text(wider)
+    p.push_text("x")
+    assert p.params().len() == 2
+    assert p.params()[0].bytes == .Some(std.bytes.of_str(wider))
+    assert p.params()[1].bytes == .Some(std.bytes.of_str("x"))
+}
+
+/// The widest integer, a flag, a NULL and a 300-byte text, each into a slot that
+/// has never been allocated: one payload per populated slot, none for the NULL.
+@budget(max_heap_allocs: 3)
+priv fn bind_cold_types(mut p: TextParams, value: str) {
+    p.push_int(std.i64.MIN)
+    p.push_bool(false)
+    p.push_null()
+    p.push_text(value)
+}
+
+test "cold slots render every type in full" {
+    let note: str = repeat_str("n", 300u64)
+    let p = TextParams.new()
+    p.reset_for(4)
+    bind_cold_types(mut p, note)
+    assert p.params().len() == 4
+    assert p.params()[0].bytes == .Some(std.bytes.of_str("-9223372036854775808"))
+    assert p.params()[1].bytes == .Some(std.bytes.of_str("f"))
+    assert p.params()[2].bytes.is_none()
+    assert p.params()[3].bytes == .Some(std.bytes.of_str(note))
+    for param in p.params() {
+        assert param.oid == pg.UNSPECIFIED
+        assert !param.binary
+    }
+    p.reset()
+    p.push_int(std.i64.MAX)
+    p.push_bool(true)
+    p.push_null()
+    p.push_text("")
+    assert p.params().len() == 4
+    assert p.params()[0].bytes == .Some(std.bytes.of_str("9223372036854775807"))
+    assert p.params()[1].bytes == .Some(std.bytes.of_str("t"))
+    assert p.params()[2].bytes.is_none()
+    assert p.params()[3].bytes == .Some(Vec.new<u8>())
+}
+
+test "a cold empty text payload binds as empty rather than null" {
+    let p = TextParams.new()
+    p.reset_for(2)
+    p.push_text("")
+    p.push_int(0)
+    assert p.params().len() == 2
+    assert p.params()[0].bytes == .Some(Vec.new<u8>())
+    assert p.params()[1].bytes == .Some(std.bytes.of_str("0"))
+}

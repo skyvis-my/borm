@@ -1,0 +1,293 @@
+namespace bf_relations
+
+/// The nested shape from the assembly fixtures, with the key that identifies each level declared.
+priv fn join_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "title", "author_id"])?
+        .with_table("comments", ["id", "post_id", "body", "author_id"])?
+        .with_one("author", "posts", "users", [FieldPair.new("author_id", "id")])?
+        .with_many("comments", "posts", "comments", [FieldPair.new("id", "post_id")])?
+        .with_one("author", "comments", "users", [FieldPair.new("author_id", "id")])?
+        .with_unique_keys("users", ["id"])?
+        .with_unique_keys("posts", ["id"])?
+        .with_unique_keys("comments", ["id"])?
+}
+
+priv fn unkeyed_schema() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("posts", ["id", "title"])?
+        .with_table("comments", ["id", "post_id"])?
+        .with_many("comments", "posts", "comments", [FieldPair.new("id", "post_id")])?
+}
+
+/// The nested schema with every key declared except the author's.
+priv fn no_user_key() -> Schema fails { RelationsError } {
+    Schema.new()
+        .with_table("users", ["id", "name"])?
+        .with_table("posts", ["id", "title", "author_id"])?
+        .with_table("comments", ["id", "post_id", "body", "author_id"])?
+        .with_one("author", "posts", "users", [FieldPair.new("author_id", "id")])?
+        .with_many("comments", "posts", "comments", [FieldPair.new("id", "post_id")])?
+        .with_one("author", "comments", "users", [FieldPair.new("author_id", "id")])?
+        .with_unique_keys("posts", ["id"])?
+        .with_unique_keys("comments", ["id"])?
+}
+
+priv fn join_plan() -> Plan fails { RelationsError } {
+    Plan.new(join_schema()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], Eager.all())?
+        .eager(["comments", "author"], Eager.all())?
+}
+
+priv fn join_plan_joined() -> Plan fails { RelationsError } {
+    join_plan()?.with_strategy(.Joined)?
+}
+
+priv fn refusal_of(move at: Option<RelationsError>) -> str {
+    match at {
+        .Some(e) => match e {
+            .NotJoinable { path, reason } => {
+                let steps = std.text.join(path, ".")
+                "$steps:${reason.name()}"
+            }
+            _ => RelationsError.kind_name(e)
+        }
+        .None => "ok"
+    }
+}
+
+priv fn join_row(move pairs: Vec<(str, Value)>) -> Row {
+    let columns: Vec<str> = []
+    let values: Vec<Value> = []
+    for pair in pairs.view_of() {
+        columns.push(pair.0.clone())
+        values.push(pair.1.clone())
+    }
+    Row.new("posts", columns, values)
+}
+
+/// One joined row of the nested plan. A zero id means that level matched nothing, so its columns come
+/// back null exactly as a left join leaves them.
+priv fn join_line(post: i64, author: i64, comment: i64, writer: i64) -> Row {
+    let author_id = if author == 0 { Value.null() } else { Value.int(author) }
+    let comment_id = if comment == 0 { Value.null() } else { Value.int(comment) }
+    let writer_id = if writer == 0 { Value.null() } else { Value.int(writer) }
+    join_row([
+        ("bf_0_id", Value.int(post)), ("bf_0_title", Value.text("post-$post")),
+        ("bf_0_author_id", author_id.clone()),
+        ("bf_1_id", author_id.clone()),
+        ("bf_1_name", if author == 0 { Value.null() } else { Value.text("u$author") }),
+        ("bf_2_id", comment_id.clone()), ("bf_2_post_id", Value.int(post)),
+        ("bf_2_body", if comment == 0 { Value.null() } else { Value.text("c$comment") }),
+        ("bf_2_author_id", writer_id.clone()),
+        ("bf_3_id", writer_id.clone()),
+        ("bf_3_name", if writer == 0 { Value.null() } else { Value.text("u$writer") }),
+    ])
+}
+
+test "a plan names the strategy it runs under" {
+    let wide = join_plan()?
+    assert wide.strategy() is .Batched
+    assert wide.joinable()
+    assert wide.query_count() == 4
+    let tight = wide.clone().with_strategy(.Joined)?
+    assert tight.strategy() is .Joined
+    assert tight.stage_count() == 4
+    assert tight.query_count() == 4
+    assert wide.stage_count() == 4
+    let naked = Plan.new(unkeyed_schema()?, "posts")?.eager(["comments"], Eager.all())?
+    assert !naked.joinable()
+    let refused = try naked.with_strategy(.Joined)
+    assert refusal_of(refused.err()) == ":missing_identity"
+    assert Strategy.Batched.name() == "batched"
+    assert Strategy.Joined.name() == "joined"
+    assert Strategy.Batched.statements(4) == 4
+    assert Strategy.Joined.statements(4) == 1
+    assert Strategy.Joined.statements(0) == 0
+}
+
+/// The root and its author, with the comments level planned from the caller's options.
+priv fn with_comments(move opts: Eager) -> Plan fails { RelationsError } {
+    Plan.new(join_schema()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], opts)?
+}
+
+test "one statement cannot carry a level it has no identity for" {
+    let anonymous = Plan.new(no_user_key()?, "posts")?.eager(["author"], Eager.all())?
+    assert !anonymous.joinable()
+    let lost = try anonymous.joined_query(Dialect.Postgres)
+    assert refusal_of(lost.err()) == "author:missing_identity"
+
+    let thin = try with_comments(Eager.only(["body"]))?.joined_query(Dialect.Postgres)
+    assert refusal_of(thin.err()) == "comments:missing_identity"
+
+    let narrowed = Plan.new(no_user_key()?, "posts")?
+        .eager(["author"], Eager.all())?
+        .with_root(Eager.only(["title"]))?
+    let root_read = try narrowed.joined_query(Dialect.Postgres)
+    assert refusal_of(root_read.err()) == ":missing_identity"
+
+    let off = with_comments(Eager.only(["id", "body"])
+        .with_order([OrderTerm.asc("author_id")]))?
+    let off_read = try off.joined_query(Dialect.Postgres)
+    assert refusal_of(off_read.err()) == "comments:order_not_projected"
+
+    let chosen = try Plan.new(join_schema()?, "posts")?.with_strategy(.Joined)?
+        .eager(["comments"], Eager.all().with_order([OrderTerm.desc("id")]).per_parent(2))
+    assert refusal_of(chosen.err()) == "comments:per_parent_limit"
+
+    let kept = with_comments(Eager.only(["id", "post_id", "body"])
+        .with_order([OrderTerm.asc("post_id")]))?
+    let kept_read = try kept.joined_query(Dialect.Postgres)
+    assert refusal_of(kept_read.err()) == "ok"
+    assert kept.joinable()
+
+    assert JoinRefusal.PerParentLimit.name() == "per_parent_limit"
+    assert JoinRefusal.MissingIdentity.name() == "missing_identity"
+    assert JoinRefusal.OrderNotProjected.name() == "order_not_projected"
+}
+
+test "a joined statement projects each level once, aliased by level" {
+    let p = join_plan_joined()?
+    let q = p.joined_query(Dialect.Postgres)?
+    assert q.sql.starts_with("SELECT bf_0.\"id\" AS \"bf_0_id\", bf_0.\"title\" AS \"bf_0_title\",")
+    assert q.sql.contains("FROM \"posts\" AS bf_0")
+    assert q.sql.contains("LEFT JOIN \"users\" AS bf_1 ON bf_0.\"author_id\" = bf_1.\"id\"")
+    assert q.sql.contains("LEFT JOIN \"comments\" AS bf_2 ON bf_0.\"id\" = bf_2.\"post_id\"")
+    assert q.sql.contains("LEFT JOIN \"users\" AS bf_3 ON bf_2.\"author_id\" = bf_3.\"id\"")
+    assert q.sql.ends_with("ORDER BY bf_0.\"id\" ASC, bf_1.\"id\" ASC, bf_2.\"id\" ASC, bf_3.\"id\" ASC")
+    assert q.table == "posts"
+    assert q.path.is_empty()
+    assert q.binds.is_empty()
+    assert q.placeholder_count() == 0
+    assert level_alias(2) == "bf_2"
+    assert column_alias(2, "post_id") == "bf_2_post_id"
+    assert column_alias(1, "id") != column_alias(3, "id")
+}
+
+test "a joined order term survives the dialect that reads it" {
+    let p = Plan.new(join_schema()?, "posts")?
+        .with_root(Eager.only(["id", "title", "author_id"]).with_order([OrderTerm.desc("id")]))?
+        .eager(["author"], Eager.all())?
+        .eager(["comments"], Eager.all().with_order([OrderTerm.desc("id")]))?
+        .eager(["comments", "author"], Eager.all())?
+        .with_strategy(.Joined)?
+    let lite = p.joined_query(Dialect.Sqlite)?.sql
+    assert lite.contains("FROM \"posts\" AS bf_0")
+    assert lite.contains("LEFT JOIN \"users\" AS bf_1 ON bf_0.\"author_id\" = bf_1.\"id\"")
+    assert lite.ends_with("ORDER BY bf_0.\"id\" DESC, bf_1.\"id\" ASC, bf_2.\"id\" DESC, bf_3.\"id\" ASC")
+    let my = p.joined_query(Dialect.Mysql)?.sql
+    assert my.contains("FROM `posts` AS bf_0")
+    assert my.contains("LEFT JOIN `comments` AS bf_2 ON bf_0.`id` = bf_2.`post_id`")
+    assert my.contains("`bf_2_id`")
+    assert my.ends_with("ORDER BY bf_0.`id` DESC, bf_1.`id` ASC, bf_2.`id` DESC, bf_3.`id` ASC")
+}
+
+test "a root limit counts parents, not parent-and-child pairs" {
+    let p = join_plan()?.with_root(Eager.all()
+        .with_order([OrderTerm.asc("title"), OrderTerm.desc("id")])
+        .with_filters([Filter.Cmp { column: "title", op: BinOp.Ne, value: Value.text("draft") }])
+        .per_parent(3))?
+        .with_strategy(.Joined)?
+    let q = p.joined_query(Dialect.Postgres)?
+    assert q.sql.contains("FROM (SELECT \"id\", \"title\", \"author_id\" FROM \"posts\"")
+    assert q.sql.contains("WHERE \"posts\".\"title\" <> $1 ORDER BY \"posts\".\"title\" ASC, \"posts\".\"id\" DESC LIMIT 3) AS bf_0")
+    assert q.sql.contains("ORDER BY bf_0.\"title\" ASC, bf_0.\"id\" DESC, bf_1.\"id\" ASC")
+    assert q.sql.contains("WHERE \"posts\".\"title\" <> $1 LEFT JOIN") == false
+    assert q.values() == [Value.text("draft")]
+    assert q.placeholder_count() == q.binds.len()
+}
+
+test "joined aliases keep a qualified table and a table used twice apart" {
+    let schema = Schema.new()
+        .with_table_in("crm", "users", ["id", "name"])?
+        .with_table_in("crm", "posts", ["id", "author_id"])?
+        .with_many("posts", "crm.users", "crm.posts", [FieldPair.new("id", "author_id")])?
+        .with_many("replies", "crm.posts", "crm.posts", [FieldPair.new("author_id", "id")])?
+        .with_unique_keys("crm.posts", ["id"])?
+        .with_unique_keys("crm.users", ["id"])?
+    let p = Plan.new(schema, "crm.users")?
+        .eager(["posts"], Eager.only(["id", "author_id"]))?
+        .eager(["posts", "replies"], Eager.only(["id", "author_id"]))?
+        .with_strategy(.Joined)?
+    let q = p.joined_query(Dialect.Postgres)?
+    assert q.table == "crm.users"
+    assert q.sql.contains("FROM \"crm\".\"users\" AS bf_0")
+    assert q.sql.contains("LEFT JOIN \"crm\".\"posts\" AS bf_1 ON bf_0.\"id\" = bf_1.\"author_id\"")
+    assert q.sql.contains("LEFT JOIN \"crm\".\"posts\" AS bf_2 ON bf_1.\"author_id\" = bf_2.\"id\"")
+    assert q.sql.contains("bf_1.\"id\" AS \"bf_1_id\"")
+    assert q.sql.contains("bf_2.\"id\" AS \"bf_2_id\"")
+}
+
+test "splitting joined rows rebuilds each level once, in first-appearance order" {
+    let p = join_plan_joined()?
+    let rows: Vec<Row> = [
+        join_line(10, 1, 100, 2),
+        join_line(10, 1, 101, 1),
+        join_line(10, 1, 101, 1),
+        join_line(11, 1, 102, 2),
+    ]
+    let levels = p.levels_from_joined(rows.view_of())?
+    assert levels.len() == 4
+    assert levels[0].len() == 2
+    assert levels[1].len() == 1
+    assert levels[2].len() == 3
+    assert levels[3].len() == 2
+    let first = levels[2][0]
+    assert first.table == "comments"
+    assert first.columns == ["id", "post_id", "body", "author_id"]
+    assert first.at("body") == Value.text("c100")
+    assert first.at("bf_2_body") == Value.null()
+    assert levels[0][0].table == "posts"
+    assert levels[0][0].at("id") == Value.int(10)
+    assert levels[0][1].at("id") == Value.int(11)
+    assert levels[1][0].at("id") == Value.int(1)
+    assert levels[1][0].at("name") == Value.text("u1")
+    assert levels[3][0].at("id") == Value.int(2)
+}
+
+test "a level that matched nothing splits to no rows, not a row of nulls" {
+    let p = join_plan_joined()?
+    let rows: Vec<Row> = [
+        join_line(12, 0, 0, 0),
+        join_line(12, 0, 103, 0),
+    ]
+    let levels = p.levels_from_joined(rows.view_of())?
+    assert levels[0].len() == 1
+    assert levels[1].is_empty()
+    assert levels[2].len() == 1
+    assert levels[3].is_empty()
+    let trees = p.assemble(levels)?
+    assert trees.len() == 1
+    assert trees[0].one("author")?.is_none()
+    assert trees[0].has("author")
+    let kids = trees[0].many("comments")?
+    assert kids.len() == 1
+    assert kids[0].value("id") == Value.int(103)
+    assert kids[0].one("author")?.is_none()
+
+    let none: Vec<Row> = []
+    let empty = p.levels_from_joined(none.view_of())?
+    assert empty.len() == 4
+    for level in empty.view_of() {
+        assert level.is_empty()
+    }
+    assert p.assemble(empty)?.is_empty()
+    assert p.strategy() is .Joined
+}
+
+test "child scope belongs in ON before the root WHERE with binds in SQL order" {
+    let plan = Plan.new(join_schema()?, "posts")?
+        .with_root(Eager.all().with_filters([Filter.Cmp { column: "title", op: .Ne, value: Value.text("draft") }]))?
+        .eager(["comments"], Eager.all().with_filters([Filter.Cmp { column: "author_id", op: .Eq, value: Value.int(7) }]))?
+        .with_strategy(.Joined)?
+    let query = plan.joined_query(.Postgres)?
+    assert query.sql.contains(r#"ON bf_0."id" = bf_1."post_id" AND bf_1."author_id" = $1 WHERE bf_0."title" <> $2 ORDER BY"#)
+    assert query.values() == [Value.int(7), Value.text("draft")]
+    let loader = Loader.new(plan, .Postgres).with_bind_limit(1)
+    let result = try loader.queries(0)
+    assert result.err() is .Some(.BindBudgetExceeded { .. })
+}

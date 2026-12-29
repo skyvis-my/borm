@@ -4,6 +4,14 @@ priv fn sample_scope() -> RequestScope fails { ScopeError } {
     RequestScope.checked(RequestScope { tenant: "harbour-1", workspace: "shop-west", actor: "seller@harbour.example.test", correlation_id: "6f6f6f6f-0000-4000-8000-000000000001", deadline_ns: .Some(2000000000) })?
 }
 
+/// How a host would write the failure out: the rendered form of the error it received.
+priv fn shown(outcome: Result<(), ScopeError>) -> str {
+    match outcome {
+        .Err(err) => std.text.show(err)
+        .Ok(_) => "matched"
+    }
+}
+
 test "one install statement carries the whole request scope" {
     let plan = ScopePlan.build()?
     assert plan.install.arity == 8
@@ -84,13 +92,46 @@ test "timeout binds stay inside a bounded budget" {
     assert (try plan.times_out(600001)) is .Err(.NoBudget)
 }
 
-test "read-back detects a scope that leaked from another request" {
+test "read-back with the wrong number of values is a shape failure" {
+    let plan = ScopePlan.build()?
+    let scope = sample_scope()?
+    let empty: Vec<Option<str>> = []
+    assert (try plan.assert_matches(empty, scope)) is .Err(.BadReadback { want: 4, got: 0 })
+    assert (try plan.assert_matches([.Some("harbour-1")], scope)) is .Err(.BadReadback { want: 4, got: 1 })
+    assert (try plan.assert_matches([.Some("harbour-1"), .Some("shop-west"), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001"), .Some("extra")], scope)) is .Err(.BadReadback { want: 4, got: 5 })
+}
+
+test "an unset setting is reported apart from a value from another request" {
+    let plan = ScopePlan.build()?
+    let scope = sample_scope()?
+    assert (try plan.assert_matches([.Some("harbour-1"), .None, .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.UnsetSetting { field: "workspace" })
+    assert (try plan.assert_matches([.Some("harbour-1"), .Some("shop-west"), .Some("seller@harbour.example.test"), .None], scope)) is .Err(.UnsetSetting { field: "correlation_id" })
+    // a cleared custom setting reads back as empty text, which is missing rather than mismatched
+    assert (try plan.assert_matches([.Some("harbour-1"), .Some(""), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.UnsetSetting { field: "workspace" })
+}
+
+test "a value from another request names the setting it mismatched on" {
     let plan = ScopePlan.build()?
     let scope = sample_scope()?
     assert (try plan.assert_matches([.Some("harbour-1"), .Some("shop-west"), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Ok(_)
-    assert (try plan.assert_matches([.Some("other-2"), .Some("shop-west"), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.OutOfScope { want: "harbour-1", got: "other-2" })
-    assert (try plan.assert_matches([.Some("harbour-1")], scope)) is .Err(.OutOfScope { .. })
-    assert (try plan.assert_matches([.Some("harbour-1"), .None, .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.OutOfScope { got: "", .. })
+    assert (try plan.assert_matches([.Some("other-2"), .Some("shop-west"), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.OutOfScope { field: "tenant" })
+    assert (try plan.assert_matches([.Some("harbour-1"), .Some("shop-east"), .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)) is .Err(.OutOfScope { field: "workspace" })
+}
+
+test "read-back failures carry the setting, never the scope values" {
+    let plan = ScopePlan.build()?
+    let scope = sample_scope()?
+    let shape: Result<(), ScopeError> = try plan.assert_matches([.Some("harbour-1")], scope)
+    let unset: Result<(), ScopeError> = try plan.assert_matches([.Some("harbour-1"), .None, .Some("seller@harbour.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000001")], scope)
+    let other: Result<(), ScopeError> = try plan.assert_matches([.Some("harbour-2"), .Some("shop-east"), .Some("buyer@other.example.test"), .Some("6f6f6f6f-0000-4000-8000-000000000009")], scope)
+    let rendered = "${shown(shape)} ${shown(unset)} ${shown(other)}"
+    assert rendered.contains("workspace")
+    assert rendered.contains("tenant")
+    assert !rendered.contains("harbour")
+    assert !rendered.contains("shop-")
+    assert !rendered.contains("seller@")
+    assert !rendered.contains("buyer@")
+    assert !rendered.contains("6f6f6f6f")
 }
 
 test "verify projection order matches the settings the scope owns" {

@@ -65,6 +65,7 @@ pub enum RelationsError {
     CardinalityMismatch { path: Vec<str>, declared: Cardinality, asked: Cardinality }
     PerParentLoad { path: Vec<str>, parents: u64 }
     NplusOne { path: Vec<str>, queries: u64, reason: NplusReason }
+    NotJoinable { path: Vec<str>, reason: JoinRefusal }
 }
 
 /// A stable, machine-readable name for the kind of failure, so a caller can log or match on the
@@ -98,6 +99,7 @@ pub fn RelationsError.kind_name(e: RelationsError) -> str {
         .CardinalityMismatch { .. } => "cardinality_mismatch",
         .PerParentLoad { .. } => "per_parent_load",
         .NplusOne { .. } => "nplus_one",
+        .NotJoinable { .. } => "not_joinable",
     }
 }
 
@@ -138,7 +140,18 @@ pub fn Table.qualified(t: Table) -> bool { t.schema.is_some() }
 pub fn Table.has(t: Table, column: str) -> bool { t.columns.contains(column) }
 
 /// True when one declared unique key sits entirely inside `columns`. Unknown keys are never unique.
-pub fn Table.unique_in(t: Table, columns: [str]) -> bool {
+pub fn Table.unique_in(t: Table, columns: [str]) -> bool { t.covered_key(columns).is_some() }
+
+pub fn Table.column_at(t: Table, column: str) -> Option<u64> {
+    for i in 0..t.columns.len() {
+        if t.columns[i] == column { return .Some(i) }
+    }
+    .None
+}
+
+/// The first declared unique key wholly inside `columns`. A projection that carries a key identifies
+/// the row it belongs to; one that carries none cannot tell a repeated row from a distinct one.
+pub fn Table.covered_key(t: Table, columns: [str]) -> Option<Vec<str>> {
     for key in t.unique_keys.view_of() {
         if key.is_empty() { continue }
         let covered = true
@@ -149,14 +162,7 @@ pub fn Table.unique_in(t: Table, columns: [str]) -> bool {
             }
             if !found { covered = false }
         }
-        if covered { return true }
-    }
-    false
-}
-
-pub fn Table.column_at(t: Table, column: str) -> Option<u64> {
-    for i in 0..t.columns.len() {
-        if t.columns[i] == column { return .Some(i) }
+        if covered { return .Some(key.clone()) }
     }
     .None
 }
@@ -213,7 +219,7 @@ priv fn Schema.add_table(move s: Schema, move table: Table) -> Schema fails { Re
 pub fn Schema.with_unique_keys(move s: Schema, move table: str, move columns: Vec<str>) -> Schema fails { RelationsError } {
     if columns.is_empty() { fail RelationsError.EmptyKeySet { table } }
     for i in 0..columns.len() {
-        let .Some(name) = columns.get_cloned(i) else { break }
+        let .Some(name) = columns.get_view(i) else { break }
         if name.is_empty() { fail RelationsError.EmptyName { what: "column" } }
         for j in (i + 1)..columns.len() {
             let .Some(other) = columns.get_cloned(j) else { break }

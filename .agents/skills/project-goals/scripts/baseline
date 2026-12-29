@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+area=${1-all}
+names=(schema queries writes relations generation codecs d1 transactions requests migrations)
+packages=(bf_schema bf_select bf_mutations bf_relations bf_gen bf_codecs bf_d1kit bf_transactions bf_integration bf_migrate)
+selected=()
+for i in "${!names[@]}"; do
+    if [[ $area == all || $area == "${names[i]}" ]]; then
+        selected+=("${packages[i]}")
+    fi
+done
+total=${#selected[@]}
+if [[ $area == cli || $area == all ]]; then total=$((total + 1)); fi
+if (( $# > 1 || total == 0 )); then
+    echo "Usage: $0 [all | ${names[*]} | cli]" >&2
+    exit 2
+fi
+
+make toolchain
+score=0
+if (( ${#selected[@]} )); then
+    command -v jq >/dev/null || { echo 'Install jq to read Blood test reports' >&2; exit 1; }
+    make ddl
+    report=$(mktemp)
+    trap 'rm -f "$report"' EXIT
+    status=0
+    BORM_D1_GENERATED=build/notices.sqlite.sql BLOOD_NO_VERDICT_CACHE=1 \
+        tools/database/with-postgres --tcp tools/verify/postgres native \
+        "${selected[@]}" --all-reaching --json > "$report" || status=$?
+    if (( status )) || ! jq -e '.ok and .skipped == 0 and .refused == 0 and
+        .passed == .executed and .executed == .picked and .picked > 0' "$report" >/dev/null; then
+        echo 'Incomplete or failed Blood run including dependencies' >&2
+        jq '{passed, executed, picked, skipped, refused, refusals, failed}' "$report" >&2
+        exit 1
+    fi
+    for i in "${!names[@]}"; do
+        [[ $area == all || $area == "${names[i]}" ]] || continue
+        counts=$(jq -r --arg prefix "${packages[i]}." '
+            [.choices[] | select(.name | startswith($prefix))] |
+            [(map(select(.observation.stop == "Complete")) | length), length] | @tsv' "$report")
+        read -r passed picked <<< "$counts"
+        echo "${names[i]} $passed/$picked"
+        if (( picked > 0 && passed == picked )); then score=$((score + 1)); fi
+    done
+fi
+if [[ $area == cli || $area == all ]]; then
+    make cli-check
+    echo 'cli 1/1'
+    score=$((score + 1))
+fi
+echo "Local suites $score/$total"
+(( score == total ))

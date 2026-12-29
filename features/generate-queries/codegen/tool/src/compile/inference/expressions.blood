@@ -1,0 +1,371 @@
+namespace bf_gen
+
+// Expression shapes the compiler settles from the declared schema alone: arithmetic and the sign in
+// front of a value, COALESCE, NULLIF, CASE and the window functions whose result shape does not depend
+// on their frame. Each of them reads what it wraps through `expression_operand`, so one shape nests
+// inside another as deep as the SQL goes. A literal or a cast, which types itself, is in
+// `literals.blood`. Anything these decline falls back to the query's own `columns` declaration, which
+// is the documented escape hatch.
+
+/// A value's family, for the widening an operator does inside one family. Text, blobs, dates and
+/// decimals have no cross-type rung here, so they only combine with themselves.
+priv fn family(t: Logical) -> str {
+    if contains_word(["SmallInt", "Integer", "BigInt"], t.variant) { return "integer" }
+    if contains_word(["Real", "DoublePrecision"], t.variant) { return "float" }
+    ""
+}
+
+priv fn family_rank(t: Logical) -> u64 {
+    match t.variant {
+        "SmallInt" => 1,
+        "Integer" => 2,
+        "BigInt" => 3,
+        "Real" => 1,
+        "DoublePrecision" => 2,
+        _ => 0
+    }
+}
+
+/// The one type two operands share. Two resolved operands must be in the same family, and the wider
+/// rung of that family wins, which is what PostgreSQL and MySQL both do inside the integer and float
+/// families. A numeric literal has no type of its own, so it adopts its partner's. Two literals, a
+/// text value beside a number, or a decimal beside anything else stays undeclared.
+priv fn unify(a: Operand, b: Operand) -> Option<Logical> {
+    if a.known && b.known {
+        if a.logical == b.logical { return .Some(a.logical.clone()) }
+        let rung = family(a.logical)
+        if rung.is_empty() || rung != family(b.logical) { return .None }
+        return if family_rank(a.logical) >= family_rank(b.logical) { .Some(a.logical.clone()) } else { .Some(b.logical.clone()) }
+    }
+    if !a.known && !b.known { return .None }
+    let other = if a.known { a.clone() } else { b.clone() }
+    let plain = if a.known { b.clone() } else { a.clone() }
+    if !plain.numeric || other.logical.variant.is_empty() { return .None }
+    .Some(other.logical.clone())
+}
+
+/// One type for a whole list of operands, or nothing as soon as one of them disagrees.
+priv fn unify_all(shapes: [Operand]) -> Option<Logical> {
+    if shapes.len() == 0 { return .None }
+    let current = shapes[0].clone()
+    for i in 1..shapes.len() {
+        let .Some(merged) = unify(current, shapes[i].clone()) else { return .None }
+        current = Operand { logical: move merged, known: true, nullable: current.nullable && shapes[i].nullable }
+    }
+    if current.logical.variant.is_empty() { return .None }
+    .Some(current.logical)
+}
+
+priv fn operand_end(t: Token) -> bool {
+    t.identifier || t.text == ")" || (!t.text.is_empty() && digit(t.text.byte(0)))
+}
+
+/// Whether the whole expression is one parenthesised group.
+priv fn group_wraps(tokens: [Token]) -> bool {
+    if tokens.len() <= 1 || tokens[0].text != "(" || tokens[tokens.len() - 1].text != ")" { return false }
+    if close_group(tokens, 0) is .Some(at) { return at == tokens.len() - 1 }
+    false
+}
+
+/// Drops a layer of parentheses that wraps the whole expression. A call keeps its own parentheses
+/// because its name sits in front of them.
+priv fn unwrap_parens(tokens: [Token]) -> [Token] {
+    let out = tokens
+    while group_wraps(out) { out = out[1..out.len() - 1] }
+    out
+}
+
+/// The top-level operator at one precedence rung, taken from the right so `a - b - c` splits as
+/// `(a - b) - c`. An operator only counts when something that ends a value sits in front of it, which
+/// is what keeps a leading minus unary. Division is absent: PostgreSQL and SQLite truncate integers
+/// while MySQL promotes to decimal, so no single Blood shape covers it.
+priv fn split_level(tokens: [Token], base: u64, additive: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 1..tokens.len() {
+        if tokens[i].depth != base || !operand_end(tokens[i - 1]) { continue }
+        let text = tokens[i].text
+        let hit = if additive { text == "+" || text == "-" } else { text == "*" }
+        if hit { found = .Some(i) }
+    }
+    found
+}
+
+/// The lowest-precedence top-level arithmetic operator: addition binds looser than multiplication.
+priv fn split_operator(tokens: [Token]) -> Option<u64> {
+    if tokens.len() < 3 { return .None }
+    let base = tokens[0].depth
+    let additive = split_level(tokens, base, true)
+    if additive.is_some() { return additive }
+    split_level(tokens, base, false)
+}
+
+/// MySQL negation widens narrow integers and FLOAT. PostgreSQL keeps
+/// those widths. Only infer a result when both report the same type.
+priv fn signed(move shape: Operand, plus: bool) -> Option<Operand> {
+    if !shape.known { return if shape.numeric { .Some(shape) } else { .None } }
+    if family(shape.logical).is_empty() { return .None }
+    if !plus && shape.logical.variant != "BigInt" && shape.logical.variant != "DoublePrecision" { return .None }
+    .Some(move shape)
+}
+
+/// A `+` or `-` written in front of one value rather than between two, which `split_operator` never sees
+/// because it only cuts at an operator that follows a value. What follows is read as a whole expression,
+/// so a sign can sit in front of a call, a cast, a group or another sign. A probe keeps a sign over a
+/// value this cannot type from complaining on its own, so the projection still reaches `columns`.
+priv fn sign_operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>) -> Option<Operand> {
+    if tokens.len() < 2 || tokens[0].depth != tokens[1].depth { return .None }
+    if tokens[0].text != "-" && tokens[0].text != "+" { return .None }
+    if literal_shape(tokens) is .Some(literal) { return .Some(literal) }
+    let probe = Diagnostics {}
+    let shape = expression_operand(tokens[1..tokens.len()], scope, tables, src, offset, mut probe)
+    if probe.errors > 0 || probe.warnings > 0 { return .None }
+    signed(move shape, tokens[0].text == "+")
+}
+
+/// The `OVER` that turns a call into a windowed one, at this expression's own depth.
+priv fn split_over(tokens: [Token]) -> Option<u64> {
+    if tokens.len() < 2 { return .None }
+    let base = tokens[0].depth
+    for i in 1..tokens.len() {
+        if tokens[i].depth == base && tokens[i].word == "over" { return .Some(i) }
+    }
+    .None
+}
+
+/// A `CASE` used as one operand of another shape rather than as the whole projection. `infer_case` already
+/// settles its type and the NULL an absent `ELSE` yields; the label and the origin it would report are
+/// the ones the enclosing shape already has, so neither is asked for.
+priv fn case_operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>) -> Option<Operand> {
+    if !is_case(tokens) { return .None }
+    let probe = Diagnostics {}
+    let .Some(shape) = infer_case(tokens, "", scope, tables, src, offset, "", mut probe) else { return .None }
+    if probe.errors > 0 || probe.warnings > 0 { return .None }
+    .Some(Operand { logical: shape.logical.clone(), known: true, nullable: shape.nullable })
+}
+
+/// A windowed call used as one operand of another shape. The frame reads more rows, never a different
+/// shape, so an inline `OVER (...)` and a named window type alike here as they do as a projection.
+priv fn window_operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>) -> Option<Operand> {
+    let .Some(at) = split_over(tokens) else { return .None }
+    let probe = Diagnostics {}
+    let head = tokens[0..at]
+    let tail = tokens[at + 1..tokens.len()]
+    let .Some(shape) = infer_window(head, tail, "", scope, tables, src, offset, "", mut probe) else { return .None }
+    if probe.errors > 0 || probe.warnings > 0 { return .None }
+    .Some(Operand { logical: shape.logical.clone(), known: true, nullable: shape.nullable })
+}
+
+/// The shape of any expression, so an operand of an operator, a CASE arm or a function argument can
+/// itself be an expression rather than only a column or a literal.
+priv fn expression_operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Operand {
+    let body = unwrap_parens(tokens)
+    if body.len() < tokens.len() { return expression_operand(body, scope, tables, src, offset, mut diags) }
+    let .Some(at) = split_operator(body) else {
+        if cast_operand(body, scope, tables, src, offset, mut diags) is .Some(shape) { return shape }
+        if is_call(body) { return call_operand(body, scope, tables, src, offset, mut diags) }
+        if case_operand(body, scope, tables, src, offset) is .Some(shape) { return shape }
+        if window_operand(body, scope, tables, src, offset) is .Some(shape) { return shape }
+        if sign_operand(body, scope, tables, src, offset) is .Some(shape) { return shape }
+        return operand(body, scope, tables, src, offset, mut diags)
+    }
+    let left = expression_operand(body[0..at], scope, tables, src, offset, mut diags)
+    let right = expression_operand(body[at + 1..body.len()], scope, tables, src, offset, mut diags)
+    let .Some(logical) = unify(left, right) else { return untyped(true) }
+    Operand { logical: move logical, known: true, nullable: left.nullable || right.nullable }
+}
+
+priv fn call_operand(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Operand {
+    let no_origin = ""
+    if infer_call(tokens, "", scope, tables, src, offset, no_origin, mut diags) is .Some(shape) {
+        return Operand { logical: shape.logical.clone(), known: true, nullable: shape.nullable }
+    }
+    untyped(true)
+}
+
+priv fn projection_of(label: str, logical: Logical, nullable: bool, origin: str) -> Projection {
+    Projection { label: label.clone(), logical: logical.clone(), nullable: nullable, origin: origin.clone() }
+}
+
+/// Arithmetic propagates NULL: an operand that can be missing makes the result able to be missing, and a
+/// sign in front of the whole expression keeps whatever shape the operand had. A shape with neither is
+/// left alone rather than re-read as a column reference, so that a projection whose table never resolved
+/// still reaches the query's own declaration.
+priv fn infer_arithmetic(tokens: [Token], label: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, origin: str, mut diags: Diagnostics) -> Option<Projection> {
+    let body = unwrap_parens(tokens)
+    if sign_operand(body, scope, tables, src, offset) is .Some(shape) && shape.known {
+        return .Some(projection_of(label, shape.logical, shape.nullable, origin))
+    }
+    let .Some(at) = split_operator(body) else { return .None }
+    let left = expression_operand(body[0..at], scope, tables, src, offset, mut diags)
+    let right = expression_operand(body[at + 1..body.len()], scope, tables, src, offset, mut diags)
+    let .Some(logical) = unify(left, right) else { return .None }
+    .Some(projection_of(label, logical, left.nullable || right.nullable, origin))
+}
+
+/// The argument list of a call, with a `DISTINCT` or `ALL` modifier dropped: it chooses which rows are
+/// read, never what comes back.
+priv fn call_args(tokens: [Token], scope: Scope, tables: [Table], src: Source, offset: Option<u64>, mut diags: Diagnostics) -> Vec<Operand> {
+    let inner = tokens[2..tokens.len() - 1]
+    if inner.len() > 0 && contains_word(["distinct", "all"], inner[0].word) { inner = inner[1..inner.len()] }
+    operands(inner, scope, tables, src, offset, mut diags)
+}
+
+/// The arms of a `CASE` or `COALESCE` that carry a type, and whether one of them was a bare `NULL`. A
+/// `NULL` arm is a value the shape has to be able to miss rather than a type to unify, so it is skipped
+/// and reported, while a bare numeric literal stays in the list because it takes its partner's type. Any
+/// other arm this cannot type — or a keyword arm such as `TRUE`, whose type no engine reads the same way
+/// — refuses the whole shape.
+priv fn typed_arms(list: [Operand]) -> Option<(Vec<Operand>, bool)> {
+    let out: Vec<Operand> = []
+    let missing = false
+    for arm in list {
+        if arm.keyword {
+            if !arm.nullable { return .None }
+            missing = true
+            continue
+        }
+        if !arm.known && !arm.numeric { return .None }
+        out.push(arm.clone())
+    }
+    .Some((move out, missing))
+}
+
+/// `NULLIF(a, b)` is `a` with room for the NULL its comparison produces, and that nullability is the one
+/// answer it always has. The type is the half the engines split over: PostgreSQL resolves both arguments
+/// to one common type, while MySQL reports the first argument's, so the shape settles only when the two
+/// agree. A first argument this cannot type — a `NULL`, a text value beside a number, or one narrower than
+/// its partner — stays a declared column, and so does a `NULL` second argument, which makes the
+/// comparison unknown rather than false on some engines.
+priv fn infer_nullif(args: [Operand], label: str, origin: str) -> Option<Projection> {
+    if args.len() != 2 || !args[0].known { return .None }
+    let first = args[0].logical.clone()
+    let .Some(logical) = unify(args[0], args[1]) else { return .None }
+    if logical != first { return .None }
+    .Some(projection_of(label, logical, true, origin))
+}
+
+/// `count` never returns NULL, `min` and `max` return one for an all-NULL or empty group, `nullif` returns
+/// one whenever its two values compare equal, and `coalesce` returns one only when every argument can be
+/// NULL. Only double precision has a shared result width for both sum and avg.
+priv fn infer_call(tokens: [Token], label: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, origin: str, mut diags: Diagnostics) -> Option<Projection> {
+    let callee = std.text.lower(tokens[0].word)
+    if contains_word(["lower", "upper", "trim", "ltrim", "rtrim", "replace"], callee) {
+        let args = operands(tokens[2..tokens.len() - 1], scope, tables, src, offset, mut diags)
+        let arity: u64 = if callee == "replace" { 3 } else { 1 }
+        if args.len() != arity { return .None }
+        let nullable = false
+        for arg in args {
+            if !arg.known || arg.logical.variant != "Text" { return .None }
+            if arg.nullable { nullable = true }
+        }
+        return .Some(projection_of(label, text_logical(), nullable, origin))
+    }
+    if !contains_word(["count", "sum", "avg", "min", "max", "coalesce", "nullif", "string_agg", "group_concat"], callee) { return .None }
+    let args = call_args(tokens, scope, tables, src, offset, mut diags)
+    if callee == "count" { return .Some(projection_of(label, count_logical(), false, origin)) }
+    if callee == "sum" || callee == "avg" {
+        if args.len() != 1 || !args[0].known || args[0].logical.variant != "DoublePrecision" { return .None }
+        return .Some(projection_of(label, float_logical(), true, origin))
+    }
+    if contains_word(["string_agg", "group_concat"], callee) {
+        if args.len() < 1 { return .None }
+        return .Some(projection_of(label, text_logical(), true, origin))
+    }
+    if callee == "min" || callee == "max" {
+        if args.len() != 1 || !args[0].known { return .None }
+        return .Some(projection_of(label, args[0].logical, true, origin))
+    }
+    if callee == "nullif" { return infer_nullif(args, label, origin) }
+    if args.len() < 2 { return .None }
+    let .Some((arms, _)) = typed_arms(args) else { return .None }
+    let .Some(logical) = unify_all(arms) else { return .None }
+    let always = false
+    for arm in arms {
+        if !arm.nullable { always = true }
+    }
+    .Some(projection_of(label, logical, !always, origin))
+}
+
+priv fn is_case(tokens: [Token]) -> bool {
+    tokens.len() >= 5 && tokens[0].word == "case" && tokens[tokens.len() - 1].word == "end" &&
+        tokens[tokens.len() - 1].depth == tokens[0].depth
+}
+
+/// Where a CASE value ends: the next `WHEN` or `ELSE` at this level, otherwise the closing `END`.
+priv fn case_value_end(tokens: [Token], from: u64, base: u64, last: u64) -> u64 {
+    for i in from + 1..last {
+        if tokens[i].depth == base && contains_word(["when", "else"], tokens[i].word) { return i }
+    }
+    last
+}
+
+/// Ranges of every value a CASE can yield — each `THEN` result and the `ELSE` — plus whether it has an
+/// `ELSE`. Conditions are predicates, so they carry nothing into the projection shape.
+priv fn case_branches(tokens: [Token]) -> (Vec<(u64, u64)>, bool) {
+    let base = tokens[0].depth
+    let last = tokens.len() - 1
+    let results: Vec<(u64, u64)> = []
+    let has_else = false
+    let i: u64 = 1
+    while i < last {
+        let tok = tokens[i]
+        if tok.depth == base && contains_word(["then", "else"], tok.word) {
+            let stop = case_value_end(tokens, i, base, last)
+            results.push((i + 1, stop))
+            if tok.word == "else" {
+                has_else = true
+                break
+            }
+            i = stop
+            continue
+        }
+        i += 1
+    }
+    (move results, has_else)
+}
+
+/// Every arm has to yield one type. Without an `ELSE`, a row matching no arm still yields NULL, so the
+/// projection is nullable whatever the arms are.
+priv fn infer_case(tokens: [Token], label: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, origin: str, mut diags: Diagnostics) -> Option<Projection> {
+    let (branches, has_else) = case_branches(tokens)
+    if branches.is_empty() { return .None }
+    let shapes: Vec<Operand> = []
+    for pair in branches {
+        shapes.push(expression_operand(tokens[pair.0..pair.1], scope, tables, src, offset, mut diags))
+    }
+    let .Some((arms, missing)) = typed_arms(shapes) else { return .None }
+    let .Some(logical) = unify_all(arms) else { return .None }
+    let mut_any = !has_else || missing
+    for arm in arms {
+        if arm.nullable { mut_any = true }
+    }
+    .Some(projection_of(label, logical, mut_any, origin))
+}
+
+/// `value OVER ([window name])`. The frame decides which rows are read, never what comes back, so a
+/// named window and an inline one are typed the same way. A rank, a percentile or a count of the
+/// current row's own partition is always there; a value read out of the frame may not be. A `lag` or
+/// `lead` default covers the missing row but not a stored NULL, so it only loosens the shape the value
+/// argument has. Window aggregates follow the same width rules as grouped aggregates.
+priv fn infer_window(head: [Token], tail: [Token], label: str, scope: Scope, tables: [Table], src: Source, offset: Option<u64>, origin: str, mut diags: Diagnostics) -> Option<Projection> {
+    if tail.len() == 0 || !(tail[0].text == "(" || tail[0].identifier) { return .None }
+    if !is_call(head) { return .None }
+    let callee = std.text.lower(head[0].word)
+    if callee == "sum" || callee == "avg" {
+        return infer_call(head, label, scope, tables, src, offset, origin, mut diags)
+    }
+    if contains_word(["row_number", "rank", "dense_rank", "ntile", "count"], callee) {
+        return .Some(projection_of(label, count_logical(), false, origin))
+    }
+    if contains_word(["percent_rank", "cume_dist"], callee) {
+        return .Some(projection_of(label, float_logical(), false, origin))
+    }
+    if !contains_word(["min", "max", "lag", "lead", "first_value", "last_value", "nth_value"], callee) { return .None }
+    let args = operands(head[2..head.len() - 1], scope, tables, src, offset, mut diags)
+    if args.len() == 0 || !args[0].known { return .None }
+    if args.len() < 3 || !contains_word(["lag", "lead"], callee) {
+        return .Some(projection_of(label, args[0].logical, true, origin))
+    }
+    let .Some(logical) = unify(args[0], args[2]) else { return .None }
+    .Some(projection_of(label, logical, args[0].nullable || args[2].nullable, origin))
+}

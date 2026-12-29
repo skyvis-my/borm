@@ -22,31 +22,41 @@ priv enum Piece {
 /// One SQL construct spelled per dialect.
 ///
 /// An absent (`Option.None`) arm means the construct does not exist on that dialect, so rendering it
-/// there records `Error.DialectMismatch` rather than emitting invalid SQL. `want` is the dialect
-/// named as `required` in that error: the dialect the construct was written for.
+/// there records `Error.DialectMismatch` rather than emitting invalid SQL. Which dialects accept the
+/// construct is never declared next to the arms: `supported_dialects` reads it back from them, so a
+/// rejection names every dialect that would actually have rendered.
 @derive(Eq, Show)
 priv struct Spell {
-    priv want: Dialect,
     priv postgres: Option<str>,
     priv sqlite: Option<str>,
     priv mysql: Option<str>,
 }
 
+/// The dialects carrying an arm on `s`, in `Dialect` declaration order. An empty arm counts as
+/// supported: it renders nothing there rather than refusing, which is how a one-dialect wrapper is
+/// expressed.
+priv fn supported_dialects(s: Spell) -> Vec<Dialect> {
+    let out: Vec<Dialect> = Vec.new<Dialect>()
+    if s.postgres is Option.Some { .. } { out.push(Dialect.Postgres) }
+    if s.sqlite is Option.Some { .. } { out.push(Dialect.Sqlite) }
+    if s.mysql is Option.Some { .. } { out.push(Dialect.Mysql) }
+    out
+}
+
 /// A construct legal on `d` only, rejected on every other dialect.
 priv fn spell_only(d: Dialect, s: str) -> Spell {
     match d {
-        Dialect.Postgres => Spell { want: d, postgres: Option.Some(s.clone()), sqlite: .None, mysql: .None },
-        Dialect.Sqlite => Spell { want: d, postgres: .None, sqlite: Option.Some(s.clone()), mysql: .None },
-        Dialect.Mysql => Spell { want: d, postgres: .None, sqlite: .None, mysql: Option.Some(s.clone()) },
+        Dialect.Postgres => Spell { postgres: Option.Some(s.clone()), sqlite: .None, mysql: .None },
+        Dialect.Sqlite => Spell { postgres: .None, sqlite: Option.Some(s.clone()), mysql: .None },
+        Dialect.Mysql => Spell { postgres: .None, sqlite: .None, mysql: Option.Some(s.clone()) },
     }
 }
 
 /// A construct with a spelling for each of the three dialects. `Option.None` for `mysql` rejects
-/// MySQL; PostgreSQL is reported as `required` when an arm is missing. An empty arm emits nothing on
+/// MySQL, and the rejection then lists the dialects that do carry an arm. An empty arm emits nothing on
 /// that dialect, which is how a MySQL-only wrapper (`CONCAT(a, b)` versus `a || b`) is expressed.
 priv fn spell(pg: str, lite: str, move mysql: Option<str>) -> Spell {
     Spell {
-        want: Dialect.Postgres,
         postgres: Option.Some(pg.clone()),
         sqlite: Option.Some(lite.clone()),
         mysql,
@@ -59,31 +69,33 @@ priv fn spell_mysql(s: str) -> Spell {
     spell("", "", Option.Some(s.clone()))
 }
 
-/// Text PostgreSQL and MySQL accept and SQLite has no equivalent for.
+/// Text PostgreSQL and MySQL accept and SQLite has no equivalent for. Rendering it for
+/// `Dialect.Sqlite` fails, and the failure reports PostgreSQL and MySQL as the dialects that do spell
+/// the construct.
 priv fn spell_no_sqlite(pg: str, mysql: str) -> Spell {
     Spell {
-        want: Dialect.Postgres,
         postgres: Option.Some(pg.clone()),
         sqlite: Option<str>.None,
         mysql: Option.Some(mysql.clone()),
     }
 }
 
-/// The arm for `d`, appended to `out`, or `Error.DialectMismatch` when the construct has no arm
-/// there. Each dialect is matched separately so the chosen text stays a view of `s`.
+/// The arm for `d`, appended to `out`, or `Error.DialectMismatch` naming the dialects `s` does spell
+/// when it has no arm for `d`. Each dialect is matched separately so the chosen text stays a view of
+/// `s`.
 priv fn push_spelled(mut out: str, s: Spell, d: Dialect) fails { Error } {
     match d {
         Dialect.Postgres => match s.postgres {
             Option.Some(t) => std.text.push(mut out, t),
-            Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+            Option.None => fail Error.DialectMismatch { supported: supported_dialects(s), actual: d },
         },
         Dialect.Sqlite => match s.sqlite {
             Option.Some(t) => std.text.push(mut out, t),
-            Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+            Option.None => fail Error.DialectMismatch { supported: supported_dialects(s), actual: d },
         },
         Dialect.Mysql => match s.mysql {
             Option.Some(t) => std.text.push(mut out, t),
-            Option.None => fail Error.DialectMismatch { required: s.want, actual: d },
+            Option.None => fail Error.DialectMismatch { supported: supported_dialects(s), actual: d },
         },
     }
 }
@@ -353,13 +365,13 @@ priv fn builder_append(mut b: SqlBuilder, e: Expr) fails { Error } {
 /// `IS [NOT] NULL` key on MySQL, which has no nulls clause and cannot reference one bind twice.
 priv fn append_null_order(mut b: SqlBuilder, o: NullOrder) fails { Error } {
     if b.dialect is Dialect.Mysql {
-        b.expr(o.inner.clone())?
+        b.expr(o.inner)?
         std.text.push(mut b.out, if o.nulls is Nulls.First { " IS NOT NULL, " } else { " IS NULL, " })
-        b.expr(o.inner.clone())?
+        b.expr(o.inner)?
         std.text.push(mut b.out, " ")
         std.text.push(mut b.out, o.dir.keyword())
     } else {
-        b.expr(o.inner.clone())?
+        b.expr(o.inner)?
         std.text.push(mut b.out, " ")
         std.text.push(mut b.out, o.dir.keyword())
         std.text.push(mut b.out, " ")

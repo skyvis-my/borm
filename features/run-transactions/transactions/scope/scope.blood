@@ -61,7 +61,8 @@ pub enum Transport {
 pub struct Scope {
     priv dialect: sql.Dialect,
     priv tx: sql.TxScope,
-    priv limits: Option<Limits>,
+    priv limits: Limits,
+    priv explicit_limits: bool,
     priv stmt: u64,
     priv transport: Transport,
     priv aborted: bool = false,
@@ -75,28 +76,25 @@ pub struct Scope {
 /// Build a scope with an explicit transport and limit set. A connection wiring uses this to declare
 /// what the backend can actually do; `Scope.conn` takes the ordinary live path.
 pub fn Scope.at(d: sql.Dialect, tx: sql.TxScope, limits: Option<Limits>, transport: Transport) -> Scope {
-    Scope { dialect: d, tx, limits, stmt: 0u64, transport }
+    Scope { dialect: d, tx, limits: limits ?? Limits.for_dialect(d), explicit_limits: limits.is_some(), stmt: 0u64, transport }
 }
 
 /// The connection scope: statements commit on their own.
 pub fn Scope.conn() -> Scope needs { sql.Db } {
-    Scope { dialect: sql.Db.dialect(), tx: sql.TxScope.Auto, limits: Option.None, stmt: 0u64, transport: Transport.Direct }
+    Scope.at(sql.Db.dialect(), sql.TxScope.Auto, .None, Transport.Direct)
 }
 
 /// Narrow a scope's submission limits, which is how a batch-only backend such as D1 keeps one
 /// submission inside the platform's request envelope.
 pub fn Scope.limited(s: Scope, limits: Limits) -> Scope {
-    let next: Limits = match s.limits {
-        .Some(current) => Limits.narrow(current, limits),
-        .None => limits,
-    }
-    Scope { dialect: s.dialect, tx: s.tx, limits: .Some(next), stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: s.gen }
+    let next = if s.explicit_limits { Limits.narrow(s.limits, limits) } else { limits }
+    Scope { dialect: s.dialect, tx: s.tx, limits: next, explicit_limits: true, stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: s.gen }
 }
 
 /// Opt into the connection's prepared-statement cache for this scope's statements. `stmt_id == 0`,
 /// the default, always asks for uncached execution.
 pub fn Scope.prepared(s: Scope, stmt_id: u64) -> Scope {
-    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: stmt_id, transport: s.transport, aborted: s.aborted, gen: s.gen }
+    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, explicit_limits: s.explicit_limits, stmt: stmt_id, transport: s.transport, aborted: s.aborted, gen: s.gen }
 }
 
 /// The dialect statements are rendered for.
@@ -107,18 +105,12 @@ pub fn Scope.tx(s: Scope) -> sql.TxScope { s.tx }
 
 /// The bind ceiling a statement must fit before it leaves this scope.
 pub fn Scope.max_binds(s: Scope) -> u64 {
-    match s.limits {
-        .Some(l) => l.max_binds,
-        .None => s.dialect.caps().max_bind_params,
-    }
+    s.limits.max_binds
 }
 
 /// The bind ceiling for one submission from this scope, or `0` for no limit.
 pub fn Scope.max_request_binds(s: Scope) -> u64 {
-    match s.limits {
-        .Some(l) => l.max_request_binds,
-        .None => 0u64,
-    }
+    s.limits.max_request_binds
 }
 
 /// The prepared-statement id this scope submits with, `0` for uncached execution.
@@ -126,10 +118,7 @@ pub fn Scope.stmt_id(s: Scope) -> u64 { s.stmt }
 
 /// The statement ceiling for one submission from this scope, or `0` for no limit.
 pub fn Scope.max_statements(s: Scope) -> u64 {
-    match s.limits {
-        .Some(l) => l.max_statements,
-        .None => 0u64,
-    }
+    s.limits.max_statements
 }
 
 /// Whether statements here run inside an explicit transaction already.
@@ -143,14 +132,14 @@ pub fn Scope.transport(s: Scope) -> Transport { s.transport }
 /// A scope aimed at an id here has no token: the caller opened that transaction itself and is
 /// responsible for it.
 pub fn Scope.in_tx(s: Scope, tx: sql.TxScope) -> Scope {
-    Scope { dialect: s.dialect, tx, limits: s.limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: s.gen }
+    Scope { dialect: s.dialect, tx, limits: s.limits, explicit_limits: s.explicit_limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: s.gen }
 }
 
 /// Bind a scope to the generation token claimed for its transaction, which is what lets
 /// `ensure_active` tell that transaction from a later one sharing its id. Only `tx_at` claims tokens,
 /// so a scope aimed at a transaction the caller opened itself keeps token `0` and is not checked.
 priv fn track(s: Scope, token: u64) -> Scope {
-    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: token }
+    Scope { dialect: s.dialect, tx: s.tx, limits: s.limits, explicit_limits: s.explicit_limits, stmt: s.stmt, transport: s.transport, aborted: s.aborted, gen: token }
 }
 
 /// Refuse an operation that needs a live connection, which is what makes D1 batch-only rather than

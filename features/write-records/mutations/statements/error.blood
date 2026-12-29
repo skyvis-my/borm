@@ -1,5 +1,10 @@
 namespace bf_mutations
 
+/// The two ways to scope a statement that arrived with no filters, quoted verbatim into
+/// `BuildError.NoPredicate.instead` so the caller sees both remedies without having to look them up.
+priv const SCOPE_REMEDY: str =
+    r#"add a filter, e.g. Predicate.cmp(.Eq, "id", Value.Int(1)), or opt in with confirm_all_rows()"#
+
 /// Why a statement cannot be rendered for the requested dialect.
 ///
 /// Every variant is reachable from a builder the areas will actually write, and each one names the
@@ -45,8 +50,10 @@ pub enum BuildError {
     /// `AND` or `OR` over no predicates.
     EmptyGroup
     /// A strict update or delete named no rows: empty `filters` without the `all_rows` opt-in. Names the
-    /// table that would have been rewritten.
-    NoPredicate { table: str }
+    /// table that would have been rewritten, and carries the remedy for it in `instead`. The default is
+    /// that remedy, so a statement that reaches this error reports both ways to scope it without the
+    /// thrower restating it.
+    NoPredicate { table: str, instead: str = SCOPE_REMEDY }
     /// An `excluded.` reference outside an upsert, where no such row exists.
     ExcludedOutsideUpsert { column: str }
     /// `IN` or `NOT IN` over no values, which is a syntax error in both dialects.
@@ -81,4 +88,15 @@ pub enum BuildError {
     PlaceholderGap { bound: u64, referenced: u64 }
     /// An insert-select source is not a statement that produces rows.
     SourceNotSelect { sql: str }
+    /// A write CTE chain named no stage, so its `WITH` has nothing to run before the final statement.
+    EmptyCte
+    /// Two stages of one chain are bound to the same alias, which would hide the first one's rows.
+    DuplicateCte { name: str }
+    /// Stage `name` carries no `RETURNING`. A data-modifying CTE writes whether or not anything reads it,
+    /// so a stage with no returned columns is a write the rest of the statement cannot observe; its
+    /// `RETURNING` list is also the only place the chain learns the column types.
+    CteWithoutReturning { name: str }
+    /// The final insert of a chain named `expected` target columns but only `found` returned columns to
+    /// fill them, so a value would land in the wrong column or nowhere.
+    CteMapShape { expected: u64, found: u64 }
 }

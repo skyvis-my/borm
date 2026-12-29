@@ -10,12 +10,21 @@ pub struct Change {
     pub table: str,
 }
 
-priv fn step(mut changes: Vec<Change>, phase: str, kind: str, table: str, sql: str, destructive: bool, reason: str) {
+@derive(Copy)
+priv enum StepPhase { Pre, Expand, Backfill, Contract, Post }
+
+priv fn step(mut changes: Vec<Change>, phase: StepPhase, kind: str, table: str, sql: str, destructive: bool, reason: str) {
     changes.push(Change {
         sql: sql.clone(),
         destructive: destructive,
         reason: reason.clone(),
-        phase: phase.clone(),
+        phase: match phase {
+            .Pre => "pre",
+            .Expand => "expand",
+            .Backfill => "backfill",
+            .Contract => "contract",
+            .Post => "post",
+        },
         kind: kind.clone(),
         table: table.clone(),
     })
@@ -184,23 +193,23 @@ priv fn create_index(mut changes: Vec<Change>, dialect: Dialect, table: Table, i
     let risk = if index.unique {
         "; creating it fails if ${table.name} already holds duplicate values for (${std.text.join(index.columns, ", ")})"
     } else { "" }
-    step(mut changes, "post", "create_index", table.name, create_index_sql(dialect, table, index), false,
+    step(mut changes, .Post, "create_index", table.name, create_index_sql(dialect, table, index), false,
         "$why; an index only adds structure and leaves rows untouched$risk")
 }
 
 priv fn drop_index(mut changes: Vec<Change>, dialect: Dialect, table: Table, index: Index, why: str, destructive: bool) {
     let target = if dialect == .MySQL { " ON ${quote(dialect, table.name)}" } else { "" }
-    step(mut changes, "contract", "drop_index", table.name, "DROP INDEX ${quote(dialect, index.name)}$target", destructive, why)
+    step(mut changes, .Contract, "drop_index", table.name, "DROP INDEX ${quote(dialect, index.name)}$target", destructive, why)
 }
 
 priv fn add_foreign(mut changes: Vec<Change>, table: Table, fk: ForeignKey, why: str) {
-    step(mut changes, "post", "add_foreign_key", table.name, "${alter_table(.Postgres, table)} ADD ${foreign_sql(.Postgres, table, fk)}", false,
+    step(mut changes, .Post, "add_foreign_key", table.name, "${alter_table(.Postgres, table)} ADD ${foreign_sql(.Postgres, table, fk)}", false,
         "foreign key '${foreign_name(table, fk)}' is added once the tables it links exist ($why)")
 }
 
 priv fn drop_foreign(mut changes: Vec<Change>, physical: Table, target: Table, fk: ForeignKey, why: str) {
     let name = foreign_name(physical, fk)
-    step(mut changes, "contract", "drop_foreign_key", target.name,
+    step(mut changes, .Contract, "drop_foreign_key", target.name,
         "${alter_table(.Postgres, target)} DROP CONSTRAINT ${quote(.Postgres, name)}", true,
         "$why, so rows may come to point at values that no longer exist in the parent table")
 }
@@ -228,16 +237,16 @@ priv fn drop_identity_sql(table: Table, column: Column) -> Vec<str> {
 }
 
 priv fn before_rebuild(mut changes: Vec<Change>) {
-    step(mut changes, "pre", "pragma", "", "PRAGMA foreign_keys = OFF", false,
+    step(mut changes, .Pre, "pragma", "", "PRAGMA foreign_keys = OFF", false,
         "defer referential checks while tables are swapped; must run outside a transaction")
-    step(mut changes, "pre", "pragma", "", "PRAGMA legacy_alter_table = OFF", false,
+    step(mut changes, .Pre, "pragma", "", "PRAGMA legacy_alter_table = OFF", false,
         "make ALTER TABLE ... RENAME update foreign key references in other tables")
 }
 
 priv fn after_rebuild(mut changes: Vec<Change>) {
-    step(mut changes, "post", "pragma", "", "PRAGMA foreign_key_check", false,
+    step(mut changes, .Post, "pragma", "", "PRAGMA foreign_key_check", false,
         "verify no orphaned foreign keys were produced by the rebuild")
-    step(mut changes, "post", "pragma", "", "PRAGMA foreign_keys = ON", false,
+    step(mut changes, .Post, "pragma", "", "PRAGMA foreign_keys = ON", false,
         "restore referential enforcement")
 }
 
@@ -298,13 +307,13 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
     let destructive = !loss.is_empty()
     let warning = if destructive { " ${std.text.join(loss, " ")}" } else { "" }
     let reason = "rebuild table '${target.name}' to change its structure: ${std.text.join(reasons, "; ")}"
-    step(mut changes, "contract", "rebuild_create", target.name, create_table_sql(.SQLite, target, staging, target.foreign), destructive,
+    step(mut changes, .Contract, "rebuild_create", target.name, create_table_sql(.SQLite, target, staging, target.foreign), destructive,
         "$reason: staging table '$staging' holds the new definition.$warning")
     // CREATE leaves the staging sequence absent. Seed it before copying so SQLite
     // keeps the larger of the old high-water mark and any newly inserted rowid.
     for pair in pairs {
         if is_auto(.SQLite, target.columns[pair.target]) {
-            step(mut changes, "contract", "rebuild_sequence", target.name,
+            step(mut changes, .Contract, "rebuild_sequence", target.name,
                 "INSERT INTO main.sqlite_sequence (name, seq) SELECT ${sql_string(staging)}, seq FROM main.sqlite_sequence WHERE name = ${sql_string(target.name)} COLLATE NOCASE",
                 false, "preserve the largest allocated AUTOINCREMENT id on '${target.name}', including deleted rows")
         }
@@ -326,21 +335,21 @@ priv fn rebuild_sqlite(mut changes: Vec<Change>, source: Table, target: Table, p
         if destinations.is_empty() {
             fail invalid("cannot rebuild '${target.name}' without a writable source column to copy")
         }
-        step(mut changes, "contract", "rebuild_copy", target.name,
+        step(mut changes, .Contract, "rebuild_copy", target.name,
             "INSERT INTO ${quote(.SQLite, staging)} (${quoted_names(.SQLite, destinations)})\nSELECT ${quoted_names(.SQLite, origins)} FROM ${quote(.SQLite, target.name)}",
             destructive, "$reason: copy the surviving rows and renamed columns.$warning")
     }
-    step(mut changes, "contract", "rebuild_swap", target.name, "DROP TABLE ${quote(.SQLite, target.name)}", destructive,
+    step(mut changes, .Contract, "rebuild_swap", target.name, "DROP TABLE ${quote(.SQLite, target.name)}", destructive,
         "$reason: replace the old definition.$warning")
-    step(mut changes, "contract", "rebuild_rename", target.name,
+    step(mut changes, .Contract, "rebuild_rename", target.name,
         "ALTER TABLE ${quote(.SQLite, staging)} RENAME TO ${quote(.SQLite, target.name)}", destructive,
         "$reason: publish the rebuilt table under its original name.")
     for index in target.indexes {
-        step(mut changes, "post", "create_index", target.name, create_index_sql(.SQLite, target, index), destructive,
+        step(mut changes, .Post, "create_index", target.name, create_index_sql(.SQLite, target, index), destructive,
             "$reason: indexes are dropped with the old table and must be recreated.")
     }
     for trigger in target.triggers {
-        step(mut changes, "post", "rebuild_trigger", target.name, trigger.sql.clone(), destructive,
+        step(mut changes, .Post, "rebuild_trigger", target.name, trigger.sql, destructive,
             "$reason: '${trigger.name}' was dropped with the old table, so it is recreated against the rebuilt one.")
     }
 }

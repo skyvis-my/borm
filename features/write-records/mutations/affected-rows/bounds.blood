@@ -1,0 +1,156 @@
+namespace bf_mutations
+
+/// How many rows a statement may change, as its caller means it.
+///
+/// Two numbers, either of which may be absent: `at_least` is the smallest count that proves the write
+/// landed on something, `at_most` is the largest one the caller is willing to accept. A `Predicate`
+/// bounds *which* rows a statement can reach; this bounds *how many* did. A caller that expects one row
+/// says `RowBounds.exactly(1)`, and one that clears a tenant's history says `RowBounds.no_more_than(500)`
+/// so a predicate that stopped matching anything is caught rather than committed.
+///
+/// Bounds are a contract on the count, checked by `verify` before the caller commits, and are never
+/// rendered into SQL: no dialect has a clause that fails a statement on the number of rows it changed.
+@derive(Copy, Eq, Show)
+pub struct RowBounds {
+    pub at_least: u64 = 0
+    pub at_most: Option<u64> = .None
+}
+
+/// Allow at most `n` rows, including none at all.
+pub fn RowBounds.no_more_than(n: u64) -> RowBounds {
+    RowBounds { at_most: .Some(n) }
+}
+
+/// Require at least `n` rows.
+pub fn RowBounds.no_fewer_than(n: u64) -> RowBounds {
+    RowBounds { at_least: n }
+}
+
+/// Require exactly `n` rows, which is the shape of a keyed write that should do one piece of work.
+pub fn RowBounds.exactly(n: u64) -> RowBounds {
+    RowBounds { at_least: n, at_most: .Some(n) }
+}
+
+/// Require between `lo` and `hi` rows inclusive.
+///
+/// `lo > hi` is kept as given rather than refused or swapped: the bound then admits no count, so
+/// `verify` fails every statement built under it, and a typo rolls back instead of writing.
+pub fn RowBounds.between(lo: u64, hi: u64) -> RowBounds {
+    RowBounds { at_least: lo, at_most: .Some(hi) }
+}
+
+/// Whether a bound can be met at all, which only its own two numbers decide.
+pub fn RowBounds.is_satisfiable(b: RowBounds) -> bool {
+    match b.at_most {
+        .Some(hi) => b.at_least <= hi,
+        .None => true,
+    }
+}
+
+/// Whether `affected` sits inside the bound.
+pub fn RowBounds.allows(b: RowBounds, affected: u64) -> bool {
+    if affected < b.at_least { return false }
+    if b.at_most is .Some(hi) { return affected <= hi }
+    true
+}
+
+/// Why a bounded statement's affected-row count was not one its caller agreed to.
+///
+/// Like `ApplyError` this is about a statement that already ran, so it is not a `BuildError`. Each
+/// variant names the table and both counts, which is what a caller logging a rollback needs.
+@derive(Eq, Show)
+pub enum BoundsError {
+    /// Fewer rows changed than the statement required. Nothing matched, or the predicate stopped
+    /// reaching what the caller counted.
+    Below { table: str, at_least: u64, affected: u64 }
+    /// More rows changed than the statement allowed. The predicate was wider than the caller thought.
+    Above { table: str, at_most: u64, affected: u64 }
+    /// The bound required more rows than it allowed, so no count could satisfy it.
+    Unsatisfiable { table: str, at_least: u64, at_most: u64 }
+}
+
+/// A rendered write and the row counts it accepts, carried together.
+///
+/// The pair exists so the count a driver reports has something to be checked against at the same call
+/// site that sent the statement. A `Query` on its own can be run and forgotten about; this cannot be
+/// committed past `verify`.
+@derive(Eq, Show)
+pub struct Bounded {
+    /// The statement to run.
+    pub query: Query
+    /// The target table, for the error a refused count carries.
+    pub table: str
+    /// The accepted counts.
+    pub bounds: RowBounds
+}
+
+/// Declare how many rows this update may change.
+pub fn Update.expect_rows(move u: Update, b: RowBounds) -> Update {
+    u.bounds = b
+    u
+}
+
+/// Declare how many rows this delete may remove.
+pub fn Delete.expect_rows(move d: Delete, b: RowBounds) -> Delete {
+    d.bounds = b
+    d
+}
+
+/// Render an update that has to name its rows and stay inside its count.
+pub fn Update.build_bounded(u: Update, d: Dialect) -> Bounded fails { BuildError } {
+    u.build_bounded_upto(d, d.params_limit())?
+}
+
+/// Bounded update under an explicit bind ceiling.
+///
+/// The scope rule of `build_strict` runs first, so a bound never stands in for a filter: it limits how
+/// many rows a statement may change, not which ones it addresses.
+pub fn Update.build_bounded_upto(u: Update, d: Dialect, limit: u64) -> Bounded fails { BuildError } {
+    check_scope(u.filters, u.all_rows, u.table)?
+    Bounded {
+        query: u.build_upto(d, limit)?
+        table: u.table.qualified_name()
+        bounds: u.bounds
+    }
+}
+
+/// Render a delete that has to name its rows and stay inside its count.
+pub fn Delete.build_bounded(dl: Delete, d: Dialect) -> Bounded fails { BuildError } {
+    dl.build_bounded_upto(d, d.params_limit())?
+}
+
+/// Bounded delete under an explicit bind ceiling.
+pub fn Delete.build_bounded_upto(dl: Delete, d: Dialect, limit: u64) -> Bounded fails { BuildError } {
+    check_scope(dl.filters, dl.all_rows, dl.table)?
+    Bounded {
+        query: dl.build_upto(d, limit)?
+        table: dl.table.qualified_name()
+        bounds: dl.bounds
+    }
+}
+
+/// Check the affected-row count a driver reported, before the caller commits.
+///
+/// On success the count is returned, so a caller that logs what it wrote chains straight off the check.
+pub fn Bounded.verify(b: Bounded, affected: u64) -> u64 fails { BoundsError } {
+    b.bounds.check(b.table, affected)?
+    affected
+}
+
+/// Check a count against a bound for a named table.
+///
+/// For a caller that already holds a `RowBounds` and a count, with no `Bounded` to unwrap.
+pub fn RowBounds.check(b: RowBounds, table: str, affected: u64) -> u64 fails { BoundsError } {
+    if !b.is_satisfiable() {
+        fail .Unsatisfiable { table: table.clone(), at_least: b.at_least, at_most: b.at_most ?? 0 }
+    }
+    if affected < b.at_least {
+        fail .Below { table: table.clone(), at_least: b.at_least, affected }
+    }
+    if b.at_most is .Some(hi) {
+        if affected > hi {
+            fail .Above { table: table.clone(), at_most: hi, affected }
+        }
+    }
+    affected
+}

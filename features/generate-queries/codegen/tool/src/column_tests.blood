@@ -1,0 +1,294 @@
+namespace bf_gen
+
+// Tests for the column module and for the schema keys that type it. The generator is the only place that
+// knows which column a table names as its identity, so that is what these pin down: which keys earn a
+// wrapper, which stay scalars, and what is refused instead of emitted.
+
+/// Four tables shaped like a real blog: an integer and a bigint primary key, a composite key, a foreign
+/// key to a primary key, a foreign key to a unique column, and a foreign key to a table this group lacks.
+priv fn key_doc() -> str {
+    r#"{"version":1,"tables":[
+    {"name":"users","columns":[{"name":"id","type":"bigint","nullable":false},{"name":"email","type":"text","nullable":false}],
+     "primaryKey":{"name":"users_pkey","columns":["id"]}},
+    {"name":"posts","columns":[{"name":"id","type":"bigint","nullable":false},{"name":"author_id","type":"bigint","nullable":false},
+     {"name":"editor_id","type":"bigint","nullable":true},{"name":"title","type":"text","nullable":false},
+     {"name":"updater","type":"text","nullable":true}],
+     "primaryKey":{"name":"posts_pkey","columns":["id"]},
+     "foreignKeys":[{"name":"posts_author","columns":["author_id"],"referencedTable":"users","referencedColumns":["id"]},
+     {"name":"posts_editor","columns":["editor_id"],"referencedTable":"users","referencedColumns":["id"]},
+     {"name":"posts_updater","columns":["updater"],"referencedTable":"users","referencedColumns":["email"]},
+     {"name":"posts_ghost","columns":["title"],"referencedTable":"ghosts","referencedColumns":["id"]}]},
+    {"name":"tags","columns":[{"name":"id","type":"integer","nullable":false},{"name":"label","type":"text","nullable":false}],
+     "primaryKey":{"name":"tags_pkey","columns":["id"]}},
+    {"name":"post_tags","columns":[{"name":"post_id","type":"bigint","nullable":false},{"name":"tag_id","type":"integer","nullable":false},
+     {"name":"weight","type":"double_precision","nullable":false}],
+     "primaryKey":{"name":"post_tags_pkey","columns":["post_id","tag_id"]},
+     "foreignKeys":[{"name":"pt_post","columns":["post_id"],"referencedTable":"posts","referencedColumns":["id"]},
+     {"name":"pt_tag","columns":["tag_id"],"referencedTable":"tags","referencedColumns":["id"]}]}]}"#
+}
+
+priv fn parsed(text: str, path: str, mut diags: Diagnostics) -> Input fails { std.json.Bad } {
+    Input { source: Source { path: path.clone() }, root: std.json.Value.parse(text)? }
+}
+
+test "importing a canonical document keeps both keys as the columns they name" {
+    let diags = Diagnostics {}
+    let tables = read_tables(parsed(key_doc(), "keys.json", mut diags)?, mut diags)
+    assert diags.errors == 0
+    assert tables[0].primary_key == ["id"]
+    assert tables[3].primary_key == ["post_id", "tag_id"]
+    assert tables[1].foreign_keys.len() == 4
+    let author = tables[1].foreign_keys[0]
+    assert author.columns == ["author_id"]
+    assert author.ref_table == "users"
+    assert author.ref_columns == ["id"]
+    assert tables[0].foreign_keys.is_empty()
+}
+
+test "only a single-column key earns a wrapper, and only its own columns carry it" {
+    let diags = Diagnostics {}
+    let tables = read_tables(parsed(key_doc(), "keys.json", mut diags)?, mut diags)
+    let owned = identities(tables)
+    // A composite key has no single value to wrap, so `post_tags` names no type of its own.
+    assert owned.len() == 3
+    assert owned.lookup("post_tags").is_none()
+    let users = tables[0]
+    let posts = tables[1]
+    let tags = tables[2]
+    let link = tables[3]
+    assert column_key(owned, users, users.columns[0]) == "UsersId"
+    assert column_key(owned, posts, posts.columns[0]) == "PostsId"
+    // Both sides of the relation carry `UsersId`, nullable or not: nullability belongs to the reference.
+    assert column_key(owned, posts, posts.columns[1]) == "UsersId"
+    assert column_key(owned, posts, posts.columns[2]) == "UsersId"
+    // A foreign key to a unique column, and one to a table this group does not declare, are both ordinary
+    // text and bigint columns rather than someone else's identity.
+    assert column_key(owned, posts, posts.columns[4]) == ""
+    assert column_key(owned, posts, posts.columns[3]) == ""
+    // `integer` and `bigint` both read as `i64`, which is exactly why the wrapper is needed.
+    assert tags.columns[0].logical.blood == "i64"
+    assert column_key(owned, tags, tags.columns[0]) == "TagsId"
+    // A join table keeps the types of both keys it stores.
+    assert column_key(owned, link, link.columns[0]) == "PostsId"
+    assert column_key(owned, link, link.columns[1]) == "TagsId"
+    assert column_key(owned, link, link.columns[2]) == ""
+}
+
+test "a key the export does not describe as a key is refused, not typed away" {
+    let diags = Diagnostics {}
+    // `primaryKey` as a bare list is the shape a hand-written fixture reaches for, and the one a caller
+    // would otherwise never notice: the table would simply have no wrapper and every key column a scalar.
+    let listy = r#"{"version":1,"tables":[{"name":"notes","columns":[{"name":"id","type":"bigint","nullable":false}],"primaryKey":["id"]}]}"#
+    let listed = read_tables(parsed(listy, "listy.json", mut diags)?, mut diags)
+    assert listed[0].primary_key.is_empty()
+    assert diags.errors == 1
+    assert diags.items[0].code == "bad_key"
+    let missing = r#"{"version":1,"tables":[{"name":"a","columns":[{"name":"id","type":"bigint","nullable":false}],"primaryKey":{"name":"a_pkey","columns":[]}},{"name":"b","columns":[{"name":"id","type":"bigint","nullable":false},{"name":"a_id","type":"bigint","nullable":false}],"foreignKeys":[{"name":"b_a","columns":["a_id"],"referencedColumns":["id"]}]}]}"#
+    let more = Diagnostics {}
+    let tables = read_tables(parsed(missing, "missing.json", mut more)?, mut more)
+    assert tables[0].primary_key.is_empty()
+    assert tables[1].foreign_keys.is_empty()
+    assert more.errors == 2
+    assert more.items[0].code == "bad_key"
+    assert more.items[1].code == "bad_key"
+}
+
+test "strong ids wrap the stored shape and hand it to both render layers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/keys.json", key_doc())?
+        std.sys.write_text("/strong.json", r#"{"groups":[{"name":"keys","tables":["/keys.json"],"out":"/build/keys","columns":true,"strong_ids":true}]}"#)?
+        assert run(["generate", "--config", "/strong.json"]) == 0
+        let cols = std.sys.Fs.read_text("/build/keys/columns.blood")?
+        assert cols.contains("pub struct UsersId {\n    pub value: i64\n}")
+        assert cols.contains("pub fn UsersId.of(value: i64) -> UsersId { UsersId { value: value } }")
+        assert cols.contains("pub fn UsersId.bind(id: UsersId) -> bf_select.Bind { .I64(id.value) }")
+        assert cols.contains("impl bf_expressions.ToExpr for PostsId")
+        assert cols.contains("author_id: borm_codegen.ColumnRef<UsersId> { table: \"posts\", name: \"author_id\", nullable: false },")
+        assert cols.contains("editor_id: borm_codegen.ColumnRef<UsersId> { table: \"posts\", name: \"editor_id\", nullable: true },")
+        assert cols.contains("updater: borm_codegen.ColumnRef<str> { table: \"posts\", name: \"updater\", nullable: true },")
+        assert cols.contains("weight: borm_codegen.ColumnRef<f64> { table: \"post_tags\", name: \"weight\", nullable: false },")
+        assert !cols.contains("pub struct PostTagsId")
+        assert run(["generate", "--config", "/strong.json", "--check"]) == 0
+        assert run(["generate", "--config", "/strong.json", "--print", "columns"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("pub const post_tags: PostTagsColumns")
+        // The model carries the same wrapper as the column, so a decoded row hands its key straight to a
+        // typed comparison instead of a plain integer that could belong to any table.
+        let models = std.sys.Fs.read_text("/build/keys/models.blood")?
+        assert models.contains("pub id: UsersId")
+        assert models.contains("pub author_id: UsersId")
+        assert models.contains("pub editor_id: Option<UsersId>")
+        assert models.contains("pub post_id: PostsId")
+        // A key to a unique column is not an identity, and a scalar column keeps its scalar.
+        assert models.contains("pub updater: Option<str>")
+        assert models.contains("pub weight: f64")
+    }
+}
+
+test "columns alone keeps every key scalar, and strong ids implies the module" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/keys.json", key_doc())?
+        std.sys.write_text("/plain.json", r#"{"groups":[{"name":"plain","tables":["/keys.json"],"out":"/build/plain","columns":true}]}"#)?
+        assert run(["generate", "--config", "/plain.json"]) == 0
+        let cols = std.sys.Fs.read_text("/build/plain/columns.blood")?
+        assert cols.contains("id: borm_codegen.ColumnRef<i64> { table: \"users\", name: \"id\", nullable: false },")
+        assert cols.contains("author_id: borm_codegen.ColumnRef<i64> { table: \"posts\", name: \"author_id\", nullable: false },")
+        assert !cols.contains("pub struct UsersId")
+        assert !cols.contains("bf_expressions.ToExpr")
+        // Off means off: the models of the same schema keep the plain scalars they always had.
+        assert std.sys.Fs.read_text("/build/plain/models.blood")?.contains("pub author_id: i64")
+
+        std.sys.write_text("/implied.json", r#"{"groups":[{"name":"implied","tables":["/keys.json"],"out":"/build/implied","strong_ids":true}]}"#)?
+        assert run(["generate", "--config", "/implied.json"]) == 0
+        assert std.sys.Fs.read_text("/build/implied/columns.blood")?.contains("pub struct TagsId")
+        assert std.sys.Fs.read_text("/build/implied/models.blood")?.contains("pub id: TagsId")
+
+        std.sys.write_text("/off.json", r#"{"groups":[{"name":"off","tables":["/keys.json"],"out":"/build/off"}]}"#)?
+        assert run(["generate", "--config", "/off.json"]) == 0
+        assert !(std.sys.Fs.exists("/build/off/columns.blood")?)
+    }
+}
+
+/// Three slots that look alike and are not: a key column pinned by one `=`, the same key reached with an
+/// ordering comparison, and a column that is nobody's identity. The ordering comparison carries the key too
+/// now — what a binder has to know is which column the argument is read against, not whether the statement
+/// selects one row.
+priv fn key_query_doc() -> str {
+    r#"[
+    {"name":"user_by_id","sql":"SELECT id, email FROM users WHERE id = $1","params":[{"name":"id","type":"bigint"}],"columns":[]},
+    {"name":"drafts","sql":"SELECT id, editor_id FROM posts WHERE author_id >= $1","params":[{"name":"author","type":"bigint"}],"columns":[]},
+    {"name":"by_email","sql":"SELECT id FROM users WHERE email = $1","params":[{"name":"email","type":"text"}],"columns":[]}
+]"#
+}
+
+test "a key pinned by one equality types the binder, the row and the read" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/keys.json", key_doc())?
+        std.sys.write_text("/keys.queries.json", key_query_doc())?
+        std.sys.write_text("/q.json", r#"{"groups":[{"name":"q","tables":["/keys.json"],"queries":["/keys.queries.json"],"out":"/build/q","columns":true,"strong_ids":true}]}"#)?
+        assert run(["generate", "--config", "/q.json"]) == 0
+        let text = std.sys.Fs.read_text("/build/q/q_user_by_id.blood")?
+        assert text.contains("pub fn bind_user_by_id(mut out: borm_codegen.Params, id: UsersId) {")
+        assert text.contains("out.push_i64(UsersId.raw(id))")
+        assert text.contains("pub id: UsersId")
+        assert text.contains("id: UsersId.of(row.i64_at(0, \"id\")?),")
+        // Metadata keeps the stored shape: a wrapper is a build-time name for one column, not a type the
+        // server can answer with.
+        assert text.contains("name: \"id\", slot: 0, logical: borm_codegen.LogicalType.BigInt")
+        let drafts = std.sys.Fs.read_text("/build/q/q_drafts.blood")?
+        assert drafts.contains("pub fn bind_drafts(mut out: borm_codegen.Params, author: UsersId) {")
+        assert drafts.contains("out.push_i64(UsersId.raw(author))")
+        assert drafts.contains("pub id: PostsId")
+        assert drafts.contains("pub editor_id: Option<UsersId>")
+        assert drafts.contains("editor_id: match row.opt_i64_at(1, \"editor_id\")? { .Some(v) => .Some(UsersId.of(v)), .None => .None },")
+        // A column nobody claims as an identity is untouched, key module or not.
+        let email = std.sys.Fs.read_text("/build/q/q_by_email.blood")?
+        assert email.contains("pub fn bind_by_email(mut out: borm_codegen.Params, move email: str) {")
+        assert email.contains("out.push_text(move email)")
+
+        // The same query file without the opt-in emits the scalar binder and row it always did.
+        std.sys.write_text("/q.off.json", r#"{"groups":[{"name":"qoff","tables":["/keys.json"],"queries":["/keys.queries.json"],"out":"/build/qoff","columns":true}]}"#)?
+        assert run(["generate", "--config", "/q.off.json"]) == 0
+        let plain = std.sys.Fs.read_text("/build/qoff/q_user_by_id.blood")?
+        assert plain.contains("pub fn bind_user_by_id(mut out: borm_codegen.Params, id: i64) {")
+        assert plain.contains("out.push_i64(id)")
+        assert plain.contains("pub id: i64")
+        assert !plain.contains("UsersId")
+        assert run(["generate", "--config", "/q.json", "--check"]) == 0
+    }
+}
+
+test "a parameter declared as a type the filtered key does not store refuses the group" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/keys.json", key_doc())?
+        std.sys.write_text("/bad.queries.json", r#"[{"name":"user_by_id","sql":"SELECT id FROM users WHERE id = $1","params":[{"name":"id","type":"text"}],"columns":[]}]"#)?
+        std.sys.write_text("/bad.json", r#"{"groups":[{"name":"bad","tables":["/keys.json"],"queries":["/bad.queries.json"],"out":"/build/bad","columns":true,"strong_ids":true}]}"#)?
+        assert run(["generate", "--config", "/bad.json"]) == 1
+        let noise = std.sys.Stdio.Capture.stderr_text()?
+        assert noise.contains("strong_param_type_mismatch")
+        assert noise.contains("query 'user_by_id'")
+        // Nothing is written for a refused group, so a binder nobody type-checked cannot survive it.
+        assert !(std.sys.Fs.exists("/build/bad/q_user_by_id.blood")?)
+        assert !(std.sys.Fs.exists("/build/bad/models.blood")?)
+    }
+}
+
+test "a name neither render layer quotes is refused before the module is written" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/odd.json", r#"{"version":1,"tables":[{"name":"orders","columns":[{"name":"id","type":"bigint","nullable":false},{"name":"order-by","type":"text","nullable":false}],"primaryKey":{"name":"orders_pkey","columns":["id"]}}]}"#)?
+        std.sys.write_text("/cfg.json", r#"{"groups":[{"name":"odd","tables":["/odd.json"],"out":"/build/odd","columns":true}]}"#)?
+        assert run(["generate", "--config", "/cfg.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unquotable_name")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("orders.order-by")
+        assert !(std.sys.Fs.exists("/build/odd/columns.blood")?)
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.write_text("/badtable.json", r#"{"version":1,"tables":[{"name":"order items","columns":[{"name":"id","type":"bigint","nullable":false}]}]}"#)?
+        std.sys.write_text("/cfg2.json", r#"{"groups":[{"name":"bad","tables":["/badtable.json"],"out":"/build/bad","columns":true}]}"#)?
+        assert run(["generate", "--config", "/cfg2.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("group 'bad': table 'order items'")
+        // Without the module the same schema is fine: the name only has to survive a quoted identifier.
+        std.sys.write_text("/cfg3.json", r#"{"groups":[{"name":"off2","tables":["/badtable.json"],"out":"/build/off2","write_models":true}]}"#)?
+        assert run(["generate", "--config", "/cfg3.json"]) == 0
+    }
+}
+
+test "a key type is claimed, so a table named after one collides instead of shadowing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        // `users_id` would model as `UsersId`, which is also what `users`' primary key is called.
+        std.sys.write_text("/clash.json", r#"{"version":1,"tables":[{"name":"users","columns":[{"name":"id","type":"bigint","nullable":false}],"primaryKey":{"name":"users_pkey","columns":["id"]}},{"name":"users_id","columns":[{"name":"id","type":"bigint","nullable":false}]}]}"#)?
+        std.sys.write_text("/clash.cfg.json", r#"{"groups":[{"name":"clash","tables":["/clash.json"],"out":"/build/clash","strong_ids":true}]}"#)?
+        assert run(["generate", "--config", "/clash.cfg.json"]) == 1
+        let noise = std.sys.Stdio.Capture.stderr_text()?
+        assert noise.contains("name_collision")
+        assert noise.contains("declare 'UsersId'")
+        assert !(std.sys.Fs.exists("/build/clash/columns.blood")?)
+        // The same pair is fine while the key types are not emitted.
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.write_text("/clash.off.json", r#"{"groups":[{"name":"clash","tables":["/clash.json"],"out":"/build/clash2"}]}"#)?
+        assert run(["generate", "--config", "/clash.off.json"]) == 0
+        assert !(std.sys.Stdio.Capture.stderr_text()?.contains("name_collision"))
+    }
+}
+
+test "a str or byte key clones instead of moving out of a borrow" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/slug.json", r#"{"version":1,"tables":[{"name":"notes","columns":[{"name":"slug","type":"varchar(64)","nullable":false},{"name":"body","type":"text","nullable":true}],"primaryKey":{"name":"notes_pkey","columns":["slug"]}}]}"#)?
+        std.sys.write_text("/slug.cfg.json", r#"{"groups":[{"name":"slug","tables":["/slug.json"],"out":"/build/slug","strong_ids":true}]}"#)?
+        assert run(["generate", "--config", "/slug.cfg.json"]) == 0
+        let cols = std.sys.Fs.read_text("/build/slug/columns.blood")?
+        assert cols.contains("@derive(Eq, Ord, Show)\npub struct NotesId {\n    pub value: str\n}")
+        assert cols.contains("pub fn NotesId.of(value: str) -> NotesId { NotesId { value: value.clone() } }")
+        assert cols.contains("pub fn NotesId.raw(id: NotesId) -> str { id.value.clone() }")
+        assert cols.contains("pub fn NotesId.bind(id: NotesId) -> bf_select.Bind { .Text(id.value.clone()) }")
+        assert cols.contains("fn to_expr(x: NotesId) -> bf_expressions.Expr { bf_expressions.bind(x.value.clone()) }")
+    }
+}
+test "both new refusals carry a documented remedy" {
+    let all = remedies()
+    // A refusal that ships without a remedy is a refusal nobody can act on.
+    let key = all.get("bad_key") ?? ""
+    assert key.contains("referencedTable")
+    let quote = all.get("unquotable_name") ?? ""
+    assert quote.contains("quoted as an identifier")
+    assert all.contains("name_collision")
+}
+
+test "all uses of a numbered key agree or the binder stays scalar or fails" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/keys.json", key_doc())?
+        std.sys.write_text("/q.json", r#"{"groups":[{"name":"q","tables":["/keys.json"],"queries":["/filters.json"],"out":"/build/q","strong_ids":true}]}"#)?
+        std.sys.write_text("/filters.json", r#"[
+          {"name":"bounds","sql":"SELECT p.id FROM posts p WHERE $1 <= p.author_id AND p.editor_id BETWEEN $2 AND $3","params":[{"name":"a","type":"bigint"},{"name":"b","type":"bigint"},{"name":"c","type":"bigint"}],"columns":[]},
+          {"name":"offset_value","sql":"SELECT id FROM posts WHERE id = $1 OR author_id = $1 + 1","params":[{"name":"n","type":"bigint"}],"columns":[]}
+        ]"#)?
+        assert run(["generate", "--config", "/q.json"]) == 0
+        let bounds = std.sys.Fs.read_text("/build/q/q_bounds.blood")?
+        assert bounds.contains("a: UsersId, b: UsersId, c: UsersId")
+        let offset = std.sys.Fs.read_text("/build/q/q_offset_value.blood")?
+        assert offset.contains("n: i64)")
+        std.sys.write_text("/filters.json", r#"[{"name":"collision","sql":"SELECT id FROM posts WHERE id = $1 OR author_id = $1","params":[{"name":"n","type":"bigint"}],"columns":[]}]"#)?
+        assert run(["generate", "--config", "/q.json"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("conflicting_key_filter")
+        assert !(std.sys.Fs.exists("/build/q/q_collision.blood")?)
+    }
+}

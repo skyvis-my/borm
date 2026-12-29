@@ -6,11 +6,12 @@ recent SQLite client with JSON functions, a PostgreSQL client compatible with th
 MySQL 8 client.
 
 ```blood
-let applied = bf_migrate.run("apply", "sqlite", "app.db", "migrations", "{}")?
-let report = bf_migrate.run("status", "sqlite", "app.db", "migrations", "{}")?
+let target = bf_migrate.Target.from("sqlite", "app.db")?
+let applied = bf_migrate.run("apply", target, "migrations", "{}")?
+let report = bf_migrate.run("status", target, "migrations", "{}")?
 ```
 
-`run` needs `std.sys.Fs`, `std.sys.Process`, `std.sys.Env` and `std.sys.Clock`. It accepts a
+`run` needs `std.sys.Fs`, `std.sys.Process` and `std.sys.Clock`. It accepts a
 SQLite path or URI, a PostgreSQL connection URL with the `postgres` or `postgresql` dialect, or a
 MySQL URL with the `mysql` dialect. Options and reports are JSON. Match on `bf_migrate.Error` to
 handle a particular failure, and use `bf_migrate.message(error)` for its diagnostic.
@@ -21,6 +22,17 @@ handle a particular failure, and use `bf_migrate.message(error)` for its diagnos
 | `status` | Reports the database identity, history, pending files, drift, out-of-order files, and recovery state. It leaves a missing SQLite database and history table uncreated. |
 | `baseline` | Records real checksums for an existing schema without running SQL. The optional `target` is an inclusive migration id. Returns `baselined`, `already`, `pending`, and `target`. |
 | `recover` | Takes an `action` of `retry`, `mark_applied`, or `rechecksum` and an optional `migration_id`. Returns the ids it resolved. |
+
+`Target.from` normalizes `postgresql` to `postgres`, the spelling returned by status.
+The CLI uses SQLite for local D1 replay. Native targets do not execute remote D1 operations.
+
+Only `lock_timeout` is shared by all operations. Unknown or misplaced keys fail
+before database access. In particular, `target` limits baseline only. Apply runs
+all pending migrations and rejects `target`, `migration_id` and `action`.
+
+Status includes `recovery` entries with `migration_id`, `action` and `reason`
+(under `recovery.choices` in CLI JSON). Inspect committed changes before choosing
+an action. Recovery edits history and cannot undo SQL.
 
 Apply options are `transactional`, `timeout`, `lock_timeout`, `allow_drift`,
 `allow_out_of_order`, and `max_passes`. Timeouts are seconds in options JSON. The default

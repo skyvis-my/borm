@@ -54,11 +54,22 @@ db "INSERT INTO view_replay.accounts(email) VALUES ('Buyer')"
 [[ $(db 'SELECT email FROM view_replay.account_names') == Buyer ]]
 db 'DROP VIEW account_names'
 echo 'CREATE TABLE partial_work (id INT); INSERT INTO missing_table VALUES (1);' >"$root/migrations/0002_partial.sql"
-if cli migrate >"$root/error"; then exit 1; fi
+if cli migrate >"$root/partial"; then exit 1; fi
+# The apply-failure guidance has to name a command the recovery parser accepts: --yes is required
+# before history changes, and every action it offers is one the migration runner recognises.
+jq -e '.hint | contains("borm recover --migration-id ID --action retry --yes")' "$root/partial" >/dev/null
+jq -e '.partial.recovery==["retry","mark_applied"] and .partial.recovery==[.recovery.choices[].action]' "$root/partial" >/dev/null
+jq -e '.execution.notes | any(contains("--yes"))' "$root/partial" >/dev/null
 [[ $(db "SELECT status FROM _borm_migrations WHERE migration_id='0002_partial'") == failed ]]
 if cli migrate >"$root/error"; then exit 1; fi
 grep -qi recover "$root/error"
 cli status | jq -e '.recovery.needsRecovery' >/dev/null
+./build/borm --config "$root/borm.json" status >"$root/guide"
+grep -q 'borm recover --migration-id ID --action ACTION --yes' "$root/guide"
+grep -q 'refuses to run without --yes' "$root/guide"
+[[ $(db "SELECT attempts FROM _borm_migrations WHERE migration_id='0002_partial'") == 1 ]]
+if cli recover --migration-id 0002_partial --action retry >"$root/unconfirmed"; then exit 1; fi
+jq -e '.exitCode==5 and (.hint | contains("--yes"))' "$root/unconfirmed" >/dev/null
 [[ $(db "SELECT attempts FROM _borm_migrations WHERE migration_id='0002_partial'") == 1 ]]
 cli recover --migration-id 0002_partial --action retry --yes >/dev/null
 echo 'ALTER TABLE partial_work ADD COLUMN note TEXT;' >"$root/migrations/0002_partial.sql"
@@ -118,3 +129,22 @@ echo 'CREATE TABLE history_late (id INT);' >"$root/fallback/0002_history.sql"
 fbcli migrate | jq -e '.result.count == 1' >/dev/null
 echo "MySQL failure history fallback passed"
 echo "MySQL migration, recovery, baseline, catalog and replay passed"
+
+# Let status and apply connect, then fail the refresh after partial DDL.
+db 'CREATE DATABASE status_refresh'
+tmp="$root/status_refresh"
+mkdir "$tmp"
+export REAL_MYSQL=$(command -v mysql) CALLS="$tmp/count"
+mkdir "$tmp/migrations"
+echo '{"db":"mysql://root@localhost/status_refresh"}' >"$tmp/borm.json"
+echo 'CREATE TABLE partial_example (id INT); INSERT INTO absent VALUES (1);' >"$tmp/migrations/0001_partial.sql"
+cat >"$tmp/mysql" <<'EOF'
+#!/bin/sh
+echo call >>"$CALLS"
+if [ "$(wc -l <"$CALLS")" -ge 3 ]; then exit 1; fi
+exec "$REAL_MYSQL" "$@"
+EOF
+chmod +x "$tmp/mysql"
+if PATH="$tmp:$PATH" ./build/borm --config "$tmp/borm.json" --json migrate >"$tmp/result"; then exit 1; fi
+jq -e '.statusError != null and .recovery == null and .partial == null and (.hint|contains("borm status"))' "$tmp/result" >/dev/null
+echo "MySQL unavailable recovery status passed"

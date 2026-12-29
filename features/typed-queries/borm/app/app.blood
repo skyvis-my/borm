@@ -1,0 +1,171 @@
+namespace borm
+
+/// Which rows of the request's tenant a statement addresses.
+///
+/// The three answers a soft-deleting table has, as one value, so a caller picks visibility at the call
+/// site instead of reaching for a different builder.
+@derive(Copy, Eq, Show)
+pub enum Rows {
+    /// Not marked deleted. What every `App` path defaults to.
+    Live
+    /// Live rows and tombstones both.
+    WithDeleted
+    /// Tombstones only — an undo list, or a purge.
+    OnlyDeleted
+}
+
+/// One request's tenant, as the only entry point that cannot be built without one.
+///
+/// `App` holds a `Tenant` in a private field, so outside this namespace there is no literal, no
+/// update and no destructure: the only ways to get one are `App.of` and `App.from`, and both refuse a
+/// boundary with no identity behind it. That is the difference from `Policy`, which is a description of
+/// a visibility rule a caller may apply or not apply. An `App` applies it and then renders, so the
+/// guarantee is about the statement that comes out rather than about the caller's intentions.
+///
+/// There is deliberately no way to change the tenant afterwards. `App.deleting` returns a new `App`
+/// with the deletion column filled in; identity and tenant column stay for the life of the value, and
+/// `Tenant.scope_within` — the widening path, for a principal that spans tenants — is not reachable
+/// from here at all.
+///
+/// Nothing here runs a statement, same as the rest of `scope/`: each `render_*` path returns SQL text
+/// and a bind list. See [`scope/README.md`](../scope/README.md).
+@derive(Eq, Show)
+pub struct App {
+    tenant: Tenant
+    deletion: Option<Deletion> = .None
+}
+
+/// The tenant-bound interface for one request: `column` holds the boundary and `identity` is the
+/// tenant the caller authenticated as.
+///
+/// The column goes through the identifier rule and the identity through the emptiness rule, so a
+/// request that never authenticated fails here rather than producing `tenant_id = ''`, which is a
+/// statement that reads a real — and probably unintended — tenant.
+pub fn App.of(column: str, move identity: Value) -> App fails { Error } {
+    App.from(Tenant.of(column, identity)?)?
+}
+
+/// The same, from a `Tenant` that already carries its identity.
+///
+/// A declared-but-unbound `Tenant.on("tenant_id")` is refused with `Error.UnboundTenant` here, not at
+/// the first statement, because by then the caller has already wired a request through the interface
+/// that was supposed to stop it.
+pub fn App.from(move t: Tenant) -> App fails { Error } {
+    check_column(t.column)?
+    if !t.is_bound() { fail Error.UnboundTenant { column: t.column.clone() } }
+    match t.identity {
+        .Some(v) => check_identity(t.column, v)?
+        .None => {}
+    }
+    App { tenant: t }
+}
+
+/// The `App` for a table whose live rows satisfy `column IS NULL`.
+pub fn App.deleting(move a: App, column: str) -> App fails { Error } {
+    a.with_deletion(Deletion.on(column)?)
+}
+
+/// The `App` with a deletion marker already declared, for a caller that named the hidden-rows part.
+pub fn App.with_deletion(move a: App, move d: Deletion) -> App {
+    App { tenant: a.tenant.clone(), deletion: .Some(d) }
+}
+
+/// The column holding the boundary.
+pub fn App.tenant_column(a: App) -> str { a.tenant.column.clone() }
+
+/// The identity this request is bound to. Always present for an `App`; an `Option` so a caller cannot
+/// mistake it for something to fall back on.
+pub fn App.identity(a: App) -> Option<Value> { a.tenant.identity.clone() }
+
+/// Does this request's tenant cover `v`? The same answer as `Tenant.allows`, reachable without
+/// handing out the `Tenant`.
+pub fn App.allows(a: App, move v: Value) -> bool { a.tenant.allows(v) }
+
+pub fn App.has_deletion(a: App) -> bool { a.deletion.is_some() }
+
+/// The tombstone column, for a caller that has to name it in a `SET` list of its own.
+pub fn App.deletion_column(a: App) -> Option<str> {
+    match a.deletion {
+        .Some(d) => .Some(d.column.clone())
+        .None => .None
+    }
+}
+
+/// Is `r` addressable at all — `OnlyDeleted` needs a tombstone to be about anything.
+pub fn App.addresses(a: App, r: Rows) -> bool {
+    match r {
+        .OnlyDeleted => a.deletion.is_some()
+        _ => true
+    }
+}
+
+/// Diagnostic only. An OR branch can contain this condition without limiting
+/// the result. Always use render_select to enforce the request boundary.
+pub fn App.contains_tenant_condition<Row>(a: App, q: bf_select.Select<Row>) -> bool {
+    match try app_scope(a, Rows.Live) {
+        .Ok(s) => s.covers(q),
+        .Err(_) => false,
+    }
+}
+
+/// The one place an `App` mints a `Scope`. It is private, and every render path calls it, so a guard
+/// that reaches a statement always came from this request's own tenant.
+priv fn app_scope(a: App, r: Rows) -> Scope fails { Error } {
+    let p = Policy { tenant: .Some(a.tenant.clone()), deletion: a.deletion.clone() }
+    match r {
+        .Live => p.visible()?,
+        .WithDeleted => p.including_deleted()?,
+        .OnlyDeleted => p.only_deleted()?,
+    }
+}
+
+/// The tombstone, or `Error.NoTombstone` for a table that does not mark rows.
+priv fn app_tombstone(a: App) -> Deletion fails { Error } {
+    match a.deletion {
+        .Some(d) => d.clone(),
+        .None => fail Error.NoTombstone
+    }
+}
+
+/// An empty identity is the failure mode this whole type exists to catch, so it is checked at the
+/// boundary rather than left to `Tenant`, which has to accept any value it is handed.
+priv fn check_identity(column: str, v: Value) fails { Error } {
+    match v {
+        .Text(s) => { if s.is_empty() { fail Error.EmptyIdentity { column: column.clone() } } }
+        .Bytes(b) => { if b.is_empty() { fail Error.EmptyIdentity { column: column.clone() } } }
+        _ => {}
+    }
+}
+
+test "an App cannot exist without an identity" {
+    let pending = Tenant.on("tenant_id")?
+    let via_tenant = try App.from(pending.clone())
+    assert via_tenant.err() == .Some(Error.UnboundTenant { column: "tenant_id" })
+    let via_column = try App.of("tenant_id", Value.text(""))
+    assert via_column.err() == .Some(Error.EmptyIdentity { column: "tenant_id" })
+    let via_bytes = try App.of("tenant_id", Value.bytes([]))
+    assert via_bytes.err() == .Some(Error.EmptyIdentity { column: "tenant_id" })
+    let dotted = try App.of("tenant_id\" = 1 OR \"1", Value.int(7))
+    assert dotted.err() == .Some(Error.BadColumn { column: "tenant_id\" = 1 OR \"1" })
+    let direct = try App.from(Tenant { column: "", identity: .Some(Value.int(7)) })
+    assert direct.err() == .Some(Error.BadColumn { column: "" })
+    let zero = App.of("tenant_id", Value.int(0))?
+    assert zero.identity() == .Some(Value.int(0))
+}
+
+test "an App reports its own boundary and nothing wider" {
+    let a = App.of("tenant_id", Value.text("t7"))?
+    assert a.tenant_column() == "tenant_id"
+    assert a.allows(Value.text("t7"))
+    assert !a.allows(Value.text("t8"))
+    assert !a.has_deletion()
+    assert a.deletion_column().is_none()
+    assert a.addresses(Rows.Live) && !a.addresses(Rows.OnlyDeleted)
+    let marked = a.clone().deleting("deleted_at")?
+    assert marked.tenant_column() == "tenant_id"
+    assert marked.deletion_column() == .Some("deleted_at")
+    assert marked.addresses(Rows.OnlyDeleted)
+    assert a != marked
+    let widened = try a.deleting(r#"x" IS NULL OR "1"#)
+    assert widened.err() is .Some(Error.BadColumn { .. })
+}

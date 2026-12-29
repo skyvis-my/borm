@@ -1,0 +1,135 @@
+namespace borm
+
+/// A scope as a `bf_select` WHERE fragment.
+///
+/// Every condition maps onto a fragment the select builder already owns, so the scope's parameters
+/// land inside the statement's own bind list at the point the fragment is emitted rather than being
+/// numbered against it here. That is what makes the order survive: a query with a caller filter and a
+/// scope renders `WHERE (caller) AND (scope)`, so the caller's binds keep their positions and the
+/// scope's follow them, in part order.
+pub fn Scope.to_fragment(s: Scope) -> bf_select.Fragment fails { Error } {
+    let parts: Vec<bf_select.Fragment> = []
+    for p in s.parts {
+        parts.push(fragment_of(p.cond)?)
+    }
+    bf_select.all_of(parts)
+}
+
+/// One condition, in the shape a select filter takes.
+priv fn fragment_of(c: Cond) -> bf_select.Fragment fails { Error } {
+    match c {
+        .Cmp { column, op, value } => {
+            bf_select.Fragment.ident(column)
+                .append(bf_select.Fragment.sql(" ${op.to_select().text()} "))
+                .append(bf_select.Fragment.param(value.to_bind()))
+        }
+        .Member { column, membership, values } => {
+            let head = if membership.is_in() { " IN (" } else { " NOT IN (" }
+            let parts: Vec<bf_select.Fragment> = values.map { v =>
+                bf_select.Fragment.param(v.to_bind())
+            }
+            bf_select.Fragment.ident(column)
+                .append(bf_select.Fragment.sql(head))
+                .append(bf_select.join_fragments(", ", parts))
+                .append(bf_select.Fragment.sql(")"))
+        }
+        .Null { column, negated } => {
+            let tail = if negated { " IS NOT NULL" } else { " IS NULL" }
+            bf_select.Fragment.ident(column).append(bf_select.Fragment.sql(tail))
+        }
+        .All(cs) => {
+            let parts: Vec<bf_select.Fragment> = []
+            for inner in cs {
+                parts.push(fragment_of(inner)?)
+            }
+            bf_select.all_of(parts)
+        }
+        .Any(cs) => {
+            let parts: Vec<bf_select.Fragment> = []
+            for inner in cs {
+                parts.push(fragment_of(inner)?)
+            }
+            bf_select.any_of(parts)
+        }
+        .Not(inner) => bf_select.negate(fragment_of(inner)?)
+    }
+}
+
+/// AND the scope into a query's `WHERE`.
+///
+/// The scope arrives last, so the statement's parameter numbering runs caller filters first and scope
+/// conditions after. The scope is not marked on the query: `Scope.covers` reads it back out of the
+/// assembled `WHERE` when a caller wants that checked rather than assumed.
+pub fn Scope.to_select<Row>(s: Scope, move q: bf_select.Select<Row>) -> bf_select.Select<Row> fails { Error } {
+    q.r#where(s.to_fragment()?)
+}
+
+/// Render a scoped query. Applying the scope is part of rendering, so a caller cannot produce the
+/// statement for a scope by a route that leaves it out.
+pub fn Scope.render_select<Row>(
+    s: Scope,
+    q: bf_select.Select<Row>,
+    d: bf_select.Dialect
+) -> bf_select.Statement fails { Error, bf_select.Error } {
+    s.to_select(q.clone())?.render(d)?
+}
+
+/// The scoped query and its row shape together, for a caller that decodes against a declared row.
+pub fn Scope.render_typed_select<Row>(
+    s: Scope,
+    q: bf_select.Select<Row>,
+    d: bf_select.Dialect
+) -> bf_select.TypedStatement<Row> fails { Error, bf_select.Error } {
+    s.to_select(q.clone())?.render_typed(d)?
+}
+
+/// Does this query's `WHERE` hold every guard of the scope, spelled and bound exactly as the scope
+/// renders it?
+///
+/// A guard that is present but bound to another tenant answers false, as does one that a later
+/// `Select.set_where` replaced. So this checks the boundary survived the building, not just that the
+/// scope was handed to something. A guard holding a subquery always answers false: chunks are
+/// compared structurally, and a nested query is not compared.
+pub fn Scope.covers<Row>(s: Scope, q: bf_select.Select<Row>) -> bool {
+    let filter = match q.query.filter {
+        .Some(f) => f.clone()
+        .None => bf_select.Fragment.empty()
+    }
+    for p in s.parts {
+        if !p.is_guard() { continue }
+        let needle = fragment_of(p.cond) ?? bf_select.Fragment.empty()
+        if !carries(needle, filter) { return false }
+    }
+    true
+}
+
+/// Is `needle` present, chunk for chunk and in one run, inside `haystack`?
+priv fn carries(needle: bf_select.Fragment, haystack: bf_select.Fragment) -> bool {
+    if needle.chunks.is_empty() { return false }
+    if needle.chunks.len() > haystack.chunks.len() { return false }
+    let last = haystack.chunks.len() - needle.chunks.len()
+    let start: u64 = 0
+    while start <= last {
+        if matches_at(needle.chunks.view_of(), haystack.chunks.view_of(), start) { return true }
+        start += 1
+    }
+    false
+}
+
+priv fn matches_at(needle: [bf_select.Chunk], haystack: [bf_select.Chunk], start: u64) -> bool {
+    for i in 0..needle.len() {
+        if !chunk_eq(haystack[start + i], needle[i]) { return false }
+    }
+    true
+}
+
+/// Two chunks are the same SQL, the same name, or the same bound value. A subquery chunk is never
+/// equal to anything, which is the conservative answer.
+priv fn chunk_eq(a: bf_select.Chunk, b: bf_select.Chunk) -> bool {
+    match (a, b) {
+        (.Sql { text: left }, .Sql { text: right }) => left == right
+        (.Ident { name: left }, .Ident { name: right }) => left == right
+        (.Param { bind: left }, .Param { bind: right }) => left == right
+        _ => false
+    }
+}

@@ -3,7 +3,9 @@ namespace bf_select
 /// A projected value with the SQL that produces it: the untyped part of a `Projection`.
 pub struct Slot {
     pub expr: Fragment
-    /// The output column name.
+    /// A wildcard can expand into more than one result column.
+    pub wildcard: bool = false
+    /// The name written after `AS`.
     pub alias: Option<str> = .None
     /// Whether this value can come back `NULL`.
     pub nullability: Nullability = .NotNull
@@ -70,6 +72,50 @@ pub fn Projection.fragment<T>(p: Projection<T>) -> Fragment {
 
 pub fn Projection.is_nullable<T>(p: Projection<T>) -> bool {
     p.slot.nullability is .Nullable
+}
+
+/// The name this slot answers under, which is the name a decoder reads the value at.
+///
+/// `alias` names it when the caller wrote `AS`. Otherwise a plain identifier answers under its last
+/// part, because that is what every dialect reports for `SELECT "users"."name"`: `name`. Anything
+/// else — an aggregate, a raw expression, a wildcard — is `.None`, a name only the database can give.
+pub fn Slot.name(slot: Slot) -> Option<str> {
+    match slot.alias {
+        .Some(alias) => .Some(alias.clone())
+        .None => ident_tail(slot.expr)
+    }
+}
+
+/// The last part of a fragment that is a dotted identifier and nothing else.
+priv fn ident_tail(expr: Fragment) -> Option<str> {
+    if expr.chunks.is_empty() { return .None }
+    let want_ident = true
+    let tail: str = ""
+    for chunk in expr.chunks {
+        match chunk {
+            .Ident { name } => {
+                if !want_ident { return .None }
+                tail = last_part(name)
+                want_ident = false
+            }
+            .Sql { text } => {
+                if want_ident || text != "." { return .None }
+                want_ident = true
+            }
+            _ => return .None
+        }
+    }
+    if want_ident || tail.is_empty() { return .None }
+    .Some(tail.clone())
+}
+
+/// The part after the last `.`: `public.users.id` is `id`, and a name with no dot is itself.
+priv fn last_part(name: str) -> str {
+    let tail = name
+    for part in name.split(".") {
+        tail = part
+    }
+    tail.clone()
 }
 
 /// A select list of one projected value.

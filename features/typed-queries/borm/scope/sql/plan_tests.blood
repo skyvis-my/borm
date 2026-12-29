@@ -1,0 +1,17 @@
+namespace borm
+
+test "a graph policy reaches every joined level and rejects an unscoped child" {
+    let scope = Policy.for_tenant(Tenant.of("tenant_id", Value.text("t7"))?).deleting("deleted_at")?.visible()?
+    let schema = blog()?.with_unique_keys("authors", ["id"])?.with_unique_keys("posts", ["id"])?
+    let p = bf_relations.Plan.new(schema, "authors")?.eager(["posts"], bf_relations.Eager.all())?.with_strategy(.Joined)?
+    let q = scope.to_plan(move p)?.joined_query(.Postgres)?
+    assert q.sql.contains(r#"AND bf_1."tenant_id" = $1 AND bf_1."deleted_at" IS NULL WHERE bf_0."tenant_id" = $2 AND bf_0."deleted_at" IS NULL"#)
+    assert q.values() == [bf_relations.Value.text("t7"), bf_relations.Value.text("t7")]
+    let bad = bf_relations.Schema.new().with_table("authors", ["id", "tenant_id", "deleted_at"])?
+        .with_table("posts", ["author_id"])?
+        .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?
+    let plan = bf_relations.Plan.new(bad, "authors")?.eager(["posts"], bf_relations.Eager.all())?
+    let filters = scope.to_filters()?
+    let refused = try plan.filter_levels(filters.view_of())
+    assert refused.err().is_some()
+}

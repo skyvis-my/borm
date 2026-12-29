@@ -45,7 +45,11 @@ list means the catalog could report the entries and found none.
 Use `validate` to obtain JSON issues with `level`, `path` and `message`.
 `assert_valid` fails on errors and allows warnings such as an FK target
 outside the selected schema. `render` returns a script and
-`render_statements` returns the ordered statements. SQLite replays stored
+`render_statements` returns the ordered statements. The `dialect` tag selects
+the family, and pull, validate and render accept the same spellings: `sqlite`
+or `d1`, `postgres` or `postgresql`, or `mysql`. Pull returns the canonical
+tag, so a model whose `dialect` came from project configuration as `d1` or
+`postgresql` still validates and renders. SQLite replays stored
 CREATE statements, while PostgreSQL rebuilds tables from catalog columns
 and constraints. Give the renderer trusted schemas and provision referenced
 namespaces, extensions, custom types and custom collations before replay.

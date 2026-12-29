@@ -1,0 +1,1011 @@
+/// Query regression evidence for two recorded runs of the same harness.
+///
+/// The analyzer's `--compare` answers "did the overhead move". A reviewer needs the question before
+/// that one first: "did the query change". This command answers it in three evidence classes, each with
+/// its own verdict, so a rewritten plan and a slowdown never collapse into one number:
+///
+/// * statement counts — what a workload issues per call, both as the manifest declares it and as the
+///   records observed it. A new round trip is a regression even when it measures as free.
+/// * plan changes — statement text, bind types, decode shapes and variant layouts, each digested, so a
+///   report line says which part moved instead of pasting SQL.
+/// * paired timing — each side's arm/baseline pairs come from the same `gate_block` evidence the
+///   performance report writes, and the verdict is read off the change between the runs and its interval.
+///   The point estimate decides a pass, exactly as it does inside one run's gate, and the interval decides
+///   a fail: a change past tolerance only regresses when noise cannot explain it. Past tolerance with an
+///   interval reaching back inside the tolerance is neither, and is reported as such.
+///
+/// Nothing here runs a query. Both sides are read from `samples.jsonl` and `manifest.json`, so a later
+/// reader re-checks the evidence a run recorded instead of trusting a number copied out of it.
+namespace bf_analysis
+
+priv struct Side {
+    label: str
+    directory: str
+    manifest: std.json.Value
+    specs: Map<str, std.json.Value>
+    measured: Vec<str>
+    setup: Settings
+    required: Vec<str>
+    cells: Vec<Cell>
+    blocks: Map<(str, str), std.json.Value>
+    rates: Map<(str, str), std.json.Value>
+    unstable: u64
+    records: u64
+    failures: u64
+}
+
+priv const POOLED: str = "__all_workloads__"
+/// A different engine, host or toolchain moves the paired ratio itself, so a timing delta between two
+/// such runs describes the environment as much as the code.
+priv const CONFOUNDING: Vec<str> = ["postgres", "host", "blood"]
+priv const SCHEDULE: Vec<str> = ["seed", "rounds", "iterations", "warmup", "arm_shift", "wal_prepared", "arm_order"]
+priv const DATASET: Vec<str> = ["users", "orders_per_user", "wide_rows", "bulk_rows", "tx_statements", "pool_max_size"]
+priv const SQL_WIDTH: u64 = 160
+priv const DIGEST_WIDTH: u64 = 12
+
+/// Contract for this command. The shipped gates file names every key, so these defaults only cover a
+/// file that omits the section, and a null value disables one clause the way a null limit does.
+priv fn query_defaults() -> std.json.Value {
+    obj([("fail_on_plan_change", boolean(true)), ("require_interval", boolean(true)),
+         ("max_added_statements", uint(0)), ("max_added_round_trips", uint(0))])
+}
+
+priv fn query_contract(gates: std.json.Value) -> std.json.Value {
+    overlay(query_defaults(), get(gates, "query"))
+}
+
+priv fn fingerprint(move parts: Vec<str>) -> str {
+    let text = std.text.join(parts, "\n")
+    let hash = std.crypto.sha256(std.bytes.of_str(text))
+    let hex = std.bytes.Bytes.new()
+    for byte in hash { hex.push_hex(byte.to_u64(), 2, .Lower) }
+    let full = hex.to_str() ?? ""
+    full[0..DIGEST_WIDTH].clone()
+}
+
+priv fn short_text(text: str, cap: u64) -> str {
+    if text.len() <= cap { return text.clone() }
+    text[0..text.floor_char_boundary(cap)].clone()
+}
+
+priv fn joined(values: Vec<std.json.Value>) -> str {
+    // Preserve statement boundaries even if a statement contains commas or newlines.
+    array(values.clone()).encode()
+}
+
+priv fn pair_counts(reference: u64, current: u64) -> std.json.Value {
+    obj([("reference", uint(reference)), ("current", uint(current)),
+         ("delta", real((current.to_i64() - reference.to_i64()).to_f64(), 1.0))])
+}
+
+priv fn pair_medians(reference: f64, current: f64) -> std.json.Value {
+    obj([("reference", real(reference, 1e3)), ("current", real(current, 1e3)),
+         ("delta", real(current - reference, 1e3)),
+         ("observed", boolean(reference.is_finite() && current.is_finite()))])
+}
+
+priv fn exceeded(delta: f64, limit: f64) -> bool {
+    limit.is_finite() && delta > limit
+}
+
+/// The round-trip model the harness claims, the same rule the statement-model integrity check applies.
+priv fn trips_of(spec: std.json.Value, workload: str) -> u64 {
+    if workload == "d1_batch" { return 1u64 }
+    count(spec, "statements") + if flag(spec, "tx") { 2u64 } else { 0u64 }
+}
+
+/// Paired bootstrap for a ratio of means, which is what a rate comparison is. Each draw resamples one
+/// (round, iteration) cell and keeps both arms of that cell together, so drift a cell shares stays
+/// inside the draw instead of widening the interval.
+priv fn ratio_of_means(arm: Vec<f64>, base: Vec<f64>, level: f64, draws: u64, seed: u64) -> std.json.Value {
+    let n = arm.len()
+    if n != base.len() { return interval(std.f64.NAN, std.f64.NAN, std.f64.NAN, "ratio-of-means(length mismatch)") }
+    let point = sum(arm) / sum(base)
+    if n < 2 { return interval(point, std.f64.NAN, std.f64.NAN, "ratio-of-means(n<2)") }
+    let rng = bootstrap_rng(seed)
+    let shift: u32 = 31 - n.to_f64().log2().floor().to_u32()
+    let samples: Vec<f64> = Vec.with_capacity(draws)
+    for _ in 0..draws {
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        for _ in 0..n {
+            let index = (next_word(mut rng) >> shift).to_u64()
+            while index >= n { index = (next_word(mut rng) >> shift).to_u64() }
+            a += arm[index]
+            b += base[index]
+        }
+        samples.push(a / b)
+    }
+    samples.sort()
+    let alpha = (1.0 - level) / 2.0
+    let pct = (level * 100.0).to_u64()
+    interval(point, percentile(samples, alpha * 100.0), percentile(samples, (1.0 - alpha) * 100.0),
+             "ratio-of-means($draws draws, $pct%)")
+}
+
+priv fn side_of(label: str, directory: str, move records: Vec<Record>, manifest: std.json.Value,
+                gates: std.json.Value, opts: Options) -> Side fails { AnalysisError } {
+    let total = records.len()
+    let failed = count(manifest, "failures")
+    let arms = named(items(get(manifest, "arms")))
+    if arms.len() == 0 { fail AnalysisError { detail: "$label run records no arms" } }
+    let specs = named(items(get(manifest, "workloads")))
+    if specs.len() == 0 { fail AnalysisError { detail: "$label run records no workloads" } }
+    let measured: Vec<str> = []
+    let typed: Vec<str> = []
+    for arm in arms.keys_view() {
+        let .Some(spec) = arms.get_view(arm) else { continue }
+        if !flag(spec, "measured") { continue }
+        measured.push(arm.clone())
+        if flag(spec, "typed") { typed.push(arm.clone()) }
+    }
+    if measured.is_empty() { fail AnalysisError { detail: "$label run measured no arms" } }
+    let setup = options_for(gates, measured, opts)?
+    let .Some(primary) = metric_index(setup.primary) else {
+        fail AnalysisError { detail: "$label run: unknown primary metric '${setup.primary}'" }
+    }
+    let required = names(get(gates, "required_workloads"))
+    if required.is_empty() {
+        for name in specs.keys_view() { required.push(name.clone()) }
+        required.sort()
+    }
+    let cells = by_cells(move records)?
+    let equal = equal_work(mut cells, typed, setup.baseline)
+    let blocks = Map.new<(str, str), std.json.Value>()
+    let rates = Map.new<(str, str), std.json.Value>()
+    let per_workload: Vec<(std.json.Value, std.json.Value)> = []
+    for workload in required.clone() {
+        for arm in measured.clone() {
+            let .Some(group) = measured_group(cells, workload, arm, setup, primary) else { continue }
+            per_workload.push(group)
+        }
+    }
+    let pooled: Vec<(std.json.Value, std.json.Value)> = []
+    let ordered = measured.clone()
+    ordered.sort()
+    for arm in ordered {
+        let .Some(group) = measured_group(cells, POOLED, arm, setup, primary) else { continue }
+        pooled.push(group)
+    }
+    add_group(mut blocks, mut rates, per_workload, setup, field(gates, "baseline"))
+    add_group(mut blocks, mut rates, pooled, setup, field(gates, "baseline"))
+    Side { label: label.clone(), directory: directory.clone(), manifest: manifest.clone(), specs: move specs,
+           measured: move measured, setup: setup, required: move required, cells: move cells,
+           blocks: move blocks, rates: move rates, unstable: equal.unstable, records: total, failures: failed }
+}
+
+/// One arm's evidence for one workload scope, paired against the baseline, together with the block the
+/// performance report writes for it. The baseline arm against itself answers nothing, so it has no group.
+priv fn measured_group(cells: Vec<Cell>, workload: str, arm: str, setup: Settings,
+                       primary: u64) -> Option<(std.json.Value, std.json.Value)> {
+    if arm == setup.baseline { return .None }
+    let pairs = collect_pairs(cells, arm, setup.baseline, if workload == POOLED { "" } else { workload })
+    if pairs.is_empty() { return .None }
+    let pr = ratios(pairs, primary)
+    let block = gate_block(workload, arm, pairs, setup, primary)
+    let rate = ratio_of_means(pr.arm, pr.baseline, setup.level, setup.draws, setup.seed)
+    .Some((block, rate))
+}
+
+/// The noise-floor pass runs over a whole scope at once, because it reads the floor arm's own block for
+/// the same workload, so blocks are built and resolved in scope order before they are keyed.
+priv fn add_group(mut blocks: Map<(str, str), std.json.Value>, mut rates: Map<(str, str), std.json.Value>,
+                  groups: Vec<(std.json.Value, std.json.Value)>, setup: Settings, configured: str) {
+    let made: Vec<std.json.Value> = []
+    let seen: Vec<std.json.Value> = []
+    for (block, rate) in groups {
+        made.push(block.clone())
+        seen.push(rate.clone())
+    }
+    resolve(mut made, setup, configured)
+    for i in 0..made.len() {
+        let key = (field(made[i], "arm"), field(made[i], "workload"))
+        blocks.insert(key.clone(), made[i].clone())
+        rates.insert(key, seen[i].clone())
+    }
+}
+
+priv fn load_side(label: str, directory: str, gates: std.json.Value, opts: Options) -> Side needs { std.sys.Fs } fails { AnalysisError } {
+    let input = load_records(directory)?
+    side_of(label, directory, move input.records, input.manifest, gates, opts)?
+}
+
+priv fn identity(manifest: std.json.Value) -> std.json.Value {
+    let out = object()
+    for key in ["tool", "git_sha", "git_dirty", "blood", "postgres", "host", "seed", "rounds", "iterations",
+                "warmup", "arm_shift", "wal_prepared", "arm_order", "pool_max_size", "users",
+                "orders_per_user", "wide_rows", "bulk_rows", "tx_statements"] {
+        put(mut out, key, get(manifest, key))
+    }
+    out
+}
+
+priv fn drifted(now: std.json.Value, was: std.json.Value, key: str) -> bool {
+    let a = get(now, key)
+    let b = get(was, key)
+    // An older run script recorded neither, and an absent run control is the default run control.
+    if key == "wal_prepared" || key == "arm_shift" {
+        if a.is_null() { a = uint(0) }
+        if b.is_null() { b = uint(0) }
+    }
+    !a.is_null() && !b.is_null() && a.encode() != b.encode()
+}
+
+priv fn drift_keys(now: std.json.Value, was: std.json.Value, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in names {
+        if drifted(now, was, key) { out.push(key.clone()) }
+    }
+    out
+}
+
+/// Timing evidence needs both sides to have measured the same thing under the same conditions.
+priv fn comparability_section(current: Side, reference: Side) -> std.json.Value {
+    let now = identity(current.manifest)
+    let was = identity(reference.manifest)
+    let blocking = drift_keys(now, was, CONFOUNDING)
+    let schedule = drift_keys(now, was, SCHEDULE)
+    let dataset = drift_keys(now, was, DATASET)
+    let notes: Vec<str> = []
+    for key in blocking.clone() {
+        notes.push("${shown(get(was, key))} -> ${shown(get(now, key))} (${key}): a timing delta cannot be attributed to the code")
+    }
+    if !schedule.is_empty() { notes.push("run schedule changed: ${std.text.join(schedule, ", ")}") }
+    if !dataset.is_empty() { notes.push("recorded data sizes changed: ${std.text.join(dataset, ", ")}") }
+    for warning in provenance_warnings(obj([("identity", now.clone())]), obj([("identity", move was)])) {
+        notes.push("provenance: $warning")
+    }
+    let commit = field(now, "git_sha")
+    if !commit.is_empty() && commit != "unknown" && field(now, "git_sha") == field(reference.manifest, "git_sha")
+       && !blocking.is_empty() {
+        notes.push("both runs name commit $commit, so what moved is the environment, not the recorded build")
+    }
+    obj([
+        ("verdict", string(if blocking.is_empty() { "PASS" } else { "INCONCLUSIVE" })),
+        ("timing_comparable", boolean(blocking.is_empty())),
+        ("rows_comparable", boolean(blocking.is_empty() && dataset.is_empty())),
+        ("confounded_by", strings(blocking)),
+        ("schedule_drift", strings(schedule)),
+        ("dataset_drift", strings(dataset)),
+        ("notes", strings(notes)),
+    ])
+}
+
+priv fn one_sided(workload: str, missing: str) -> std.json.Value {
+    obj([("workload", string(workload)), ("verdict", string("INCONCLUSIVE")),
+         ("changed", boolean(false)), ("findings", strings([])),
+         ("notes", strings(["$workload is recorded by the $missing run only"])),
+         ("declared", .Null), ("plan", .Null), ("arms", array([]))])
+}
+
+priv fn observed(cells: Vec<Cell>, workload: str, arm: str, index: u64) -> f64 {
+    let values: Vec<f64> = []
+    for cell in cells {
+        if cell.unstable || cell.workload != workload { continue }
+        for row in cell.records {
+            if !row.ok || row.arm != arm { continue }
+            let .Some(value) = row.work[index].as_u64() else { continue }
+            values.push(value.to_f64())
+        }
+    }
+    median(values)
+}
+
+priv fn shared_arms(current: Side, reference: Side) -> Vec<str> {
+    let out: Vec<str> = []
+    for arm in current.measured {
+        if reference.measured.contains(arm) { out.push(arm.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn shared_workloads(current: Side, reference: Side) -> Vec<str> {
+    let out: Vec<str> = []
+    for workload in current.required {
+        if !out.contains(workload) { out.push(workload.clone()) }
+    }
+    for workload in reference.required {
+        if !out.contains(workload) { out.push(workload.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn arm_counts(workload: str, arm: str, current: Side, reference: Side) -> std.json.Value {
+    obj([
+        ("stmts", pair_medians(observed(reference.cells, workload, arm, 0), observed(current.cells, workload, arm, 0))),
+        ("round_trips", pair_medians(observed(reference.cells, workload, arm, 2), observed(current.cells, workload, arm, 2))),
+        ("rows", pair_medians(observed(reference.cells, workload, arm, 1), observed(current.cells, workload, arm, 1))),
+    ])
+}
+
+priv fn count_finding(workload: str, arm: str, seen: std.json.Value, field: str, label: str, unit: str,
+                      limit: f64, limit_key: str, limits: std.json.Value, gated: bool,
+                      mut findings: Vec<str>, mut notes: Vec<str>) {
+    let values = get(seen, field)
+    let delta = number(values, "delta")
+    if !exceeded(delta, limit) { return }
+    let text = "$arm $label $workload ${decimal(number(values, "current"), 0, false)} times, up from ${decimal(number(values, "reference"), 0, false)} (> +${shown(get(limits, limit_key))} $unit allowed)"
+    if gated { findings.push(text.clone()) } else { notes.push("$text (context arm, not enforced)") }
+}
+
+priv fn statement_entry(workload: str, current: Side, reference: Side, contract: std.json.Value,
+                        rows_comparable: bool) -> std.json.Value {
+    let .Some(now) = current.specs.get_view(workload) else { return one_sided(workload, "current") }
+    let .Some(was) = reference.specs.get_view(workload) else { return one_sided(workload, "reference") }
+    let limits = budget_section(current.setup.budgets, contract, "query", workload)
+    let stmt_limit = number(limits, "max_added_statements")
+    let trip_limit = number(limits, "max_added_round_trips")
+    let findings: Vec<str> = []
+    let notes: Vec<str> = []
+    let statements = pair_counts(count(was, "statements"), count(now, "statements"))
+    let trips = pair_counts(trips_of(was, workload), trips_of(now, workload))
+    let binds = pair_counts(count(was, "binds"), count(now, "binds"))
+    let transaction = pair_counts(if flag(was, "tx") { 1 } else { 0 }, if flag(now, "tx") { 1 } else { 0 })
+    if exceeded(number(statements, "delta"), stmt_limit) {
+        findings.push("$workload plans ${shown(get(statements, "current"))} statement(s) where the reference planned ${shown(get(statements, "reference"))} (> +${shown(get(limits, "max_added_statements"))} allowed)")
+    } else if number(statements, "delta") < 0.0 {
+        notes.push("$workload plans fewer statements than the reference (${shown(get(statements, "reference"))} -> ${shown(get(statements, "current"))})")
+    }
+    if exceeded(number(trips, "delta"), 0.0) {
+        notes.push("$workload's declared round trips moved ${shown(get(trips, "reference"))} -> ${shown(get(trips, "current"))}")
+    }
+    if number(binds, "delta") != 0.0 {
+        notes.push("$workload binds ${shown(get(binds, "current"))} values, the reference bound ${shown(get(binds, "reference"))}")
+    }
+    if number(transaction, "delta") != 0.0 {
+        notes.push("$workload ${if flag(now, "tx") { "now runs inside" } else { "no longer runs inside" }} a transaction wrapper")
+    }
+    let arms: Vec<std.json.Value> = []
+    let usable: u64 = 0
+    for arm in shared_arms(current, reference) {
+        let gated = current.setup.gated.contains(arm)
+        let seen = arm_counts(workload, arm, current, reference)
+        if flag(get(seen, "stmts"), "observed") {
+            usable += 1
+            count_finding(workload, arm, seen, "stmts", "issues", "statements", stmt_limit,
+                          "max_added_statements", limits, gated, mut findings, mut notes)
+            count_finding(workload, arm, seen, "round_trips", "takes", "round trips", trip_limit,
+                          "max_added_round_trips", limits, gated, mut findings, mut notes)
+            if rows_comparable {
+                count_finding(workload, arm, seen, "rows", "returns", "rows", 0.0,
+                              "max_added_statements", limits, gated, mut findings, mut notes)
+            }
+        } else {
+            notes.push("$arm produced no comparable successful cells for $workload")
+        }
+        arms.push(obj([("arm", string(arm)), ("gated", boolean(gated)), ("observed", move seen)]))
+    }
+    let verdict = if !findings.is_empty() { "FAIL" } else if usable == 0 { "INCONCLUSIVE" } else { "PASS" }
+    let moved = number(statements, "delta") != 0.0 || number(trips, "delta") != 0.0
+    obj([
+        ("workload", string(workload)), ("budget", string(budget_key(current.setup.budgets, workload))),
+        ("verdict", string(verdict)), ("changed", boolean(moved)),
+        ("declared", obj([("statements", move statements), ("round_trips", move trips),
+                          ("binds", move binds), ("tx", move transaction)])),
+        ("arms", array(move arms)), ("findings", strings(findings)), ("notes", strings(notes)),
+    ])
+}
+
+priv fn statements_section(current: Side, reference: Side, contract: std.json.Value,
+                           rows_comparable: bool) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    let findings: Vec<std.json.Value> = []
+    let verdict = "PASS"
+    for workload in shared_workloads(current, reference) {
+        let entry = statement_entry(workload, current, reference, contract, rows_comparable)
+        verdict = worst(verdict, field(entry, "verdict"))
+        for note in names(get(entry, "findings")) {
+            findings.push(obj([("workload", string(workload)), ("detail", string(note))]))
+        }
+        entries.push(move entry)
+    }
+    obj([("verdict", string(verdict)), ("finding_count", uint(findings.len())),
+         ("findings", array(move findings)), ("workloads", array(move entries))])
+}
+
+priv fn variant_digest(spec: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for variant in items(get(spec, "variants")) {
+        parts.push(joined(items(get(variant, "sql"))))
+        parts.push(joined(items(get(variant, "bind_types"))))
+        parts.push(joined(items(get(variant, "null_positions"))))
+    }
+    parts.push(joined(items(get(spec, "variant_cycle"))))
+    fingerprint(move parts)
+}
+
+priv fn text_at(values: Vec<std.json.Value>, index: u64) -> str {
+    if index >= values.len() { return "" }
+    values[index].as_str() ?? ""
+}
+
+priv fn first_diff(reference: Vec<std.json.Value>, current: Vec<std.json.Value>) -> std.json.Value {
+    let shared = std.num.min(reference.len(), current.len())
+    let index: u64 = 0
+    while index < shared {
+        let a = reference[index].as_str() ?? ""
+        let b = current[index].as_str() ?? ""
+        if a != b {
+            return obj([("statement", uint(index)), ("kind", string("replaced")),
+                        ("reference", string(short_text(a, SQL_WIDTH))), ("current", string(short_text(b, SQL_WIDTH)))])
+        }
+        index += 1
+    }
+    if reference.len() == current.len() { return .Null }
+    let longer = if current.len() > reference.len() { "current" } else { "reference" }
+    obj([("statement", uint(shared)), ("kind", string(longer)),
+         ("reference", string(short_text(text_at(reference, shared), SQL_WIDTH))),
+         ("current", string(short_text(text_at(current, shared), SQL_WIDTH)))])
+}
+
+priv fn text_pair(key: str, reference: Vec<std.json.Value>, current: Vec<std.json.Value>) -> std.json.Value {
+    let before = joined(reference)
+    let after = joined(current)
+    obj([("field", string(key)), ("reference", string(before)), ("current", string(after)),
+         ("changed", boolean(before != after))])
+}
+
+priv fn plan_entry(workload: str, current: Side, reference: Side) -> std.json.Value {
+    let .Some(now) = current.specs.get_view(workload) else { return one_sided(workload, "current") }
+    let .Some(was) = reference.specs.get_view(workload) else { return one_sided(workload, "reference") }
+    let sql_was = items(get(was, "sql"))
+    let sql_now = items(get(now, "sql"))
+    let sql = text_pair("sql", sql_was, sql_now)
+    let binds = text_pair("bind_types", items(get(was, "bind_types")), items(get(now, "bind_types")))
+    let shapes = text_pair("shapes", items(get(was, "shapes")), items(get(now, "shapes")))
+    let explain = text_pair("explain", items(get(was, "explain")), items(get(now, "explain")))
+    let variants = obj([("reference", string(variant_digest(was))), ("current", string(variant_digest(now))),
+                        ("reference_count", uint(items(get(was, "variants")).len())),
+                        ("current_count", uint(items(get(now, "variants")).len()))])
+    put(mut variants, "changed", boolean(field(variants, "reference") != field(variants, "current")))
+    let before: Vec<str> = [field(sql, "reference"), field(binds, "reference"), field(shapes, "reference"),
+                            field(variants, "reference"), field(explain, "reference")]
+    let after: Vec<str> = [field(sql, "current"), field(binds, "current"), field(shapes, "current"),
+                           field(variants, "current"), field(explain, "current")]
+    let plan = obj([("reference", string(fingerprint(move before))), ("current", string(fingerprint(move after))),
+                    ("sql", move sql), ("bind_types", move binds), ("shapes", move shapes),
+                    ("variants", move variants), ("explain", move explain), ("diff", first_diff(sql_was, sql_now))])
+    put(mut plan, "changed", boolean(field(plan, "reference") != field(plan, "current")))
+    obj([("workload", string(workload)), ("verdict", string("PASS")), ("changed", boolean(false)),
+         ("findings", array([])), ("notes", array([])), ("declared", .Null), ("plan", move plan)])
+}
+
+priv fn prepare_changes(current: Side, reference: Side) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let now = named(items(get(current.manifest, "arms")))
+    let was = named(items(get(reference.manifest, "arms")))
+    for arm in shared_arms(current, reference) {
+        let .Some(a) = now.get_view(arm) else { continue }
+        let .Some(b) = was.get_view(arm) else { continue }
+        if field(a, "prepare") == field(b, "prepare") { continue }
+        out.push(obj([("arm", string(arm)), ("reference", string(field(b, "prepare"))),
+                      ("current", string(field(a, "prepare")))]))
+    }
+    out
+}
+
+priv fn parts_moved(plan: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["bind_types", "shapes", "variants", "explain"] {
+        if flag(get(plan, key), "changed") { out.push(key.clone()) }
+    }
+    out
+}
+
+priv fn plans_section(current: Side, reference: Side, contract: std.json.Value) -> std.json.Value {
+    let enforce = flag(contract, "fail_on_plan_change")
+    let entries: Vec<std.json.Value> = []
+    let changes: Vec<std.json.Value> = []
+    let notes: Vec<str> = []
+    let verdict = "PASS"
+    for workload in shared_workloads(current, reference) {
+        let entry = plan_entry(workload, current, reference)
+        if get(entry, "plan").is_null() {
+            verdict = worst(verdict, field(entry, "verdict"))
+            for note in names(get(entry, "notes")) { notes.push(note.clone()) }
+            entries.push(move entry)
+            continue
+        }
+        let plan = get(entry, "plan")
+        let moved = flag(plan, "changed")
+        put(mut entry, "changed", boolean(moved))
+        if moved {
+            let sql_moved = flag(get(plan, "sql"), "changed")
+            let parts = parts_moved(plan)
+            changes.push(obj([("workload", string(workload)), ("digest", string(field(plan, "current"))),
+                              ("plan", move plan)]))
+            if !sql_moved {
+                notes.push("$workload keeps its statement text while ${std.text.join(parts, ", ")} moved")
+            }
+        }
+        entries.push(move entry)
+    }
+    let prepare = prepare_changes(current, reference)
+    for change in prepare.clone() {
+        notes.push("${field(change, "arm")} preparation ${field(change, "reference")} -> ${field(change, "current")}: the measured path changed how it prepares")
+    }
+    if enforce && (!changes.is_empty() || !prepare.is_empty()) {
+        verdict = worst(verdict, "FAIL")
+        notes.push("a changed plan means the reference run measured a different query: re-record it before reading the timing clause")
+    }
+    obj([("verdict", string(verdict)), ("change_count", uint(changes.len() + prepare.len())),
+         ("enforced", boolean(enforce)), ("changes", array(move changes)),
+         ("prepare_changes", array(move prepare)), ("notes", strings(notes)),
+         ("workloads", array(move entries))])
+}
+
+priv fn interval_pp(block: std.json.Value, q: str) -> (f64, f64) {
+    let ci = get(get(block, "intervals"), "${q}_bootstrap")
+    ((number(ci, "ci_lo") - 1.0) * 100.0, (number(ci, "ci_hi") - 1.0) * 100.0)
+}
+
+/// A rate clause has to be read on the rate scale, so the paired latency ratio of means is inverted,
+/// which flips the interval's bounds with it.
+priv fn rate_pct(block: std.json.Value) -> (f64, f64) {
+    let low = 1.0 / number(block, "ci_hi")
+    let high = 1.0 / number(block, "ci_lo")
+    ((low - 1.0) * 100.0, (high - 1.0) * 100.0)
+}
+
+/// Each side carries its own interval for the paired statistic. Two independent runs' half-widths combine
+/// in quadrature into the interval for the *change*, which is what this clause asks about; Student-t comes
+/// from the same table the report's mean intervals use, at the smaller side's paired-cell count. Asymmetric
+/// tail intervals contribute their width, the same symmetric reading the report gives them.
+priv fn change_interval(delta: f64, now: (f64, f64), was: (f64, f64), df: u64, level: f64) -> (f64, f64) {
+    let (now_lo, now_hi) = now
+    let (was_lo, was_hi) = was
+    if !now_lo.is_finite() || !now_hi.is_finite() || !was_lo.is_finite() || !was_hi.is_finite() {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    let t = t_critical(std.num.max(1u64, df), level)
+    let a = (now_hi - now_lo) / (2.0 * t)
+    let b = (was_hi - was_lo) / (2.0 * t)
+    let margin = t * (a * a + b * b).sqrt()
+    (delta - margin, delta + margin)
+}
+
+/// The point estimate decides a pass, as it does inside one run's gate, and the interval decides a fail:
+/// a change past the tolerance is only a regression when its interval cannot be explained by noise. Past
+/// the tolerance with an interval that reaches back inside it, neither run settles the question, so the
+/// clause reports inconclusive instead of choosing.
+priv fn shift_verdict(delta: f64, limit: f64, low: f64, interval_rule: bool, answerable: bool) -> str {
+    if !limit.is_finite() { return "PASS" }
+    if !answerable || !delta.is_finite() { return "INCONCLUSIVE" }
+    if delta <= limit { return "PASS" }
+    if !interval_rule || low > limit { return "FAIL" }
+    "INCONCLUSIVE"
+}
+
+/// The same precision caveat the report writes as `ci_notes`, on the change instead of the level: a passing
+/// point estimate whose interval reaches past the tolerance is recorded, never gated. Only where the cell
+/// sets can resolve the quantile at all — elsewhere the width describes host noise, and the block says so.
+priv fn shift_note(q: str, unit: str, high: f64, limit: std.json.Value, verdict: str, informative: bool,
+                   pct: u64) -> str {
+    if verdict != "PASS" || !informative || !high.is_finite() { return "" }
+    let bound = limit.as_f64() ?? std.f64.NAN
+    if !bound.is_finite() || high <= bound { return "" }
+    "$q sits inside the ${shown(limit)}$unit tolerance, but the change's $pct% interval reaches ${decimal(high, 2, true)}$unit: a change past the tolerance is not excluded"
+}
+
+/// Whether this block's own cell set can tell the quantile apart from noise at all. Ungated arms, and
+/// workloads the floor arm was not measured for, carry no verdict and count as answerable.
+priv fn resolvable(block: std.json.Value, key: str) -> bool {
+    let res = get(block, "resolvability")
+    if res.is_null() { return true }
+    if key == "throughput" { return flag(get(res, "throughput"), "resolvable") }
+    let quantile = get(get(res, "quantiles"), key)
+    if quantile.is_null() { return true }
+    flag(quantile, "resolvable")
+}
+
+priv fn span(lo: f64, hi: f64) -> str {
+    if !lo.is_finite() || !hi.is_finite() { return "-" }
+    "${decimal(lo, 2, true)}..${decimal(hi, 2, true)}"
+}
+
+priv fn shift_detail(q: str, unit: str, delta: f64, limit: std.json.Value, low: f64, high: f64,
+                     verdict: str, answerable: bool, pct: u64) -> str {
+    if verdict == "FAIL" {
+        return "$q moved ${decimal(delta, 3, true)}$unit since the reference run; its $pct% interval [${span(low, high)}]$unit lies past the ${shown(limit)}$unit tolerance"
+    }
+    if !answerable {
+        return "$q is not answerable here: a side lacks the cells, rounds, usable ratio share or stability the inconclusive clause requires"
+    }
+    if verdict == "INCONCLUSIVE" && delta.is_finite() {
+        return "$q moved ${decimal(delta, 3, true)}$unit against a ${shown(limit)}$unit tolerance, but the $pct% interval for the change [${span(low, high)}]$unit straddles it"
+    }
+    ""
+}
+
+priv fn quantile_shift(now: std.json.Value, was: std.json.Value, q: str, tolerance: std.json.Value,
+                       interval_rule: bool, answerable: bool, df: u64, level: f64) -> std.json.Value {
+    let now_pp = number(get(now, "overhead_pct"), q)
+    let was_pp = number(get(was, "overhead_pct"), q)
+    let delta = rounded(now_pp - was_pp, 1e4)
+    let (now_lo, now_hi) = interval_pp(now, q)
+    let (was_lo, was_hi) = interval_pp(was, q)
+    let (change_lo, change_hi) = change_interval(delta, (now_lo, now_hi), (was_lo, was_hi), df, level)
+    let limit = tolerance.as_f64() ?? std.f64.NAN
+    let verdict = shift_verdict(delta, limit, change_lo, interval_rule, answerable)
+    let pct = (level * 100.0).to_u64()
+    obj([("quantile", string(q)), ("unit", string("pp of overhead")), ("reference", real(was_pp, 1e4)),
+         ("current", real(now_pp, 1e4)), ("delta_pp", real(delta, 1e4)), ("tolerance_pp", tolerance.clone()),
+         ("change_pp", obj([("low", real(change_lo, 1e4)), ("high", real(change_hi, 1e4)), ("cells", uint(df)),
+                            ("basis", string("difference of the runs' $pct% intervals on ${q}_bootstrap"))])),
+         ("sides", obj([("reference", string(span(was_lo, was_hi))), ("current", string(span(now_lo, now_hi)))])),
+         ("answerable", boolean(answerable)), ("verdict", string(verdict)),
+         ("note", string(shift_note(q, "pp", change_hi, tolerance, if interval_rule { verdict } else { "PASS" },
+                                    resolvable(now, q) && resolvable(was, q), pct))),
+         ("detail", string(shift_detail(q, "pp", delta, tolerance, change_lo, change_hi, verdict, answerable, pct)))])
+}
+
+/// The rate clause states its tolerance as a permitted drop, so the change is measured as a drop: a rate
+/// falls when the paired latency ratio rises, and both are put on the rate scale before comparing.
+priv fn throughput_shift(now: std.json.Value, was: std.json.Value, rate_now: std.json.Value,
+                         rate_ref: std.json.Value, tolerance: std.json.Value, interval_rule: bool,
+                         answerable: bool, informative: bool, df: u64, level: f64) -> std.json.Value {
+    let ratio_now = number(now, "ratio")
+    let ratio_was = number(was, "ratio")
+    let drop = rounded((ratio_was - ratio_now) * 100.0, 1e4)
+    let (now_lo, now_hi) = rate_pct(rate_now)
+    let (was_lo, was_hi) = rate_pct(rate_ref)
+    let (change_lo, change_hi) = change_interval(drop, (now_lo, now_hi), (was_lo, was_hi), df, level)
+    let limit = tolerance.as_f64() ?? std.f64.NAN
+    let verdict = shift_verdict(drop, limit, change_lo, interval_rule, answerable)
+    let pct = (level * 100.0).to_u64()
+    obj([("unit", string("% of the reference rate")), ("reference", real(ratio_was, 1e6)),
+         ("current", real(ratio_now, 1e6)), ("drop_pct", real(drop, 1e4)), ("tolerance_pct", tolerance.clone()),
+         ("change_pct", obj([("low", real(change_lo, 1e4)), ("high", real(change_hi, 1e4)),
+                             ("cells", uint(df)), ("basis", string(field(rate_now, "method")))])),
+         ("sides", obj([("reference", string(span(was_lo, was_hi))), ("current", string(span(now_lo, now_hi)))])),
+         ("answerable", boolean(answerable)), ("verdict", string(verdict)),
+         ("note", string(shift_note("throughput", "%", change_hi, tolerance,
+                                    if interval_rule { verdict } else { "PASS" }, informative, pct))),
+         ("detail", string(shift_detail("throughput", "%", drop, tolerance, change_lo, change_hi,
+                                        verdict, answerable, pct)))])
+}
+
+/// The evidence thresholds the report applies to its own blocks: below them the interval describes too few
+/// cells to convict or acquit either run, so the clause says so instead of answering.
+priv fn thin_block(block: std.json.Value, thresholds: std.json.Value) -> bool {
+    let cells = get(block, "cells")
+    let considered = std.num.max(1u64, count(cells, "considered"))
+    count(cells, "paired") < count(thresholds, "min_cells")
+    || count(cells, "rounds") < count(thresholds, "min_rounds")
+    || count(cells, "dropped").to_f64() / considered.to_f64() > number(thresholds, "max_dropped_fraction")
+    || number(get(block, "noise"), "mad_outlier_fraction") > number(thresholds, "max_outlier_fraction")
+}
+
+priv fn missing_block(arm: str, tag: str, current: Side, side: str) -> std.json.Value {
+    obj([("arm", string(arm)), ("workload", string(tag)), ("gated", boolean(current.setup.gated.contains(arm))),
+         ("verdict", string("INCONCLUSIVE")), ("shifts", array([])), ("flags", array([])),
+         ("reasons", strings(["no paired cells for this arm on the $side run"])),
+         ("cells", obj([("current", uint(0)), ("reference", uint(0)), ("rounds", uint(0)), ("reference_rounds", uint(0))]))])
+}
+
+priv fn timing_entry(arm: str, workload: str, current: Side, reference: Side, gates: std.json.Value,
+                     contract: std.json.Value, timings_comparable: bool, changed: Set<str>) -> std.json.Value {
+    let tag = if workload.is_empty() { POOLED.clone() } else { workload.clone() }
+    let key = (arm.clone(), tag.clone())
+    let .Some(now) = current.blocks.get_view(key) else { return missing_block(arm, tag, current, "current") }
+    let .Some(was) = reference.blocks.get_view(key) else { return missing_block(arm, tag, current, "reference") }
+    let now_block = now.clone()
+    let ref_block = was.clone()
+    let reg = budget_section(current.setup.budgets, get(gates, "regression"), "regression", tag)
+    let query = budget_section(current.setup.budgets, contract, "query", tag)
+    let thresholds = budget_section(current.setup.budgets, current.setup.inconclusive, "inconclusive", tag)
+    let interval_rule = flag(query, "require_interval")
+    let pairs = std.num.min(count(get(now_block, "cells"), "paired"), count(get(ref_block, "cells"), "paired"))
+    let answerable = timings_comparable && !thin_block(now_block, thresholds) && !thin_block(ref_block, thresholds)
+    let level = current.setup.level
+    let reasons: Vec<str> = []
+    for reason in names(get(now_block, "reasons")) { reasons.push("current run: $reason") }
+    for reason in names(get(ref_block, "reasons")) { reasons.push("reference run: $reason") }
+    if !timings_comparable { reasons.push("the two runs did not measure the same engine, host or toolchain") }
+    if thin_block(now_block, thresholds) || thin_block(ref_block, thresholds) {
+        reasons.push("a side fell below the inconclusive thresholds the report applies to its own blocks")
+    }
+    let shifts: Vec<std.json.Value> = []
+    let flags: Vec<str> = []
+    let verdict = "PASS"
+    for (q, _) in QUANTILES {
+        let shift = quantile_shift(now_block, ref_block, q, get(reg, "${q}_delta_pp_max"), interval_rule,
+                                   answerable, pairs, level)
+        verdict = worst(verdict, field(shift, "verdict"))
+        let detail = field(shift, "detail")
+        if !detail.is_empty() { flags.push(detail.clone()) }
+        shifts.push(move shift)
+    }
+    let rate = throughput_shift(get(now_block, "throughput"), get(ref_block, "throughput"),
+                                current.rates.lookup(key) ?? .Null, reference.rates.lookup(key) ?? .Null,
+                                get(reg, "throughput_delta_pct_max"), interval_rule, answerable,
+                                resolvable(now_block, "throughput") && resolvable(ref_block, "throughput"),
+                                pairs, level)
+    verdict = worst(verdict, field(rate, "verdict"))
+    if !field(rate, "detail").is_empty() { flags.push(field(rate, "detail")) }
+    obj([
+        ("arm", string(arm)), ("workload", string(tag)), ("baseline", string(current.setup.baseline)),
+        ("budget", string(field(now_block, "budget"))), ("gated", boolean(flag(now_block, "gated"))),
+        ("verdict", string(verdict)), ("primary_metric", string(current.setup.primary)),
+        ("interval_rule", boolean(interval_rule)), ("answerable", boolean(answerable)),
+        ("plan_changed", boolean(changed.contains(tag))),
+        ("cells", obj([("current", uint(count(get(now_block, "cells"), "paired"))),
+                       ("reference", uint(count(get(ref_block, "cells"), "paired"))),
+                       ("rounds", uint(count(get(now_block, "cells"), "rounds"))),
+                       ("reference_rounds", uint(count(get(ref_block, "cells"), "rounds")))])),
+        ("overhead_pp", obj([("current", get(now_block, "overhead_pct")), ("reference", get(ref_block, "overhead_pct"))])),
+        ("shifts", array(move shifts)), ("throughput", move rate),
+        ("flags", strings(flags)), ("reasons", strings(reasons)),
+    ])
+}
+
+priv fn note_flags(entries: Vec<std.json.Value>, mut flagged: Vec<str>, label: str) {
+    for entry in entries {
+        for flag_text in names(get(entry, "flags")) {
+            flagged.push("$label ${field(entry, "arm")} ${field(entry, "workload")}: $flag_text")
+        }
+    }
+}
+
+priv fn timings_section(current: Side, reference: Side, gates: std.json.Value, contract: std.json.Value,
+                        timings_comparable: bool, changed: Set<str>) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    let flagged: Vec<str> = []
+    let reasons: Vec<str> = []
+    // An incomparable pair answers no timing question, so the clause reports inconclusive even when
+    // every delta stayed inside its tolerance: silence here is not evidence.
+    let verdict = if timings_comparable { "PASS" } else { "INCONCLUSIVE" }
+    if !timings_comparable { reasons.push("the runs did not measure the same engine, host or toolchain") }
+    for workload in shared_workloads(current, reference) {
+        for arm in shared_arms(current, reference) {
+            if arm == current.setup.baseline { continue }
+            let entry = timing_entry(arm, workload, current, reference, gates, contract, timings_comparable, changed)
+            if flag(entry, "gated") { verdict = worst(verdict, field(entry, "verdict")) }
+            note_flags([entry.clone()], mut flagged, "workload")
+            entries.push(move entry)
+        }
+    }
+    for arm in shared_arms(current, reference) {
+        if arm == current.setup.baseline { continue }
+        let entry = timing_entry(arm, "", current, reference, gates, contract, timings_comparable, changed)
+        if flag(entry, "gated") { verdict = worst(verdict, field(entry, "verdict")) }
+        note_flags([entry.clone()], mut flagged, "pooled")
+        entries.push(move entry)
+    }
+    if entries.is_empty() {
+        return obj([("verdict", string("INCONCLUSIVE")), ("blocks_compared", uint(0)), ("blocks", array([])),
+                    ("flags", strings(["no overlapping arm and workload blocks to compare"])),
+                    ("reasons", strings(["nothing was measured by both runs for any gated arm"]))])
+    }
+    obj([("verdict", string(verdict)), ("blocks_compared", uint(entries.len())),
+         ("flags", strings(flagged)), ("blocks", array(move entries)), ("reasons", strings(reasons))])
+}
+
+priv fn budget_names(budgets: std.json.Value, workloads: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in keys(budgets) {
+        if name != "default" && workloads.contains(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn run_side(side: Side) -> std.json.Value {
+    obj([
+        ("label", string(side.label)), ("directory", string(side.directory)),
+        ("identity", identity(side.manifest)),
+        ("evidence", obj([("records", uint(side.records)), ("cells", uint(side.cells.len())),
+                          ("unstable", uint(side.unstable)), ("manifest_failures", uint(side.failures)),
+                          ("blocks", uint(side.blocks.len()))])),
+        ("measured_arms", strings(side.measured)), ("workloads", strings(side.required)),
+    ])
+}
+
+priv fn regress(current: Side, reference: Side, gates: std.json.Value, contract: std.json.Value) -> std.json.Value {
+    let comparability = comparability_section(current, reference)
+    let plans = plans_section(current, reference, contract)
+    let changed = Set.new<str>()
+    for entry in items(get(plans, "workloads")) {
+        if flag(entry, "changed") { changed.insert(field(entry, "workload")) }
+    }
+    let statements = statements_section(current, reference, contract, flag(comparability, "rows_comparable"))
+    let timings = timings_section(current, reference, gates, contract,
+                                  flag(comparability, "timing_comparable"), changed)
+    let workloads = shared_workloads(current, reference)
+    let verdict = worst(worst(field(statements, "verdict"), field(plans, "verdict")), field(timings, "verdict"))
+    if field(comparability, "verdict") == "INCONCLUSIVE" && verdict == "PASS" { verdict = "INCONCLUSIVE" }
+    obj([
+        ("schema", uint(1)), ("kind", string("query_regression")), ("verdict", string(verdict)),
+        ("runs", obj([("current", run_side(current)), ("reference", run_side(reference))])),
+        ("contract", obj([
+            ("baseline", string(current.setup.baseline)), ("floor", string(current.setup.floor)),
+            ("gated", strings(current.setup.gated)), ("metrics", effective_metrics(current.setup)),
+            ("confidence", obj([("level", real(current.setup.level, 1e12)), ("draws", uint(current.setup.draws)),
+                                ("seed", uint(current.setup.seed))])),
+            ("regression", get(gates, "regression")), ("query", contract.clone()),
+            ("delegated", strings(budget_names(current.setup.budgets, workloads))),
+        ])),
+        ("comparability", move comparability), ("statements", move statements), ("plans", move plans),
+        ("timings", move timings),
+        ("totals", obj([("workloads", uint(workloads.len())),
+                        ("arms", uint(shared_arms(current, reference).len())),
+                        ("records", obj([("current", uint(current.records)), ("reference", uint(reference.records))])),
+                        ("unstable_cells", obj([("current", uint(current.unstable)),
+                                                ("reference", uint(reference.unstable))]))])),
+    ])
+}
+
+priv fn side_line(run: std.json.Value) -> str {
+    let id = get(run, "identity")
+    let evidence = get(run, "evidence")
+    "${shown(get(id, "git_sha"))}${tree_tag(id)} | pg ${shown(get(id, "postgres"))} | ${shown(get(id, "host"))} | blood ${shown(get(id, "blood"))} | ${count(evidence, "records")} records, ${count(evidence, "cells")} cells, ${count(evidence, "unstable")} unstable | ${field(run, "directory")}"
+}
+
+priv fn render_comparability(mut lines: Vec<str>, section: std.json.Value) {
+    lines.push("comparability: ${field(section, "verdict")}")
+    let notes = names(get(section, "notes"))
+    if notes.is_empty() { lines.push("  both runs recorded the same engine, host and toolchain") }
+    for note in notes.slice(0, std.num.min(8, notes.len())) { lines.push("  $note") }
+    if notes.len() > 8 { lines.push("  ${notes.len() - 8} further note(s) in the JSON report") }
+}
+
+priv fn render_statements(mut lines: Vec<str>, section: std.json.Value) {
+    lines.push("")
+    lines.push("statement counts: ${field(section, "verdict")} — ${count(section, "finding_count")} finding(s)")
+    for entry in items(get(section, "workloads")) {
+        for note in names(get(entry, "findings")) { lines.push("  REGRESSION $note") }
+    }
+    let notes: Vec<str> = []
+    for entry in items(get(section, "workloads")) {
+        if field(entry, "verdict") != "PASS" {
+            for note in names(get(entry, "notes")) { notes.push(note.clone()) }
+        }
+    }
+    for note in notes.slice(0, std.num.min(8, notes.len())) { lines.push("  note: $note") }
+    if notes.len() > 8 { lines.push("  ${notes.len() - 8} further note(s) in the JSON report") }
+}
+
+priv fn render_plans(mut lines: Vec<str>, section: std.json.Value) {
+    lines.push("")
+    let enforced = if flag(section, "enforced") { "fails the check" } else { "reported only" }
+    lines.push("plans: ${field(section, "verdict")} — ${count(section, "change_count")} change(s); a changed plan $enforced")
+    for change in items(get(section, "changes")) {
+        let plan = get(change, "plan")
+        lines.push("  ${field(change, "workload")}: plan ${shown(get(plan, "reference"))} -> ${field(change, "digest")}")
+        let diff = get(plan, "sql")
+        if flag(diff, "changed") {
+            lines.push("    statement ${shown(get(diff, "statement"))} ${field(diff, "kind")}:")
+            lines.push("      was  ${field(diff, "reference")}")
+            lines.push("      now  ${field(diff, "current")}")
+        }
+        for key in ["bind_types", "shapes", "variants", "explain"] {
+            let part = get(plan, key)
+            if !flag(part, "changed") { continue }
+            lines.push("    $key: ${shown(get(part, "reference"))} -> ${shown(get(part, "current"))}")
+        }
+    }
+    for note in names(get(section, "notes")) { lines.push("  note: $note") }
+}
+
+/// Precision warnings on a passing block, kept apart from `flags`: the block did not regress, the runs
+/// simply cannot exclude one.
+priv fn shift_notes(block: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for shift in items(get(block, "shifts")) {
+        let note = field(shift, "note")
+        if !note.is_empty() { out.push(note) }
+    }
+    let rate_note = field(get(block, "throughput"), "note")
+    if !rate_note.is_empty() { out.push(rate_note) }
+    out
+}
+
+priv fn render_timings(mut lines: Vec<str>, section: std.json.Value) {
+    lines.push("")
+    lines.push("paired timing: ${field(section, "verdict")}")
+    for reason in names(get(section, "reasons")) { lines.push("  $reason") }
+    let moved: Vec<std.json.Value> = []
+    let context: u64 = 0
+    let noted: u64 = 0
+    for block in items(get(section, "blocks")) {
+        // Context arms are reported, never gated, so a precision note on one is not a reviewer's problem.
+        if flag(block, "gated") && !shift_notes(block).is_empty() { noted += 1 }
+        if field(block, "verdict") == "PASS" { continue }
+        if !flag(block, "gated") { context += 1; continue }
+        moved.push(block.clone())
+    }
+    if moved.is_empty() {
+        lines.push("  no gated block moved past its tolerance")
+    }
+    for block in moved.slice(0, std.num.min(12, moved.len())) {
+        let pairs = "${count(get(block, "cells"), "current")}/${count(get(block, "cells"), "reference")} pairs"
+        lines.push("  ${padded(field(block, "arm"), 17)} ${padded(field(block, "workload"), 17)} ${padded(pairs, 13, false)} ${field(block, "verdict")}")
+        for shift in items(get(block, "shifts")) {
+            if !field(shift, "detail").is_empty() { lines.push("    ${field(shift, "detail")}") }
+        }
+        let rate = get(block, "throughput")
+        if !field(rate, "detail").is_empty() { lines.push("    ${field(rate, "detail")}") }
+        let notes = shift_notes(block)
+        for note in notes.slice(0, std.num.min(2, notes.len())) { lines.push("    note: $note") }
+        let why = names(get(block, "reasons"))
+        for reason in why.slice(0, std.num.min(2, why.len())) { lines.push("    reason: $reason") }
+    }
+    if moved.len() > 12 { lines.push("  ${moved.len() - 12} further gated block(s) in the JSON report") }
+    if context > 0 { lines.push("  $context ungated context block(s) moved; see the JSON report") }
+    if noted > 0 { lines.push("  $noted gated block(s) pass on the point estimate with a precision note; the change's interval still reaches past tolerance") }
+}
+
+priv fn render_regression(report: std.json.Value) -> str {
+    let runs = get(report, "runs")
+    let contract = get(report, "contract")
+    let reg = get(contract, "regression")
+    let query = get(contract, "query")
+    let totals = get(report, "totals")
+    let lines: Vec<str> = [
+        "Borm query regression — ${field(report, "verdict")}",
+        "  current   ${side_line(get(runs, "current"))}",
+        "  reference ${side_line(get(runs, "reference"))}",
+        "  paired vs ${field(contract, "baseline")} on ${field(get(contract, "metrics"), "primary")}: p50 +${shown(get(reg, "p50_delta_pp_max"))}pp, p95 +${shown(get(reg, "p95_delta_pp_max"))}pp, p99 +${shown(get(reg, "p99_delta_pp_max"))}pp, throughput ${shown(get(reg, "throughput_delta_pct_max"))}% down",
+        "  query contract: extra statements ${shown(get(query, "max_added_statements"))}, extra round trips ${shown(get(query, "max_added_round_trips"))}, plan changes ${if flag(query, "fail_on_plan_change") { "fail" } else { "report only" }}, timing ${if flag(query, "require_interval") { "failed only past the change's interval" } else { "judged by the point estimate" }}",
+        "  ${count(totals, "workloads")} workload(s), ${count(totals, "arms")} shared measured arm(s)",
+        "",
+    ]
+    render_comparability(mut lines, get(report, "comparability"))
+    render_statements(mut lines, get(report, "statements"))
+    render_plans(mut lines, get(report, "plans"))
+    render_timings(mut lines, get(report, "timings"))
+    std.text.join(lines, "\n")
+}
+
+priv fn quiet_regression(report: std.json.Value) -> str {
+    let statements = get(report, "statements")
+    let plans = get(report, "plans")
+    let timings = get(report, "timings")
+    let moved: u64 = 0
+    for block in items(get(timings, "blocks")) {
+        if flag(block, "gated") && field(block, "verdict") != "PASS" { moved += 1 }
+    }
+    "${field(report, "verdict")}: ${count(statements, "finding_count")} statement finding(s), ${count(plans, "change_count")} plan change(s), $moved gated timing block(s) not passing, comparability ${field(get(report, "comparability"), "verdict")}"
+}
+
+priv fn regression_usage() -> str {
+    """
+Usage: analysis regression --current DIRECTORY --reference DIRECTORY [options]
+Check recorded queries for regressions between two benchmark runs.
+
+  --current DIRECTORY   Run to check (samples.jsonl and manifest.json)
+  --reference DIRECTORY Previously accepted run to compare against
+  --dir DIRECTORY       Alias for --current (default: out)
+  --gates FILE          Gate configuration (default: benchmarks/analysis/gates.json)
+  --baseline ARM        Arm both sides are paired against (default: the gates file's baseline)
+  --level LEVEL         Confidence level for the interval test
+  --draws N             Bootstrap draws per block, applied to both sides
+  --min-cells N         Minimum paired cells each side needs before an answer
+  --min-rounds N        Minimum distinct rounds each side needs before an answer
+  --json FILE           Write the full regression report
+  --quiet               Print only the verdict line
+  -h, --help            Show this help
+
+Exit status: 0 no regression, 1 regression, 2 inconclusive, 3 could not compare.
+Statement counts, plan changes and paired timing are reported apart, each with its own verdict.
+A timing change takes its pass from the point estimate, as one run's gate does, and its fail from the
+interval for the change between the runs: past the tolerance but inside the interval reports INCONCLUSIVE.
+Engine, host or toolchain drift voids the timing clause; statement counts and plan text stay valid.
+The gates file's query section sets fail_on_plan_change, require_interval, max_added_statements and
+max_added_round_trips, and budgets.<workload>.query overrides them for one workload.
+"""
+}
+
+priv fn run_regression(opts: Options, gates: std.json.Value) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { AnalysisError } {
+    if opts.reference.is_empty() {
+        fail AnalysisError { detail: "regression mode needs --reference DIRECTORY" }
+    }
+    let current = load_side("current", opts.directory, gates, opts)?
+    let reference = load_side("reference", opts.reference, gates, opts)?
+    let report = regress(current, reference, gates, query_contract(gates))
+    if !opts.json.is_empty() { write_report(opts.json, report)? }
+    let output = if opts.quiet { quiet_regression(report) } else { render_regression(report) }
+    stdout("$output\n")?
+    exit_code(field(report, "verdict"))
+}

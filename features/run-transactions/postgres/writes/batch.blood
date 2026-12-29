@@ -21,6 +21,11 @@ priv const ACTION_LIMIT: u64 = 64
 /// an expectation inside what a driver can report as a row count.
 priv const ROW_LIMIT: u64 = 1_024
 
+/// Widest millisecond count a PostgreSQL timeout holds. `timeouts` refuses a budget past it at
+/// begin for the same reason: the server rejects the value rather than enforcing it, so a ceiling
+/// this wide would leave a batch running with whatever the session already had.
+priv const TIMEOUT_MS_LIMIT: u64 = 2_147_483_647
+
 /// Which verb an action applies. Carried so a batch can count each side of a payload
 /// apart, rather than answering with one total that hides which half moved.
 @derive(Copy, Eq, Show)
@@ -43,10 +48,15 @@ pub struct Tally {
     pub removed: u64
 }
 
-/// Why a batch never started. Every cause is in the caller's own plan rather than in
-/// what the server held, so none of them may cost a row lock or a round trip.
+/// Why a batch never landed. Every cause but expiry is in the caller's own plan rather than in what
+/// the server held, so none of them may cost a row lock or a round trip. Expiry answers for time
+/// instead, and a batch that drew its ceiling down unwinds whatever it had already run.
 @derive(Copy, Eq, Show)
 pub enum BatchError {
+    /// The span had nothing left for a statement to run under, or the budget was too wide for the
+    /// server to hold as a ceiling, which leaves the deadline unenforceable either way. Rolled back,
+    /// so an expiry between two statements is not a partially applied plan.
+    Expired,
     /// No statement to run. An empty batch is a payload that was lost, not a no-op,
     /// and answering it as a no-op would tell the caller its writes landed.
     Empty,
@@ -74,11 +84,24 @@ pub fn create(rows: bf_mutations.Insert, expect: u64) -> Option<Action> {
     .Some(Action { verb: .Create, stmt, expect })
 }
 
+priv fn structured(p: bf_mutations.Predicate) -> bool {
+    match p {
+        .Raw(_) => false,
+        .Not(inner) => structured(inner),
+        .And(parts) | .Or(parts) => {
+            for item in parts { if !structured(item) { return false } }
+            !parts.is_empty()
+        },
+        _ => true,
+    }
+}
+
 /// One update, with the number of rows it has to move. The scope rule is stricter than
 /// update's: a batch step must name its rows, because a count checked against a
 /// whole-table statement says nothing about the rows the plan read.
 pub fn revise(change: bf_mutations.Update, expect: u64) -> Option<Action> {
     if !(change.returning is .Omit) || change.all_rows || change.filters.is_empty() { return .None }
+    for p in change.filters { if !structured(p) { return .None } }
     let stmt = update(change) ?? return .None
     .Some(Action { verb: .Revise, stmt, expect })
 }
@@ -86,6 +109,7 @@ pub fn revise(change: bf_mutations.Update, expect: u64) -> Option<Action> {
 /// One delete, with the number of rows it has to withdraw.
 pub fn remove(gone: bf_mutations.Delete, expect: u64) -> Option<Action> {
     if !(gone.returning is .Omit) || gone.all_rows || gone.filters.is_empty() { return .None }
+    for p in gone.filters { if !structured(p) { return .None } }
     let stmt = delete(gone) ?? return .None
     .Some(Action { verb: .Remove, stmt, expect })
 }
@@ -127,17 +151,77 @@ pub fn batch(mut db: pg.Conn, actions: [Action]) -> WriteResult
     apply_counted(mut db,actions)?
 }
 
+/// Whole milliseconds the span still has at `now_ns`, floored to what a timeout can name and zero
+/// once the deadline has passed. One clock reading answers both whether a statement may start and
+/// how long it may run, so a batch never grants a statement the time a later reading says the span
+/// already spent. A reading that moved backwards grants the whole budget rather than wrapping.
+priv fn grant_ms(started: u64, budget_ms: u64, now_ns: u64) -> u64 {
+    room(budget_ms,std.u64.saturating_sub(now_ns,started) / 1_000_000)
+}
+
+/// A ceiling as a bound statement, transaction-local exactly as begin installs one. A ceiling of
+/// nothing is no ceiling at all to PostgreSQL, and one past an int is rejected instead of enforced,
+/// so both are refused here rather than sent.
+priv fn capped(ms: u64) -> Option<Bound> {
+    if ms == 0 || ms > TIMEOUT_MS_LIMIT { return .None }
+    .Some(Bound {
+        sql: "SELECT set_config('statement_timeout',$1,true)",
+        params: [pg.Param.text("${ms}ms")]
+    })
+}
+
+/// Run every statement in order, re-issuing the statement ceiling from the time the span still has
+/// before each one. begin bounds the transaction once, so a batch that spent most of its budget on
+/// the first write would otherwise run what is left under the ceiling that first write was given.
+///
+/// A budget the server cannot hold is reported as expiry, since the deadline it stands for cannot
+/// be enforced either, and every refusal rolls the transaction back here: a batch that starts past
+/// its deadline has nothing to leave the caller to undo. Nothing is copied to run a statement, so a
+/// wide batch costs one round trip per write rather than a rebuild of its binds.
+///
+/// The batch hands the transaction the ceiling it was given, not the remnant of its last grant. A
+/// commit canceled for the last millisecond of a batch turns work that landed into an outcome nobody
+/// can prove either way, and only the batch knows how tightly it drew the ceiling down.
+pub fn batch_with_budget(mut db: pg.Conn, actions: [Action], started: u64, budget_ms: u64) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, BatchError } {
+    if db.tx_status() != .InTx { return .Internal }
+    let _ = counted(actions)?
+    errdefer { rollback(mut db) }
+    let opened = capped(budget_ms) ?? fail BatchError.Expired
+    let granted = budget_ms
+    for action in actions {
+        let left = grant_ms(started,budget_ms,std.sys.Clock.now())
+        let ceiling = capped(left) ?? fail BatchError.Expired
+        let _ = db.query(ceiling.sql,ceiling.params,0,.None)?
+        granted = left
+        let outcome = apply_one(mut db,action)?
+        if outcome != .Applied { return outcome }
+    }
+    if granted != budget_ms { let _ = db.query(opened.sql,opened.params,0,.None)? }
+    .Applied
+}
+
+/// One statement, with the count it promised checked before the next one is worth starting. A count
+/// that disagrees unwinds the transaction here, because the rows were not where the plan read them.
+priv fn apply_one(mut db: pg.Conn, action: Action) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let reported = db.exec(action.stmt.sql,action.stmt.params,0,.None)?
+    if reported < 0 { rollback(mut db); return .Internal }
+    if reported != action.expect.to_i64() {
+        rollback(mut db)
+        if reported > action.expect.to_i64() { return .Internal }
+        if action.verb == .Create { return .Conflict }
+        return .Stale
+    }
+    .Applied
+}
+
 priv fn apply_counted(mut db: pg.Conn, actions: [Action]) -> WriteResult
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     errdefer { rollback(mut db) }
     for action in actions {
-        let reported = db.exec(action.stmt.sql,action.stmt.params,0,.None)?
-        if reported < 0 { rollback(mut db); return .Internal }
-        if reported != action.expect.to_i64() {
-            rollback(mut db)
-            if action.verb == .Create { return .Conflict }
-            return .Stale
-        }
+        let outcome = apply_one(mut db,action)?
+        if outcome != .Applied { return outcome }
     }
     .Applied
 }
@@ -227,6 +311,32 @@ test "the ceilings refuse a plan before it reaches the server" {
     assert (try counted(split)).err() == .Some(BatchError.Rows { found: ROW_LIMIT + 1, limit: ROW_LIMIT })
 }
 
+test "a grant is only the time the span still has" {
+    assert grant_ms(0,2000,1_500_000_000) == 500
+    // Floored, because a fraction of a millisecond is not a ceiling the server can hold, and a
+    // deadline an earlier statement ran down to the last unit still grants that unit.
+    assert grant_ms(0,2000,999_999_999) == 1001
+    assert grant_ms(0,2000,1_999_999_999) == 1
+    // At the deadline and past it there is nothing to grant, and the subtraction is never
+    // attempted, so a span that ended cannot hand out a wrapped ceiling instead of none.
+    assert grant_ms(0,2000,2_000_000_000) == 0
+    assert grant_ms(0,2000,9_000_000_000) == 0
+    assert grant_ms(0,0,0) == 0
+    // A clock reading from before the start grants the budget rather than returning time.
+    assert grant_ms(1_000_000_000,2000,900_000_000) == 2000
+    assert grant_ms(std.u64.MAX,2000,0) == 2000
+}
+
+test "a ceiling is bound, whole, and only sent when the server can hold it" {
+    // Nothing is a ceiling of zero, which PostgreSQL reads as unlimited rather than as spent.
+    assert capped(0).is_none()
+    assert capped(TIMEOUT_MS_LIMIT + 1).is_none()
+    assert capped(TIMEOUT_MS_LIMIT).is_some()
+    let ceiling = capped(1_500).get()?
+    assert ceiling.sql == "SELECT set_config('statement_timeout',$1,true)" && ceiling.params.len() == 1
+    assert !ceiling.sql.contains("1500")
+}
+
 /// A one-row insert over the registry's parent row, sized so a test varies its count.
 priv fn entered(rows: u64) -> bf_mutations.Insert {
     let values: Vec<Vec<bf_mutations.Value>> = []
@@ -270,4 +380,10 @@ test "a plan that binds no value is still scoped by its predicates" {
     let changed = revise(moved(),1).get()?
     assert changed.stmt.sql == "UPDATE \"market\".\"prices\" SET \"price\" = $1 WHERE \"tenant\" = $2 AND \"pricelist_id\" = $3 AND \"product_id\" = $4"
     assert changed.stmt.params.len() == 4 && !changed.stmt.sql.contains("1100")
+}
+
+test "raw SQL hidden inside nested batch filters cannot stand in for scope" {
+    let query = priced("demo","tea")
+    query.filters = [.Not(.Or([.Raw("false")]))]
+    assert remove(query,1).is_none()
 }

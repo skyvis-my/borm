@@ -1,0 +1,120 @@
+namespace borm
+
+priv fn blog() -> bf_relations.Schema fails { bf_relations.RelationsError } {
+    (bf_relations.Schema.new()
+        .with_table("authors", ["id", "name", "tenant_id", "deleted_at"])?
+        .with_table("posts", ["id", "author_id", "title", "tenant_id", "deleted_at"])?
+        .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?)
+}
+
+/// The same shape with the child column spelled differently and no tombstone at all.
+priv fn other() -> bf_relations.Schema fails { bf_relations.RelationsError } {
+    (bf_relations.Schema.new()
+        .with_table("authors", ["id", "name"])?
+        .with_table("posts", ["id", "author_id", "org_id"])?
+        .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?)
+}
+
+priv fn tenant_only(tenant: str) -> Scope fails { Error } {
+    Policy.for_tenant(Tenant.of("tenant_id", Value.text(tenant.clone()))?).visible()?
+}
+
+priv fn tenant_and_hidden(tenant: str) -> Scope fails { Error } {
+    Policy.for_tenant(Tenant.of("tenant_id", Value.text(tenant.clone()))?)
+        .deleting("deleted_at")?.visible()?
+}
+
+priv fn one_key(n: i64) -> Vec<bf_relations.Key> {
+    [bf_relations.Key.new([bf_relations.Value.int(n)])]
+}
+
+priv fn bind_columns(q: bf_relations.Query) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in q.binds.view_of() {
+        out.push(b.column.clone())
+    }
+    out
+}
+
+test "one scope reaches the parent read and every child level under it" {
+    let s = tenant_and_hidden("t7")?
+    let plan = (bf_relations.Plan.new(blog()?, "authors")?
+        .with_root(s.to_eager(bf_relations.Eager.only(["id", "name"]))?)
+        .eager(["posts"], s.to_eager(bf_relations.Eager.all())?)?)
+    let .Some(root) = plan.query_at(0, [], bf_relations.Dialect.Postgres)? else {
+        fail bf_relations.RelationsError.UnknownStage { index: 0 }
+    }
+    assert root.sql == "SELECT \"authors\".\"id\", \"authors\".\"name\" FROM \"authors\" WHERE \"authors\".\"tenant_id\" = $1 AND \"authors\".\"deleted_at\" IS NULL"
+    let .Some(child) = plan.query_at(1, one_key(3).view_of(), bf_relations.Dialect.Postgres)? else {
+        fail bf_relations.RelationsError.UnknownStage { index: 1 }
+    }
+    assert child.sql == "SELECT \"posts\".\"id\", \"posts\".\"author_id\", \"posts\".\"title\", \"posts\".\"tenant_id\", \"posts\".\"deleted_at\" FROM \"posts\" WHERE \"posts\".\"author_id\" IN ($1) AND \"posts\".\"tenant_id\" = $2 AND \"posts\".\"deleted_at\" IS NULL"
+    assert bind_columns(child) == ["author_id", "tenant_id"]
+    assert child.values() == [bf_relations.Value.int(3), bf_relations.Value.text("t7")]
+}
+
+test "a level's own filters bind before the scope's" {
+    let s = tenant_only("t7")?
+    let draft = bf_relations.Filter.Cmp {
+        column: "title", op: bf_relations.BinOp.Ne, value: bf_relations.Value.text("draft")
+    }
+    let eager = s.to_eager(bf_relations.Eager.all().with_filters([draft]))?
+    let plan = bf_relations.Plan.new(blog()?, "authors")?.eager(["posts"], eager)?
+    let .Some(q) = plan.query_at(1, one_key(3).view_of(), bf_relations.Dialect.Sqlite)? else {
+        fail bf_relations.RelationsError.UnknownStage { index: 1 }
+    }
+    assert q.sql == "SELECT \"posts\".\"id\", \"posts\".\"author_id\", \"posts\".\"title\", \"posts\".\"tenant_id\", \"posts\".\"deleted_at\" FROM \"posts\" WHERE \"posts\".\"author_id\" IN (?1) AND \"posts\".\"title\" <> ?2 AND \"posts\".\"tenant_id\" = ?3"
+    assert bind_columns(q) == ["author_id", "title", "tenant_id"]
+}
+
+test "a membership scope becomes one in-list on the level, values in order" {
+    let s = Tenant.on("tenant_id")?.scope_within([Value.text("t7"), Value.text("t8")])?
+    let plan = bf_relations.Plan.new(blog()?, "authors")?.with_root(s.to_eager(bf_relations.Eager.only(["id"]))?)?
+    let .Some(q) = plan.query_at(0, [], bf_relations.Dialect.Postgres)? else {
+        fail bf_relations.RelationsError.UnknownStage { index: 0 }
+    }
+    assert q.sql == "SELECT \"authors\".\"id\" FROM \"authors\" WHERE \"authors\".\"tenant_id\" IN ($1, $2)"
+    assert q.values() == [bf_relations.Value.text("t7"), bf_relations.Value.text("t8")]
+}
+
+test "an and-group flattens into the level's conjunction" {
+    let inner = Cond.all([Cond.eq("tenant_id", Value.text("t7"))?, Cond.is_not_null("author_id")?])?
+    let s = Scope.of([Part.guard("tenant", inner)])?
+    let eager = s.to_eager(bf_relations.Eager.all())?
+    assert eager.filters.len() == 2
+    assert eager.filters[1].column() == "author_id"
+}
+
+test "a relation level refuses a part it cannot spell, naming the part" {
+    let either = Scope.of([Part.guard("who", Cond.any([
+        Cond.eq("tenant_id", Value.text("t1"))?, Cond.eq("shared", Value.flag(true))?
+    ])?)])?
+    let disjoined = try either.to_filters()
+    assert disjoined.err() is .Some(Error.Unexpressible { layer: "relation", part: "who", .. })
+    let excluded = Scope.of([Part.guard("not_mine", Cond.outside("tenant_id", [Value.text("t9")])?)])?
+    let negated_list = try excluded.to_filters()
+    assert negated_list.err() is .Some(Error.Unexpressible { layer: "relation", part: "not_mine", .. })
+    let inverted = Scope.of([Part.guard("open", Cond.not(Cond.eq("tenant_id", Value.text("t1"))?))])?
+    let negated_test = try inverted.to_filters()
+    assert negated_test.err() is .Some(Error.Unexpressible { layer: "relation", part: "open", .. })
+}
+
+test "a guard is refused rather than skipped, so a child read cannot widen past the parent" {
+    let s = tenant_only("t7")?
+    let refused = try bf_relations.Plan.new(other()?, "authors")?.eager(["posts"], s.to_eager(bf_relations.Eager.all())?)
+    assert refused.err() == .Some(bf_relations.RelationsError.UnknownColumn {
+        table: "posts", column: "tenant_id"
+    })
+}
+
+test "one scope reaches a level whose column is spelled differently" {
+    let s = tenant_only("t7")?
+    let named = s.to_eager_named(bf_relations.Eager.all(), [Rename.to("tenant_id", "org_id")])?
+    assert named.filters[0].column() == "org_id"
+    let plan = bf_relations.Plan.new(other()?, "authors")?.eager(["posts"], named)?
+    let .Some(q) = plan.query_at(1, one_key(3).view_of(), bf_relations.Dialect.Mysql)? else {
+        fail bf_relations.RelationsError.UnknownStage { index: 1 }
+    }
+    assert q.sql == "SELECT `posts`.`id`, `posts`.`author_id`, `posts`.`org_id` FROM `posts` WHERE `posts`.`author_id` IN (?) AND `posts`.`org_id` = ?"
+    assert s.renamed_all([Rename.to("tenant_id", "org_id")]).columns() == ["org_id"]
+}

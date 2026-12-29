@@ -1,0 +1,88 @@
+"""Interrupt real Borm migrations in an isolated PostgreSQL fixture."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+
+
+def sql(statement):
+    return subprocess.check_output(
+        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-c", statement],
+        text=True, timeout=10,
+    ).strip()
+
+
+def cli(*args, expected=0):
+    result = subprocess.run(
+        ["./build/borm", "--config", str(config), "--json", *args],
+        text=True, capture_output=True, timeout=45,
+    )
+    if result.returncode != expected:
+        raise AssertionError(f"{args} exited {result.returncode}, expected {expected}: "
+                             f"{result.stdout} {result.stderr}")
+    report = json.loads(result.stdout)
+    assert report["ok"] == (expected == 0), report
+    return report
+
+
+def interrupt(name, transactional):
+    # Sequence increments survive a rollback. Only the first attempt loses its
+    # own connection, at the same statement every run, without sleeps or races.
+    sql(f"CREATE SEQUENCE fault_{name}")
+    directive = "" if transactional else "-- borm: transactional=false\n"
+    migration = f"{name}_disconnect"
+    (migrations / f"{migration}.sql").write_text(directive + f"""
+INSERT INTO effects VALUES ({name}, 'before') ON CONFLICT DO NOTHING;
+SELECT pg_terminate_backend(pg_backend_pid()) WHERE nextval('fault_{name}') = 1;
+INSERT INTO effects VALUES ({name}, 'after');
+""")
+
+    def effects():
+        return sql(f"SELECT phase FROM effects WHERE id = {name} ORDER BY phase")
+
+    cli("migrate", expected=1)
+    assert sql(f"SELECT is_called FROM fault_{name}") == "t", "fault never reached"
+    assert effects() == ("" if transactional else "before"), "incorrect commit boundary"
+    history = f"SELECT status FROM _borm_migrations WHERE migration_id = '{migration}'"
+    if transactional:
+        assert sql(history) == "", "rolled-back attempt left history behind"
+    else:
+        assert sql(history) == "pending", "interrupted attempt lost its history"
+        recovery = cli("status")["recovery"]
+        assert recovery["needsRecovery"] and f"{migration}.sql" in recovery["interrupted"], recovery
+        assert {c["action"] for c in recovery["choices"] if c["migration_id"] == migration} == {
+            "retry", "mark_applied"
+        }, recovery
+        cli("migrate", expected=1)
+        retry = ("recover", "--migration-id", migration, "--action", "retry")
+        cli(*retry, expected=5)
+        assert sql(history) == "pending" and effects() == "before"
+        cli(*retry, "--yes")
+
+    result = cli("migrate")
+    assert result["result"]["count"] == 1, result
+    assert sql(history) == "applied" and effects() == "after\nbefore"
+    cli("migrate")
+    assert sql(f"SELECT last_value FROM fault_{name}") == "2", "unexpected replay"
+    assert not cli("status")["recovery"]["needsRecovery"]
+    print(f"PASS {migration} transactional={transactional}: disconnect, recovery, replay")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Chaos checks require Python assertions enabled")
+    target = urlsplit(os.environ.get("BORM_TEST_URL", ""))
+    if (target.hostname != "127.0.0.1" or target.path != "/bf_fixture_chaos"
+            or target.port != int(os.environ["PGPORT"])
+            or os.environ["PGDATABASE"] != "bf_fixture_chaos"):
+        raise SystemExit("Run make chaos-migrations with its disposable PostgreSQL harness")
+    with tempfile.TemporaryDirectory(prefix="borm-chaos-") as directory:
+        config = Path(directory) / "borm.json"
+        config.write_text('{"dialect":"postgresql","dbEnv":"BORM_TEST_URL"}')
+        migrations = config.parent / "migrations"
+        migrations.mkdir()
+        sql("CREATE TABLE effects(id integer, phase text, PRIMARY KEY(id, phase))")
+        interrupt(1, True)
+        interrupt(2, False)

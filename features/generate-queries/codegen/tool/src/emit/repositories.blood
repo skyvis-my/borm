@@ -1,0 +1,226 @@
+namespace bf_gen
+
+// Per-table repositories. One struct per table, whose methods state a statement from the table's own
+// declared columns, run it through the caller's `Runner`, and decode the rows that come back. Nothing
+// here consults a database or a schema at run time: the column list, the key columns and every field's
+// type were fixed when the file was written.
+//
+// A repository only knows how to *describe* a statement, so execution comes from the caller's `Runner`
+// implementation. That is how an existing driver is reached without this package naming one. Writes go
+// through `bf_mutations`, so quoting, placeholder numbering and each dialect's bind ceiling stay in the
+// one place that owns them, and inserts and patches reuse the change-set structs `write_models` emits.
+
+// The failures one repository method can report: the builder refusing a shape before anything was
+// sent, the driver refusing the statement, and a row that does not fit the shape its decoder was
+// written for.
+priv const repo_fails: str = "bf_mutations.BuildError, RepoError, borm_codegen.DecodeError"
+
+priv fn owned(kind: str) -> bool {
+    kind != "Int" && kind != "Float" && kind != "Bool"
+}
+
+/// How a caller's field reaches `bf_mutations` as one bind: the kind the logical type maps to, and
+/// whether the field has to be cloned or is handed over as it stands.
+priv fn bind_of(col: Column, field: str) -> str {
+    let kind = mutation_kind(col)
+    let value = if owned(kind) { "$field.clone()" } else { field.clone() }
+    "bf_mutations.Value.$kind($value)"
+}
+
+/// The table's declared key columns, in the order the input names them. A key column the table does
+/// not list is refused rather than dropped, because a repository that silently looked rows up by a
+/// different set of columns would return the wrong row instead of failing.
+priv fn repo_key_columns(table: Table, src: Source, mut diags: Diagnostics) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for name in table.primary_key {
+        let .Some(at) = column_of(table, name) else {
+            let known: Vec<str> = []
+            for column in table.columns { known.push(column.name.clone()) }
+            let close = nearest(name, known)
+            let hint = if close.is_empty() { "declared columns: ${std.text.join(known, ", ")}" } else { "did you mean ${std.text.join(close, ", ")}?" }
+            diags.add("error", "unknown_key_column", "${src.context} lists '$name' in \"primaryKey\", which it does not declare as a column", src, .None, hint)
+            continue
+        }
+        out.push(table.columns[at].clone())
+    }
+    out
+}
+
+priv fn emit_runner(mut out: str) {
+    out.push("/// Why a repository call reached the engine and the engine refused it. A driver reports\n")
+    out.push("/// its own error type, which this package never names, so the runner turns one into text.\n")
+    out.push("@derive(Eq, Show)\npub enum RepoError {\n    /// One statement failed at the driver.\n    Driver { message: str }\n}\n\n")
+    out.push("/// Where a generated repository runs the statements it builds. Implement it over the\n")
+    out.push("/// connection or transaction the caller already holds, and every repository in this group\n")
+    out.push("/// runs on that. One implementation serves the whole group.\n")
+    out.push("///\n")
+    out.push("/// `rows` runs a statement that reports results back and returns each row's cells in the\n")
+    out.push("/// order the statement projected them, in the shapes `borm_codegen.Row` reads. `affects`\n")
+    out.push("/// runs a statement the caller only wants a row count for.\n")
+    out.push("pub trait Runner {\n")
+    out.push("    /// The dialect statements are rendered for, so a repository asks instead of assuming.\n")
+    out.push("    fn dialect(r: Self) -> bf_mutations.Dialect\n")
+    out.push("    fn rows(mut r: Self, move q: bf_mutations.Query) -> Vec<borm_codegen.Row> fails { RepoError }\n")
+    out.push("    fn affects(mut r: Self, move q: bf_mutations.Query) -> u64 fails { RepoError }\n")
+    out.push("}\n\n")
+}
+
+priv fn emit_table_decoder(mut out: str, table: Table) {
+    let name = blood_ident(table.name)
+    out.push("/// Reads one row of table '${table.name}' positionally, in the column order\n")
+    out.push("/// `${model_type(table.name)}` declares. Every repository read in this group goes through it.\n")
+    out.push("pub fn decode_$name(mut row: borm_codegen.Row) -> ${model_type(table.name)} fails { borm_codegen.DecodeError } {\n    ${model_type(table.name)} {\n")
+    for i in 0..table.columns.len() {
+        let col = table.columns[i]
+        let optional = if col.nullable ?? false { "opt_" } else { "" }
+        out.push("        ${blood_ident(col.name)}: row.$optional${col.logical.method()}_at($i, ${blood_string(col.name)})?,\n")
+    }
+    out.push("    }\n}\n\n")
+}
+
+priv fn emit_key(mut out: str, table: Table, keys: [Column]) {
+    let model = model_type(table.name)
+    let scalar = true
+    for col in keys { scalar = scalar && col.logical.scalar() }
+    out.push("/// The columns that address one row of '${table.name}', as `${model}Repo` takes them.\n")
+    out.push("${derive_line(scalar)}\npub struct ${model}Key {\n")
+    for col in keys {
+        out.push("    pub ${blood_ident(col.name)}: ${col.logical.type_name(col.nullable ?? false)}\n")
+    }
+    out.push("}\n\n")
+    out.push("/// One equality predicate per key column, AND-joined by whoever takes the list.\n")
+    out.push("priv fn ${blood_ident(table.name)}_key_filters(key: ${model}Key) -> Vec<bf_mutations.Predicate> {\n")
+    out.push("    let out: Vec<bf_mutations.Predicate> = []\n")
+    for col in keys {
+        out.push("    out.push(bf_mutations.Predicate.cmp(.Eq, ${blood_string(col.name)}, ${bind_of(col, "key.${blood_ident(col.name)}")}))\n")
+    }
+    out.push("    out\n}\n\n")
+}
+
+priv fn emit_select(mut out: str, table: Table) {
+    out.push("/// The table's columns, quoted and in declaration order, so a read returns exactly what\n")
+    out.push("/// `decode_${blood_ident(table.name)}` expects and never a column the table does not store.\n")
+    out.push("priv fn ${blood_ident(table.name)}_repo_select(d: bf_mutations.Dialect) -> str fails { bf_mutations.BuildError } {\n")
+    out.push("    let sql = \"SELECT \"\n")
+    let first = true
+    for col in table.columns {
+        if !first { out.push("    sql.push(\", \")\n") }
+        first = false
+        out.push("    sql.push(d.quote(${blood_string(col.name)})?)\n")
+    }
+    out.push("    sql.push(\" FROM \")\n")
+    out.push("    sql.push(${blood_ident(table.name)}_target().qualified(d)?)\n    sql\n}\n\n")
+}
+
+priv fn emit_repository(mut out: str, table: Table, keys: [Column]) {
+    let model = model_type(table.name)
+    let repo = "${model}Repo"
+    let names: Vec<str> = []
+    for col in table.columns { names.push(blood_string(col.name)) }
+    let returning = std.text.join(names, ", ")
+    let name = blood_ident(table.name)
+    out.push("/// Typed repository for table '${table.name}'. Build one over any `Runner` and each method\n")
+    out.push("/// states, runs and decodes one statement. It is linear because a driver connection is, so\n")
+    out.push("/// hand it back with `into_runner` when the caller wants its connection again.\n")
+    out.push("pub linear struct $repo<E> {\n    pub exec: E\n}\n\n")
+    out.push("/// A repository over the caller's runner.\n")
+    out.push("pub fn $repo.new<E: ?Discard>(move exec: E) -> $repo<E> {\n    $repo { exec }\n}\n\n")
+    out.push("/// The runner this repository was built over, so whoever opened the connection closes it.\n")
+    out.push("pub fn $repo.into_runner<E: ?Discard>(move repo: $repo<E>) -> E {\n    let $repo { exec: exec } = move repo\n    exec\n}\n\n")
+
+    out.push("/// Every row of '${table.name}'. A whole-table read: the caller decides when that is\n")
+    out.push("/// affordable, which is why no other method here reaches for one.\n")
+    out.push("pub fn $repo.read_all<E: Runner + ?Discard>(mut repo: $repo<E>) -> Vec<$model> fails { ${repo_fails} } {\n")
+    out.push("    let sql = ${name}_repo_select(repo.exec.dialect())?\n")
+    out.push("    let gathered = repo.exec.rows(bf_mutations.Query { sql, binds: [] })?\n")
+    out.push("    let out: Vec<$model> = []\n")
+    out.push("    for row in mut gathered { out.push(decode_$name(mut row)?) }\n    out\n}\n\n")
+
+    out.push("/// How many rows '${table.name}' holds.\n")
+    out.push("pub fn $repo.count<E: Runner + ?Discard>(mut repo: $repo<E>) -> i64 fails { ${repo_fails} } {\n")
+    out.push("    let sql = \"SELECT count(*) FROM \"\n")
+    out.push("    sql.push(${name}_target().qualified(repo.exec.dialect())?)\n")
+    out.push("    let rows = repo.exec.rows(bf_mutations.Query { sql: move sql, binds: [] })?\n")
+    out.push("    if rows.is_empty() { fail RepoError.Driver { message: \"a count reported no row\" } }\n")
+    out.push("    rows[0].i64_at(0, \"count\")?\n}\n\n")
+
+    out.push("/// Insert one typed change set and hand back the stored row. A column the change set leaves\n")
+    out.push("/// out takes its default, so what comes back is what the server wrote. MySQL has no\n")
+    out.push("/// `RETURNING`, so this statement fails to build there.\n")
+    out.push("pub fn $repo.insert<E: Runner + ?Discard>(mut repo: $repo<E>, move data: ${model}Insert) -> $model fails { ${repo_fails} } {\n")
+    out.push("    let statement = ${model}Insert.statement(data)\n")
+    out.push("    statement.returning = .Only([$returning])\n")
+    out.push("    let rows = repo.exec.rows(statement.build(repo.exec.dialect())?)?\n")
+    out.push("    if rows.is_empty() { fail RepoError.Driver { message: \"an insert reported no row\" } }\n")
+    out.push("    decode_$name(mut rows[0])?\n}\n\n")
+
+    if keys.is_empty() { return }
+    out.push("/// The row the key names, or nothing when no row carries it.\n")
+    out.push("pub fn $repo.by_key<E: Runner + ?Discard>(mut repo: $repo<E>, key: ${model}Key) -> Option<$model> fails { ${repo_fails} } {\n")
+    out.push("    let d = repo.exec.dialect()\n")
+    out.push("    let sql = ${name}_repo_select(d)?\n")
+    out.push("    let binds: Vec<bf_mutations.Value> = []\n")
+    out.push("    sql.push(\" WHERE \")\n")
+    let lead = true
+    for col in keys {
+        if !lead { out.push("    sql.push(\" AND \")\n") }
+        lead = false
+        out.push("    sql.push(d.quote(${blood_string(col.name)})?)\n")
+        out.push("    sql.push(\" = \")\n")
+        out.push("    binds.push(${bind_of(col, "key.${blood_ident(col.name)}")})\n")
+        out.push("    sql.push(d.placeholder(binds.len()))\n")
+    }
+    out.push("    let rows = repo.exec.rows(bf_mutations.Query { sql: move sql, binds })?\n")
+    out.push("    if rows.is_empty() { return .None }\n")
+    out.push("    .Some(decode_$name(mut rows[0])?)\n}\n\n")
+
+    out.push("/// Apply a partial change to the row the key names and hand the stored row back, or report\n")
+    out.push("/// nothing when the key matches no row. A field the change set leaves out keeps its value; a\n")
+    out.push("/// field it carries as `.None` into a nullable column is cleared. A change set with nothing\n")
+    out.push("/// to assign is refused by the builder as `NoAssignments` rather than sent empty.\n")
+    out.push("pub fn $repo.patch<E: Runner + ?Discard>(mut repo: $repo<E>, key: ${model}Key, move data: ${model}Patch) -> Option<$model> fails { ${repo_fails} } {\n")
+    out.push("    let statement = ${model}Patch.statement(data, ${name}_key_filters(key))\n")
+    out.push("    statement.returning = .Only([$returning])\n")
+    out.push("    let rows = repo.exec.rows(statement.build(repo.exec.dialect())?)?\n")
+    out.push("    if rows.is_empty() { return .None }\n")
+    out.push("    .Some(decode_$name(mut rows[0])?)\n}\n\n")
+
+    out.push("/// Delete the row the key names and report how many rows changed.\n")
+    out.push("pub fn $repo.remove<E: Runner + ?Discard>(mut repo: $repo<E>, key: ${model}Key) -> u64 fails { bf_mutations.BuildError, RepoError } {\n")
+    out.push("    let statement = bf_mutations.Delete { table: ${name}_target(), filters: ${name}_key_filters(key) }\n")
+    out.push("    repo.exec.affects(statement.build(repo.exec.dialect())?)?\n}\n")
+}
+
+pub fn emit_repositories(group: str, tables: [Table], inputs: str, mut diags: Diagnostics) -> str {
+    let out = header(group, Header {
+        title: "Generated per-table repositories.",
+        inputs: inputs.clone(),
+        notes: [
+            "Execution is the caller's `Runner`, so a repository runs behind whichever driver it is handed.",
+            "Needs `write_models`: inserts and patches reuse those change-set structs and table targets.",
+            "A table with no `primaryKey` keeps reads and inserts, and gains no key type."
+        ]
+    })
+    emit_runner(mut out)
+    let keyed = false
+    for table in tables {
+        let writable = false
+        for col in table.columns {
+            if !col.read_only { writable = true }
+        }
+        if !writable { continue }
+        let src = Source { path: inputs.clone(), context: "table '${table.name}'" }
+        let keys = repo_key_columns(table, src, mut diags)
+        emit_table_decoder(mut out, table)
+        if !keys.is_empty() {
+            keyed = true
+            emit_key(mut out, table, keys)
+        }
+        emit_select(mut out, table)
+        emit_repository(mut out, table, keys)
+    }
+    if !keyed && !tables.is_empty() {
+        diags.add("warning", "repository_without_key", "group '$group' generates repositories, but none of its tables declares a \"primaryKey\"", Source { path: inputs.clone() }, .None, "carry the key columns the export reports, or read through the generated queries instead")
+    }
+    "${out.trim()}\n"
+}

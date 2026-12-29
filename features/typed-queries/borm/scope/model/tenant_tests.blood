@@ -1,0 +1,55 @@
+namespace borm
+
+test "a declared tenant has no scope until an identity arrives" {
+    let pending = Tenant.on("tenant_id")?
+    assert !pending.is_bound()
+    assert !pending.allows(Value.text("t1"))
+    let missing = try pending.scope()
+    assert missing.err() == .Some(Error.UnboundTenant { column: "tenant_id" })
+    let part = try pending.part()
+    assert part.err() == .Some(Error.UnboundTenant { column: "tenant_id" })
+    let filled = pending.bound(Value.text("t1"))
+    assert filled.is_bound()
+    assert filled.scope()?.guards() == [TENANT_PART]
+}
+
+test "a bound tenant guards with equality and answers its own check" {
+    let t = Tenant.of("tenant_id", Value.text("t1"))?
+    assert t.allows(Value.text("t1"))
+    assert !t.allows(Value.text("t2"))
+    let scope = t.scope()?
+    assert scope.bind_count() == 1
+    assert scope.columns() == ["tenant_id"]
+    match scope.get(TENANT_PART) {
+        .Some(p) => match p.cond {
+            .Cmp { column, op, value } => {
+                assert column == "tenant_id"
+                assert op == Op.Eq
+                assert value == Value.text("t1")
+            }
+            _ => std.test.fail_msg("a tenant guard must be one comparison")
+        }
+        .None => std.test.fail_msg("no tenant part")
+    }
+}
+
+test "a pinned tenant cannot be replaced by a wider list" {
+    let t = Tenant.of("org.tenant_id", Value.text("t1"))?
+    let widened = try t.scope_within([Value.text("t1"), Value.text("t2")])
+    assert widened.err() == .Some(Error.TenantAlreadyBound { column: "org.tenant_id" })
+}
+
+test "a multi-tenant guard lists its members and refuses none" {
+    let span = Tenant.on("tenant_id")?
+    let scope = span.scope_within([Value.text("a"), Value.text("b")])?
+    assert scope.has_guard(TENANT_PART)
+    assert scope.bind_count() == 2
+    assert scope.columns() == ["tenant_id"]
+    let none = try span.scope_within([])
+    assert none.err() == .Some(Error.EmptyMembership { column: "tenant_id" })
+}
+
+test "a tenant column is checked as an identifier" {
+    let bad = try Tenant.on(r#"tenant" = 1 OR "1"#)
+    assert bad.err() is .Some(Error.BadColumn { .. })
+}

@@ -28,7 +28,14 @@ major, put its bin directory first on PATH and run `make benchmark`.
 Use BF_BENCH_ROUNDS, BF_BENCH_ITERATIONS and BF_BENCH_WARMUP to adjust
 the default 7 rounds, 60 samples and 10 warmups per round.
 The matrix target tests correctness and writes build/workloads.md.
-The separate analyzer exits 1 on failure or 2 for inconclusive results.
+Use `make bench-gate` to run a fresh matrix with strict enforcement.
+The gate rejects differences in recorded build, host or workload settings
+between majors. Two dirty trees at the same commit can still differ.
+To check saved samples, run `benchmarks/scripts/bench-reports --gate` to
+require PASS on all three versions. It writes all reports before exiting
+with 1 for a failed budget or 2 for a gap or inconclusive result. A failure
+takes precedence when versions disagree. Use fresh samples from the same
+checkout. The command analyzes existing samples without starting servers.
 To replay the archived measurements, extract the tarball into a fresh
 directory and pass its path to the summary command from the workspace root.
 
@@ -37,6 +44,18 @@ recorded=$(mktemp -d)
 tar -xzf benchmarks/reports/samples.tar.gz -C "$recorded"
 blood run bf_reports.main -- summary "$recorded"
 ```
+
+## Recording what a run measured
+
+Each manifest records the commit (`git_sha`) and, separately, the working-tree
+state (`git_dirty`: `clean`, `dirty` or `unknown`) that the run script reads
+from `git status --porcelain`. A commit names the sources only for an
+unmodified tree, so the fields stay apart and the analyzer keeps both in the
+report identity. A comparison lists a changed tree state as environment drift
+and warns when either side was built from a modified or unrecorded tree, since
+its numbers cannot be attributed to its SHA. The archived samples in this
+directory predate the field, and so render as unrecorded, along with any run
+whose script did not export the variable.
 
 ## Separate WAL allocation from steady-state writes
 
@@ -250,3 +269,24 @@ The report checks that each adapter occupied each execution slot once
 across runs, then shows the slowest call in each run and the combined
 throughput per workload. Keep each individual gate verdict. This diagnostic
 cannot establish the cause of a stall or replace the performance contract.
+
+
+## Compare recorded queries
+
+Keep an accepted run and a candidate run in separate directories. Each must
+contain `manifest.json` and `samples.jsonl`. Use the same host, PostgreSQL
+version, toolchain, workload and schedule for both runs.
+
+```sh
+blood run bf_analysis.main -- regression --reference build/before --current build/after --json build/regression.json
+```
+
+The report separates extra statements and round trips from changes in SQL,
+bind types, result shapes, variants, preparation and paired timing. To compare
+database access paths, record a normalized `explain` array on each workload
+in both manifests. Omit changing costs, timings and sensitive values. The
+analyzer reads supplied plans and never runs EXPLAIN itself.
+
+The [gates](analysis/gates.json) control tolerances. Exit 0 passes, 1 signals
+a regression, 2 means inconclusive evidence, and 3 means comparison failed.
+A timing comparison cannot establish parity with the direct driver.

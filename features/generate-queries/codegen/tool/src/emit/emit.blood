@@ -83,20 +83,25 @@ priv fn derive_line(scalar: bool) -> str {
     if scalar { "@derive(Copy, Eq, Show)" } else { "@derive(Eq, Show)" }
 }
 
-pub fn emit_models(group: str, tables: [Table], inputs: str) -> str {
+pub fn emit_models(group: str, tables: [Table], inputs: str, owned: Map<str, Identity>) -> str {
+    let notes: Vec<str> = ["A table model is the shape a mutation (scope 4) writes and reads."]
+    if owned.len() > 0 {
+        notes.push("Primary and foreign key fields carry the key type columns.blood declares, over the scalar the column stores.")
+    }
     let out = header(group, Header {
         title: "Generated table models.",
         inputs: inputs.clone(),
-        notes: ["A table model is the shape a mutation (scope 4) writes and reads."]
+        notes: move notes
     })
     for table in tables {
+        let shapes = model_fields(owned, table)
         let scalar = true
-        for col in table.columns { scalar = scalar && col.logical.scalar() }
+        for shape in shapes { scalar = scalar && shape.scalar }
         out.push("/// Row of table '${table.name}': one field per declared column, in column order.\n")
         out.push("/// Nullability comes from the column's own `nullable`, defaulting to not null.\n")
         out.push("${derive_line(scalar)}\npub struct ${model_type(table.name)} {\n")
-        for col in table.columns {
-            out.push("    pub ${blood_ident(col.name)}: ${col.logical.type_name(col.nullable ?? false)}\n")
+        for shape in shapes {
+            out.push("    pub ${shape.name}: ${shape.type_name}\n")
         }
         out.push("}\n\n/// Offline metadata for table '${table.name}'.\n")
         out.push("pub fn ${blood_ident(table.name)}_meta() -> borm_codegen.TableMeta {\n")
@@ -130,7 +135,7 @@ pub fn emit_metadata(group: str, tables: [Table], queries: [CompiledQuery], inpu
     out
 }
 
-pub fn emit_query(group: str, compiled: CompiledQuery, file: str, mut diags: Diagnostics) -> str {
+pub fn emit_query(group: str, compiled: CompiledQuery, file: str, owned: Map<str, Identity>, tables: [Table], mut diags: Diagnostics) -> str {
     let query = compiled.query
     let name = query.name
     let qname = blood_ident(name)
@@ -171,11 +176,11 @@ pub fn emit_query(group: str, compiled: CompiledQuery, file: str, mut diags: Dia
     out.push("\n")
     let fields = row_fields(compiled, file, mut diags)
     let returns = !compiled.projections.is_empty()
-    if returns { emit_row(mut out, compiled, fields, row) }
+    if returns { emit_row(mut out, compiled, fields, row, owned, tables) }
     emit_static(mut out, compiled, qname, .Postgres)
     emit_static(mut out, compiled, qname, .Sqlite)
-    emit_binder(mut out, query, qname)
-    if returns { emit_decoder(mut out, compiled, fields, row, qname) }
+    emit_binder(mut out, compiled, owned, tables, qname)
+    if returns { emit_decoder(mut out, compiled, fields, row, qname, owned, tables) }
     emit_query_meta(mut out, compiled, qname)
     out
 }
@@ -200,16 +205,17 @@ priv fn row_fields(compiled: CompiledQuery, file: str, mut diags: Diagnostics) -
     out
 }
 
-priv fn emit_row(mut out: str, compiled: CompiledQuery, fields: [str], row: str) {
+priv fn emit_row(mut out: str, compiled: CompiledQuery, fields: [str], row: str, owned: Map<str, Identity>, tables: [Table]) {
     let scalar = true
-    for proj in compiled.projections { scalar = scalar && proj.logical.scalar() }
+    for i in 0..compiled.projections.len() { scalar = scalar && row_field(compiled, owned, tables, i).scalar }
     out.push("/// One row of '${compiled.query.name}'. Field types and nullability were resolved at build time,\n")
     out.push("/// so reading this query never consults a schema or a column-name lookup.\n")
     out.push("${derive_line(scalar)}\npub struct $row {\n")
     for i in 0..fields.len {
         let p = compiled.projections[i]
+        let shape = row_field(compiled, owned, tables, i)
         let why = if p.nullable { "  // arrives nullable" } else { "" }
-        out.push("    pub ${fields[i]}: ${p.logical.type_name(p.nullable)}$why\n")
+        out.push("    pub ${fields[i]}: ${shape.type_name}$why\n")
     }
     out.push("}\n\n")
 }
@@ -233,31 +239,37 @@ priv fn emit_static(mut out: str, compiled: CompiledQuery, qname: str, target: T
     out.push("    dialect: borm_codegen.Dialect.$dialect,\n    param_count: $n,\n    column_count: ${compiled.projections.len()}\n}\n\n")
 }
 
-priv fn emit_binder(mut out: str, query: Query, qname: str) {
+priv fn emit_binder(mut out: str, compiled: CompiledQuery, owned: Map<str, Identity>, tables: [Table], qname: str) {
     out.push("/// Specialized binder: writes this query's parameters into a caller-owned buffer in slot\n")
     out.push("/// order. There is no runtime arity check because the count was fixed at build time, and\n")
     out.push("/// reusing one `Params` across executions binds without allocating.\n")
     out.push("pub fn bind_$qname(mut out: borm_codegen.Params")
-    emit_binder_args(mut out, query.params)
-    if query.params.is_empty() {
+    let bound = bound_params(compiled, owned, tables)
+    for arg in bound {
+        out.push(", ${arg.mode}${arg.name}: ${arg.type_name}")
+    }
+    out.push(") {\n    out.reset()\n")
+    if bound.is_empty() {
         out.push("    // this query takes no parameters; the baked SQL is complete as it stands\n")
     }
-    for param in query.params {
-        let optional = if param.nullable ?? false { "opt_" } else { "" }
-        let mode = if param.logical.scalar() { "" } else { "move " }
-        out.push("    out.push_$optional${param.logical.method()}($mode${blood_ident(param.name)})\n")
+    for arg in bound {
+        out.push("    out.push_${arg.method}(${arg.value})\n")
     }
     out.push("}\n\n")
 }
 
-priv fn emit_decoder(mut out: str, compiled: CompiledQuery, fields: [str], row: str, qname: str) {
+priv fn emit_decoder(mut out: str, compiled: CompiledQuery, fields: [str], row: str, qname: str, owned: Map<str, Identity>, tables: [Table]) {
     out.push("/// Specialized row decoder: reads ${fields.len} slot(s) positionally into $row. Each\n")
     out.push("/// read names its column, so a wrong shape reports the column rather than an index alone.\n")
     out.push("pub fn decode_$qname(mut row: borm_codegen.Row) -> $row fails { borm_codegen.DecodeError } {\n    $row {\n")
     for i in 0..fields.len {
         let p = compiled.projections[i]
         let optional = if p.nullable { "opt_" } else { "" }
-        out.push("        ${fields[i]}: row.$optional${p.logical.method()}_at($i, ${blood_string(p.label)})?,\n")
+        let .Some(value) = key_decode(owned, tables, p, i, p.label) else {
+            out.push("        ${fields[i]}: row.$optional${p.logical.method()}_at($i, ${blood_string(p.label)})?,\n")
+            continue
+        }
+        out.push("        ${fields[i]}: $value,\n")
     }
     out.push("    }\n}\n\n")
 }
@@ -360,15 +372,7 @@ priv fn reserved(name: str) -> bool {
     ], name)
 }
 
-priv fn emit_binder_args(mut out: str, params: [Column]) {
-    for param in params {
-        let mode = if param.logical.scalar() { "" } else { "move " }
-        out.push(", $mode${blood_ident(param.name)}: ${param.logical.type_name(param.nullable ?? false)}")
-    }
-    out.push(") {\n    out.reset()\n")
-}
-
-pub fn emit_mysql(group: str, queries: [CompiledQuery], inputs: str) -> str {
+pub fn emit_mysql(group: str, queries: [CompiledQuery], inputs: str, owned: Map<str, Identity>, tables: [Table]) -> str {
     let out = header(group, Header {
         title: "Compiled queries for MySQL.",
         inputs: inputs.clone(),
@@ -378,7 +382,7 @@ pub fn emit_mysql(group: str, queries: [CompiledQuery], inputs: str) -> str {
             "Use read_mysql_* to validate the result and decode one row."
         ]
     })
-    let plan = mysql_plan(queries)
+    let plan = mysql_plan(queries, owned, tables)
     out.push(mysql_vocabulary(plan))
     for compiled in queries {
         let query = compiled.query
@@ -391,7 +395,11 @@ pub fn emit_mysql(group: str, queries: [CompiledQuery], inputs: str) -> str {
         out.push("/// Specialized MySQL binder for '${query.name}': one value per `?`, in the order they\n")
         out.push("/// appear in ${qname}_mysql. The arguments are still declared in slot order.\n")
         out.push("pub fn bind_${qname}_mysql(mut out: borm_codegen.Params")
-        emit_binder_args(mut out, query.params)
+        let args = bound_params(compiled, owned, tables)
+        for arg in args {
+            out.push(", ${arg.mode}${arg.name}: ${arg.type_name}")
+        }
+        out.push(") {\n    out.reset()\n")
         if count == 0 {
             out.push("    // this query takes no parameters; the baked SQL is complete as it stands\n")
         }
@@ -399,17 +407,13 @@ pub fn emit_mysql(group: str, queries: [CompiledQuery], inputs: str) -> str {
         for i in 0..count { last_use.insert(compiled.markers[i].slot, i) }
         for i in 0..count {
             let slot = compiled.markers[i].slot
-            let param = query.params[slot - 1]
-            let name = blood_ident(param.name)
-            let optional = if param.nullable ?? false { "opt_" } else { "" }
-            let value = if param.logical.scalar() {
-                name.clone()
-            } else if (last_use.get(slot) ?? i) == i {
-                "move $name"
+            let arg = args[slot - 1]
+            let value = if arg.value == "move ${arg.name}" && (last_use.get(slot) ?? i) != i {
+                "${arg.name}.clone()"
             } else {
-                "$name.clone()"
+                arg.value.clone()
             }
-            out.push("    out.push_$optional${param.logical.method()}($value)\n")
+            out.push("    out.push_${arg.method}($value)\n")
         }
         out.push("}\n\n")
         out.push(mysql_block(plan, qname))

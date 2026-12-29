@@ -1,0 +1,213 @@
+namespace bf_codecs
+
+/// One select-list position, described before the query runs.
+///
+/// A decoder has three facts to settle before it reads a byte: which column answers at this position,
+/// what type it holds, and whether `NULL` is an answer here. A `Spec` is those three, and
+/// [`Plan.agrees`] refuses a reply that disagrees with any of them — the same facts a typed select list
+/// carries, checked against the copy of them the server reports. `bf_select` builds its half from the
+/// projections a query was written with; a driver maps each rendered column onto one `Spec` here.
+@derive(Eq, Show)
+pub struct Spec {
+    /// The name the column must answer under. `""` — as in [`Spec.trusted`] — claims no name, and a
+    /// name one side does not know cannot be contradicted.
+    pub label: str = ""
+    /// The type this position is read as.
+    pub kind: Kind
+    /// A type OID pinned exactly, `0` to accept any OID `kind` covers. Pin the OID when a name alone
+    /// would let two types through: a domain, or an enum whose values the caller indexes.
+    pub oid: u32 = 0
+    /// Whether a `NULL` is an answer here. `false` refuses one with [`Why.NotNull`].
+    pub nullable: bool = false
+}
+
+/// A required value, read by name.
+pub fn Spec.required(move label: str, kind: Kind) -> Spec {
+    Spec { label: label, kind: kind }
+}
+
+/// A value that may come back `NULL`, read by name: the shape an outer join or an empty group leaves.
+pub fn Spec.optional(move label: str, kind: Kind) -> Spec {
+    Spec { label: label, kind: kind, nullable: true }
+}
+
+/// A position the caller will not name: its type is checked, its name and nullability are the wire's.
+/// This is what [`Row.adopt`] asks for every column, and what an unnamed expression — a bare
+/// `COUNT(*)`, whose output name the dialect chooses — has to settle for.
+pub fn Spec.trusted(kind: Kind) -> Spec {
+    Spec { kind: kind, nullable: true }
+}
+
+/// One [`Spec`] per select-list position, in the order the query projects them.
+///
+/// An empty plan checks nothing, so it bridges exactly as [`Row.described`] does. A plan as wide as the
+/// reply checks every position, as [`Row.adopt`] does for the types alone.
+pub struct Plan {
+    pub slots: Vec<Spec> = []
+}
+
+/// A plan from the specs a caller wrote, in select-list order.
+pub fn Plan.of(move slots: Vec<Spec>) -> Plan {
+    Plan { slots: slots }
+}
+
+/// A plan that pins each position's type and nothing else, which is the kind list `Row.adopt` takes.
+pub fn Plan.of_kinds(kinds: [Kind]) -> Plan {
+    let out = Vec.with_capacity<Spec>(kinds.len())
+    for k in kinds {
+        out.push(Spec.trusted(k))
+    }
+    Plan { slots: out }
+}
+
+/// Positions described, `0` for a plan that checks nothing.
+pub fn Plan.width(p: Plan) -> u64 {
+    p.slots.len()
+}
+
+/// Refuse a describe result the plan does not agree with, before a single value is decoded.
+///
+/// Each fault names the column it came from, with the OID and format the server reported:
+///
+/// - [`Why.Arity`]: the plan is neither empty nor one spec per column.
+/// - [`Why.Format`]: a reported format code is neither text nor binary, or `spec.kind` has no reader for
+///   the binary layout the server picked.
+/// - [`Why.Name`]: the server named the column something else. Without this the reply type-checks at
+///   every position and the values come back swapped, which is what two same-typed columns in the other
+///   order does to a plan that reads positions instead of names.
+/// - [`Why.Kind`]: the reported OID is not the pinned one, or not one `spec.kind` covers.
+///
+/// A column the server left unnamed contradicts no `label`, and an empty `label` asks for nothing.
+pub fn Plan.agrees(p: Plan, columns: [Column]) -> () fails { Bad } {
+    let cols = columns.len()
+    if p.width() != 0 && p.width() != cols {
+        fail Bad {
+            why: .Arity
+            site: .Column
+            at: p.width()
+            want: cols
+            got: p.width()
+            note: "the plan is neither empty nor one spec per column"
+        }
+    }
+    // Validate every reported column before a payload moves, plan or no plan: a format code the
+    // server did not send cannot be bridged by any reader.
+    for i in 0..cols {
+        let column = columns[i]
+        let format = match column.format() {
+            .Some(f) => f
+            .None => fail Bad {
+                why: .Format
+                site: .Column
+                at: i
+                col: column.label.clone()
+                oid: column.oid
+                want: 1
+                got: column.format_code.to_u64()
+                note: "format code is neither text nor binary"
+            }
+        }
+        if p.width() == cols {
+            check_spec(i, p.slots[i], column, format)?
+        }
+    }
+}
+
+/// Bridge one `DataRow` into a [`Row`] with the plan checked first.
+///
+/// This is [`Plan.agrees`] plus [`Why.Arity`] when `values` and `columns` disagree and [`Why.NotNull`]
+/// when a position the plan requires arrives `NULL`. Every fault happens before a payload moves out of
+/// `values`, so a refused row leaves the driver's buffers whole. An optional position that arrives
+/// `NULL` becomes [`Cell.nil`], which the `opt_` readers report as `.None`.
+pub fn Plan.bridge(
+    p: Plan,
+    columns: [Column],
+    mut values: Vec<Option<Vec<u8>>>
+) -> Row fails { Bad } {
+    let cols = columns.len()
+    if values.len() != cols {
+        fail Bad {
+            why: .Arity
+            site: .Column
+            at: values.len()
+            want: cols
+            got: values.len()
+            note: "columns and values disagree"
+        }
+    }
+    p.agrees(columns)?
+    if p.width() == cols {
+        for i in 0..cols {
+            let slot = p.slots[i]
+            if !slot.nullable && values[i].is_none() {
+                fail Bad {
+                    why: .NotNull
+                    site: .Column
+                    at: i
+                    col: columns[i].label.clone()
+                    kind: slot.kind
+                    oid: columns[i].oid
+                }
+            }
+        }
+    }
+    let out = Row.with_capacity(cols)
+    for i in 0..cols {
+        let column = columns[i]
+        let format = column.format() ?? Format.Text
+        let cell = match std.mem.take(mut values[i]) {
+            .None => Cell.nil(column.oid, format)
+            .Some(raw) => Cell { oid: column.oid, format: format, null: false, raw: raw }
+        }
+        out.push(column.label.clone(), move cell)
+    }
+    out
+}
+
+priv fn check_spec(at: u64, s: Spec, column: Column, format: Format) fails { Bad } {
+    if !s.label.is_empty() && !column.label.is_empty() && s.label != column.label {
+        fail Bad {
+            why: .Name
+            site: .Column
+            at: at
+            col: column.label.clone()
+            kind: s.kind
+            oid: column.oid
+            note: s.label.clone()
+        }
+    }
+    if s.oid != 0 && column.oid != s.oid {
+        fail Bad {
+            why: .Kind
+            site: .Column
+            at: at
+            col: column.label.clone()
+            kind: s.kind
+            oid: column.oid
+            want: s.oid.to_u64()
+            format: format
+        }
+    }
+    if !s.kind.accepts(column.oid) {
+        fail Bad {
+            why: .Kind
+            site: .Column
+            at: at
+            col: column.label.clone()
+            kind: s.kind
+            oid: column.oid
+            format: format
+        }
+    }
+    if format == Format.Binary && !Kind.reads_binary(s.kind) {
+        fail Bad {
+            why: .Format
+            site: .Column
+            at: at
+            col: column.label.clone()
+            kind: s.kind
+            oid: column.oid
+            format: format
+        }
+    }
+}

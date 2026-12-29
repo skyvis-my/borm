@@ -330,7 +330,7 @@ test "a nested release failure aborts every enclosing level even when caught" {
 }
 
 test "a SQLite transaction whose savepoint undo fails keeps nothing and stays usable" {
-    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+    provide { TxState.Live, std.sys.Clock.Live, bf_sqlite_layer.Memory, InteractiveTx.ForDialect(.Sqlite) } {
         let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
         let s = Scope.conn()
         let outcome: i64 = transaction(|mut t| {
@@ -442,7 +442,7 @@ test "a dialect without savepoint syntax is told so before any statement" {
 }
 
 test "a real SQLite transaction commits, rolls back, and stays usable after a failed savepoint" {
-    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+    provide { TxState.Live, std.sys.Clock.Live, bf_sqlite_layer.Memory, InteractiveTx.ForDialect(.Sqlite) } {
         exercise_tx()?
     }
 }
@@ -547,7 +547,7 @@ test "a scope carrying limits opens a transaction that keeps them" {
 }
 
 test "a savepoint batch joins the transaction and its rows undo with the savepoint" {
-    provide { TxState.Live, std.sys.Clock.Live, sql.sqlite.Memory, InteractiveTx.ForDialect(.Sqlite) } {
+    provide { TxState.Live, std.sys.Clock.Live, bf_sqlite_layer.Memory, InteractiveTx.ForDialect(.Sqlite) } {
         let _c0: () = sql.exec_script("CREATE TABLE person(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
         let s = Scope.conn()
         let seed: Sql = tins(1i64, "ada")?
@@ -673,6 +673,7 @@ test "a scope that outlived its transaction is refused when the driver reuses th
     }
 }
 
+@derive(Copy)
 priv struct RolledBack { scope: Scope }
 
 test "a scope carried out by an error cannot dispatch after rollback" {
@@ -916,5 +917,244 @@ test "a stale scope cannot open a transaction" {
         }
         assert alone == -2i64
         assert begins(sql.RecorderCtrl.calls().view_of()) == 2u64
+    }
+}
+
+/// `Rollback` calls the driver saw, so "the refused undo is not retried" is shown rather than assumed.
+priv fn rollbacks(calls: [sql.RecordedCall]) -> u64 {
+    let out: u64 = 0u64
+    for c in calls {
+        let hit: bool = match c {
+            .Rollback { tx_id: _ } => true,
+            _ => false,
+        }
+        if hit { out += 1u64 }
+    }
+    out
+}
+
+/// The guard's one exit it cannot finish: the driver refused to roll the transaction back, so whether it
+/// is still open is unknown here. The caller keeps the failure that stopped the unit of work — the cleanup
+/// error replacing it would hide what actually went wrong — and the driver's answer is what `tx_uncertain`
+/// reports instead of being dropped on the way out.
+test "a refused rollback keeps the body error and names its own" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(3u64)
+        sql.RecorderCtrl.push_exec_err(sql.Error.Transaction)
+        sql.RecorderCtrl.push_rollback_err(sql.Error.Connection)
+        let outcome: i64 = transaction(|mut t| {
+            Scope.exec(t.scope(), tins(1i64, "ada")?)?
+        }) catch {
+            sql.Error.Transaction => -1i64
+            e => fail e,
+        }
+        assert outcome == -1i64
+        assert tx_uncertain() == .Some((3u64, sql.Error.Connection))
+        // Asked once, refused once, not asked again: the guard does not wear out a driver that answered.
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert rollbacks(calls.view_of()) == 1u64
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Rollback { tx_id: 3u64 }
+    }
+}
+
+/// A transaction this wiring could not roll back does not leave an idle connection behind. A new
+/// transaction is refused, which is the case the generation token cannot cover: a driver free to hand the
+/// finished id to the next transaction accepts a `BEGIN` into a transaction no handle can commit or roll
+/// back any more, and that is how work one caller abandoned gets committed by the next.
+test "an uncertain transaction refuses the next one before BEGIN" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(3u64)
+        sql.RecorderCtrl.push_rollback_err(sql.Error.Connection)
+        let stale: Scope = transaction(|mut t| -> Scope {
+            fail RolledBack { scope: t.scope() }
+        }) catch {
+            RolledBack { scope } => scope,
+            e => fail e,
+        }
+        assert tx_uncertain() == .Some((3u64, sql.Error.Connection))
+        let quiet: u64 = sql.RecorderCtrl.call_count()
+        // The same id the dead transaction held, offered again: the refusal is on the record, not the id.
+        sql.RecorderCtrl.push_begin(3u64)
+        let again: i64 = transaction(|mut t| {
+            Scope.exec(t.scope(), tins(1i64, "ada")?)?
+        }) catch {
+            bf_transactions.Error.TxUncertain { tx_id: id, reason: r } => {
+                assert id == 3u64
+                assert r == sql.Error.Connection
+                -1i64
+            }
+            e => fail e,
+        }
+        assert again == -1i64
+        // A copy that outlived the body is refused for the same reason, rather than being told the
+        // transaction ended when nobody knows that it did, and a batch queued into it never starts.
+        let late: i64 = Scope.exec(stale, tins(2i64, "bob")?) catch {
+            bf_transactions.Error.TxUncertain { tx_id: id, reason: _ } => {
+                assert id == 3u64
+                -2i64
+            }
+            e => fail e,
+        }
+        assert late == -2i64
+        let into: Sql = tins(3i64, "cid")?
+        let queued: Batch = stale.batch()
+        let _ = queued.exec(move into) ?? no_slot()
+        let refused: bool = false
+        Batch.consume(move queued) catch {
+            bf_transactions.Error.TxUncertain { tx_id: id } => { refused = id == 3u64 }
+            e => fail e,
+        }
+        assert refused
+        // None of it reached the engine as work: no second `BEGIN`, no statement routed into the
+        // abandoned transaction, no second rollback asking a connection that already refused one. The only
+        // traffic was the dialect read `transaction` starts from.
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == quiet + 1u64
+        assert calls[quiet] == sql.RecordedCall.Dialect
+        assert begins(calls.view_of()) == 1u64
+        assert rollbacks(calls.view_of()) == 1u64
+        assert routed_into(calls.view_of(), 3u64) == 0u64
+    }
+}
+
+/// A savepoint whose undo the driver refused poisons the transaction, and a full rollback refused after it
+/// makes the state unknown rather than merely dead. `TxAborted` says the connection is otherwise fit to
+/// use, so while the guard still has the rollback to try the abort is the answer, and afterwards the
+/// uncertainty is, with the rollback's reason attached.
+test "a refused rollback after a poison overtakes the abort" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(2u64)
+        for i in 0u64..2u64 { sql.RecorderCtrl.push_exec(0i64) }
+        sql.RecorderCtrl.push_exec_err(sql.Error.Transaction)
+        sql.RecorderCtrl.push_rollback_err(sql.Error.Connection)
+        let stale: Scope = transaction(|mut t| -> Scope {
+            let undone: i64 = t.savepoint(|mut sp| {
+                Scope.run(sp.scope(), tins(1i64, "ada")?)?
+                fail tsentinel()
+            }) catch {
+                bf_transactions.Error.EmptyList => -3i64
+                e => fail e,
+            }
+            assert undone == -3i64
+            assert t.is_aborted()
+            let late: i64 = Scope.exec(t.scope(), tins(2i64, "bob")?) catch {
+                bf_transactions.Error.TxAborted { tx_id: id } => {
+                    assert id == 2u64
+                    -4i64
+                }
+                e => fail e,
+            }
+            assert late == -4i64
+            fail RolledBack { scope: t.scope() }
+        }) catch {
+            RolledBack { scope } => scope,
+            e => fail e,
+        }
+        assert tx_uncertain() == .Some((2u64, sql.Error.Connection))
+        let after: i64 = Scope.exec(stale, tins(3i64, "cid")?) catch {
+            bf_transactions.Error.TxUncertain { tx_id: id, reason: r } => {
+                assert id == 2u64
+                assert r == sql.Error.Connection
+                -5i64
+            }
+            e => fail e,
+        }
+        assert after == -5i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert rollbacks(calls.view_of()) == 1u64
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Rollback { tx_id: 2u64 }
+    }
+}
+
+/// A failed commit is cleaned up by the same guard, so this exit is reachable from it too: the transaction
+/// may have committed, may not have, and cannot be asked again. The commit error stays the outcome, since
+/// it is the failure the caller was already being given.
+test "a refused rollback after a failed commit keeps the commit error" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(6u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_err(sql.Error.Timeout)
+        sql.RecorderCtrl.push_rollback_err(sql.Error.Transaction)
+        let outcome: i64 = transaction(|mut t| {
+            Scope.exec(t.scope(), tins(8i64, "ada")?)?
+        }) catch {
+            sql.Error.Timeout => -1i64
+            e => fail e,
+        }
+        assert outcome == -1i64
+        assert tx_uncertain() == .Some((6u64, sql.Error.Transaction))
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert rollbacks(calls.view_of()) == 1u64
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Rollback { tx_id: 6u64 }
+    }
+}
+
+/// The record is released with the primitive the guard already has: ask the driver again, and `finish` once
+/// it accepts. Without a way through, one dropped socket would retire a wiring whose pool has long since
+/// handed it a different connection, and a refusal nobody can clear is not an honest one.
+test "settling an uncertain transaction releases the wiring" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(4u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_rollback_err(sql.Error.Timeout)
+        let out: i64 = transaction(|mut t| {
+            Scope.run(t.scope(), tins(7i64, "ada")?)?
+            fail tsentinel()
+        }) catch {
+            bf_transactions.Error.EmptyList => -1i64
+            e => fail e,
+        }
+        assert out == -1i64
+        assert tx_uncertain() == .Some((4u64, sql.Error.Timeout))
+        sql.RecorderCtrl.push_rollback_ok()
+        sql.Db.rollback(4u64)?
+        TxState.finish(4u64)
+        assert tx_uncertain() is .None
+        sql.RecorderCtrl.push_begin(5u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_commit_ok()
+        let after: i64 = transaction(|mut t| {
+            Scope.exec(t.scope(), tins(9i64, "eve")?)?
+        })?
+        assert after == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert begins(calls.view_of()) == 2u64
+        assert rollbacks(calls.view_of()) == 2u64
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Commit { tx_id: 5u64 }
+    }
+}
+
+/// The refusal reaches what this layer can attribute to the transaction it could not close: a scope bound
+/// by hand to that id is refused like a scope `tx_at` stamped, which the generation token alone could not
+/// do. A statement aimed at the connection instead runs, because a driver that retired the connection on
+/// the refused rollback has a healthy wiring behind it and the two cases look identical from here.
+test "an uncertain transaction refuses its id and leaves the connection alone" {
+    provide { TxState.Live, sql.Recorder(.Postgres), InteractiveTx.ForDialect(.Postgres) } {
+        sql.RecorderCtrl.push_begin(8u64)
+        sql.RecorderCtrl.push_exec(1i64)
+        sql.RecorderCtrl.push_rollback_err(sql.Error.Connection)
+        let out: i64 = transaction(|mut t| {
+            Scope.exec(t.scope(), tins(1i64, "ada")?)?
+            fail tsentinel()
+        }) catch {
+            bf_transactions.Error.EmptyList => -1i64
+            e => fail e,
+        }
+        assert out == -1i64
+        assert tx_uncertain() == .Some((8u64, sql.Error.Connection))
+        let hand: i64 = Scope.exec(Scope.conn().in_tx(sql.TxScope.In(8u64)), tins(2i64, "bob")?) catch {
+            bf_transactions.Error.TxUncertain { tx_id: id } => { assert id == 8u64; -2i64 }
+            e => fail e,
+        }
+        assert hand == -2i64
+        sql.RecorderCtrl.push_exec(1i64)
+        let plain: i64 = Scope.exec(Scope.conn(), tins(3i64, "cid")?)?
+        assert plain == 1i64
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert routed_into(calls.view_of(), 8u64) == 1u64
+        assert calls[calls.len() - 1u64] == sql.RecordedCall.Exec {
+            sql: "INSERT INTO person(id, name) VALUES($1, $2)",
+            params: [sql.int(3i64), sql.text("cid")],
+        }
     }
 }

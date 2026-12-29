@@ -1,0 +1,47 @@
+namespace facade_example
+
+@derive(std.Json)
+pub struct Read {
+    pub text: str
+    pub binds: u64
+}
+
+/// A typed read: the SELECT builder owns the statement, not the `borm` facade.
+pub fn notice_read(dialect: bf_select.Dialect) -> bf_select.Statement fails { bf_select.Error } {
+    let key = bf_select.column<i64>("id")
+    bf_select.Select.new(bf_select.row3(
+        key.clone(), bf_select.column<str>("title"), bf_select.column<str>("detail").nulled()
+    )).from_table("notices")
+        .r#where(bf_select.compare(key, .Eq, .I64(42)))
+        .render(dialect)?
+}
+
+/// Stands in for a driver call so the example runs without a database.
+priv fn send(mut calls: u64, text: str, params: Vec<sql.Val>) -> Read {
+    calls += 1
+    Read { text: text.clone(), binds: params.len() }
+}
+
+pub fn main() fails { std.sys.IoError, bf_select.Error, std.Overflow } {
+    let pg = notice_read(bf_select.Dialect.Postgres)?
+    assert pg.sql == r#"SELECT "id", "title", "detail" FROM "notices" WHERE "id" = $1"#
+    let stmt = notice_read(bf_select.Dialect.Sqlite)?
+    assert stmt.sql == r#"SELECT "id", "title", "detail" FROM "notices" WHERE "id" = ?1"#
+    let params = borm.sql_driver.select_params(stmt)?
+    assert params[0] == sql.Val.Int(42)
+    let calls: u64 = 0
+    let read = borm.fetch(mut calls, stmt.sql, params, send)
+    assert read.binds == 1
+    assert calls == 1
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(std.json.encode(read))?
+    }
+}
+
+test "the listed imports render a MySQL statement with anonymous binds" {
+    let read = notice_read(bf_select.Dialect.Mysql)?
+    assert read.sql == r#"SELECT `id`, `title`, `detail` FROM `notices` WHERE `id` = ?"#
+    let params = borm.sql_driver.select_params(read)?
+    assert params.len() == 1
+    assert params[0] == sql.Val.Int(42)
+}

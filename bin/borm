@@ -10,17 +10,32 @@ while [ -L "$launcher" ]; do
     esac
 done
 root=$(CDPATH='' cd -- "$(dirname -- "$launcher")/.." && pwd)
+if [ "${1:-}" = quickstart ]; then
+    shift
+    exec python3 "$root/bin/quickstart" "$@"
+fi
 if [ "${1:-}" = prepare ]; then
     shift
     exec python3 "$root/tools/database/prepare" "$@"
 fi
 binary="$root/build/borm"
-if [ ! -x "$binary" ] || [ -n "$(find "$root/cli/src" "$root/diff/src" "$root/introspect/src" "$root/migrate/src" "$root/snapshots/src" -name '*.blood' -newer "$binary" -print)" ] ||
-    [ "$root/workspace.blood" -nt "$binary" ] || [ "$root/cli/package.blood" -nt "$binary" ] || [ "$root/package.lock" -nt "$binary" ]; then
+engine="$root/drivers/sqlite/engine"
+# Include package manifests as well as source files. Fail visibly if the scan fails.
+newer=
+if [ -x "$binary" ]; then
+    newer=$(find "$root/apps/cli/src" "$root/apps/cli/package.blood" \
+        "$root/features/evolve-schema/diff" "$root/features/evolve-schema/migrate" \
+        "$root/features/inspect-schema/introspect" "$root/features/inspect-schema/snapshots" \
+        "$root/drivers/mysql/client" "$root/drivers/sqlite/native" -name '*.blood' -newer "$binary" -print)
+fi
+if [ ! -x "$binary" ] || [ -n "$newer" ] ||
+    [ "$engine/correlation.patch" -nt "$binary" ] || [ "$engine/prepare" -nt "$binary" ] ||
+    [ "$engine/upstream/package.lock" -nt "$binary" ] || [ "$engine/package.blood" -nt "$binary" ] ||
+    [ "$root/workspace.blood" -nt "$binary" ] || [ "$root/package.lock" -nt "$binary" ]; then
     mkdir -p "$root/build"
     temporary=$(mktemp "$root/build/.borm.XXXXXX")
     trap 'rm -f "$temporary"' EXIT HUP INT TERM
-    (cd "$root" && blood build bf_cli.main -o "$temporary") >&2
+    (cd "$root" && "$engine/prepare" && blood build bf_cli.main -o "$temporary") >&2
     chmod +x "$temporary"
     mv -f "$temporary" "$binary"
     trap - EXIT HUP INT TERM

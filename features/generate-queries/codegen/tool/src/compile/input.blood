@@ -13,22 +13,43 @@ pub struct Column {
     default_sql: Option<str> = .None
 }
 
+/// One foreign key, kept to the three parts the emitted column module needs: which columns, which
+/// table they point at, and which of that table's columns they point at.
+@derive(Eq, Show)
+pub struct KeyRef {
+    columns: Vec<str>
+    ref_table: str
+    ref_columns: Vec<str>
+}
+
 pub struct Table {
     schema: str = ""
     name: str
     columns: Vec<Column>
+    /// The `primaryKey` column list, empty when the table declares none. Declaration order is kept, so
+    /// a composite key is visibly composite rather than quietly typed from its first column.
+    primary_key: Vec<str> = []
+    foreign_keys: Vec<KeyRef> = []
 }
 
 pub struct Query {
+    // A CTE column list or the anchor supplies the result names of an inner SELECT.
+    inherited_labels: Vec<str> = []
     name: str
     sql: str
     params: Vec<Column>
     declarations: Vec<Column>
+    /// Explicit authorization for a write that addresses every row of its table: an UPDATE or DELETE with
+    /// no WHERE, or one whose filter no row can fail. Nothing sets it without the entry saying so.
+    all_rows: bool = false
 }
 
 pub struct Input {
     source: Source
     root: std.json.Value
+    /// Set when the file is a `.sql` query input: its statements carry their own annotations instead of a
+    /// JSON document, so `root` stays `.Null` and only `source.text` holds the input.
+    sql: bool = false
 }
 
 pub fn read_input(path: str, mut diags: Diagnostics) -> Option<Input> needs { std.sys.Fs } {
@@ -48,6 +69,9 @@ pub fn read_input(path: str, mut diags: Diagnostics) -> Option<Input> needs { st
             diags.add("error", "not_utf8", "$path: invalid UTF-8", src, .None, "inputs must be UTF-8")
             return .None
         }
+    }
+    if is_sql_input(path) {
+        return .Some(Input { source: move src, root: .Null, sql: true })
     }
     let root = std.json.Value.parse(src.text) catch {
         std.json.Bad { .. } => {
@@ -75,10 +99,15 @@ priv fn list_field(input: Input, key: str, mut diags: Diagnostics) -> std.json.V
 }
 
 /// Read a tables list, either the simple `[{name, columns}]` format or the canonical document
-/// `bf_schema.Db.to_json()` writes. Canonical keys this tool has no model for — a table's `schema`,
-/// `primaryKey`, `indexes` and constraints, a column's `generated` and `autoIncrement` — carry no Blood
-/// type or field, so they are read past rather than refused; the bare table name is what a query names.
+/// `bf_schema.Db.to_json()` writes. The keys the emitted column module reads — `primaryKey` and
+/// `foreignKeys` — land in `primary_key` and `foreign_keys`. Canonical keys with no model here —
+/// `indexes`, `checkConstraints`, a column's `generated` — are read past rather than refused, and the
+/// bare table name is what a query names.
 pub fn read_tables(input: Input, mut diags: Diagnostics) -> Vec<Table> {
+    if input.sql {
+        diags.add("error", "sql_not_tables", "${input.source.path}: a .sql input declares queries, not tables", input.source, .None, "name the file under \"queries\" and keep table descriptions in JSON")
+        return []
+    }
     let prior = diags.errors
     check_schema_version(input, mut diags)
     if diags.errors != prior { return [] }
@@ -102,10 +131,95 @@ pub fn read_tables(input: Input, mut diags: Diagnostics) -> Vec<Table> {
                 continue
             }
             let columns = descriptions(field(entry, "columns"), "table", name, input.source, mut diags)
-            result.push(Table { schema: string_field(entry, "schema"), name: move name, columns: move columns })
+            result.push(Table {
+                schema: string_field(entry, "schema"),
+                name: move name,
+                columns: move columns,
+                primary_key: key_columns(entry, "primaryKey", "primary_key", input.source, mut diags),
+                foreign_keys: foreign_keys(entry, input.source, mut diags)
+            })
         }
     }
     result
+}
+
+/// The column names of a key, read from the constraint object under either spelling, empty when the
+/// table declares no such key. A key that is present but malformed is an error: silently dropping it
+/// would emit a column module that types a key as an ordinary scalar.
+priv fn key_columns(entry: std.json.Value, camel: str, snake: str, src: Source, mut diags: Diagnostics) -> Vec<str> {
+    let raw = field(entry, camel)
+    let raw = if raw.is_null() { field(entry, snake) } else { raw }
+    if raw.is_null() { return [] }
+    let .Object { keys: keys, values: values } = raw else {
+        diags.add("error", "bad_key", "${src.path}: '$camel' is not an object with a \"columns\" list", src, .None, key_remedy())
+        return []
+    }
+    for i in 0..keys.len() {
+        if keys[i] != "columns" { continue }
+        let names = name_list(values[i], camel, src, mut diags)
+        // An empty list is a key the export declares but does not fill: kept silently, the column module
+        // would type that table's identity as an ordinary scalar.
+        if names.is_empty() && values[i].is_array() {
+            diags.add("error", "bad_key", "${src.path}: '$camel' declares no \"columns\"", src, .None, key_remedy())
+        }
+        return names
+    }
+    diags.add("error", "bad_key", "${src.path}: '$camel' declares no \"columns\"", src, .None, key_remedy())
+    []
+}
+
+/// The `foreignKeys` list of a table entry, in declaration order, keeping only what the column module
+/// reads. An entry naming no table it points at is refused rather than guessed.
+priv fn foreign_keys(entry: std.json.Value, src: Source, mut diags: Diagnostics) -> Vec<KeyRef> {
+    let out: Vec<KeyRef> = []
+    let raw = field(entry, "foreignKeys")
+    let raw = if raw.is_null() { field(entry, "foreign_keys") } else { raw }
+    if raw.is_null() { return out }
+    let .List { items: items } = raw else {
+        diags.add("error", "bad_key", "${src.path}: 'foreignKeys' is not a list", src, .None, key_remedy())
+        return out
+    }
+    for i in 0..items.len() {
+        let value = items[i]
+        if !value.is_object() {
+            diags.add("error", "bad_key", "${src.path}: foreignKeys[$i] is not an object", src, .None, key_remedy())
+            continue
+        }
+        let columns = name_list(field(value, "columns"), "foreignKeys[$i].columns", src, mut diags)
+        let ref_columns = name_list(field(value, "referencedColumns"), "foreignKeys[$i].referencedColumns", src, mut diags)
+        let ref_columns = if ref_columns.is_empty() { name_list(field(value, "referenced_columns"), "foreignKeys[$i].referenced_columns", src, mut diags) } else { ref_columns }
+        let ref_table = string_field(value, "referencedTable")
+        let ref_table = if ref_table.is_empty() { string_field(value, "referenced_table") } else { ref_table }
+        if ref_table.trim().is_empty() {
+            diags.add("error", "bad_key", "${src.path}: foreignKeys[$i] names no referenced table", src, .None, key_remedy())
+            continue
+        }
+        out.push(KeyRef { columns: move columns, ref_table: move ref_table, ref_columns: move ref_columns })
+    }
+    out
+}
+
+/// A list of non-empty column names. `what` names the field in the report.
+priv fn name_list(raw: std.json.Value, what: str, src: Source, mut diags: Diagnostics) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_null() { return out }
+    let .List { items: items } = raw else {
+        diags.add("error", "bad_key", "${src.path}: '$what' is not a list of column names", src, .None, key_remedy())
+        return out
+    }
+    for i in 0..items.len() {
+        let name = items[i].as_str() ?? ""
+        if name.trim().is_empty() {
+            diags.add("error", "bad_key", "${src.path}: '$what' names an empty column at position $i", src, .None, key_remedy())
+            continue
+        }
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn key_remedy() -> str {
+    "a key lists column names as strings, and a foreign key also names \"referencedTable\" and \"referencedColumns\""
 }
 
 priv fn check_schema_version(input: Input, mut diags: Diagnostics) {
@@ -126,6 +240,7 @@ priv fn check_schema_version(input: Input, mut diags: Diagnostics) {
 }
 
 pub fn read_queries(input: Input, mut diags: Diagnostics) -> Vec<Query> {
+    if input.sql { return read_sql_queries(input, mut diags) }
     let entries = list_field(input, "queries", mut diags)
     let out: Vec<Query> = []
     let names: Set<str> = Set.new()
@@ -152,10 +267,21 @@ pub fn read_queries(input: Input, mut diags: Diagnostics) -> Vec<Query> {
             }
             let params = descriptions(field(entry, "params"), "parameter", name, input.source, mut diags)
             let decls = descriptions(field(entry, "columns"), "projection", name, input.source, mut diags)
-            out.push(Query { name: move name, sql: move sql, params: move params, declarations: move decls })
+            out.push(Query { name: move name, sql: move sql, params: move params, declarations: move decls, all_rows: whole_table_grant(entry, name, input.source, mut diags) })
         }
     }
     out
+}
+
+/// The `"all_rows"` grant on a query entry, refused as a diagnostic rather than read as a default.
+priv fn whole_table_grant(entry: std.json.Value, name: str, src: Source, mut diags: Diagnostics) -> bool {
+    let value = field(entry, "all_rows")
+    if value.is_null() { return false }
+    if !value.is_bool() {
+        diags.add("error", "bad_all_rows", "query '$name' has a \"all_rows\" that is not a boolean", src, .None,
+            r#""all_rows": true authorizes a write that addresses every row of its table; leave it out and let the filter scope the write"#)
+    }
+    value.as_bool() ?? false
 }
 
 priv fn descriptions(raw: std.json.Value, kind: str, owner: str, src: Source, mut diags: Diagnostics) -> Vec<Column> {

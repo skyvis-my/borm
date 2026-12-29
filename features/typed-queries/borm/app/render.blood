@@ -1,0 +1,138 @@
+namespace borm
+
+/// The statement for a live-row read of this tenant.
+///
+/// The guard is applied here, not handed over: there is no `App` method that returns a `Select`,
+/// `Update`, `Delete` or `Plan`, so a caller cannot take a scoped builder and render it through a path
+/// that drops the scope. What comes back is SQL text and a bind list, already restricted.
+pub fn App.render_select<Row>(a: App, move q: bf_select.Select<Row>, d: bf_select.Dialect) -> bf_select.Statement fails { Error, bf_select.Error } {
+    a.render_select_rows(move q, Rows.Live, d)?
+}
+
+/// The same, for a caller that means to see tombstones — `WithDeleted` for an audit list,
+/// `OnlyDeleted` for a trash view. Either way the tenant guard stays, and dropping the hidden-rows
+/// default is still the only relaxation available.
+pub fn App.render_select_rows<Row>(a: App, move q: bf_select.Select<Row>, r: Rows, d: bf_select.Dialect) -> bf_select.Statement fails { Error, bf_select.Error } {
+    a.scoped_select(move q, r)?.render(d)?
+}
+
+/// `render_select_rows` with the row shape kept, for a caller that decodes against a declared row.
+pub fn App.render_typed_select_rows<Row>(a: App, move q: bf_select.Select<Row>, r: Rows, d: bf_select.Dialect) -> bf_select.TypedStatement<Row> fails { Error, bf_select.Error } {
+    a.scoped_select(move q, r)?.render_typed(d)?
+}
+
+/// The query with this request's guard on it, checked both ways: the shape has to be one the guard
+/// reaches, and the assembled `WHERE` has to still hold it.
+priv fn App.scoped_select<Row>(a: App, move q: bf_select.Select<Row>, r: Rows) -> bf_select.Select<Row> fails { Error } {
+    check_select_shape(a, q.clone())?
+    let s = app_scope(a, r)?
+    let applied = s.to_select(move q)?
+    if !s.covers(applied.clone()) {
+        fail Error.Unscopeable {
+            clause: "guard",
+            why: "the assembled WHERE does not hold the tenant guard this request is bound to"
+        }
+    }
+    applied
+}
+
+/// The statement for an update of this tenant's live rows, through `build_strict`.
+pub fn App.render_update(a: App, move u: bf_mutations.Update, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    a.render_update_rows(move u, Rows.Live, d)?
+}
+
+/// The statement for an update of this tenant's rows at visibility `r`.
+pub fn App.render_update_rows(a: App, move u: bf_mutations.Update, r: Rows, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    check_patch(a, u)?
+    app_scope(a, r)?.to_update_query(u, d)?
+}
+
+/// The statement for a delete restricted to this tenant's live rows.
+pub fn App.render_delete(a: App, move dl: bf_mutations.Delete, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    a.render_delete_rows(move dl, Rows.Live, d)?
+}
+
+/// A delete at visibility `r` — `OnlyDeleted` is the tombstone purge, `Live` the hard delete of rows a
+/// table without a deletion column cannot soft-delete.
+pub fn App.render_delete_rows(a: App, move dl: bf_mutations.Delete, r: Rows, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    check_write_shape(a, dl.table, dl.filters, dl.all_rows)?
+    app_scope(a, r)?.to_delete_query(dl, d)?
+}
+
+/// Hide a row instead of removing it: `SET <tombstone> = at`, over this tenant's live rows only.
+///
+/// The stamp is the statement's first bind, then the caller's filters, then the guard and the
+/// live-rows test. That last part is what makes a repeated delete change nothing rather than move the
+/// first deletion time. Refuses an `App` with no deletion column with `Error.NoTombstone`.
+pub fn App.mark(a: App, move u: bf_mutations.Update, move at: Value, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    check_patch(a, u)?
+    let tomb = app_tombstone(a)?
+    let stamped = tomb.to_update(move at, move u)
+    app_scope(a, Rows.Live)?.to_update_query(stamped, d)?
+}
+
+/// Undo a soft delete: clear the marker, over this tenant's tombstones only.
+///
+/// `OnlyDeleted` is what keeps a restore from addressing a live row and stamping it NULL, which would
+/// report a row as restored that was never hidden.
+pub fn App.restore(a: App, move u: bf_mutations.Update, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    check_patch(a, u)?
+    let cleared = Deletion.to_restored(move u, app_tombstone(a)?)
+    app_scope(a, Rows.OnlyDeleted)?.to_update_query(cleared, d)?
+}
+
+/// A complete eager plan as one joined statement, with every planned level carrying this request's
+/// guard.
+///
+/// The scope is applied after the caller finished planning, which is what covers levels added since the
+/// last one was written. A level whose table does not declare the guard column fails the whole render
+/// rather than loading unfiltered child rows. Needs a joinable plan; `render_plan_levels` is the
+/// batched path.
+pub fn App.render_plan(a: App, move plan: bf_relations.Plan, d: bf_relations.Dialect) -> bf_relations.Query fails { Error, bf_relations.RelationsError } {
+    a.render_plan_rows(move plan, Rows.Live, d)?
+}
+
+/// `render_plan` at visibility `r`.
+pub fn App.render_plan_rows(a: App, move plan: bf_relations.Plan, r: Rows, d: bf_relations.Dialect) -> bf_relations.Query fails { Error, bf_relations.RelationsError } {
+    app_scope(a, r)?.to_plan(move plan)?.joined_query(d)?
+}
+
+/// One statement per planned level, for the batched strategy: parent keys bind first, then the level's
+/// own filters, then the guard.
+///
+/// A level beyond the root with no keys supplied has nothing to bind, so it is skipped rather than
+/// rendered as an unfiltered child read — the caller that fills parent keys gets one query per level it
+/// can actually issue.
+pub fn App.render_plan_levels(a: App, move plan: bf_relations.Plan, r: Rows, keys: [bf_relations.Key], d: bf_relations.Dialect) -> Vec<bf_relations.Query> fails { Error, bf_relations.RelationsError } {
+    let scoped = app_scope(a, r)?.to_plan(move plan)?
+    let out: Vec<bf_relations.Query> = []
+    for i in 0..scoped.stage_count() {
+        let .Some(query) = scoped.query_at(i, keys, d)? else { continue }
+        out.push(query.clone())
+    }
+    out
+}
+
+// A WHERE guard controls the old row. Check the new row separately, including
+// soft deletes and restores. SQLite and MySQL fold column names.
+priv fn check_patch(a: App, u: bf_mutations.Update) fails { Error } {
+    check_write_shape(a, u.table, u.filters, u.all_rows)?
+    let key = std.text.lower(a.tenant.column)
+    for item in u.sets {
+        if std.text.lower(item.column) == key {
+            fail Error.Unscopeable { clause: "SET", why: "the tenant column cannot be reassigned" }
+        }
+        match item.to {
+            .Raw(_) => fail Error.Unscopeable { clause: "SET", why: "a raw assignment can contain an unscoped query" }
+            _ => {}
+        }
+    }
+    match a.deletion {
+        .Some(d) => {
+            if std.text.lower(d.column) == key {
+                fail Error.Unscopeable { clause: "deletion marker", why: "the tenant column cannot be a deletion marker" }
+            }
+        }
+        .None => {}
+    }
+}

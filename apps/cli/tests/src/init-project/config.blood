@@ -11,14 +11,48 @@ fails { std.sys.IoError, std.Malformed, Mismatch, NotFound, std.json.Bad } {
     init(p)?
     let schema = read(p, "schema/0001_core.json")?
     let _ = json_run(p, 5, ["init"])?
+    // A preview has to refuse for the same reason an apply does, otherwise --dry-run
+    // advertises an initialization that cannot run and hides the config in its way.
+    let untouched = read(p, "borm.json")?
+    let journal = read(p, "migrations/meta/_journal.json")?
+    let refused = json_run(p, 5, ["init", "--dry-run"])?
+    expect(refused.get("dryRun")?.as_bool() == .Some(true), "init dry run refusal did not report itself as a preview")?
+    expect((refused.get("error")?.as_str() ?? "").contains("borm.json"), "init dry run refusal did not name the blocking config")?
+    let conflicts = refused.get("conflicts")?
+    expect(conflicts.len() == 1 && (conflicts.at(0)?.get("path")?.as_str() ?? "").contains("borm.json"),
+        "init dry run reported the wrong blocking config: ${conflicts.encode()}")?
+    expect(read(p, "borm.json")? == untouched, "init dry run rewrote the config it refused on")?
+    expect(read(p, "schema/0001_core.json")? == schema, "init dry run overwrote an existing schema file")?
+    expect(read(p, "migrations/meta/_journal.json")? == journal, "init dry run changed the migration journal")?
+    // --force clears the guard for a preview exactly as it does for an apply, still without writing.
+    let forced_preview = json_run(p, 0, ["init", "--dry-run", "--force"])?
+    expect(forced_preview.get("wouldWrite")?.len() == 1 && forced_preview.get("skipped")?.len() == 3, "forced preview must keep schema and metadata")?
+    expect(forced_preview.get("dryRun")?.as_bool() == .Some(true), "forced init preview did not report itself as a preview")?
+    expect(read(p, "borm.json")? == untouched && read(p, "schema/0001_core.json")? == schema,
+        "forced init dry run wrote files")?
     let _ = json_run(p, 0, ["init", "--force", "--name", "Reinitialized", "--db-url", "dev.db"])?
     expect(read(p, "schema/0001_core.json")? == schema, "forced initialization overwrote a schema file")?
     let config = read(p, "borm.json")?
     expect(config.contains("Reinitialized"), "forced initialization did not replace config")?
 
+    // The legacy config name blocked an apply but not a preview, so a rehearsal of the
+    // same command reported success on a project the real run refuses to touch.
+    std.sys.Fs.make_dir_all(std.path.join(p.root, "legacy"))?
+    let legacy = Project { binary: p.binary.clone(), root: std.path.join(p.root, "legacy") }
+    write(legacy, "borm.config.json", "{}")?
+    let legacy_refusal = json_run(legacy, 5, ["init", "--dry-run"])?
+    expect((legacy_refusal.get("error")?.as_str() ?? "").contains("borm.config.json"),
+        "init dry run preview ignored a legacy config")?
+    expect(!exists(legacy, "borm.json")?, "init dry run wrote a config beside a legacy one")?
+
     std.sys.Fs.make_dir_all(std.path.join(p.root, "nested/subdir"))?
     let nested = Project { binary: p.binary.clone(), root: std.path.join(p.root, "nested/subdir") }
     let _ = json_run(nested, 0, ["check"])?
+    let _ = json_run(p, 3, ["check", "--config", "nested/subdir"])?
+    let _ = json_run(p, 0, ["check", "--config", "."])?
+    write(p, "unsupported.json", "{\"snapshotVersion\":99}")?
+    let _ = json_run(p, 3, ["generate", "--config", "unsupported.json"])?
+
     let _ = json_run(nested, 0, ["generate", "--name", "core", "--config", "../../borm.json"])?
     expect(exists(p, "migrations/0000_core.sql")?, "relative artifact path used the invocation directory instead of the config directory")?
     let forced = child(p, ["migrate", "--db-url", "flag.db", "--json"], .None, "env.db")?

@@ -28,6 +28,74 @@ pub struct NplusOne {
 
 pub fn Audit.clean(a: Audit) -> bool { a.offenders.is_empty() }
 
+/// What a plan costs to run, on both axes a strategy trades: round trips, and the column values the
+/// server hands over. Batched pays in trips and sends every row's columns once. Joined pays in payload:
+/// a level's columns repeat on every wire row that rides beneath its ancestors. The two are counted in
+/// values rather than rows, because one joined row carries several levels at once.
+@derive(Copy, Eq, Show)
+pub struct Cost {
+    pub strategy: Strategy
+    pub levels: u64
+    pub statements: u64
+    pub rows_read: u64
+    pub values_sent: u64
+    pub values_needed: u64
+}
+
+/// Column values a run sent more often than the rows they describe. Zero for a batched run, and the
+/// joined run's bill for the trip it saved.
+pub fn Cost.duplicated(c: Cost) -> u64 {
+    if c.values_sent > c.values_needed { c.values_sent - c.values_needed } else { 0 }
+}
+
+/// Columns the plan selects across every level, which is the width of one joined wire row.
+pub fn Plan.width(p: Plan) -> u64 {
+    let out: u64 = 0
+    for s in p.stages.view_of() {
+        out += s.columns.len()
+    }
+    out
+}
+
+/// What running this plan costs under the strategy it carries, given the rows each level returns.
+/// `rows[i]` is how many distinct rows level `i` holds, root first; a level missing from the list reads
+/// as empty. A joined level's repeats use the average fan-out over its parent level, so the figure
+/// prices a planned shape rather than measured data. `LoaderRun.cost` reports what actually ran.
+pub fn Plan.cost(p: Plan, rows: Vec<u64>) -> Cost {
+    let needed: u64 = 0
+    let read: u64 = 0
+    let statements: u64 = 0
+    let spread: Vec<u64> = []
+    for s in p.stages.view_of() {
+        let n = rows.get_cloned(s.index) ?? 0
+        needed += n * s.columns.len()
+        read += n
+        if s.is_root() || (rows.get_cloned(s.parent) ?? 0) > 0 { statements += 1 }
+        let at = if s.is_root() { n } else {
+            let above = spread.get_cloned(s.parent) ?? 0
+            let parents = rows.get_cloned(s.parent) ?? 0
+            if parents == 0 || n == 0 || s.cardinality is .One { above }
+            else { above * ((n + parents - 1) / parents) }
+        }
+        spread.push(at)
+    }
+    if p.strategy is .Batched {
+        return Cost { strategy: .Batched, levels: p.stages.len(), statements, rows_read: read, values_sent: needed, values_needed: needed }
+    }
+    let widest: u64 = 0
+    for n in spread.view_of() {
+        if n > widest { widest = n }
+    }
+    Cost {
+        strategy: .Joined,
+        levels: p.stages.len(),
+        statements: Strategy.statements(.Joined, p.stages.len()),
+        rows_read: widest,
+        values_sent: widest * p.width(),
+        values_needed: needed,
+    }
+}
+
 pub fn Audit.paths(a: Audit) -> Vec<Vec<str>> {
     let out: Vec<Vec<str>> = []
     for o in a.offenders.view_of() {
@@ -42,13 +110,15 @@ pub fn Audit.check(move a: Audit) -> Audit fails { RelationsError } {
     fail RelationsError.NplusOne { path: first.path.clone(), queries: first.queries, reason: first.reason }
 }
 
-/// Round trips for a plan, given the rows each level returned. `issued` may be empty to audit a
-/// plan before anything runs, which reports the cost a batched plan should have.
+/// Round trips for a plan, given the rows each level returned. `issued` may be empty to audit a plan
+/// before anything runs, which reports what its strategy should cost: one trip joined, one per level
+/// that has parents batched.
 pub fn Plan.audit(p: Plan, rows: Vec<u64>, issued: Vec<u64>) -> Audit {
     audit_levels(p, rows, issued, [])
 }
 
 priv fn audit_levels(p: Plan, rows: Vec<u64>, issued: Vec<u64>, budgets: [u64]) -> Audit {
+    if p.strategy is .Joined { return joined_audit(p, issued) }
     let offenders: Vec<NplusOne> = []
     let expected: u64 = 0
     for s in p.stages.view_of() {
@@ -68,12 +138,26 @@ priv fn audit_levels(p: Plan, rows: Vec<u64>, issued: Vec<u64>, budgets: [u64]) 
     Audit { planned: p.stages.len(), expected, executed, offenders }
 }
 
+/// A joined plan has one statement to spend, whatever levels it carries. Running it twice is the only
+/// way to be dirty here, and the path is empty because the whole plan travelled in that one statement.
+priv fn joined_audit(p: Plan, issued: Vec<u64>) -> Audit {
+    let offenders: Vec<NplusOne> = []
+    let executed: u64 = 0
+    for n in issued.view_of() {
+        executed += n
+    }
+    if executed > 1 {
+        offenders.push(NplusOne { path: [], reason: NplusReason.RepeatedLevel, parents: 0, queries: executed })
+    }
+    Audit { planned: p.stages.len(), expected: 1, executed, offenders }
+}
+
 /// Estimate the plan budget before any rows have been loaded.
 pub fn Plan.audit_shape(p: Plan) -> Audit {
     let rows: Vec<u64> = []
     let issued: Vec<u64> = []
-    for s in p.stages.view_of() {
-        rows.push(if s.is_root() { 1 } else { 0 })
+    for _ in p.stages.view_of() {
+        rows.push(1)
         issued.push(0)
     }
     p.audit(rows, issued)

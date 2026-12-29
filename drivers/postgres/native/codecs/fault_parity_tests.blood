@@ -1,0 +1,26 @@
+namespace bf_postgres
+
+priv fn codec_message<T>(move got: Result<T, pg.Error>) -> str {
+    match move got {
+        .Err(pg.Error.Codec(m)) => m.clone()
+        _ => "",
+    }
+}
+
+test "borrowed, owned and binary UTF-8 errors preserve the shared code" {
+    let cells: Vec<Option<Vec<u8>>> = [.Some([255])]
+    let columns: Vec<bf_codecs.Column> = [bf_codecs.Column { label: "note", oid: bf_codecs.OID_TEXT, format_code: 1 }]
+    let plain = codec_message(try text_str(cells, 0))
+    let wire = codec_message(try binary.text_at(cells, columns, 0))
+    let owned = codec_message(try into_text_str(move cells, 0))
+    assert plain.contains("[invalid_utf8]") && plain.contains("column 0")
+    assert owned == plain
+    assert wire.contains("[invalid_utf8]")
+}
+
+test "a short binary integer retains the fault code and column label" {
+    let cols: Vec<bf_codecs.Column> = [bf_codecs.Column { label: "total", oid: bf_codecs.OID_INT8, format_code: 1 }]
+    let cells: Vec<Option<Vec<u8>>> = [.Some([0])]
+    let msg = codec_message(try binary.i64_at(cells, cols, 0))
+    assert msg.contains("[truncated]") && msg.contains("total")
+}

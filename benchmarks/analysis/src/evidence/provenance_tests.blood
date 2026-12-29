@@ -1,0 +1,76 @@
+namespace bf_analysis
+
+/// The commit and the tree state move apart: one SHA can name a clean build, an edited build, or a
+/// run that recorded neither, and a comparison has to tell those three cases from each other.
+priv fn stamped(report: std.json.Value, sha: str, tree: Option<str>) -> std.json.Value {
+    let out = report.clone()
+    let id = get(out, "identity")
+    put(mut id, "git_sha", string(sha))
+    match tree {
+        .Some(state) => { put(mut id, "git_dirty", string(state)) },
+        .None => { put(mut id, "git_dirty", .Null) },
+    }
+    put(mut out, "identity", move id)
+    out
+}
+
+priv fn drift_fields(delta: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in items(get(delta, "identity_drift")) { out.push(field(d, "field")) }
+    out
+}
+
+priv fn warned(delta: std.json.Value) -> Vec<str> {
+    names(get(delta, "provenance_warnings"))
+}
+
+test "the recorded tree state reaches the report identity and the build line" {
+    let gates = fixture_gates(budget_gates()?)
+    let man = fixture_manifest(60)
+    put(mut man, "git_sha", string("deadbeef"))
+    put(mut man, "git_dirty", string("dirty"))
+    let report = analyze(grid(Vec.filled(60, 100100u64)), man, gates, Options {})?
+    let id = get(report, "identity")
+    assert field(id, "git_sha") == "deadbeef" && field(id, "git_dirty") == "dirty"
+    assert render(report).contains("build deadbeef [modified tree]")
+    assert render(stamped(report, "deadbeef", .Some("clean"))).contains("build deadbeef |")
+}
+
+test "a clean and an edited run at the same commit stay distinguishable" {
+    let gates = fixture_gates(budget_gates()?)
+    let run = fixture_report(gates, Vec.filled(60, 100100u64))?
+    let clean = stamped(run, "deadbeef", .Some("clean"))
+    let edited = stamped(run, "deadbeef", .Some("dirty"))
+    let delta = compare(edited, clean, gates)
+    assert drift_fields(delta) == ["git_dirty"]
+    let warnings = warned(delta)
+    assert warnings.len() == 1 && warnings[0].contains("modified tree") && warnings[0].contains("deadbeef")
+    assert verdict(delta, "PASS")
+}
+
+test "two edited runs at one commit warn without inventing drift" {
+    let gates = fixture_gates(budget_gates()?)
+    let run = fixture_report(gates, Vec.filled(60, 100100u64))?
+    let first = stamped(run, "deadbeef", .Some("dirty"))
+    let second = stamped(run, "deadbeef", .Some("dirty"))
+    let delta = compare(second, first, gates)
+    assert get(delta, "identity_drift").len() == 0
+    let warnings = warned(delta)
+    assert warnings.len() == 2 && warnings[0].starts_with("current run") && warnings[1].starts_with("reference run")
+    assert verdict(delta, "PASS")
+}
+
+test "an unrecorded tree state is reported rather than assumed clean" {
+    let gates = fixture_gates(budget_gates()?)
+    let run = fixture_report(gates, Vec.filled(60, 100100u64))?
+    let archived = stamped(run, "c0ffee00", .None)
+    let current = stamped(run, "c0ffee00", .Some("clean"))
+    let delta = compare(current, archived, gates)
+    assert get(delta, "identity_drift").len() == 0
+    let warnings = warned(delta)
+    assert warnings.len() == 1 && warnings[0].contains("does not record its tree state")
+    let merged = current.clone()
+    put(mut merged, "comparison", delta)
+    assert render(merged).contains("provenance: reference run")
+    assert render(archived).contains("build c0ffee00 [tree state unrecorded]")
+}

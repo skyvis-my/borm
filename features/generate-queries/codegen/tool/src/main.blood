@@ -11,7 +11,7 @@ Usage:
 Options:
   --group NAME          generated namespace
   --tables FILE...      JSON table descriptions
-  --queries FILE...     JSON query descriptions
+  --queries FILE...     JSON or annotated .sql query files
   --out DIR             output directory (default: gen/<group>)
   --config FILE         group configuration
   --describe            JSON query contracts for database verification, no writes
@@ -52,12 +52,24 @@ priv struct Group {
     query_subdirs: bool = false
     mysql: bool = false
     write_models: bool = false
+    repositories: bool = false
     pg_codecs: bool = false
     pg_wire: bool = false
+    columns: bool = false
+    strong_ids: bool = false
     name: str
     tables: Vec<str>
     queries: Vec<str>
     out: str
+}
+
+/// Which optional modules one group emits, after merging the command line into the group config.
+@derive(Copy)
+priv struct Modules {
+    mysql: bool = false
+    wire: bool = false
+    columns: bool = false
+    strong_ids: bool = false
 }
 
 pub fn main() -> u8 {
@@ -225,7 +237,7 @@ priv fn groups_for(opts: Options, mut diags: Diagnostics) -> Vec<Group> needs { 
         }
         let dir = string_field(entry, "out")
         if dir.is_empty() { dir = std.path.join("gen", name) }
-        out.push(Group { query_subdirs: field(entry, "query_subdirs").as_bool() ?? false, mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, pg_wire: field(entry, "pg_wire").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
+        out.push(Group { query_subdirs: field(entry, "query_subdirs").as_bool() ?? false, mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, pg_wire: field(entry, "pg_wire").as_bool() ?? false, repositories: field(entry, "repositories").as_bool() ?? false, columns: field(entry, "columns").as_bool() ?? false, strong_ids: field(entry, "strong_ids").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
     }
     out
 }
@@ -287,8 +299,22 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
         }
     }
     if diags.errors != errors { return .None }
+    if diags.errors != errors { return .None }
+    if group.repositories && !group.write_models {
+        diags.add("error", "repositories_need_write_models", "group '${group.name}' asks for repositories without write models", Source { path: "" }, .None, "a repository inserts and patches through the structs `write_models` emits, so set \"write_models\": true on the group as well")
+    }
     let wire = opts.pg_wire || group.pg_wire
-    check_collisions(group.name, tables, queries, opts.mysql || group.mysql, wire, mut diags)
+    let modules = Modules {
+        mysql: opts.mysql || group.mysql,
+        wire: wire,
+        columns: group.columns || group.strong_ids,
+        strong_ids: group.strong_ids
+    }
+    check_collisions(group.name, tables, queries, modules, group.repositories, mut diags)
+    if diags.errors != errors { return .None }
+    let owned = no_identities()
+    if modules.strong_ids { owned = identities(tables) }
+    check_strong_params(owned, tables, queries, mut diags)
     if diags.errors != errors { return .None }
 
     if opts.describe { return .Some(describe_group(group.name, queries)) }
@@ -296,22 +322,28 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
     let listed = if sources.is_empty() { "none" } else { std.text.join(sources, ", ") }
     let files: Map<str, str> = Map.new()
     if !tables.is_empty() {
-        files.insert("models.blood", emit_models(group.name, tables, listed))
+        files.insert("models.blood", emit_models(group.name, tables, listed, owned))
+    }
+    if modules.columns && !tables.is_empty() {
+        files.insert("columns.blood", emit_columns(group.name, tables, listed, owned))
     }
     for query in queries {
         let file = "q_${snake(query.query.name)}.blood"
         let rel = if group.query_subdirs { query_path(file) } else { file }
-        files.insert(move rel, emit_query(group.name, query, query.source, mut diags))
+        files.insert(move rel, emit_query(group.name, query, query.source, owned, tables, mut diags))
     }
     files.insert("metadata.blood", emit_metadata(group.name, tables, queries, listed))
     if group.write_models {
         files.insert("writes.blood", emit_write_models(group.name, tables, listed))
     }
+    if group.repositories {
+        files.insert("repos.blood", emit_repositories(group.name, tables, listed, mut diags))
+    }
     if (group.pg_codecs || wire) && !queries.is_empty() {
         files.insert("pg_codecs.blood", emit_pg_codecs(group.name, queries, listed, mut diags))
     }
     if (opts.mysql || group.mysql) && !queries.is_empty() {
-        files.insert("mysql.blood", emit_mysql(group.name, queries, listed))
+        files.insert("mysql.blood", emit_mysql(group.name, queries, listed, owned, tables))
     }
     if wire && !queries.is_empty() {
         let direct = emit_pg_wire(group.name, queries, listed, mut diags)
@@ -375,11 +407,11 @@ priv fn print_one(wanted: str, group: str, files: Map<str, str>, mut diags: Diag
     .None
 }
 
-priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], mysql: bool, wire: bool, mut diags: Diagnostics) {
+priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], modules: Modules, repos: bool, mut diags: Diagnostics) {
     let registry: Map<str, str> = Map.new()
     let files: Map<str, str> = Map.new()
-    let shape = if mysql { mysql_plan(queries) } else { MysqlPlan {} }
-    let direct = if wire { pg_wire_plan(queries) } else { WirePlan {} }
+    let shape = if modules.mysql { mysql_plan(queries, no_identities(), tables) } else { MysqlPlan {} }
+    let direct = if modules.wire { pg_wire_plan(queries) } else { WirePlan {} }
     for symbol in mysql_symbols(shape) {
         claim(group, symbol, "mysql result checks", mut registry, mut diags)
     }
@@ -387,13 +419,36 @@ priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], 
         claim(group, symbol, "wire row decoders", mut registry, mut diags)
     }
     registry.insert("schema_meta", "group metadata")
+    if repos {
+        registry.insert("RepoError", "group repositories")
+        registry.insert("Runner", "group repositories")
+    }
     for table in tables {
         let owner = "table '${table.name}'"
         claim(group, model_type(table.name), owner, mut registry, mut diags)
         claim(group, "${blood_ident(table.name)}_meta", owner, mut registry, mut diags)
+        if repos {
+            claim(group, "${model_type(table.name)}Repo", "$owner repository", mut registry, mut diags)
+            claim(group, "decode_${blood_ident(table.name)}", "$owner repository", mut registry, mut diags)
+            if !table.primary_key.is_empty() {
+                claim(group, "${model_type(table.name)}Key", "$owner repository key", mut registry, mut diags)
+            }
+        }
         let columns: Map<str, str> = Map.new()
         for col in table.columns {
             claim(group, blood_ident(col.name), "$owner column '${col.name}'", mut columns, mut diags)
+            if modules.columns && !quotable(col.name) {
+                diags.add("error", "unquotable_name", "group '$group': column '${table.name}.${col.name}' is not an identifier either render layer quotes", Source { path: "" }, .None, "columns.blood needs a bare identifier: rename the column, or drop \"columns\" from this group")
+            }
+        }
+        if !modules.columns { continue }
+        if !quotable(table.name) {
+            diags.add("error", "unquotable_name", "group '$group': table '${table.name}' is not an identifier either render layer quotes", Source { path: "" }, .None, "columns.blood needs a bare identifier: rename the table, or drop \"columns\" from this group")
+        }
+        claim(group, "${pascal(table.name)}Columns", "$owner column references", mut registry, mut diags)
+        claim(group, blood_ident(table.name), "$owner column references", mut registry, mut diags)
+        if modules.strong_ids && table.primary_key.len() == 1 {
+            claim(group, id_type(table.name), "$owner primary key type", mut registry, mut diags)
         }
     }
     for compiled in queries {
@@ -404,7 +459,7 @@ priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], 
         for symbol in ["${name}_pg", "${name}_lite", "bind_$name", "decode_$name", "${name}_meta"] {
             claim(group, symbol, owner, mut registry, mut diags)
         }
-        if mysql {
+        if modules.mysql {
             claim(group, "${name}_mysql", owner, mut registry, mut diags)
             claim(group, "bind_${name}_mysql", owner, mut registry, mut diags)
             if mysql_declares(shape, name) {
@@ -413,7 +468,7 @@ priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], 
                 }
             }
         }
-        if wire && pg_wire_declares(direct, name) {
+        if modules.wire && pg_wire_declares(direct, name) {
             for symbol in pg_wire_query_symbols(name) {
                 claim(group, symbol, owner, mut registry, mut diags)
             }

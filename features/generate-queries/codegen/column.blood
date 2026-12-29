@@ -1,0 +1,82 @@
+namespace borm_codegen
+
+/// A schema-typed reference to one column of one table: the identity a generated `columns.blood`
+/// hands out, so a query names a column the schema declares instead of repeating a string and hoping
+/// the row type matches.
+///
+/// `T` is the Blood type the column reads as, and it is the whole point of the type parameter: every
+/// comparison below takes both operands as `ColumnRef<T>` with one `T`, so a column typed with a
+/// strong ID (`ColumnRef<UsersId>`) cannot be compared to a column typed with any other (`ColumnRef<i64>`,
+/// `ColumnRef<TagsId>`), and the refusal is a `type_mismatch` at build time rather than a query that
+/// runs and matches nothing.
+///
+/// `table` and `name` are the database spellings, not the sanitized Blood field names: a column
+/// declared `type` is reached as `users.type_` and still renders `"type"`.
+///
+/// The bridges report rather than guess. An identifier `bf_expressions` would not quote fails with
+/// `bf_expressions.Error.InvalidIdentifier`, exactly as `bf_expressions.column_of` does, so an unquotable
+/// name is a named failure at the call instead of a statement with a hole in it. `bf_gen` refuses to emit a
+/// column module for such a name, which leaves hand-built references as the only way to reach it.
+@derive(Eq, Show)
+pub struct ColumnRef<T> {
+    /// The table, exactly as the input declared it.
+    pub table: str
+    /// The column, exactly as the input declared it.
+    pub name: str
+    /// Whether the declared schema allows `NULL` here. A read that can answer `NULL` is projected
+    /// with `nulled`, which is the only place the flag and the row type have to agree.
+    pub nullable: bool = false
+}
+
+/// The column as a `bf_select` projection of `T`, qualified so it survives a join: `users.id` selects
+/// `"users"."id"`. Use `bf_select.equal` and `bf_select.compare` with this value to keep the `T` link.
+pub fn ColumnRef.projection<T>(c: ColumnRef<T>) -> bf_select.Projection<T> {
+    bf_select.qualified<T>(c.table, c.name)
+}
+
+/// The column as a nullable projection: `Projection<Option<T>>` with the slot marked nullable, which
+/// is what a column the schema allows to be `NULL` reads back as, and what the unmatched side of an
+/// outer join needs.
+pub fn ColumnRef.nulled<T>(c: ColumnRef<T>) -> bf_select.Projection<Option<T>> {
+    let p = bf_select.qualified<Option<T>>(c.table, c.name)
+    p.slot.nullability = bf_select.Nullability.Nullable
+    p
+}
+
+/// The column as a `bf_expressions` value expression: one qualified identifier, no bound value.
+pub fn ColumnRef.expr<T>(c: ColumnRef<T>) -> bf_expressions.Expr fails { bf_expressions.Error } {
+    bf_expressions.qualified([c.table, c.name])?
+}
+
+/// `a = b`, where both sides must be the same column type. Two strong IDs from different tables are
+/// different types, so this is where a foreign key pointed at the wrong table stops compiling.
+pub fn ColumnRef.equals<T>(a: ColumnRef<T>, b: ColumnRef<T>) -> bf_expressions.Pred fails { bf_expressions.Error } {
+    ColumnRef.compare_with(a, b, bf_select.CompareOp.Eq)?
+}
+
+/// `a <op> b` between two columns of one type, spelling the operator once for both layers: the
+/// operator set is `bf_select.CompareOp`, so a filter built here and a fragment built there cannot
+/// disagree about what `CompareOp.Ge` means.
+pub fn ColumnRef.compare_with<T>(a: ColumnRef<T>, b: ColumnRef<T>, op: bf_select.CompareOp) -> bf_expressions.Pred fails { bf_expressions.Error } {
+    let left = a.expr()?
+    let right = b.expr()?
+    match op {
+        .Eq => bf_expressions.eq(left, right)
+        .Ne => bf_expressions.ne(left, right)
+        .Lt => bf_expressions.lt(left, right)
+        .Le => bf_expressions.le(left, right)
+        .Gt => bf_expressions.gt(left, right)
+        .Ge => bf_expressions.ge(left, right)
+    }
+}
+
+/// `a IS NULL`. Prefer this to `equals(a, .None)`, which compares against a bound `NULL` and is never
+/// true under three-valued logic.
+pub fn ColumnRef.is_null<T>(c: ColumnRef<T>) -> bf_expressions.Pred fails { bf_expressions.Error } {
+    bf_expressions.is_null(c.expr()?)
+}
+
+/// `a IS NOT NULL`.
+pub fn ColumnRef.is_not_null<T>(c: ColumnRef<T>) -> bf_expressions.Pred fails { bf_expressions.Error } {
+    bf_expressions.is_not_null(c.expr()?)
+}

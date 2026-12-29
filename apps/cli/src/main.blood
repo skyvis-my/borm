@@ -64,7 +64,7 @@ priv fn dispatch(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.
 }
 
 priv fn print_error(command: str, error: Error, json: bool, quiet: bool) -> u8 needs { std.sys.Stdio } {
-    if json && error.code != 2 {
+    if json {
         let combined = with_fields(error.data, [
             ("ok", boolean(false)), ("command", string(command)),
             ("error", string(error.message)), ("exitCode", unsigned(error.code.to_u64())),
@@ -81,10 +81,22 @@ priv fn print_error(command: str, error: Error, json: bool, quiet: bool) -> u8 n
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv = std.os.args()
-        let args = parse_args(argv) catch { error => return print_error("", error, false, false) }
+        let json = false
+        for arg in argv {
+            if arg == "--" { break }
+            if arg == "--json" { json = true; break }
+        }
+        let args = Args {}
+        parse_into(mut args, argv) catch { error => return print_error(args.command, error, json, args.has("quiet")) }
+        if json && (args.help || args.version) {
+            let field = if args.version { "version" } else { "help" }
+            let value = if args.version { VERSION.clone() } else { help_text(args.command) }
+            return output(pretty(object([("ok", boolean(true)), ("command", string(args.command)), (field, string(value))])))
+        }
         if args.version { return output("borm-cli $VERSION\n") }
         if args.help { return output(help_text(args.command)) }
         if args.command.is_empty() {
+            if json { return print_error("", usage("expected a command"), true, false) }
             std.sys.Stdio.eprintln(help_text(""))
             return 2
         }

@@ -105,7 +105,9 @@ priv fn recv(mut conn: Connection, tag: str, timeout: Option<u64>) -> str needs 
             let remaining = if allowed > used { allowed - used } else { 1 }
             conn.child.read_stdout_within(mut output, remaining) catch { e => {
                 if e.kind is .TimedOut {
-                    let _ = try std.sys.Process.kill(conn.child.pid().to_u64(), 9)
+                    stop_client(conn.child.pid().to_u64()) catch { cause =>
+                        fail Error.StatementTimeout("migration unit exceeded its statement timeout; ${message(cause)}")
+                    }
                     fail Error.StatementTimeout("migration unit exceeded its statement timeout")
                 }
                 fail Error.Database("database session read failed: ${std.text.show(e)}")
@@ -198,7 +200,10 @@ priv fn handoff_mysql(mut stale: Connection, url: str, lock: u64) -> Connection 
     } }
     // RELEASE_LOCK needs the very session that just failed to be writable, and a wedged client would keep
     // its server session holding the lock and its half-finished transaction's rows. Killing ends both.
-    let _ = try std.sys.Process.kill(stale.child.pid().to_u64(), 9)
+    stop_client(stale.child.pid().to_u64()) catch { e => {
+        close(move fresh)
+        fail e
+    } }
     let granted = recv(mut fresh, pending, .Some(lock)) catch { e => {
         close(move fresh)
         fail e
@@ -240,4 +245,13 @@ priv fn reset_timeouts(mut conn: Connection) needs { std.sys.Process, std.sys.Cl
         exec(mut conn, "RESET lock_timeout")?
         exec(mut conn, "RESET statement_timeout")?
     }
+}
+
+// ESRCH (3) means a client in bail mode may already have exited after the failed statement.
+priv fn stop_client(pid: u64) needs { std.sys.Process } fails { Error } {
+    std.sys.Process.kill(pid, 9) catch { e => {
+        if e.code != 3 {
+            fail Error.Database("could not stop database client: errno ${e.code}")
+        }
+    } }
 }

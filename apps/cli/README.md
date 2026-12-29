@@ -3,6 +3,13 @@
 Build the CLI with `make cli-build` and run `./build/borm <command> --help`
 for command options. Run the examples from a configured project.
 
+## Run a first query
+
+Run `bin/borm quickstart` with Python 3, Make and the pinned Blood toolchain.
+This checkout command fetches dependencies, checks newly generated SQLite
+sources against the example, then binds an email and decodes one user in
+memory. It leaves project files and configured databases alone.
+
 ## Use the checkout CLI
 
 Start in the checkout root with `sqlite3` and `psql` on PATH. This example uses a temporary SQLite project.
@@ -35,6 +42,39 @@ database. PostgreSQL `drift --against replay` creates and drops its own scratch
 database, so the role needs `CREATEDB`. The default snapshot comparison
 requires no such privilege. Run `make cli-check` in the checkout to test both workflows.
 
+## Rename review in previews
+
+`borm plan` and `borm generate --dry-run` list the rename candidates the diff planner
+scored under `renameSuggestions`. Each candidate reports its kind, confidence, whether a
+tied alternative makes it `ambiguous`, whether `--rename` or `--renames` named that exact
+pair (`selected`), and the flag that selects it. Candidates are advice: an unselected
+table or column still plans a drop and a create, and an ambiguous pair is never
+`recommended`, so no rename reaches a migration without an explicit selection.
+`plan --sql-only` and a generation that writes files keep their previous output.
+
+## Snapshot and journal versions
+
+`borm generate` writes each snapshot as `"format": "borm.snapshot"` with
+`"formatVersion": 1`, and stamps every journal entry with journal version `7`.
+Those are the only supported versions: the snapshot reader rejects any other
+`formatVersion`, and `borm generate` copies the journal header through unchanged,
+so a header naming another version keeps circulating.
+
+`borm.json` also carries a `snapshotVersion` key, which `borm init` scaffolds as
+the number `7`. All project commands reject other values, including the string
+`"7"`. Existing projects may omit this key.
+
+An explicit `--config DIR` looks only in that directory for `borm.json` or
+`borm.config.json`. Omit the flag to search parent directories. With `--json`,
+usage errors return a JSON object on stdout and exit 2. Combine `--json` with
+`--help` or `--version` for a JSON object containing `help` or `version`.
+PostgreSQL accepts `postgresql`, `postgres` and `pg`.
+
+`borm check` additionally warns when `_journal.json` keeps a header version other
+than `7` while its entries are stamped `7`. Rerunning `borm generate` preserves
+that header, so edit it back to `"7"` yourself. The warning does not fail a plain
+run; use `borm check --strict` to make it do so.
+
 ## SQLite rebuilds
 
 When a project omits both `checkConstraints` and `checks`, `borm push` carries
@@ -47,6 +87,12 @@ During a table swap, Borm keeps the stored views and checks that they resolve
 before committing. If the database contains views, `push --dry-run` rehearses
 the rebuild on a temporary database copy. Allow disk space for that copy.
 An unrelated broken view can also block a rebuild.
+
+`borm push --json` reports the statements it prepared under `sql`, next to the
+plan steps. A preview and an apply report the same script, so automation can
+review the `PRAGMA` toggles and view probes that the per-step SQL omits. The
+SQLite executor wraps those statements in one transaction; MySQL runs them one
+at a time.
 
 ## PostgreSQL index recovery
 

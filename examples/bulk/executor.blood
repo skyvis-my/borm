@@ -1,0 +1,247 @@
+/// Dispatching a `bf_mutations` bulk plan over one PostgreSQL connection.
+///
+/// `Insert.plan(.Postgres)` answers with one of four variants, so the caller has to know which one it is
+/// holding before a byte goes out. Two of them are PostgreSQL's to deliver: `.Copy` carries its rows
+/// inside a `COPY ... FROM STDIN` payload, and `.MultiValue` — PostgreSQL's fallback whenever `COPY` is
+/// declined — carries them as placeholders across one `INSERT` per chunk. Two are not: `.PreparedLoop` is
+/// a SQLite connection's loop over one prepared statement, and `.AtomicBatch` is a D1 `batch()` call.
+/// `apply` sends the first pair and names the second pair back rather than guessing at them, which is what
+/// keeps a plan built against the wrong `Backend` from turning into a half-applied write.
+///
+/// The three things a caller has to get right, in the order they bite:
+///
+/// - A `.Copy` statement carries no binds. Its values are the payload, encoded into COPY text by
+///   `payload` below. `bf_postgres.copy_rows` cannot be handed `spec.statement.sql` for the table the
+///   plan named, because the plan renders a schema-qualified target and `copy_rows` quotes the whole
+///   `"public"."t"` spelling as one identifier; `bf_postgres.copy_in` sends the statement as rendered.
+/// - `needs_transaction` is the caller's job. A plan reports the chunks; only a transaction makes them one
+///   write, and `bf_postgres` opens one for the caller as `pg.Conn.tx`.
+/// - The builder's ceiling is not this driver's. `bf_mutations.BulkLimits` for `.Postgres` allows the
+///   protocol's 65,535 binds, while `bf_postgres.Plan.of` only tracks placeholders up to
+///   `bf_postgres.MAX_TRACKED_PARAMS`, so `limits` below plans to the smaller number. `COPY` payloads are
+///   uncapped either way: they hold no placeholders at all.
+///
+/// Run the comparison this file exists for with `make bulk-plan`.
+namespace bulk_example
+
+/// A `CopySpec` cell this executor will not ship, found before the `COPY` starts.
+@derive(Copy, Eq, Show)
+pub enum Unsendable {
+    /// Row `row` carries `cells` cells against `columns` fields. A ragged row would shift every later
+    /// field into the next column, which is a silently wrong table rather than a refused statement.
+    Width { row: u64, cells: u64, columns: u64 }
+    /// Row `row`, field `column` holds a NUL byte. It is passed rather than rewritten as an octal escape
+    /// because a PostgreSQL `text` column cannot store one either, so the write could not land.
+    Null { row: u64, column: u64 }
+}
+
+/// What sending a plan refused, next to the builder and driver faults this executor forwards as its own.
+@derive(Eq, Show)
+pub enum Error {
+    /// The plan is `method`, which belongs to a SQLite connection or a D1 `batch()` call. Nothing was
+    /// sent: the statement was planned against the wrong `Backend`.
+    NotPostgres(bf_mutations.BulkMethod)
+    /// A chunk's `$n` layout does not match the binds it carries, which is what a statement rendered for
+    /// another dialect — MySQL's `?` markers, say — looks like from here. Nothing was sent.
+    Plan(bf_postgres.PlanError)
+    /// A `COPY` payload the text format cannot deliver. Nothing was sent.
+    Unsendable(Unsendable)
+    /// The driver or the server refused a statement or a payload part-way through.
+    Driver(pg.Error)
+}
+
+/// The write one plan delivered, with the costs the plan had reported.
+@derive(Copy, Eq, Show)
+pub struct Applied {
+    /// The variant dispatched to.
+    pub method: bf_mutations.BulkMethod
+    /// Rows the server counted.
+    pub inserted: u64
+    /// Statements sent, which `BulkPlan.statements` promised.
+    pub statements: u64
+    /// Calls paid, which `BulkPlan.round_trips` promised. A transaction this executor opened is two more
+    /// calls the plan cannot see.
+    pub round_trips: u64
+    /// True when the chunks went inside one transaction, because `BulkPlan.needs_transaction` asked.
+    pub wrapped: bool
+}
+
+/// The ceilings to plan a PostgreSQL bulk write against on this driver.
+///
+/// Smaller than `bf_mutations.Backend.Postgres.limits()` on purpose: planning past
+/// `bf_postgres.MAX_TRACKED_PARAMS` would hand `shape` a statement it cannot check. A caller that builds
+/// the chunk text itself — one `$n` per cell in bind order, as `bf_postgres.insert_stmt` does — can raise
+/// the number to `bf_postgres.MAX_BINDS` and stamp the statement without scanning it.
+pub fn limits() -> bf_mutations.BulkLimits {
+    bf_mutations.BulkLimits { binds: bf_postgres.MAX_TRACKED_PARAMS, statements: 0 }
+}
+
+/// Send `plan` on a PostgreSQL connection, returning what it wrote and what it cost.
+pub fn apply(mut conn: pg.Conn, plan: bf_mutations.BulkPlan) -> Applied
+        needs { std.sys.Net, std.sys.Poll }
+        fails { Error } {
+    let statements: u64 = plan.statements()
+    let round_trips: u64 = plan.round_trips()
+    let wrapped: bool = plan.needs_transaction()
+    match plan {
+        .Copy(spec) => {
+            check_payload(spec) catch { why => fail .Unsendable(why) }
+            let rows: u64 = bf_postgres.copy_in(mut conn, spec.statement.sql, payload(spec)) catch { err => fail .Driver(err) }
+            Applied { method: .Copy, inserted: rows, statements, round_trips, wrapped }
+        }
+        .MultiValue { chunks, .. } => {
+            let rows: u64 = send_chunks(mut conn, chunks, wrapped)?
+            Applied { method: .MultiValue, inserted: rows, statements, round_trips, wrapped }
+        }
+        .PreparedLoop { .. } => fail .NotPostgres(.PreparedLoop)
+        .AtomicBatch { .. } => fail .NotPostgres(.AtomicBatch)
+    }
+}
+
+/// Check every chunk before the first one is sent, so a plan this driver cannot speak is refused without
+/// a round trip and without a partial write. `bf_postgres.Stmt.ordered` would fail the same way on its
+/// own; doing it here means the send loop below cannot fail after the server has already stored rows.
+priv fn shape(chunks: [bf_mutations.Query]) fails { Error } {
+    for q in chunks {
+        let plan: bf_postgres.Plan = bf_postgres.Plan.of(q.sql) catch { err => fail .Plan(err) }
+        plan.check(q.binds.len()) catch { err => fail .Plan(err) }
+    }
+}
+
+/// One `INSERT` per chunk: unrolled inside a transaction when the plan has more than one chunk, so the
+/// rows land together or not at all, and sent as they are when it has one, which is atomic already.
+priv fn send_chunks(mut conn: pg.Conn, chunks: [bf_mutations.Query], wrapped: bool) -> u64
+        needs { std.sys.Net, std.sys.Poll }
+        fails { Error } {
+    shape(chunks)?
+    if wrapped {
+        in_tx(mut conn, chunks) catch { err => fail .Driver(err) }
+    } else {
+        send_all(mut conn, chunks) catch { err => fail .Driver(err) }
+    }
+}
+
+/// `conn.tx` rolls the chunk list back on failure and keeps the body's error, which is why the body is
+/// allowed to hold the write open: a chunked plan is one write, not a count that depends on where it
+/// stopped. It fails `pg.Error` alone, so the caller maps one fault rather than choosing between two.
+priv fn in_tx(mut conn: pg.Conn, chunks: [bf_mutations.Query]) -> u64
+        needs { std.sys.Net, std.sys.Poll }
+        fails { pg.Error } {
+    pg.Conn.tx(mut conn, |mut held: pg.Conn| -> u64 { send_all(mut held, chunks)? })?
+}
+
+/// Send each chunk once. The layout was checked by `shape`, so the statement is re-wrapped from the
+/// chunk's own text with `Stmt.stamped` instead of scanned again; `bf_postgres.Stmt` moves into `exec`,
+/// and this is the loop where a chunk statement would otherwise have to be cloned per row.
+priv fn send_all(mut conn: pg.Conn, chunks: [bf_mutations.Query]) -> u64
+        needs { std.sys.Net, std.sys.Poll }
+        fails { pg.Error } {
+    let total: u64 = 0
+    for q in chunks {
+        let stmt: bf_postgres.Stmt = bf_postgres.Stmt.stamped(q.sql, bf_postgres.StmtId.of(q.sql), q.binds.len())
+        total += bf_postgres.exec(mut conn, stmt, params_of(q.binds))?
+    }
+    total
+}
+
+/// Bind a chunk's values in placeholder order, each in the same text form the `COPY` payload writes, so
+/// the two PostgreSQL plan variants cannot disagree about what a value is.
+priv fn params_of(values: [bf_mutations.Value]) -> Vec<pg.Param> {
+    let out: Vec<pg.Param> = Vec.with_capacity<pg.Param>(values.len())
+    for v in values { out.push(param(v)) }
+    out
+}
+
+priv fn param(v: bf_mutations.Value) -> pg.Param {
+    match v {
+        .Null => bf_postgres.bind.null(),
+        .Bool(x) => bf_postgres.bind.flag(x),
+        .Int(x) => bf_postgres.bind.i64(x),
+        .Float(x) => bf_postgres.bind.text(std.text.show(x)),
+        .Decimal(x) | .Text(x) | .Json(x) => bf_postgres.bind.text(x),
+        .Blob(x) => bf_postgres.bind.bytea(x),
+    }
+}
+
+/// Refuse an unloadable payload before the `COPY` starts, the way `bf_postgres.copy_rows` does, so a
+/// malformed row is an `Unsendable` answer instead of a server error in mid-stream.
+priv fn check_payload(spec: bf_mutations.CopySpec) fails { Unsendable } {
+    for row in 0..spec.rows.len() {
+        let cells: [bf_mutations.Value] = spec.rows[row]
+        if cells.len() != spec.columns.len() {
+            fail .Width { row, cells: cells.len(), columns: spec.columns.len() }
+        }
+        for column in 0..cells.len() {
+            if holds_nul(cells[column]) { fail .Null { row, column } }
+        }
+    }
+}
+
+priv fn holds_nul(v: bf_mutations.Value) -> bool {
+    match v {
+        .Decimal(x) | .Text(x) | .Json(x) => {
+            for at in 0..x.len() {
+                if x.byte(at) == 0 { return true }
+            }
+            false
+        }
+        .Blob(_) => false
+        .Null | .Bool(_) | .Int(_) | .Float(_) => false,
+    }
+}
+
+/// Encode a `CopySpec` into `COPY ... FROM STDIN` text: one line per row, fields split by a tab, written
+/// in `spec.columns` order, which is the statement's own column list. The whole load goes out as one
+/// chunk; `bf_postgres.copy_in_stream` is the form for rows that should not all be in memory at once.
+///
+/// The escaping is PostgreSQL's text format and the driver's own `copy_text`: a backslash introduces an
+/// escape, so `\`, a tab, a newline, a carriage return and the three remaining control spaces are written
+/// as `\\`, `\t`, `\n`, `\r`, `\b`, `\v` and `\f`. `\N` is null, which is what keeps an empty field — the
+/// empty string — readable as something else.
+///
+/// `.Blob` ships as `\x…` hex, the same spelling `bf_postgres.bind.bytea` binds, and the backslash is then
+/// escaped like any other, so a `bytea` column lands identically through either plan variant.
+/// `bf_postgres.copy_rows` refuses a binary payload because it is handed an already-encoded `pg.Param`
+/// whose format flag it cannot re-encode from; a plan's `Value.Blob` still says what it holds.
+priv fn payload(spec: bf_mutations.CopySpec) -> Vec<Vec<u8>> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for row in spec.rows {
+        let at: u64 = 0
+        for cell in row {
+            if at > 0 { out.push_byte('\t') }
+            cell_text(cell, mut out)
+            at += 1
+        }
+        out.push_byte('\n')
+    }
+    let body: Vec<u8> = move out.into_vec()
+    let chunks: Vec<Vec<u8>> = []
+    chunks.push(move body)
+    chunks
+}
+
+priv fn cell_text(v: bf_mutations.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("\\N")
+        .Bool(x) => out.push_str(if x { "t" } else { "f" })
+        .Int(x) => out.push_i64(x)
+        .Float(x) => out.push_str(std.text.show(x))
+        .Decimal(x) | .Text(x) | .Json(x) => escape(x, mut out)
+        .Blob(x) => escape(pg.encode_bytea_hex(x), mut out)
+    }
+}
+
+priv fn escape(text: str, mut out: std.bytes.Bytes) {
+    for at in 0..text.len() {
+        match text.byte(at) {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            8 => out.push_str("\\b"),
+            11 => out.push_str("\\v"),
+            12 => out.push_str("\\f"),
+            other => out.push_byte(other)
+        }
+    }
+}

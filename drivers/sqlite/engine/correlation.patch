@@ -1,0 +1,69 @@
+--- a/query/relation.blood
++++ b/query/relation.blood
+@@ -727,8 +727,12 @@
+             } else { fail Error.Unsupported }
+         }
+         if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
++        // Keep the equality fast path. Otherwise evaluate correlated
++        // EXISTS predicates against each candidate of a single source.
++        let filter_exists = kind is .Exists && q.sources.len() == 1 &&
++            q.filter is .Some(fe) && expr_reaches(q, fe, target, 0)
+         let can_per_row_shape: bool = lifted is .None && can_per_row_base &&
+-            (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
++            (filter_exists || per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
+         let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
+         let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
+         let route_truth_per_row: bool = can_per_row_shape && (skip_tvf_lift || child_has_tvf)
+--- a/query/subquery.blood
++++ b/query/subquery.blood
+@@ -2494,6 +2494,9 @@
+         }
+         cur = nt
+         steps += 1
++    }
++    if q.filter is .Some(fe) && expr_reaches(q, fe, cur, 0) {
++        return sub_needed_in_expr(mut q, row, fe, cur, done, mut tmp, mut pinned, 0)?
+     }
+     let in_proj: SubNeed = .Skip
+     for ci in 0..q.cols.len() {
+@@ -2540,6 +2543,12 @@
+     let mat = relation()
+     // Compute while q.order is still unpinned so pinning absorbed constants cannot mask subtype stripping.
+     let order_strips: bool = order_strips_tvf_subtype(q, t)
++    let late_filter: bool = false
++    if q.filter is .Some(fe) {
++        for sub in q.subqueries {
++            if sub.per_row && expr_reaches(q, fe, sub.target, 0) { late_filter = true; break }
++        }
++    }
+     let scan_out: Outcome = {
+         let q_saved_o = std.mem.replace(mut q.outer, .None)
+         let q_saved_e = std.mem.replace(mut q.outer_extra, [])
+@@ -2553,6 +2562,12 @@
+         q.per_row_need_cols = move q_saved_need
+         q.outer_track = move q_saved_trk
+         q_scan.has_per_row_sub = false
++        // emit tests the predicate after binding the child results.
++        // LIMIT and OFFSET must also stay on the filtered side.
++        if late_filter {
++            q_scan.filter = .None
++            q_scan.skip_proj = 0
++        }
+         q_scan.group_by.clear()
+         q_scan.having = .None
+         q_scan.distinct = false
+@@ -2571,7 +2586,7 @@
+             } else { false }
+             if hit { break true }
+         } else { false }
+-        if !q.distinct && !order_uses_per_row {
++        if !late_filter && !q.distinct && !order_uses_per_row {
+             q_scan.limit = q.limit
+             q_scan.offset = q.offset
+             if q.order.len() == 0 && q.offset == 0 && q.skip_proj > 0 { q_scan.skip_proj = q.skip_proj }
+@@ -2626,4 +2641,4 @@
+-    q.filter = .None
++    if !late_filter { q.filter = .None }
+     q.defer_filter = .None
+     q.stream = false
+     let acc = accumulator_with_key(q, mode.header, env.hash_key)

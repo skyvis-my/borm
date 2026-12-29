@@ -18,7 +18,7 @@ edit the [input groups](../features/generate-queries/codegen/fixtures/codegen.js
 Use [`bf_snapshots.load`](../features/inspect-schema/snapshots/README.md) with a snapshot file or migration
 directory. Pass the canonical JSON to `bf_diff.plan`.
 Run `make snapshots` to test import, canonical serialization and migration
-replay with the [upstream fixtures](../fixtures/upstream). The catalog test
+replay with the [upstream fixtures](../tests/fixtures/upstream). The catalog test
 covers Kit 0.31.11 and 1.0.0-rc.6 on SQLite and PostgreSQL.
 
 ## Plan schema changes

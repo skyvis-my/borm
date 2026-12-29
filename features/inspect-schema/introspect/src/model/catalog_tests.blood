@@ -21,6 +21,7 @@ test "SQLite catalog preserves SQL, ordered keys, generated columns and index me
         sqlite_exec(first, SQLITE_DDL)?
         sqlite_exec(first, "CREATE TABLE _borm_backfill_progress (id INTEGER PRIMARY KEY); CREATE TABLE explicit_unique (x); CREATE UNIQUE INDEX eo ON explicit_unique(x);")?
         let model = pull("sqlite", first, "MAIN")?
+        assert pull("d1", first, "MAIN")? == model
         let issues = validate(model)?
         assert issues == "[]"
         let tables = items(parse(model)?, "tables")
@@ -113,6 +114,7 @@ test "missing database and unsupported dialect return useful failures" {
             return
         }
         assert message(error).contains("unknown dialect")
+        assert message(error).contains(DIALECT_TAGS)
     }
 }
 
@@ -124,7 +126,11 @@ priv fn pg_exec(dsn: str, sql: str) -> str needs { std.sys.Process } fails { Err
 test "PostgreSQL catalog round-trips in disposable databases" {
     provide { std.sys.Host } {
         let admin = std.sys.Env.var("BORM_TEST_DSN") ?? ""
-        assert admin.starts_with("host=/tmp/borm-pg.")
+        if admin.is_empty() {
+            std.test.skip("needs a disposable PostgreSQL cluster: run make introspection")
+        }
+        std.test.assert_msg(admin.starts_with("host=/tmp/borm-pg."),
+            "BORM_TEST_DSN must be a disposable cluster from tools/database/with-postgres, not an existing target")
         let tmp = std.r#test.TempDir.with_prefix("bf_catalog")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let id = std.path.file_name(tmp.path())?
@@ -182,6 +188,7 @@ CREATE TABLE explicit_child (parent_id integer REFERENCES explicit_parent (id));
         assert columns_json(key, "referencedColumns") == "[\"id\",\"slug\"]"
         assert text(key, "onDelete") == "CASCADE"
         assert pull("postgres", source, "public")? == first
+        assert pull("postgresql", source, "")? == first
         assert items(parse(pull("postgres", source, "pg_catalog")?)?, "tables").is_empty()
 
         let statements = render_statements(first)?

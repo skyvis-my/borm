@@ -1,0 +1,119 @@
+namespace borm
+
+priv fn stamped_table() -> bf_mutations.Table {
+    bf_mutations.Table {
+        name: "orders",
+        schema: .Some("app"),
+        columns: [
+            bf_mutations.Column { name: "id", kind: .Int },
+            bf_mutations.Column { name: "tenant_id", kind: .Text },
+            bf_mutations.Column { name: "deleted_at", kind: .Text, nullable: true }
+        ]
+    }
+}
+
+priv fn soft(tenant: str) -> Policy fails { Error } {
+    Policy.for_tenant(Tenant.of("tenant_id", Value.text(tenant.clone()))?).deleting("deleted_at")?
+}
+
+priv fn stamp() -> Value { Value.text("2026-12-29T00:00:00Z") }
+
+priv fn row41(move u: bf_mutations.Update) -> bf_mutations.Update {
+    u.filter(bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "id", bf_mutations.Value.Int(41)))
+}
+
+priv fn row41_delete() -> bf_mutations.Delete {
+    bf_mutations.Delete { table: stamped_table() }
+        .filter(bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "id", bf_mutations.Value.Int(41)))
+}
+
+priv fn tombstones() -> bf_select.Select<i64> {
+    bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id"))).from_table("orders")
+}
+
+priv fn keyed(move q: bf_select.Select<i64>) -> bf_select.Select<i64> {
+    q.r#where(bf_select.Fragment.ident("id")
+        .append(bf_select.Fragment.sql(" = "))
+        .append(bf_select.Fragment.param(bf_select.Bind.I64(41))))
+}
+
+test "a soft delete stamps the marker first and still cannot reach another tenant's row" {
+    let q = soft("t7")?.marking(stamp(), row41(bf_mutations.Update { table: stamped_table() }))?.build(bf_mutations.Dialect.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"orders\" SET \"deleted_at\" = $1 WHERE \"id\" = $2 AND \"tenant_id\" = $3 AND \"deleted_at\" IS NULL"
+    assert q.binds == [
+        bf_mutations.Value.Text("2026-12-29T00:00:00Z"),
+        bf_mutations.Value.Int(41),
+        bf_mutations.Value.Text("t7")
+    ]
+}
+
+test "a restore clears the marker and addresses only rows that carry it" {
+    let q = soft("t7")?.restoring(row41(bf_mutations.Update { table: stamped_table() }))?.build(bf_mutations.Dialect.Postgres)?
+    assert q.sql == "UPDATE \"app\".\"orders\" SET \"deleted_at\" = $1 WHERE \"id\" = $2 AND \"tenant_id\" = $3 AND \"deleted_at\" IS NOT NULL"
+    assert q.binds == [
+        bf_mutations.Value.Null,
+        bf_mutations.Value.Int(41),
+        bf_mutations.Value.Text("t7")
+    ]
+}
+
+test "a hard delete is still scoped, and still only to live rows" {
+    let q = soft("t7")?.purging(row41_delete()).build_strict(bf_mutations.Dialect.Postgres)?
+    assert q.sql == "DELETE FROM \"app\".\"orders\" WHERE \"id\" = $1 AND \"tenant_id\" = $2 AND \"deleted_at\" IS NULL"
+}
+
+test "including deleted rows drops the hidden-row default and keeps the guard" {
+    let s = soft("t7")?.including_deleted()?
+    assert s.has("tenant")
+    assert !s.has("deleted")
+    assert s.bind_count() == 1
+    let stmt = s.render_select(keyed(tombstones()), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE ("id" = $1) AND ("tenant_id" = $2)"#
+    let live = soft("t7")?.visible()?.render_select(keyed(tombstones()), bf_select.Dialect.Postgres)?
+    assert live.sql == r#"SELECT "id" FROM "orders" WHERE ("id" = $1) AND (("tenant_id" = $2) AND ("deleted_at" IS NULL))"#
+}
+
+test "only_deleted reads the tombstones, for an undo list or a purge job" {
+    let stmt = soft("t7")?.only_deleted()?.render_select(tombstones(), bf_select.Dialect.Postgres)?
+    assert stmt.sql == r#"SELECT "id" FROM "orders" WHERE ("tenant_id" = $1) AND ("deleted_at" IS NOT NULL)"#
+    assert stmt.binds == [bf_select.Bind.Text("t7")]
+}
+
+test "relaxing visibility is not a way to lose the tenant" {
+    let widened = soft("t7")?.including_deleted()?
+    let dropped_guard = try widened.dropped("tenant")
+    assert dropped_guard.err() is .Some(Error.GuardNotDroppable { name: "tenant" })
+    let invented = try soft("t7")?.visible()?.dropped("who")
+    assert invented.err() == .Some(Error.UnknownPart { name: "who", present: ["tenant", "deleted"] })
+}
+
+test "a policy without a deletion column refuses every tombstone path" {
+    let bare = Policy.for_tenant(Tenant.of("tenant_id", Value.text("t7"))?)
+    let mark = try bare.marking(stamp(), bf_mutations.Update { table: stamped_table() })
+    assert mark.err() is .Some(Error.NoTombstone)
+    let undo = try bare.restoring(bf_mutations.Update { table: stamped_table() })
+    assert undo.err() is .Some(Error.NoTombstone)
+    let list = try bare.only_deleted()
+    assert list.err() is .Some(Error.NoTombstone)
+    // The read relaxations have nothing to relax, so they answer with the guard alone.
+    assert bare.including_deleted()?.names() == ["tenant"]
+    assert bare.visible()?.names() == ["tenant"]
+}
+
+test "a tenant that was declared but never bound cannot stamp a row" {
+    let pending = Policy.for_tenant(Tenant.on("tenant_id")?).deleting("deleted_at")?
+    let refused = try pending.marking(stamp(), bf_mutations.Update { table: stamped_table() })
+    assert refused.err() is .Some(Error.UnboundTenant { column: "tenant_id" })
+}
+
+test "a tombstone is relaxed by the name the policy registered, not by convention" {
+    let renamed = Policy.global().with_deletion(Deletion.named(Deletion.on("removed_at")?, "tombstone"))
+    let hidden = renamed.visible()?
+    assert hidden.names() == ["tombstone"]
+    let stale = try hidden.dropped("deleted")
+    assert stale.err() == .Some(Error.UnknownPart { name: "deleted", present: ["tombstone"] })
+    let shown = renamed.including_deleted()?
+    assert shown.parts.is_empty()
+    let only = renamed.only_deleted()?.render_select(tombstones(), bf_select.Dialect.Postgres)?
+    assert only.sql == r#"SELECT "id" FROM "orders" WHERE "removed_at" IS NOT NULL"#
+}

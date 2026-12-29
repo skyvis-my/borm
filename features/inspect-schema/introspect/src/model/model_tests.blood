@@ -212,3 +212,121 @@ test "rendering carries an explicit PostgreSQL column collation and drops the ty
     assert validate(absent)? == "[]"
     assert !render(absent)?.contains("COLLATE")
 }
+
+priv const ALIAS_SQLITE_TABLES: str = """
+[
+ {"name":"posts","schema":"main","columns":[
+   {"name":"id","type":"INTEGER","nullable":false,"default":null},
+   {"name":"title","type":"TEXT","nullable":false,"default":"'untitled'"},
+   {"name":"weight","type":"REAL","nullable":true,"default":"0.0"},
+   {"name":"searches","type":"TEXT","nullable":true,"default":null,"generated":{"mode":"virtual","expression":"lower(title)"}},
+   {"name":"seq","type":"INTEGER","nullable":true,"default":null,"identity":"by-default","collation":"NOCASE","collationSchema":"main",
+    "sequence":{"name":"posts_seq","schema":"main","increment":1,"minimum":1,"maximum":2147483647,"start":1,"cache":1,"cycle":false,"owned":false}}
+ ],"primaryKey":["id"],"indexes":[
+   {"name":"pi","columns":["id"],"unique":false,"primary":true,"partial":false,"origin":"primary","definition":null},
+   {"name":"pt","columns":["title"],"unique":true,"primary":false,"partial":false,"origin":"unique","definition":null},
+   {"name":"pw","columns":["weight"],"unique":false,"primary":false,"partial":true,"origin":"explicit","predicate":"weight > 0","definition":null}
+ ],"foreignKeys":[{"name":"fk_posts","columns":["id"],"referencedTable":"posts","referencedColumns":["id"],
+   "match":"SIMPLE","onDelete":"CASCADE","onUpdate":"NO ACTION"}],
+  "checkConstraints":[{"name":"ck_weight","value":"weight >= 0"}]},
+ {"name":"legacy","schema":"main","definition":"CREATE TABLE legacy (a);; ","columns":[
+   {"name":"a","type":"TEXT","nullable":true,"default":null}],"primaryKey":[],"indexes":[],"foreignKeys":[],"checkConstraints":[]}
+]
+"""
+
+priv const ALIAS_POSTGRES_TABLES: str = """
+[
+ {"name":"authors","schema":"public","columns":[
+   {"name":"id","type":"bigint","nullable":false,"default":null,"identity":"always"}
+ ],"primaryKey":["id"],"indexes":[
+   {"name":"authors_pkey","columns":["id"],"unique":true,"primary":true,"partial":false,"origin":"primary","constraint":"authors_pkey"}
+ ],"foreignKeys":[],"checkConstraints":[]},
+ {"name":"posts","schema":"public","columns":[
+   {"name":"id","type":"integer","nullable":false,"default":null,
+    "sequence":{"name":"posts_id_seq","schema":"public","increment":1,"minimum":1,"maximum":2147483647,"start":1,"cache":1,"cycle":true,"owned":true}},
+   {"name":"title","type":"text","nullable":false,"default":"'untitled'","collation":"C","collationSchema":"pg_catalog"},
+   {"name":"author_id","type":"bigint","nullable":false,"default":null},
+   {"name":"searches","type":"text","nullable":true,"default":null,"generated":{"mode":"stored","expression":"lower(title)"}}
+ ],"primaryKey":["id"],"indexes":[
+   {"name":"posts_pkey","columns":["id"],"unique":true,"primary":true,"partial":false,"origin":"primary","constraint":"posts_pkey"},
+   {"name":"posts_title_uq","columns":["title"],"unique":true,"primary":false,"partial":false,"origin":"unique","constraint":"posts_title_uq"},
+   {"name":"px","columns":["author_id"],"unique":false,"primary":false,"partial":true,"origin":"explicit","predicate":"author_id > 0",
+    "definition":"CREATE INDEX px ON public.posts USING btree (author_id) WHERE author_id > 0"}
+ ],"foreignKeys":[{"name":"fk_author","columns":["author_id"],"referencedTable":"authors","referencedColumns":["id"],
+   "onDelete":"CASCADE","onUpdate":"NO ACTION","definition":"FOREIGN KEY (author_id) REFERENCES authors (id) ON DELETE CASCADE"}],
+  "checkConstraints":[{"name":"ck_title","value":"length(title) > 0","validated":false}]
+}]
+"""
+
+priv fn alias_model(dialect: str, tables: str) -> str {
+    """
+{"dialect":"$dialect","tables":$tables}
+"""
+}
+
+test "alias dialect tags validate and render exactly as the canonical tag" {
+    let sqlite = alias_model("sqlite", ALIAS_SQLITE_TABLES)
+    let d1 = alias_model("d1", ALIAS_SQLITE_TABLES)
+    assert validate(sqlite)? == "[]"
+    assert validate(d1)? == "[]"
+    assert render_statements(d1)? == render_statements(sqlite)?
+    let script = render(d1)?
+    assert script == render(sqlite)?
+    assert script.contains("CREATE TABLE \"main\".\"posts\"")
+    assert script.contains("MATCH SIMPLE")
+    assert script.contains("CREATE TABLE legacy (a)")
+
+    let postgres = alias_model("postgres", ALIAS_POSTGRES_TABLES)
+    let postgresql = alias_model("postgresql", ALIAS_POSTGRES_TABLES)
+    assert_valid(postgres)?
+    assert_valid(postgresql)?
+    assert validate(postgresql)? == validate(postgres)?
+    assert !validate(postgresql)?.contains("$.dialect")
+    assert render_statements(postgresql)? == render_statements(postgres)?
+    let pg_script = render(postgresql)?
+    assert pg_script == render(postgres)?
+    assert pg_script.contains("CREATE SEQUENCE \"public\".\"posts_id_seq\"")
+    assert pg_script.contains("\"id\" bigint NOT NULL GENERATED ALWAYS AS IDENTITY")
+    assert pg_script.contains("COLLATE \"C\"")
+    assert pg_script.contains("NOT VALID")
+    assert pg_script != script
+}
+
+test "alias dialect tags keep the rules of the family they name" {
+    let d1 = alias_model("d1", ALIAS_SQLITE_TABLES)
+    assert validate(d1)? == "[]"
+    let sqlite_mysql = d1.replace("\"dialect\":\"d1\"", "\"dialect\":\"mysql\"")
+    let found = validate(sqlite_mysql)?
+    assert found.contains("mysql has no identity columns")
+    assert found.contains("mysql has no sequences")
+    assert found.contains("mysql has no column collation")
+    assert found.contains("mysql has no partial indexes")
+    assert (try assert_valid(sqlite_mysql)).is_err()
+
+    let postgresql = alias_model("postgresql", ALIAS_POSTGRES_TABLES)
+    let pg_mysql = postgresql.replace("\"dialect\":\"postgresql\"", "\"dialect\":\"mysql\"")
+    assert validate(pg_mysql)?.contains("tables are unqualified")
+    assert (try assert_valid(pg_mysql)).is_err()
+}
+
+test "tags no family claims are refused with the accepted spellings" {
+    for tag in ["sqlite", "d1"] {
+        assert dialect_family(tag) == .Sqlite
+    }
+    for tag in ["postgres", "postgresql"] {
+        assert dialect_family(tag) == .Postgres
+    }
+    assert dialect_family("mysql") == .Mysql
+    for tag in ["pg", "SQLite", "d1 ", "mssql", ""] {
+        assert dialect_family(tag) == .Unknown
+        let model = alias_model(tag, "[]")
+        assert validate(model)?.contains("$.dialect")
+        assert (try assert_valid(model)).is_err()
+        let rejected = try render(model)
+        let .Err(error) = rejected else {
+            assert false
+            return
+        }
+        assert message(error).contains(DIALECT_TAGS)
+    }
+}

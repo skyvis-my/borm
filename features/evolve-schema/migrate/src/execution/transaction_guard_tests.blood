@@ -10,26 +10,27 @@ test "sqlite refuses an embedded commit in a managed migration before it runs" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_txn.sql", """
             CREATE TABLE kept (id integer);
             INSERT INTO kept VALUES (1);
             COMMIT;
             INSERT INTO kept VALUES (2);
             """)?
-        let rejected = try run("apply", "sqlite", url, path, "{}")
+        let rejected = try run("apply", db_target, path, "{}")
         let .Err(error) = rejected else {
             assert false
             return
         }
         assert message(error).contains("1_txn")
         assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='kept'")? == "0"
-        let refused = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let refused = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert refused.applied.is_empty()
-        let repeated = try run("apply", "sqlite", url, path, "{}")
+        let repeated = try run("apply", db_target, path, "{}")
         assert repeated.is_err()
         assert test_sql(url, "SELECT count(*) FROM sqlite_master WHERE name='kept'")? == "0"
         write_file(path, "1_txn.sql", "CREATE TABLE kept (id integer);\nINSERT INTO kept VALUES (1);\n")?
-        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied.len() == 1
         assert applied.applied[0].migration_id == "1_txn"
         assert test_sql(url, "SELECT count(*) FROM kept")? == "1"
@@ -42,6 +43,7 @@ test "sqlite keeps commit written as a string, a comment, or part of a name" {
         defer { cleanup_dir(move dir) }
         let path = dir.path()
         let url = dir.join("test.db")?
+        let db_target = Target { dialect: "sqlite", url: url.clone() }
         write_file(path, "1_words.sql", """
             -- commit is prose here
             CREATE TABLE commitments (note text, phrase text);
@@ -49,12 +51,12 @@ test "sqlite keeps commit written as a string, a comment, or part of a name" {
             INSERT INTO commitments VALUES ('before COMMIT; after', 'commitment ''COMMIT'' kept');
             SELECT 'COMMIT' AS word;
             """)?
-        let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
+        let applied = std.json.decode<ApplyResult>(run("apply", db_target, path, "{}")?)?
         assert applied.applied.len() == 1
         assert applied.applied[0].kind == "versioned"
         assert test_sql(url, "SELECT note FROM commitments")? == "before COMMIT; after"
         assert test_sql(url, "SELECT phrase FROM commitments")? == "commitment 'COMMIT' kept"
-        let status = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
+        let status = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert status.up_to_date
     }
 }
@@ -73,6 +75,7 @@ test "postgres refuses an embedded commit in a managed migration before it runs"
         defer { close(move conn) }
         let label = "bf_guard_${std.sys.Process.pid()}"
         let scoped = if url.contains("?") { "$url&options=-csearch_path%3D$label" } else { "$url?options=-csearch_path%3D$label" }
+        let db_target = Target { dialect: "postgres", url: scoped.clone() }
         exec(mut conn, "CREATE SCHEMA $label")?
         defer {
             exec(mut conn, "DROP SCHEMA $label CASCADE") catch { e => std.sys.Stdio.eprintln("migration test cleanup: ${message(e)}") }
@@ -84,7 +87,7 @@ test "postgres refuses an embedded commit in a managed migration before it runs"
             INSERT INTO commit_log VALUES ('before COMMIT; after');
             CREATE FUNCTION note_body() RETURNS text AS $$$$ BEGIN RETURN 'COMMIT;'; END $$$$ LANGUAGE plpgsql;
             """)?
-        let result = run("apply", "postgres", scoped, path, "{}") catch { e => {
+        let result = run("apply", db_target, path, "{}") catch { e => {
             std.sys.Stdio.eprintln("PostgreSQL function migration failed: ${message(e)}")
             fail e
         } }
@@ -97,14 +100,14 @@ test "postgres refuses an embedded commit in a managed migration before it runs"
             INSERT INTO kept VALUES (1);
             COMMIT;
             """)?
-        let rejected = try run("apply", "postgres", scoped, path, "{}")
+        let rejected = try run("apply", db_target, path, "{}")
         let .Err(error) = rejected else {
             assert false
             return
         }
         assert message(error).contains("2_txn")
         assert query(mut conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$label' AND table_name = 'kept'")? == "0"
-        let status = std.json.decode<Status>(run("status", "postgres", scoped, path, "{}")?)?
+        let status = std.json.decode<Status>(run("status", db_target, path, "{}")?)?
         assert status.applied.len() == 1
         assert status.applied[0].migration_id == "1_words"
     }

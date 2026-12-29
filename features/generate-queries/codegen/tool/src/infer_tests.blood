@@ -1,0 +1,665 @@
+namespace bf_gen
+
+priv fn shape_of(sql: str, mut diags: Diagnostics, tables: [Table]) -> Vec<Projection> {
+    let query = Query { name: "shape", sql: sql.clone(), params: [], declarations: [] }
+    let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else { return [] }
+    compiled.projections
+}
+
+priv fn column(name: str, variant: str, blood: str, nullable: Option<bool>) -> Column {
+    Column { name: name.clone(), logical: Logical { variant: variant.clone(), blood: blood.clone() }, nullable: nullable }
+}
+
+test "LEFT, RIGHT and FULL each loosen exactly the side that can miss a row" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let left = shape_of("SELECT p.id, d.owner FROM people p LEFT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert left.len() == 2
+    assert !left[0].nullable && left[1].nullable
+    let right = shape_of("SELECT p.id, d.owner FROM people p RIGHT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert right[0].nullable && !right[1].nullable
+    let full = shape_of("SELECT p.id, d.owner FROM people p FULL JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert full[0].nullable && full[1].nullable
+    assert diags.items.is_empty()
+}
+
+test "FULL OUTER keeps its spelling and an inner join after it stays tight" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let rows = shape_of("SELECT p.id, d.owner, e.tag FROM people p FULL OUTER JOIN dogs d ON d.owner = p.id JOIN dogs e ON e.owner = d.owner", mut diags, tables)
+    assert rows.len() == 3
+    assert rows[0].nullable && rows[1].nullable && !rows[2].nullable
+    let cross = shape_of("SELECT p.id, d.owner FROM people p CROSS JOIN dogs d", mut diags, tables)
+    assert !cross[0].nullable && !cross[1].nullable
+    let natural = Diagnostics {}
+    assert compile_query(Query { name: "natural", sql: "SELECT p.id FROM people p NATURAL JOIN dogs d", params: [], declarations: [] }, tables, "queries", mut natural).is_none() || natural.errors > 0
+    assert natural.items[0].code == "unsupported_join"
+}
+
+test "a chained FULL join loosens every earlier alias and a star reads it" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let rows = shape_of("SELECT p.*, d.tag FROM people p FULL JOIN dogs d ON d.owner = p.id FULL JOIN dogs e ON e.tag = d.tag", mut diags, tables)
+    assert rows.len() == 3
+    for row in rows { assert row.nullable }
+    assert rows[0].label == "id" && rows[0].logical.variant == "Integer"
+    let declared = Query {
+        name: "loose",
+        sql: "SELECT d.owner FROM people p FULL JOIN dogs d ON d.owner = p.id",
+        params: [],
+        declarations: [column("owner", "BigInt", "i64", .Some(false))]
+    }
+    assert compile_query(declared, tables, "queries", mut diags).is_none()
+    assert diags.items[0].code == "projection_nullability_mismatch"
+}
+
+test "CASE unifies its arms and a missing ELSE adds the NULL no arm produced" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let loose = shape_of("SELECT CASE WHEN p.id = 1 THEN 'one' ELSE p.name END AS label FROM people p", mut diags, tables)
+    assert loose.len() == 1 && loose[0].logical.variant == "Text" && loose[0].nullable
+    let settled = shape_of("SELECT CASE WHEN p.id = 1 THEN 'one' ELSE 'other' END AS label FROM people p", mut diags, tables)
+    assert settled.len() == 1 && !settled[0].nullable
+    let widened = shape_of("SELECT CASE WHEN d.tag IS NULL THEN p.id ELSE d.owner END AS key FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert widened.len() == 1 && widened[0].logical.variant == "BigInt" && !widened[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "CASE refuses arms that share no type instead of guessing one" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let rows = shape_of("SELECT CASE WHEN p.id = 1 THEN p.id ELSE d.tag END AS label FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert rows.is_empty()
+    assert diags.items.len() == 1
+    assert diags.items[0].code == "unresolved_projection"
+}
+
+test "COALESCE stops being nullable at the first arm that cannot be NULL" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let widened = shape_of("SELECT coalesce(p.id, d.owner) AS first FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert widened[0].logical.variant == "BigInt" && !widened[0].nullable
+    let guarded = shape_of("SELECT coalesce(q.id, 0) AS first FROM people p LEFT JOIN people q ON q.id = p.id", mut diags, tables)
+    assert guarded[0].logical.variant == "Integer" && !guarded[0].nullable
+    let every = shape_of("SELECT coalesce(p.name, q.name) AS first FROM people p LEFT JOIN people q ON q.id = p.id", mut diags, tables)
+    assert every[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "arithmetic widens inside one family, propagates NULL and leaves the rest to declare" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let scaled = shape_of("SELECT (p.id + 1) * 2 AS scaled FROM people p", mut diags, tables)
+    assert scaled[0].logical.variant == "Integer" && !scaled[0].nullable
+    let family = shape_of("SELECT p.id + d.owner * 2 AS mixed FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert family[0].logical.variant == "BigInt" && !family[0].nullable
+    let loosened = shape_of("SELECT p.id - d.owner AS delta FROM people p LEFT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert loosened[0].nullable
+    let counted = shape_of("SELECT count(d.owner) + 1 AS padded FROM people p LEFT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert counted[0].logical.variant == "BigInt" && !counted[0].nullable
+    assert diags.items.is_empty()
+    assert shape_of("SELECT p.id + p.name AS bad FROM people p", mut diags, tables).is_empty()
+    assert shape_of("SELECT p.id / 2 AS halved FROM people p", mut diags, tables).is_empty()
+    assert diags.items[0].code == "unresolved_projection"
+    assert diags.items[1].code == "unresolved_projection"
+}
+
+test "window ranks and counts are always present, frame values are not" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let ranked = shape_of("SELECT row_number() OVER (ORDER BY p.id) AS rn FROM people p", mut diags, tables)
+    assert ranked[0].logical.variant == "BigInt" && !ranked[0].nullable
+    let counted = shape_of("SELECT count(*) OVER (PARTITION BY p.name) AS n FROM people p", mut diags, tables)
+    assert counted[0].logical.variant == "BigInt" && !counted[0].nullable
+    let share = shape_of("SELECT percent_rank() OVER (ORDER BY p.id) AS share FROM people p", mut diags, tables)
+    assert share[0].logical.variant == "DoublePrecision" && share[0].logical.blood == "f64" && !share[0].nullable
+    let biggest = shape_of("SELECT max(p.id) OVER (PARTITION BY p.name) AS top FROM people p", mut diags, tables)
+    assert biggest[0].logical.variant == "Integer" && biggest[0].nullable
+    let before = shape_of("SELECT lag(p.name, 1) OVER (ORDER BY p.id) AS prev FROM people p", mut diags, tables)
+    assert before[0].logical.variant == "Text" && before[0].nullable
+    let bucket = shape_of("SELECT ntile(4) OVER w AS bucket FROM people p WINDOW w AS (ORDER BY p.id)", mut diags, tables)
+    assert bucket[0].logical.variant == "BigInt" && !bucket[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "an aggregate the server widens stays a declared column, inside a window or out" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    for pair in [("SELECT sum(p.id) OVER (ORDER BY p.id) AS running FROM people p", "running"), ("SELECT avg(p.id) AS mean FROM people p", "mean")] {
+        let query = Query { name: "totals", sql: pair.0.clone(), params: [], declarations: [column(pair.1, "BigInt", "i64", .Some(true))] }
+        let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
+            assert false
+            return
+        }
+        assert compiled.projections[0].declared
+        assert compiled.projections[0].nullable
+        assert compiled.projections[0].logical.variant == "BigInt"
+    }
+    assert diags.items.is_empty()
+}
+
+test "a recursive CTE takes its shape from the anchor and the widest arm" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let sql = "WITH RECURSIVE tree AS (SELECT p.id AS node, p.name AS label FROM people p UNION ALL SELECT d.owner AS node, t.label AS label FROM dogs d JOIN tree t ON t.node = d.owner) SELECT t.node, t.label FROM tree t"
+    let rows = shape_of(sql, mut diags, tables)
+    assert rows.len() == 2
+    assert diags.items.is_empty()
+    assert rows[0].logical.variant == "BigInt" && !rows[0].nullable
+    assert rows[1].logical.variant == "Text" && rows[1].nullable
+}
+
+test "an outer join inside the recursive term widens the entry's column" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let sql = "WITH RECURSIVE tree AS (SELECT p.id AS node FROM people p UNION ALL SELECT d.owner AS node FROM tree t LEFT JOIN dogs d ON d.owner = t.node) SELECT node FROM tree"
+    let rows = shape_of(sql, mut diags, tables)
+    assert rows.len() == 1
+    assert rows[0].nullable && rows[0].logical.variant == "BigInt"
+    assert diags.items.is_empty()
+}
+
+test "a CTE column list renames the entry and the emitted row reads it" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let sql = "WITH RECURSIVE tree(n, depth) AS (SELECT p.id AS a, p.id AS b FROM people p UNION ALL SELECT d.owner AS a, d.owner AS b FROM dogs d JOIN tree t ON t.n = d.owner) SELECT n, depth FROM tree"
+    let query = Query { name: "walk", sql: sql, params: [], declarations: [] }
+    let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert diags.items.is_empty()
+    assert compiled.projections[0].label == "n" && compiled.projections[0].logical.variant == "BigInt"
+    assert compiled.projections[1].label == "depth" && !compiled.projections[1].nullable
+    let text = emit_query("walk", compiled, "queries", no_identities(), tables, mut diags)
+    assert text.contains("pub struct WalkRow")
+    assert text.contains("pub n: i64")
+    assert text.contains("pub depth: i64")
+}
+
+test "set-operation arms that disagree are refused by name and position" {
+    let cases = [
+        ("WITH RECURSIVE tree AS (SELECT p.id AS node FROM people p UNION ALL SELECT d.owner, d.tag FROM dogs d JOIN tree t ON t.node = d.owner) SELECT node FROM tree", "recursive_shape_mismatch"),
+        ("WITH RECURSIVE tree AS (SELECT p.id AS node FROM people p UNION ALL SELECT d.tag AS node FROM dogs d JOIN tree t ON t.node = d.owner) SELECT node FROM tree", "recursive_type_mismatch"),
+        ("WITH names AS (SELECT p.id AS node FROM people p UNION ALL SELECT d.owner, d.tag FROM dogs d) SELECT node FROM names", "recursive_shape_mismatch")
+    ]
+    for pair in cases {
+        let diags = Diagnostics {}
+        let tables = sample_tables(mut diags)?
+        let query = Query { name: "arms", sql: pair.0.clone(), params: [], declarations: [] }
+        assert compile_query(query, tables, "queries", mut diags).is_none()
+        assert diags.items[0].code == pair.1
+        assert diags.items[0].message.contains("'arms' gives '")
+    }
+}
+
+test "an entry this cannot type is still declared by the query, never guessed" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let sql = "WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT c.n + 1 FROM counter c WHERE c.n < 10) SELECT c.n FROM counter c"
+    let query = Query { name: "count_up", sql: sql, params: [], declarations: [column("n", "BigInt", "i64", .Some(false))] }
+    let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert compiled.projections[0].declared
+    assert !compiled.projections[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "an unnamed recursive expression inherits the CTE column label" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let rows = shape_of("WITH RECURSIVE seq(n) AS (SELECT id FROM people WHERE id=1 UNION ALL SELECT n+1 FROM seq WHERE n<3) SELECT n FROM seq", mut diags, tables)
+    assert rows.len() == 1 && rows[0].label == "n"
+    assert rows[0].logical.variant == "Integer" && !rows[0].nullable
+    assert diags.errors == 0
+}
+
+test "a literal that spells its own type needs no columns entry" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let label = shape_of("SELECT 'literal' AS label FROM people p", mut diags, tables)
+    assert label.len() == 1 && label[0].logical.variant == "Text" && !label[0].nullable
+    let wide = shape_of("SELECT 3000000000 AS big, 0003000000000 AS padded, -3000000000 AS below FROM people p", mut diags, tables)
+    assert wide.len() == 3
+    for row in wide { assert row.logical.variant == "BigInt" && !row.nullable }
+    let rung = shape_of("SELECT p.id + 3000000000 AS widened FROM people p", mut diags, tables)
+    assert rung[0].logical.variant == "BigInt" && !rung[0].nullable
+    let dated = shape_of("SELECT DATE '2020-01-01' AS d, TIMESTAMP '2020-01-01 10:00:00' AS ts FROM people p", mut diags, tables)
+    assert dated[0].logical.variant == "Date" && dated[1].logical.variant == "Timestamp"
+    assert !dated[0].nullable && !dated[1].nullable
+    assert diags.items.is_empty()
+}
+
+test "a literal the engines type differently stays a declared column" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let cases = [
+        "SELECT 1 AS n FROM people p",
+        "SELECT -2147483648 AS n FROM people p",
+        "SELECT -p.id AS n FROM people p",
+        "SELECT 1 + 2 AS n FROM people p",
+        "SELECT p.id + 1.5 AS n FROM people p",
+        "SELECT 99999999999999999999 AS n FROM people p",
+        "SELECT p.id + 99999999999999999999 AS n FROM people p",
+        "SELECT INTERVAL '1 day' AS n FROM people p",
+        "SELECT 'a' || 'b' AS n FROM people p",
+        "SELECT NULL AS n FROM people p",
+        "SELECT true AS n FROM people p"
+    ]
+    for sql in cases {
+        let probe = Diagnostics {}
+        assert shape_of(sql, mut probe, tables).is_empty()
+        assert probe.items.len() == 1
+        assert probe.items[0].code == "unresolved_projection"
+    }
+    let guarded = Query {
+        name: "lit",
+        sql: "SELECT NULL AS n FROM people p",
+        params: [],
+        declarations: [column("n", "BigInt", "i64", .Some(true))]
+    }
+    let .Some(compiled) = compile_query(guarded, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert compiled.projections[0].declared && compiled.projections[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "a cast fixes the result shape in either spelling" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let spelled = shape_of("SELECT CAST(p.id AS bigint) AS big FROM people p", mut diags, tables)
+    assert spelled[0].logical.variant == "BigInt" && !spelled[0].nullable
+    let dotted = shape_of("SELECT p.id::bigint AS big FROM people p", mut diags, tables)
+    assert dotted[0].logical.variant == "BigInt" && !dotted[0].nullable
+    let sized = shape_of("SELECT p.id::varchar(4) AS v FROM people p", mut diags, tables)
+    assert sized[0].logical.variant == "Text" && !sized[0].nullable
+    let claim = shape_of("SELECT p.name::text AS loose FROM people p", mut diags, tables)
+    assert claim[0].logical.variant == "Text" && claim[0].nullable
+    let missing = shape_of("SELECT CAST(NULL AS bigint) AS n FROM people p", mut diags, tables)
+    assert missing[0].logical.variant == "BigInt" && missing[0].nullable
+    let nested = shape_of("SELECT coalesce(q.id::bigint, 0) AS first FROM people p LEFT JOIN people q ON q.id = p.id", mut diags, tables)
+    assert nested[0].logical.variant == "BigInt" && !nested[0].nullable
+    let summed = shape_of("SELECT p.id + d.owner::bigint AS widened FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert summed[0].logical.variant == "BigInt" && !summed[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "a cast this tool has no shape for declines instead of guessing" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    for sql in [
+        "SELECT p.id::notatype AS n FROM people p",
+        "SELECT CAST(p.id AS interval) AS n FROM people p",
+        "SELECT p.id::time AS n FROM people p",
+        "SELECT p.id:: AS n FROM people p"
+    ] {
+        let probe = Diagnostics {}
+        assert shape_of(sql, mut probe, tables).is_empty()
+        assert probe.items.len() == 1
+        assert probe.items[0].code == "unresolved_projection"
+    }
+    let claimed = Query {
+        name: "cast_claim",
+        sql: "SELECT CAST(p.id AS bigint) AS n FROM people p",
+        params: [],
+        declarations: [column("n", "Text", "str", .Some(false))]
+    }
+    assert compile_query(claimed, tables, "queries", mut diags).is_none()
+    assert diags.items[0].code == "projection_type_mismatch"
+}
+
+test "a cast fixes a group aggregate's shape from the aggregate, not the value it reads" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let total = shape_of("SELECT CAST(SUM(p.id) AS bigint) AS total FROM people p", mut diags, tables)
+    assert total.len() == 1 && total[0].logical.variant == "BigInt" && total[0].nullable
+    let mean = shape_of("SELECT AVG(p.id)::numeric(10, 2) AS mean FROM people p", mut diags, tables)
+    assert mean[0].logical.variant == "Decimal" && mean[0].nullable
+    let counted = shape_of("SELECT CAST(COUNT(*) AS int) AS n FROM people p", mut diags, tables)
+    assert counted[0].logical.variant == "Integer" && !counted[0].nullable
+    // an outer join cannot make a count miss a row, and a not-null column still sums to NULL for no rows
+    let joined = shape_of("SELECT CAST(COUNT(d.tag) AS bigint) AS n, SUM(d.owner)::bigint AS total FROM people p LEFT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert joined[0].logical.variant == "BigInt" && !joined[0].nullable
+    assert joined[1].logical.variant == "BigInt" && joined[1].nullable
+    // FILTER picks which rows are read, never what comes back
+    let scoped = shape_of("SELECT CAST(COUNT(*) FILTER (WHERE p.id > 1) AS int) AS hits, CAST(AVG(d.owner) FILTER (WHERE d.owner > 0) AS bigint) AS mean FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert scoped[0].logical.variant == "Integer" && !scoped[0].nullable
+    assert scoped[1].logical.variant == "BigInt" && scoped[1].nullable
+    // the shape composes: a guard supplies the row that was missing, an operand keeps the count
+    let guarded = shape_of("SELECT coalesce(CAST(SUM(p.id) AS bigint), 0) AS total FROM people p", mut diags, tables)
+    assert guarded[0].logical.variant == "BigInt" && !guarded[0].nullable
+    let stepped = shape_of("SELECT CAST(COUNT(*) AS bigint) + 1 AS n FROM people p", mut diags, tables)
+    assert stepped[0].logical.variant == "BigInt" && !stepped[0].nullable
+    assert diags.items.is_empty()
+    // an aggregate the rule has no guarantee for, or one the SQL no longer reads whole, stays declared
+    let refused = Diagnostics {}
+    for sql in [
+        "SELECT CAST(STDDEV(p.id) AS double precision) AS spread FROM people p",
+        "SELECT CAST(COUNT(*) + AVG(p.id) AS bigint) AS mixed FROM people p"
+    ] {
+        assert shape_of(sql, mut refused, tables).is_empty()
+    }
+    assert refused.items.len() == 2
+    for item in refused.items { assert item.code == "unresolved_projection" }
+}
+
+test "a cast over a value that settles no nullability leaves the column to declare" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    for sql in [
+        "SELECT CAST(custom_fn(p.id) AS bigint) AS n FROM people p",
+        "SELECT custom_fn(p.id)::bigint AS n FROM people p",
+        "SELECT CAST(custom_fn(SUM(p.id)) AS bigint) AS n FROM people p",
+        "SELECT CAST(SUM(p.id) + 1 AS bigint) AS n FROM people p",
+        "SELECT CAST(SUM(p.id) IS NULL AS boolean) AS missing FROM people p"
+    ] {
+        let probe = Diagnostics {}
+        assert shape_of(sql, mut probe, tables).is_empty()
+        assert probe.items.len() == 1
+        assert probe.items[0].code == "unresolved_projection"
+    }
+    // the declaration is the way back, and a value that cannot be NULL can now be declared that way
+    let declared = Query {
+        name: "cast_custom",
+        sql: "SELECT CAST(custom_fn(p.id) AS bigint) AS n FROM people p",
+        params: [],
+        declarations: [column("n", "BigInt", "i64", .Some(false))]
+    }
+    let .Some(compiled) = compile_query(declared, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert compiled.projections[0].declared && !compiled.projections[0].nullable
+    assert diags.items.is_empty()
+    // the wrapped value is still read, so a column its FROM clause never declares reports itself
+    let broken = Diagnostics {}
+    assert shape_of("SELECT CAST(COUNT(p.nope) AS bigint) AS n FROM people p", mut broken, tables).is_empty()
+    assert broken.items.len() == 1
+    assert broken.items[0].code == "unknown_column"
+}
+
+test "an aggregate cast reaches the emitted row" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let query = Query {
+        name: "rollup",
+        sql: "SELECT CAST(COUNT(*) AS bigint) AS n, CAST(SUM(p.id) AS bigint) AS total FROM people p",
+        params: [],
+        declarations: []
+    }
+    let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    let text = emit_query("rollup", compiled, "queries", no_identities(), tables, mut diags)
+    assert text.contains("pub n: i64")
+    assert text.contains("pub total: Option<i64>")
+    assert diags.items.is_empty()
+}
+
+test "a NULL arm contributes nullability, never a type" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let settled = shape_of("SELECT CASE WHEN p.id = 1 THEN NULL ELSE p.id END AS x FROM people p", mut diags, tables)
+    assert settled[0].logical.variant == "Integer" && settled[0].nullable
+    let guarded = shape_of("SELECT coalesce(NULL, p.id) AS x FROM people p", mut diags, tables)
+    assert guarded[0].logical.variant == "Integer" && !guarded[0].nullable
+    let every = shape_of("SELECT coalesce(NULL, p.name) AS x FROM people p", mut diags, tables)
+    assert every[0].logical.variant == "Text" && every[0].nullable
+    assert diags.items.is_empty()
+    let refused = Diagnostics {}
+    for sql in [
+        "SELECT coalesce(NULL, NULL) AS x FROM people p",
+        "SELECT CASE WHEN p.id = 1 THEN NULL ELSE NULL END AS x FROM people p",
+        "SELECT CASE WHEN p.id = 1 THEN true ELSE p.id END AS x FROM people p"
+    ] {
+        assert shape_of(sql, mut refused, tables).is_empty()
+    }
+    assert refused.items.len() == 3
+    for item in refused.items { assert item.code == "unresolved_projection" }
+}
+
+test "an aggregate modifier chooses rows, never a result type" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let counted = shape_of("SELECT count(distinct p.id) AS n FROM people p", mut diags, tables)
+    assert counted[0].logical.variant == "BigInt" && !counted[0].nullable
+    let biggest = shape_of("SELECT max(distinct p.id) AS m, min(all p.name) AS least FROM people p", mut diags, tables)
+    assert biggest[0].logical.variant == "Integer" && biggest[0].nullable
+    assert biggest[1].logical.variant == "Text" && biggest[1].nullable
+    let joined = shape_of("SELECT string_agg(p.name, ',') AS names, group_concat(d.tag) AS tags FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert joined[0].logical.variant == "Text" && joined[0].nullable
+    assert joined[1].logical.variant == "Text" && joined[1].nullable
+    let padded = shape_of("SELECT count(distinct d.tag) + 1 AS padded FROM people p LEFT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert padded[0].logical.variant == "BigInt" && !padded[0].nullable
+    assert diags.items.is_empty()
+    let refused = Diagnostics {}
+    assert shape_of("SELECT sum(distinct p.id) AS s FROM people p", mut refused, tables).is_empty()
+    assert refused.items[0].code == "unresolved_projection"
+}
+
+test "a lag default covers the missing row but not a stored NULL" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let tight = shape_of("SELECT lag(d.owner, 1, 0) OVER (ORDER BY d.owner) AS prev FROM dogs d", mut diags, tables)
+    assert tight[0].logical.variant == "BigInt" && !tight[0].nullable
+    let loose = shape_of("SELECT lag(p.name, 1, 'x') OVER (ORDER BY p.id) AS prev FROM people p", mut diags, tables)
+    assert loose[0].logical.variant == "Text" && loose[0].nullable
+    let single = shape_of("SELECT lead(p.id) OVER (ORDER BY p.id) AS next FROM people p", mut diags, tables)
+    assert single[0].logical.variant == "Integer" && single[0].nullable
+    assert diags.items.is_empty()
+    let refused = Diagnostics {}
+    for sql in [
+        "SELECT lag(p.id, 1, 1.5) OVER (ORDER BY p.id) AS prev FROM people p",
+        "SELECT lag(p.id, 1, 'x') OVER (ORDER BY p.id) AS prev FROM people p"
+    ] {
+        assert shape_of(sql, mut refused, tables).is_empty()
+    }
+    assert refused.items.len() == 2
+}
+
+test "a counter anchored on a literal is typed once the anchor names its own width" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let spelled = shape_of("WITH RECURSIVE counter(n) AS (SELECT CAST(1 AS bigint) UNION ALL SELECT c.n + 1 FROM counter c WHERE c.n < 10) SELECT c.n FROM counter c", mut diags, tables)
+    assert spelled.len() == 1 && spelled[0].logical.variant == "BigInt" && !spelled[0].nullable
+    let dotted = shape_of("WITH RECURSIVE counter(n) AS (SELECT 1::bigint UNION ALL SELECT n + 1 FROM counter WHERE n < 10) SELECT n FROM counter", mut diags, tables)
+    assert dotted[0].logical.variant == "BigInt" && !dotted[0].nullable
+    let widened = shape_of("WITH RECURSIVE hops(n) AS (SELECT p.id AS n FROM people p UNION ALL SELECT 3000000000 FROM dogs d JOIN hops h ON h.n = d.owner) SELECT n FROM hops", mut diags, tables)
+    assert widened[0].logical.variant == "BigInt" && !widened[0].nullable
+    assert diags.items.is_empty()
+    let bare = Diagnostics {}
+    assert shape_of("WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT c.n + 1 FROM counter c WHERE c.n < 10) SELECT c.n FROM counter c", mut bare, tables).is_empty()
+    assert bare.items[0].code == "unresolved_projection"
+    let crossed = Diagnostics {}
+    assert shape_of("WITH RECURSIVE hops(n) AS (SELECT p.id AS n FROM people p UNION ALL SELECT 'x' FROM dogs d JOIN hops h ON h.n = d.owner) SELECT n FROM hops", mut crossed, tables).is_empty()
+    assert crossed.items[0].code == "recursive_type_mismatch"
+}
+
+test "a sign keeps the shape of a value the engines agree a sign leaves alone" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let negated = shape_of("SELECT -d.owner AS neg FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert negated.len() == 1 && negated[0].logical.variant == "BigInt" && negated[0].logical.blood == "i64"
+    assert !negated[0].nullable
+    let kept = shape_of("SELECT +d.owner AS kept FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert kept[0].logical.variant == "BigInt" && !kept[0].nullable
+    let loosened = shape_of("SELECT -d.owner AS neg FROM people p LEFT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert loosened[0].nullable
+    let counted = shape_of("SELECT -count(*) AS back FROM people p", mut diags, tables)
+    assert counted[0].logical.variant == "BigInt" && !counted[0].nullable
+    let spelled = shape_of("SELECT -CAST(p.id AS bigint) AS neg FROM people p", mut diags, tables)
+    assert spelled[0].logical.variant == "BigInt" && !spelled[0].nullable
+    let grouped = shape_of("SELECT -(max(d.owner) OVER (PARTITION BY p.name)) AS top FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert grouped[0].logical.variant == "BigInt" && grouped[0].nullable
+    let scaled = shape_of("SELECT -d.owner * 2 AS scaled FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert scaled[0].logical.variant == "BigInt" && !scaled[0].nullable
+    let adopted = shape_of("SELECT d.owner - -1 AS back FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert adopted[0].logical.variant == "BigInt" && !adopted[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "a sign over a shape the engines widen differently stays a declared column" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    for sql in [
+        "SELECT -p.name AS shout FROM people p",
+        "SELECT -NULL AS n FROM people p",
+        "SELECT -1 AS n FROM people p",
+        "SELECT -CAST(p.id AS smallint) AS n FROM people p",
+        "SELECT -d.owner - -p.id AS n FROM people p JOIN dogs d ON d.owner = p.id"
+    ] {
+        let probe = Diagnostics {}
+        assert shape_of(sql, mut probe, tables).is_empty()
+        assert probe.items.len() == 1
+        assert probe.items[0].code == "unresolved_projection"
+    }
+    let declared = Query {
+        name: "signed",
+        sql: "SELECT -CAST(p.id AS smallint) AS n FROM people p",
+        params: [],
+        declarations: [column("n", "Integer", "i64", .Some(false))]
+    }
+    let .Some(compiled) = compile_query(declared, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert compiled.projections[0].declared && !compiled.projections[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "a sign keeps a float's shape and leaves a decimal's recomputed width to declare" {
+    let diags = Diagnostics {}
+    let tables = canonical_tables(mut diags)?
+    let ratio = shape_of("SELECT -n.ratio AS back FROM notices n", mut diags, tables)
+    assert ratio[0].logical.variant == "DoublePrecision" && ratio[0].logical.blood == "f64" && ratio[0].nullable
+    let area = shape_of("SELECT +n.area AS kept FROM notices n", mut diags, tables)
+    assert area[0].logical.variant == "DoublePrecision" && !area[0].nullable
+    let seq = shape_of("SELECT -n.seq AS neg FROM notices n", mut diags, tables)
+    assert seq[0].logical.variant == "BigInt" && !seq[0].nullable
+    assert diags.items.is_empty()
+    let exact = Diagnostics {}
+    assert shape_of("SELECT -n.total AS neg FROM notices n", mut exact, tables).is_empty()
+    assert exact.items[0].code == "unresolved_projection"
+}
+
+test "NULLIF keeps its first arm's type and always leaves room for the NULL it yields" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let text = shape_of("SELECT nullif(p.name, 'x') AS kept FROM people p", mut diags, tables)
+    assert text[0].logical.variant == "Text" && text[0].nullable
+    let zeroed = shape_of("SELECT nullif(p.id, 0) AS not_zero FROM people p", mut diags, tables)
+    assert zeroed[0].logical.variant == "Integer" && zeroed[0].nullable
+    let counted = shape_of("SELECT nullif(count(d.tag), 0) AS n FROM people p LEFT JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert counted[0].logical.variant == "BigInt" && counted[0].nullable
+    let guarded = shape_of("SELECT coalesce(nullif(d.owner, 0), -1) AS safe FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert guarded[0].logical.variant == "BigInt" && !guarded[0].nullable
+    let armed = shape_of("SELECT CASE WHEN nullif(p.name, '') IS NULL THEN 'empty' ELSE p.name END AS label FROM people p", mut diags, tables)
+    assert armed[0].logical.variant == "Text" && armed[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "NULLIF stays declared where the engines would name different widths" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    for sql in [
+        "SELECT nullif(p.id, d.owner) AS key FROM people p JOIN dogs d ON d.owner = p.id",
+        "SELECT nullif(d.owner, NULL) AS key FROM people p JOIN dogs d ON d.owner = p.id",
+        "SELECT nullif(NULL, d.owner) AS key FROM people p JOIN dogs d ON d.owner = p.id",
+        "SELECT nullif(1, d.owner) AS key FROM people p JOIN dogs d ON d.owner = p.id",
+        "SELECT nullif(d.owner) AS key FROM people p JOIN dogs d ON d.owner = p.id",
+        "SELECT nullif(d.tag, p.name) AS key FROM people p JOIN dogs d ON d.owner = p.id"
+    ] {
+        let probe = Diagnostics {}
+        assert shape_of(sql, mut probe, tables).is_empty()
+        assert probe.items.len() == 1
+        assert probe.items[0].code == "unresolved_projection"
+    }
+    let settled = shape_of("SELECT nullif(p.id::bigint, d.owner) AS key FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert settled[0].logical.variant == "BigInt" && settled[0].nullable
+    let declared = Query {
+        name: "nullif_decl",
+        sql: "SELECT nullif(p.id, d.owner) AS key FROM people p JOIN dogs d ON d.owner = p.id",
+        params: [],
+        declarations: [column("key", "BigInt", "i64", .Some(true))]
+    }
+    let .Some(compiled) = compile_query(declared, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert compiled.projections[0].declared && compiled.projections[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "one expression shape nests inside another to the depth the SQL reaches" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let arms = shape_of("SELECT coalesce(CASE WHEN p.id = 1 THEN NULL ELSE p.id END, d.owner) AS key FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert arms[0].logical.variant == "BigInt" && !arms[0].nullable
+    let deep = shape_of("SELECT coalesce(coalesce(coalesce(p.name, q.name), 'a'), 'b') AS label FROM people p LEFT JOIN people q ON q.id = p.id", mut diags, tables)
+    assert deep[0].logical.variant == "Text" && !deep[0].nullable
+    let pending = shape_of("SELECT coalesce(coalesce(p.name, q.name), NULL) AS label FROM people p LEFT JOIN people q ON q.id = p.id", mut diags, tables)
+    assert pending[0].logical.variant == "Text" && pending[0].nullable
+    let both = shape_of("SELECT CASE WHEN p.id = 1 THEN coalesce(p.name, 'x') ELSE coalesce(q.name, 'y') END AS label FROM people p LEFT JOIN people q ON q.id = p.id", mut diags, tables)
+    assert both[0].logical.variant == "Text" && !both[0].nullable
+    let windowed = shape_of("SELECT coalesce(max(p.id) OVER (PARTITION BY p.name), 0) AS top FROM people p", mut diags, tables)
+    assert windowed[0].logical.variant == "Integer" && !windowed[0].nullable
+    let signed = shape_of("SELECT CASE WHEN coalesce(-d.owner, -1) < 0 THEN 'below' ELSE 'kept' END AS mark FROM people p JOIN dogs d ON d.owner = p.id", mut diags, tables)
+    assert signed[0].logical.variant == "Text" && !signed[0].nullable
+    let widened = shape_of("SELECT coalesce(-CAST(p.id AS bigint), 3000000000) AS first FROM people p", mut diags, tables)
+    assert widened[0].logical.variant == "BigInt" && !widened[0].nullable
+    assert diags.items.is_empty()
+}
+
+test "a nested shape that declines leaves one complaint, not a column it never settled" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let sql = "SELECT coalesce(CASE WHEN p.id = 1 THEN p.nope ELSE 0 END, 0) AS key FROM people p"
+    for shape in [
+        sql.clone(),
+        "SELECT coalesce(sum(p.id) OVER (ORDER BY p.id), 0) AS running FROM people p",
+        "SELECT -coalesce(p.name, q.name) AS shout FROM people p LEFT JOIN people q ON q.id = p.id"
+    ] {
+        let probe = Diagnostics {}
+        assert shape_of(shape, mut probe, tables).is_empty()
+        assert probe.items.len() == 1
+        assert probe.items[0].code == "unresolved_projection"
+    }
+    let declared = Query {
+        name: "nested",
+        sql: sql,
+        params: [],
+        declarations: [column("key", "Integer", "i64", .Some(false))]
+    }
+    let .Some(compiled) = compile_query(declared, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert compiled.projections[0].declared
+    assert diags.items.is_empty()
+}
+
+test "an inferred sign or NULLIF reaches the emitted row" {
+    let diags = Diagnostics {}
+    let tables = sample_tables(mut diags)?
+    let query = Query {
+        name: "balance",
+        sql: "SELECT -d.owner AS neg, nullif(p.name, '') AS kept FROM people p JOIN dogs d ON d.owner = p.id",
+        params: [],
+        declarations: []
+    }
+    let .Some(compiled) = compile_query(query, tables, "queries", mut diags) else {
+        assert false
+        return
+    }
+    assert diags.items.is_empty()
+    let text = emit_query("balance", compiled, "queries", no_identities(), tables, mut diags)
+    assert text.contains("pub struct BalanceRow")
+    assert text.contains("pub neg: i64")
+    assert text.contains("pub kept: Option<str>")
+    assert diags.items.is_empty()
+}

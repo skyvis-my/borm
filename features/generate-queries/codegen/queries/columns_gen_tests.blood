@@ -1,0 +1,55 @@
+namespace borm_codegen.gen.blog
+
+// The committed `gen/blog/columns.blood`, compiled and run rather than re-read as text. This group turns
+// on the module without strong IDs, so what is proved here is the mapping every group depends on: the field
+// name Blood accepts, the spelling the database expects, and the type the row decodes.
+
+test "a reference renders the database spelling, not the sanitized field name" {
+    // `type` is a keyword, so the field is `type_` and the SQL is still `"users"."type"`.
+    let pair = users.type_.equals(users.email)?
+    assert pair.render(bf_expressions.Dialect.Postgres)?.sql == "\"users\".\"type\" = \"users\".\"email\""
+    assert posts.uid.compare_with(users.id, bf_select.CompareOp.Ge)?.render(bf_expressions.Dialect.Postgres)?.sql
+        == "\"posts\".\"uid\" >= \"users\".\"id\""
+    // A bytea column is a column like any other, and `Mysql` gets its own quoting from the render layer.
+    assert users.avatar.is_not_null()?.render(bf_expressions.Dialect.Mysql)?.sql == "`users`.`avatar` IS NOT NULL"
+}
+
+test "the projected shapes are the shapes models.blood decodes" {
+    let id: bf_select.Projection<i64> = users.id.projection()
+    let email: bf_select.Projection<str> = users.email.projection()
+    let avatar: bf_select.Projection<Vec<u8>> = users.avatar.projection()
+    let bio: bf_select.Projection<Option<str>> = users.bio.nulled()
+    let typed = bf_select.Select.new(bf_select.row4(id, email, avatar, bio)).from_table("users").render_typed(.Postgres)?
+    assert typed.stmt.sql.contains("\"users\".\"id\"")
+    assert typed.stmt.sql.contains("\"users\".\"avatar\"")
+    assert typed.columns.len() == 4u64
+    // `nulled` is the only bridge that moves a slot to nullable, and it is what a nullable column reads as.
+    assert users.id.projection().slot.nullability == bf_select.Nullability.NotNull
+    assert bio.slot.nullability == bf_select.Nullability.Nullable
+}
+
+test "the module covers exactly the columns the table metadata declares" {
+    let meta = users_meta()
+    let declared: Vec<str> = []
+    for col in meta.columns { declared.push(col.name.clone()) }
+    let emitted: Vec<str> = [
+        users.id.name.clone(), users.email.name.clone(), users.bio.name.clone(), users.age.name.clone(),
+        users.type_.name.clone(), users.joined_at.name.clone(), users.avatar.name.clone()
+    ]
+    assert emitted == declared
+    // The flag on the reference is the flag in the metadata, column for column.
+    assert users.bio.nullable
+    assert !users.id.nullable
+    assert users.type_.name == "type"
+    let posts_meta = posts_meta()
+    let post_names: Vec<str> = []
+    for col in posts_meta.columns { post_names.push(col.name.clone()) }
+    assert post_names == [posts.id.name.clone(), posts.uid.name.clone(), posts.title.name.clone(),
+        posts.body.name.clone(), posts.score.name.clone(), posts.status.name.clone(),
+        posts.created_at.name.clone()]
+    // A join table keeps both sides, qualified so a join can tell them apart from the tables they name.
+    assert post_tags.post_id.table == "post_tags"
+    assert post_tags.post_id.name == "post_id"
+    assert post_tags.post_id.equals(posts.id)?.render(bf_expressions.Dialect.Postgres)?.sql
+        == "\"post_tags\".\"post_id\" = \"posts\".\"id\""
+}

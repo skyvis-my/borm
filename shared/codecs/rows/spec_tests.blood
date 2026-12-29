@@ -1,0 +1,186 @@
+namespace bf_codecs
+
+test "a plan refuses two same-typed columns written in the other order" {
+    let cols = [
+        Column { label: "email", oid: 25, format_code: 0 },
+        Column { label: "name", oid: 25, format_code: 0 }
+    ]
+    let values: Vec<Option<Vec<u8>>> = [.Some(bytes_of("a@b")), .Some(bytes_of("Ada"))]
+    // Both positions type-check either way: only the names say which value belongs at which.
+    let swapped = Plan.of([Spec.required("name", Kind.Text), Spec.required("email", Kind.Text)])
+    let fault: Result<Row, Bad> = try { .Ok(swapped.bridge(cols, mut values)?) } catch { b => .Err(b) }
+    match fault {
+        .Err(b) => {
+            assert b.why == Why.Name
+            assert b.at == 0
+            assert b.col == "email"
+            assert b.note == "name"
+            assert Bad.code(b) == "name"
+            assert Bad.message(b) == r#"column 0 "email" ($1): expected the column named "name", got "email""#
+        }
+        .Ok(_) => assert false
+    }
+    // Refused before a payload moved, so the honest plan can still read the same row.
+    assert values[0].is_some()
+    assert values[1].is_some()
+    let honest = Plan.of([Spec.required("email", Kind.Text), Spec.required("name", Kind.Text)])
+    let row = honest.bridge(cols, mut values)?
+    assert row.label(0) == "email"
+    assert row.text(0)? == "a@b"
+    assert row.text(1)? == "Ada"
+}
+
+test "a required position refuses a NULL and an optional one keeps it" {
+    let cols = [
+        Column { label: "id", oid: 23, format_code: 0 },
+        Column { label: "note", oid: 25, format_code: 0 }
+    ]
+    let values: Vec<Option<Vec<u8>>> = [.Some(bytes_of("7")), .None]
+    let strict = Plan.of([Spec.required("id", Kind.Int32), Spec.required("note", Kind.Text)])
+    let fault: Result<Row, Bad> = try { .Ok(strict.bridge(cols, mut values)?) } catch { b => .Err(b) }
+    match fault {
+        .Err(b) => {
+            assert b.why == Why.NotNull
+            assert b.at == 1
+            assert b.col == "note"
+            assert b.kind == Kind.Text
+            assert Bad.code(b) == "not_null"
+        }
+        .Ok(_) => assert false
+    }
+    assert values[0].is_some()
+    let wide = Plan.of([Spec.required("id", Kind.Int32), Spec.optional("note", Kind.Text)])
+    let row = wide.bridge(cols, mut values)?
+    assert row.i32(0)? == 7
+    assert row.is_null(1)
+    assert row.opt_text(1)?.is_none()
+}
+
+test "a plan describes only what it claims" {
+    let cols = [
+        Column { label: "n", oid: 23, format_code: 0 },
+        Column { label: "s", oid: 25, format_code: 0 }
+    ]
+    // An empty plan checks nothing, which is the trust `Row.described` gives the wire.
+    assert Plan {}.width() == 0
+    assert plan_refused(Plan {}, cols).is_none()
+    // `of_kinds` pins types and no names, so an unnamed column contradicts nothing either.
+    let kinds = Plan.of_kinds([Kind.Int32, Kind.Text])
+    assert kinds.width() == 2
+    assert plan_refused(kinds, cols).is_none()
+    // A position the plan does not name still has to carry the type it is read as.
+    let bare = Plan.of([Spec.trusted(Kind.Int32), Spec.trusted(Kind.Text)])
+    assert plan_refused(bare, cols).is_none()
+    // A plan of another width is a caller mistake, and it is refused before any column is read.
+    let narrow = Plan.of([Spec.required("n", Kind.Int32)])
+    match plan_refused(narrow, cols) {
+        .Some(b) => {
+            assert b.why == Why.Arity
+            assert b.want == 2
+            assert b.got == 1
+        }
+        .None => assert false
+    }
+    // An OID is pinned when a kind would let two types through: `int8` counts as `Kind.Int64`, and
+    // this asks for the `int4` the column turned out not to be.
+    let pinned = Plan.of([Spec { label: "n", kind: Kind.Int64, oid: 20, nullable: true }, Spec.trusted(Kind.Text)])
+    match plan_refused(pinned, cols) {
+        .Some(b) => {
+            assert b.why == Why.Kind
+            assert b.at == 0
+            assert b.oid == 23
+            assert b.want == 20
+        }
+        .None => assert false
+    }
+}
+
+test "a plan reads a binary column by name, and a bad format code stops it first" {
+    let odd = [Column { label: "n", oid: 23, format_code: 7 }]
+    match plan_refused(Plan.of([Spec.required("n", Kind.Int32)]), odd) {
+        .Some(b) => {
+            assert b.why == Why.Format
+            assert b.got == 7
+        }
+        .None => assert false
+    }
+    // Binary is a layout, not a name: the name still has to agree before the bytes are taken.
+    let bin = [Column { label: "n", oid: 23, format_code: 1 }]
+    match plan_refused(Plan.of([Spec.required("total", Kind.Int32)]), bin) {
+        .Some(b) => {
+            assert b.why == Why.Name
+            assert b.at == 0
+        }
+        .None => assert false
+    }
+    let values: Vec<Option<Vec<u8>>> = [.Some([0, 0, 0, 23])]
+    let row = Plan.of([Spec.required("n", Kind.Int32)]).bridge(bin, mut values)?
+    assert row.wire(0) == .Some((23, Format.Binary, false))
+    assert row.i32(0)? == 23
+}
+
+test "live server names are the names a plan reads" {
+    provide { std.sys.Host } {
+        let conn = pg.connect(pg.Config.from_url(std.os.env("BF_PG_TEST_URL")?)?)?
+        defer conn.close()
+        let result = conn.query(
+            "SELECT u.email AS email, u.name AS name, t.title AS title FROM (VALUES ('a@b'::text, 'Ada'::text)) AS u(email, name) LEFT JOIN (VALUES ('Ship'::text)) AS t(title) ON true",
+            [], 0, .Auto
+        )?
+        assert result.rows.len() == 1
+        let cols: Vec<Column> = []
+        for f in result.fields {
+            cols.push(Column { label: f.name.clone(), oid: f.type_oid, format_code: f.format })
+        }
+        assert cols.len() == 3
+        // The shape a users/posts left join projects: two required columns, and the join's unmatched
+        // side as the position that may answer NULL.
+        let plan = Plan.of([
+            Spec.required("email", Kind.Text),
+            Spec.required("name", Kind.Text),
+            Spec.optional("title", Kind.Text)
+        ])
+        plan.agrees(cols.view_of())?
+        let row = plan.bridge(cols.view_of(), mut result.rows[0])?
+        assert row.text(0)? == "a@b"
+        assert row.text(1)? == "Ada"
+        assert row.opt_text(2)?.is_some()
+        // Reading the two text columns in the other order type-checks against the real describe output,
+        // so without the names nothing says the reply is being read backwards.
+        let aside: Vec<Option<Vec<u8>>> = [
+            .Some(bytes_of("a@b")),
+            .Some(bytes_of("Ada")),
+            .Some(bytes_of("Ship"))
+        ]
+        let swapped = Plan.of([
+            Spec.required("name", Kind.Text),
+            Spec.required("email", Kind.Text),
+            Spec.optional("title", Kind.Text)
+        ])
+        match plan_refused(swapped, cols.view_of()) {
+            .Some(b) => {
+                assert b.why == Why.Name
+                assert b.at == 0
+                assert b.col == "email"
+                assert b.note == "name"
+            }
+            .None => assert false
+        }
+        assert aside[0].is_some()
+        let late: Result<Row, Bad> = try { .Ok(swapped.bridge(cols.view_of(), mut aside)?) } catch { b => .Err(b) }
+        match late {
+            .Err(b) => assert b.why == Why.Name
+            .Ok(_) => assert false
+        }
+    }
+}
+
+/// The fault this plan raises against `columns`, or `.None` when it agrees with them.
+priv fn plan_refused(plan: Plan, columns: [Column]) -> Option<Bad> {
+    try {
+        plan.agrees(columns)?
+        .None
+    } catch {
+        b => .Some(b)
+    }
+}

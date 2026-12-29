@@ -3,7 +3,9 @@ namespace bf_cli
 pub fn plan_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails { Error } {
     let target = project_schema(p, args)?
     let base = base_schema(p, args)?
-    let steps = plan_steps(base.model, target.model, renames(p, args)?)?
+    let selections = renames(p, args)?
+    let steps = plan_steps(base.model, target.model, selections)?
+    let advice = rename_advice(base.model, target.model, selections)?
     let rendered = render_sql(steps, p.dialect != "mysql" && !args.has("no-breakpoints"), [])
     let impact = review_impact(steps, p.dialect, args)?
     let stats = plan_summary(steps)
@@ -16,9 +18,11 @@ pub fn plan_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails
         ("dialect", string(p.dialect)), ("from", string(base.source)), ("to", string(target.source)),
         ("directory", string(p.directory)), ("changed", boolean(!steps.is_empty())),
         ("impact", impact), ("summary", stats), ("steps", array(steps)), ("statements", strings(statements(steps))),
-        ("sql", string(rendered)), ("onDisk", reconciliation(p, files)?),
+        ("sql", string(rendered)), ("onDisk", reconciliation(p, files)?), ("renameSuggestions", advice.clone()),
     ])
-    let human = if args.has("sql-only") { rendered.clone() } else { "plan ${base.source} -> ${target.source}\n${describe_plan(steps)}" }
+    let human = if args.has("sql-only") { rendered.clone() } else {
+        "plan ${base.source} -> ${target.source}\n${describe_plan(steps)}${describe_advice(advice)}"
+    }
     report(with_sql_output(p, args, data, rendered)?, human)
 }
 
@@ -77,7 +81,10 @@ priv fn generate_locked(p: Project, args: Args) -> Report needs { std.sys.Fs, st
     let recovered = if args.has("dry-run") { "" } else { recover_publication(p)? }
     let base = base_schema(p, args)?
     let target = project_schema(p, args)?
-    let steps = plan_steps(base.model, target.model, renames(p, args)?)?
+    let selections = renames(p, args)?
+    let steps = plan_steps(base.model, target.model, selections)?
+    // Only a preview reviews candidates: writing a migration keeps its report as is.
+    let advice = if args.has("dry-run") { rename_advice(base.model, target.model, selections)? } else { std.json.Value.Null }
     let impact = review_impact(steps, p.dialect, args)?
     let stats = plan_summary(steps)
     let files = migration_files(p)?
@@ -89,13 +96,15 @@ priv fn generate_locked(p: Project, args: Args) -> Report needs { std.sys.Fs, st
     let snap_path = std.path.join(p.meta, "${number}_snapshot.json")
     let journal_path = std.path.join(p.meta, "_journal.json")
     let paths = object([("sql", string(sql_path)), ("snapshot", string(snap_path)), ("journal", string(journal_path))])
-    let payload = object([
+    let drafted = object([
         ("dialect", string(p.dialect)), ("base", string(base.source)), ("target", string(target.source)),
         ("directory", string(p.directory)), ("tag", string(tag)), ("changed", boolean(!steps.is_empty())),
         ("impact", impact), ("summary", stats.clone()), ("steps", array(steps)), ("files", paths.clone()), ("dryRun", boolean(args.has("dry-run"))),
         ("recovered", nullable(recovered)), ("pending", boolean(generation_pending(p))),
     ])
+    let payload = if args.has("dry-run") { with_fields(drafted, [("renameSuggestions", advice.clone())]) } else { drafted }
     let human = "generate $tag\n${describe_plan(steps)}"
+    if args.has("dry-run") { human.push(describe_advice(advice)) }
     if !recovered.is_empty() { human.push("  note: $recovered\n") }
     if steps.is_empty() { return report(payload, human) }
     let count = uint(stats, "destructive")

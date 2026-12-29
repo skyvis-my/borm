@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source tools/database/require-postgres
+
+suite=${1:?Specify a PostgreSQL verification suite}
+shift
+case "$suite" in
+  native|catalog|relations|run-fixture|acceptance|chaos-migrations)
+    require_disposable_postgres "tools/verify/postgres $suite"
+    ;;
+esac
+case "$suite" in
+  chaos-migrations)
+    createdb bf_fixture_chaos
+    export PGDATABASE=bf_fixture_chaos
+    export BORM_TEST_URL="${BORM_TEST_URL%/*}/$PGDATABASE?sslmode=disable"
+    exec python3 tools/verify/chaos-migrations
+    ;;
+  acceptance)
+    # Run inside tools/database/with-postgres --tcp. Separate databases keep public schema
+    # inspections independent of each other and the example application.
+    if [[ $# -eq 0 ]]; then set -- roundtrip cli_flow; fi
+    for test_name in "$@"; do
+      case "$test_name" in
+        cli_flow)
+          createdb bf_fixture_cli_replay
+          export BF_CLI_REPLAY="${BORM_TEST_URL%/*}/bf_fixture_cli_replay?sslmode=disable"
+          ;;
+        roundtrip|migrations) ;;
+        *) echo "Expected roundtrip, migrations or cli_flow" >&2; exit 2 ;;
+      esac
+      db=bf_fixture_$test_name
+      createdb "$db"
+      BORM_TEST_DSN="${BORM_TEST_DSN/dbname=postgres/dbname=$db}" \
+      BORM_TEST_URL="${BORM_TEST_URL%/*}/$db?sslmode=disable" \
+        ./build/acceptance "$test_name"
+    done
+    ;;
+  catalog)
+    psql -X -v ON_ERROR_STOP=1 -f build/notices.pg.sql
+    row=$(./build/catalog)
+    echo "$row"
+    printf '%s\n' "$row" | ./build/flow-checks catalog
+    [[ $(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM notices WHERE priority=0 AND created_at IS NOT NULL") == 1 ]]
+    if [[ ${1:-} == --inspect ]]; then ./build/acceptance catalog; fi
+    ;;
+  native)
+    createdb bf_fixture_native
+    createdb bf_fixture_driver
+    createdb bf_fixture_tx
+    export BF_TX_TEST_URL="${BORM_TEST_URL%/*}/bf_fixture_tx?sslmode=disable"
+    export BF_PG_TEST_URL="${BORM_TEST_URL%/*}/bf_fixture_driver?sslmode=disable"
+    export BORM_PG_URL="${BORM_TEST_URL%/*}/bf_fixture_native?sslmode=disable"
+    exec blood test "$@"
+    ;;
+  relations)
+    psql "$BORM_TEST_DSN" -X -v ON_ERROR_STOP=1 -f examples/catalog/relations/relations.sql
+    ./build/relations
+    ;;
+  run-fixture)
+    createdb bf_fixture_example
+    export BORM_PG_URL="${BORM_TEST_URL%/*}/bf_fixture_example?sslmode=disable"
+    exec ./build/onboarding
+    ;;
+  *)
+    echo "Unknown PostgreSQL verification suite: $suite" >&2
+    exit 2
+    ;;
+esac

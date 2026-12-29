@@ -1,0 +1,78 @@
+namespace borm
+
+/// The part name a tenant guard is registered under, so `guards` and failures name it.
+pub const TENANT_PART: str = "tenant"
+
+/// The tenant a statement is allowed to reach: the column that holds the boundary, and the identity
+/// bound to it.
+///
+/// The two are separate on purpose. `Tenant.on("tenant_id")` declares the boundary before the request
+/// is authenticated; every statement built through it fails with `Error.UnboundTenant` until
+/// `bound` or `of` supplies the identity. A code path that never reaches for the tenant therefore
+/// cannot produce SQL — the alternative is a statement that reads the whole table and looks like it
+/// worked.
+///
+/// A `Value` has no null variant, so `tenant_id = NULL` cannot be built here. A null tenant matches
+/// no row, which reads as an empty result rather than as the misconfiguration it is.
+@derive(Eq, Show)
+pub struct Tenant {
+    pub column: str
+    pub identity: Option<Value> = .None
+}
+
+/// A boundary with no identity yet.
+pub fn Tenant.on(column: str) -> Tenant fails { Error } {
+    check_column(column)?
+    Tenant { column: column.clone() }
+}
+
+/// A boundary with this identity.
+pub fn Tenant.of(column: str, move v: Value) -> Tenant fails { Error } {
+    Tenant.on(column)?.bound(v)
+}
+
+/// The same boundary with its identity filled in.
+pub fn Tenant.bound(t: Tenant, move v: Value) -> Tenant {
+    Tenant { column: t.column.clone(), identity: .Some(v) }
+}
+
+pub fn Tenant.is_bound(t: Tenant) -> bool { t.identity.is_some() }
+
+/// Does this request's tenant cover `v`? Unbound answers false, so a caller that reads an
+/// application-side check as a formality still fails closed. This complements a database policy;
+/// it does not replace one.
+pub fn Tenant.allows(t: Tenant, v: Value) -> bool {
+    match t.identity {
+        .Some(held) => held == v,
+        .None => false,
+    }
+}
+
+/// The guard condition for this tenant.
+pub fn Tenant.cond(t: Tenant) -> Cond fails { Error } {
+    match t.identity {
+        .Some(v) => Cond.eq(t.column, v.clone())?
+        .None => fail Error.UnboundTenant { column: t.column.clone() }
+    }
+}
+
+/// The tenant as a guard part.
+pub fn Tenant.part(t: Tenant) -> Part fails { Error } {
+    Part.guard(TENANT_PART, t.cond()?)
+}
+
+/// A one-part scope holding only the tenant guard.
+pub fn Tenant.scope(t: Tenant) -> Scope fails { Error } {
+    Scope.of([t.part()?])?
+}
+
+/// A tenant guard over several identities, for a principal that spans them — an operator account, a
+/// shared workspace. Refused once a single identity is bound, because widening a pinned request's
+/// tenant list is a different decision than reading it, and refused with no identities, because
+/// `tenant_id IN ()` selects no rows while the same call with a dropped guard selects all of them.
+pub fn Tenant.scope_within(t: Tenant, move ids: Vec<Value>) -> Scope fails { Error } {
+    if t.identity.is_some() { fail Error.TenantAlreadyBound { column: t.column.clone() } }
+    if ids.is_empty() { fail Error.EmptyMembership { column: t.column.clone() } }
+    let cond = Cond.Member { column: t.column.clone(), membership: Membership.In, values: ids }
+    Scope.of([Part.guard(TENANT_PART, cond)])?
+}

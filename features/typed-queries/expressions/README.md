@@ -72,8 +72,12 @@ surfaces at `Expr.render` / `Expr.to_query`. Fallible entry points (`Ident.of`, 
 
 Text that one dialect cannot accept is stored as an alternative rather than guessed:
 
-- `ILIKE`, `IS UNKNOWN` — PostgreSQL only; `GLOB` — SQLite only. Rendering the wrong way fails with
-  `Error.DialectMismatch` instead of emitting invalid SQL.
+- `ILIKE` and the raw `::` cast marker are PostgreSQL-only, `GLOB` is SQLite-only, and `IS UNKNOWN` is
+  spelled by PostgreSQL and MySQL but not SQLite. Rendering a dialect with no spelling fails with
+  `Error.DialectMismatch` instead of emitting invalid SQL. Its `supported` field lists every dialect
+  that *does* spell the construct, read back from the stored arms rather than declared beside them, so
+  `IS UNKNOWN` for SQLite reports `[Postgres, Mysql]` instead of naming one dialect as the only home of
+  the syntax.
 - `IS DISTINCT FROM` ↔ `IS NOT`, `IS NOT DISTINCT FROM` ↔ `IS`, `now()` ↔ `datetime('now')`, and every
   `Cast` type name are chosen at render time from the same fragment.
 - `ORDER BY` always names the null placement, because the dialects disagree on the default (`sql`

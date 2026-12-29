@@ -1,0 +1,87 @@
+namespace catalog.local
+
+/// Compare ordered identities, including the empty result, through the native bind adapter.
+priv fn matching_ids(condition: bf_expressions.Pred) -> Vec<i64> fails { bf_expressions.Error, bf_sqlite.Error, sql.Error } {
+    provide { std.sys.MemFs } {
+        let db = bf_sqlite.Conn.open_memory()?
+        defer bf_sqlite.Conn.close(move db)
+        db.script("CREATE TABLE item(id INTEGER PRIMARY KEY, tenant INTEGER, label TEXT, a INTEGER, b INTEGER); INSERT INTO item VALUES (1,7,'red',NULL,NULL),(2,7,'blue',1,NULL),(3,8,'blue',1,1),(4,8,'rose',0,1),(5,7,'gray',NULL,0); CREATE TABLE tag(item_id INTEGER); INSERT INTO tag VALUES (2),(2),(4),(5)")?
+        let built = condition.render(.Sqlite)?
+        let query = "SELECT id FROM item WHERE ${built.sql} ORDER BY id"
+        let result = db.all(query, borm.sqlite.params(built.binds.view_of())?)?
+        let ids = Vec.new<i64>()
+        for row in result.rows {
+            ids.push(row.int(0)?)
+        }
+        ids
+    }
+}
+
+test "empty membership stays false even for a nullable operand" {
+    let ids = Vec.new<i64>()
+    assert matching_ids(bf_expressions.in_list(bf_expressions.column("a")?, ids))? == []
+}
+
+test "empty exclusion preserves nulls and the surrounding tenant filter" {
+    let ids = Vec.new<i64>()
+    let scope = bf_expressions.eq(bf_expressions.column("tenant")?, 7i64)
+    assert matching_ids(bf_expressions.and(scope, bf_expressions.not_in_list(bf_expressions.column("a")?, ids)))? == [1i64, 2i64, 5i64]
+}
+
+test "an empty membership and its negation retain independent truth values" {
+    let p = bf_expressions.in_list(bf_expressions.column("id")?, Vec.new<i64>())
+    assert matching_ids(bf_expressions.and(p.clone(), bf_expressions.not(p)))? == []
+    assert matching_ids(bf_expressions.or(p.clone(), bf_expressions.not(p)))? == [1i64, 2i64, 3i64, 4i64, 5i64]
+}
+
+test "tenant scope covers both alternatives of a search" {
+    let label = bf_expressions.column("label")?
+    let either = bf_expressions.or(bf_expressions.eq(label, "red"), bf_expressions.eq(label, "blue"))
+    assert matching_ids(bf_expressions.and(bf_expressions.eq(bf_expressions.column("tenant")?, 7i64), either))? == [1i64, 2i64]
+}
+
+test "negation covers a conjunction inside a disjunction" {
+    let same = bf_expressions.and(bf_expressions.eq(bf_expressions.column("tenant")?, 7i64), bf_expressions.gt(bf_expressions.column("id")?, 1i64))
+    let excluded = bf_expressions.or(same, bf_expressions.eq(bf_expressions.column("label")?, "rose"))
+    assert matching_ids(bf_expressions.not(excluded))? == [1i64, 3i64]
+}
+
+test "explicit null tests differ from comparison with a bound null" {
+    let a = bf_expressions.column("a")?
+    let missing: Option<i64> = .None
+    assert matching_ids(bf_expressions.is_null(a))? == [1i64, 5i64]
+    assert matching_ids(bf_expressions.is_not_null(a))? == [2i64, 3i64, 4i64]
+    assert matching_ids(bf_expressions.eq(a, missing))? == []
+    assert matching_ids(bf_expressions.ne(a, missing))? == []
+}
+
+test "null safe equality matches two nulls and rejects either asymmetric null" {
+    let a = bf_expressions.column("a")?
+    let b = bf_expressions.column("b")?
+    assert matching_ids(bf_expressions.not_distinct_from(a, b))? == [1i64, 3i64]
+    assert matching_ids(bf_expressions.distinct_from(a, b))? == [2i64, 4i64, 5i64]
+}
+
+test "between includes both endpoints and respects reversed bounds" {
+    let id = bf_expressions.column("id")?
+    assert matching_ids(bf_expressions.between(id, 2i64, 4i64))? == [2i64, 3i64, 4i64]
+    assert matching_ids(bf_expressions.between(id, 4i64, 2i64))? == []
+}
+
+test "subquery parameters precede the outer pattern" {
+    let sub = bf_expressions.splice([bf_expressions.raw("SELECT id FROM item WHERE tenant = "), bf_expressions.bind(8i64)])
+    let allowed = bf_expressions.in_subquery(bf_expressions.column("id")?, sub)
+    assert matching_ids(bf_expressions.and(allowed, bf_expressions.like(bf_expressions.column("label")?, "r%")))? == [4i64]
+}
+
+test "correlated existence and exclusion evaluate for each outer row" {
+    let sub = bf_expressions.raw("SELECT 1 FROM tag WHERE tag.item_id = item.id")
+    assert matching_ids(bf_expressions.exists(sub))? == [2i64, 4i64, 5i64]
+    assert matching_ids(bf_expressions.not_exists(sub))? == [1i64, 3i64]
+}
+
+test "correlated self join finds earlier peers only within the outer tenant" {
+    let sub = bf_expressions.raw("SELECT 1 FROM item AS peer WHERE peer.tenant = item.tenant AND peer.id < item.id")
+    assert matching_ids(bf_expressions.exists(sub))? == [2i64, 4i64, 5i64]
+    assert matching_ids(bf_expressions.not_exists(sub))? == [1i64, 3i64]
+}

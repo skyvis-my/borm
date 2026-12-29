@@ -1,0 +1,184 @@
+namespace bf_gen
+
+// A strict write has to be able to exclude a row. `read_mutation` refuses an UPDATE or DELETE that
+// carries no WHERE unless its entry declares `"all_rows"`. A `WHERE 1 = 1` passes that test as a shape
+// and fails it in substance: a predicate no row can fail addresses every row, exactly as an absent one
+// does, so it needs the same authorization rather than a clause that only looks like a scope.
+//
+// A required integer equals itself. A nullable column does not when the stored value is NULL.
+
+/// Refuse an UPDATE or DELETE whose filter cannot exclude a row, unless its entry authorized that.
+///
+/// False means the diagnostic was raised and the statement must not be baked.
+priv fn whole_table_filter(query: Query, table: Table, tokens: [Token], where_at: u64, src: Source, mut diags: Diagnostics) -> bool {
+    if query.all_rows { return true }
+    let .Some(part) = vacuous(table, tokens, where_at + 1, clause_end(tokens, where_at + 1)) else { return true }
+    let words = range_text(tokens, part.0, part.1)
+    diags.add("error", "tautological_filter", "${src.context} filters with '$words', which no row can fail, so the statement addresses every row of its table",
+        src, .Some(tokens[part.0].start), r#"narrow the filter to the rows this write may touch, or declare "all_rows": true on the query entry to authorize a whole-table write"#)
+    false
+}
+
+/// Report an entry that authorizes a whole-table write it cannot address.
+///
+/// `"all_rows"` scopes an UPDATE or DELETE. On a read or an append it would be remembered as permission
+/// by whoever edits the statement next, so it is reported rather than ignored.
+priv fn unused_all_rows(query: Query, kind: str, src: Source, mut diags: Diagnostics) {
+    if !query.all_rows || kind == "update" || kind == "delete" { return }
+    diags.add("warning", "unused_all_rows", "${src.context} declares \"all_rows\" but is not an UPDATE or DELETE, so the authorization has no write to scope",
+        src, .None, r#"drop the key, or move it onto the UPDATE or DELETE it was meant to authorize"#)
+}
+
+/// Token range of the part of `from..to` that no row can fail, when the whole range cannot be failed.
+///
+/// `OR` is decided by one branch, `AND` only when every conjunct is decided, because `id = $1 AND 1 = 1`
+/// is still a scoped write. A parenthesised group is read on its own terms.
+priv fn vacuous(table: Table, tokens: [Token], from: u64, to: u64) -> Option<(u64, u64)> {
+    if from >= to { return .None }
+    let group = wrapped_group(tokens, from, to)
+    if group is .Some(inner) { return vacuous(table, tokens, inner.0, inner.1) }
+    let branches = boolean_parts(tokens, from, to, "or")
+    if branches.len() > 1 {
+        for branch in branches {
+            if vacuous(table, tokens, branch.0, branch.1) is .Some(found) { return .Some(found) }
+        }
+        return .None
+    }
+    let conjuncts = boolean_parts(tokens, from, to, "and")
+    if conjuncts.len() > 1 {
+        let first: Option<(u64, u64)> = .None
+        for conjunct in conjuncts {
+            let .Some(found) = vacuous(table, tokens, conjunct.0, conjunct.1) else { return .None }
+            if first.is_none() { first = .Some(found) }
+        }
+        return first
+    }
+    if to - from == 3 && tokens[from].identifier && tokens[from + 1].text == "=" && tokens[from].text == tokens[to - 1].text {
+        for col in table.columns {
+            if col.name == unquote(tokens[from].text) && col.nullable == .Some(false) && contains_word(["SmallInt", "Integer", "BigInt"], col.logical.variant) {
+                return .Some((from, to))
+            }
+        }
+    }
+    vacuous_leaf(tokens, from, to)
+}
+
+/// A boolean literal standing alone, or a comparison whose outcome the literals already fix.
+priv fn vacuous_leaf(tokens: [Token], from: u64, to: u64) -> Option<(u64, u64)> {
+    if to - from == 1 && bare_word(tokens[from], "true") { return .Some((from, to)) }
+    if to - from == 2 && bare_word(tokens[from], "not") && bare_word(tokens[from + 1], "false") { return .Some((from, to)) }
+    let sides = literal_comparison(tokens, from, to)
+    if sides is .Some(pair) {
+        if always_true(pair.0, pair.1, pair.2) { return .Some((from, to)) }
+    }
+    .None
+}
+
+/// `from..to` as the words a diagnostic quotes, spaced apart whatever the source did.
+priv fn range_text(tokens: [Token], from: u64, to: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..to { parts.push(tokens[i].text.clone()) }
+    std.text.join(parts, " ")
+}
+
+/// Split on a keyword at the range's own paren depth, as the ranges between the splits.
+///
+/// Empty when the keyword never appears, so a caller tells one boolean operand from several.
+priv fn boolean_parts(tokens: [Token], from: u64, to: u64, keyword: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let base = tokens[from].depth
+    let start = from
+    for i in from..to {
+        if tokens[i].depth == base && tokens[i].word == keyword {
+            out.push((start, i))
+            start = i + 1
+        }
+    }
+    if !out.is_empty() { out.push((start, to)) }
+    out
+}
+
+/// Inside of `from..to` when the range is exactly one parenthesised group, so its operator precedence is
+/// the group's own.
+priv fn wrapped_group(tokens: [Token], from: u64, to: u64) -> Option<(u64, u64)> {
+    if tokens[from].text != "(" || from + 2 >= to { return .None }
+    let .Some(close) = close_group(tokens, from) else { return .None }
+    if close != to - 1 { return .None }
+    .Some((from + 1, close))
+}
+
+/// `literal operator literal` over one token per side, as the two texts and the operator between them.
+priv fn literal_comparison(tokens: [Token], from: u64, to: u64) -> Option<(str, str, str)> {
+    if to - from < 3 || !is_literal(tokens[from]) || !is_literal(tokens[to - 1]) { return .None }
+    let op = ""
+    let at = from + 1
+    while at < to - 1 && contains_word(["<", ">", "=", "!"], tokens[at].text) {
+        op.push(tokens[at].text.clone())
+        at += 1
+    }
+    if at != to - 1 || !comparison_operator(op) { return .None }
+    .Some((tokens[from].text.clone(), move op, tokens[to - 1].text.clone()))
+}
+
+priv fn comparison_operator(op: str) -> bool {
+    contains_word(["=", "<>", "!=", "<", "<=", ">", ">="], op)
+}
+
+/// Whether a comparison of two literals holds for every row.
+///
+/// A number is read as a number, so `1 = 1` and `2 > 1` hold and `1 = 2` does not. Text is decided only
+/// for equality, where both servers compare the same bytes they were given.
+priv fn always_true(left: str, op: str, right: str) -> bool {
+    let kind = if op == "!=" { "<>" } else { op.clone() }
+    let a = plain_number(left)
+    let b = plain_number(right)
+    if a is .Some(x) {
+        if b is .None { return false }
+        let y = b ?? 0.0
+        return match kind {
+            "=" => x == y,
+            "<>" => x != y,
+            "<" => x < y,
+            "<=" => x <= y,
+            ">" => x > y,
+            _ => x >= y
+        }
+    }
+    if !quoted_text(left) || !quoted_text(right) { return false }
+    if kind != "=" && kind != "<>" { return false }
+    if kind == "=" { quoted_text_body(left) == quoted_text_body(right) } else { quoted_text_body(left) != quoted_text_body(right) }
+}
+
+/// A bare numeric literal: digits with at most one dot, so a name or an exponent is not read as a value.
+priv fn plain_number(text: str) -> Option<f64> {
+    if text.is_empty() || !digit(text.byte(0)) { return .None }
+    let dots: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 46 {
+            dots += 1
+        } else if !digit(c) {
+            return .None
+        }
+    }
+    if dots > 1 { return .None }
+    if text.len() > 15 { return .None }
+    .Some(std.num.parse_f64(text) ?? 0.0)
+}
+
+priv fn is_literal(t: Token) -> bool {
+    plain_number(t.text).is_some() || quoted_text(t.text)
+}
+
+priv fn bare_word(t: Token, wanted: str) -> bool {
+    t.identifier && !quoted_text(t.text) && t.word == wanted
+}
+
+priv fn quoted_text(text: str) -> bool {
+    text.len() >= 2 && text.byte(0) == 39 && text.byte(text.len() - 1) == 39
+}
+
+/// A SQL string literal's own text, with the doubled quotes a literal carries put back.
+priv fn quoted_text_body(text: str) -> str {
+    text[1..text.len() - 1].clone().replace("''", "'")
+}

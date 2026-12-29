@@ -132,6 +132,7 @@ priv fn render_comparison(mut lines: Vec<str>, delta: std.json.Value) {
     if delta.is_null() { return }
     lines.push("")
     lines.push("regression check against the reference report: ${field(delta, "verdict")}")
+    for w in names(get(delta, "provenance_warnings")) { lines.push("  provenance: $w") }
     for d in items(get(delta, "identity_drift")) {
         lines.push("  environment changed: ${field(d, "field")} ${shown(get(d, "previous"))} -> ${shown(get(d, "current"))}")
     }
@@ -145,6 +146,15 @@ priv fn render_comparison(mut lines: Vec<str>, delta: std.json.Value) {
     for m in names(get(delta, "missing")) { lines.push("  reference block no longer present: $m") }
 }
 
+/// A commit names a rebuildable tree only when the run recorded that the tree was unmodified, so the
+/// build line states which sources the numbers came from.
+priv fn tree_tag(id: std.json.Value) -> str {
+    let state = field(id, "git_dirty")
+    if state == "dirty" { return " [modified tree]" }
+    if state == "clean" { return "" }
+    " [tree state unrecorded]"
+}
+
 priv fn render(report: std.json.Value) -> str {
     let id = get(report, "identity")
     let cells = get(report, "cells")
@@ -153,7 +163,7 @@ priv fn render(report: std.json.Value) -> str {
     let primary = field(get(gates, "metrics"), "primary")
     let lines: Vec<str> = [
         "Borm performance contract — ${field(report, "verdict")}",
-        "  build ${shown(get(id, "git_sha"))} | blood ${shown(get(id, "blood"))} | pg ${shown(get(id, "postgres"))} | host ${shown(get(id, "host"))}",
+        "  build ${shown(get(id, "git_sha"))}${tree_tag(id)} | blood ${shown(get(id, "blood"))} | pg ${shown(get(id, "postgres"))} | host ${shown(get(id, "host"))}",
         "  matrix rounds=${shown(get(id, "rounds"))} iterations=${shown(get(id, "iterations"))} warmup=${shown(get(id, "warmup"))} seed=${shown(get(id, "seed"))} arm_shift=${shown(get(id, "arm_shift"))} wal_prepared=${shown(get(id, "wal_prepared"))} pool_max_size=${shown(get(id, "pool_max_size"))} | ${count(cells, "records")} records, ${count(cells, "groups")} cells",
         "  gates vs ${field(gates, "baseline")} on ${primary}: p50 <= ${limit_label(limits, "p50_overhead_pct_max")}%, p95 <= ${limit_label(limits, "p95_overhead_pct_max")}%, p99 <= ${limit_label(limits, "p99_overhead_pct_max")}%, throughput >= ${limit_label(limits, "throughput_ratio_min")} | min cells ${shown(get(get(gates, "inconclusive"), "min_cells"))}, min rounds ${shown(get(get(gates, "inconclusive"), "min_rounds"))}, ${keys(get(gates, "budgets")).len()} workload budget(s)",
         "",

@@ -69,6 +69,7 @@ function show(){
   p.dataset.highlighted='true';
  }
  active=p;pages.forEach(a=>a.hidden=a!==p);
+ document.documentElement.classList.add('js');
  guides.forEach((a,j)=>{if(i===j)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
  document.title=guides[i].textContent+' · Borm Docs';
  let h=guides[i];while(h&&h.tagName!=='H3')h=h.previousElementSibling;

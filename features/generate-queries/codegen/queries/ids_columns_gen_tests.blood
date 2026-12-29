@@ -1,0 +1,133 @@
+namespace borm_codegen.gen.ids
+
+// The opt-in half of the column module, compiled from the committed `gen/ids/columns.blood`. The cases under
+// `negative/cases` prove a wrapper refuses an unrelated id; these prove the wrapper is still the value its
+// column stores, so the protection costs nothing at the places a key is bound, decoded or compared. The last
+// two run the committed `q_*` modules of the same group, where the wrapper also types the row field and the
+// binder argument, so a key lookup never names a bare integer.
+
+test "a key wraps, unwraps and binds as the scalar its column stores" {
+    assert UsersId.of(7).raw() == 7
+    assert UsersId.of(7).bind() == bf_select.Bind.I64(7)
+    // `tags.id` is `integer` and `posts.id` is `bigint`: one stored shape, two keys.
+    assert TagsId.of(7).bind() == bf_select.Bind.I64(7)
+    assert PostsId.of(7).bind() == bf_select.Bind.I64(7)
+    assert UsersId.of(3) == UsersId.of(3)
+    assert UsersId.of(3) != UsersId.of(4)
+    // A text key is not `Copy`, and still round-trips through the wrapper.
+    let slug = NotesId.of("welcome")
+    assert slug.raw() == "welcome"
+    assert slug.bind() == bf_select.Bind.Text("welcome")
+    assert slug == NotesId.of("welcome")
+    assert NotesId.of("a") != NotesId.of("b")
+}
+
+test "a key compares to the column that names it, in both layers" {
+    // Both sides name a user, so the pair is expressible and says exactly that in SQL.
+    let p = posts.author_id.equals(users.id)?
+    assert p.render(bf_expressions.Dialect.Postgres)?.sql == "\"posts\".\"author_id\" = \"users\".\"id\""
+    // The same fact as a `bf_select` fragment, which is where the query builders want it.
+    let typed = bf_select.Select.new(bf_select.row1(posts.title.projection()))
+        .from_table("posts")
+        .r#where(bf_select.equal(users.id.projection(), posts.author_id.projection()))
+        .render_typed(.Postgres)?
+    assert typed.stmt.sql.contains("\"users\".\"id\" = \"posts\".\"author_id\"")
+    assert typed.stmt.binds.is_empty()
+}
+
+test "a wrapped key reaches a statement as a bind, never as text" {
+    // `bf_expressions` takes any `ToExpr`, and the impl emitted beside each wrapper is what lets a key sit
+    // in a bind position without anyone spelling the underlying integer again. The column side goes through
+    // `expr`: a `ColumnRef` deliberately implements no `ToExpr`, since that is where its `T` would vanish.
+    let p = bf_expressions.eq(users.id.expr()?, UsersId.of(4))
+    let built = p.render(bf_expressions.Dialect.Postgres)?
+    assert built.sql == "\"users\".\"id\" = $1"
+    assert built.binds.len() == 1u64
+    let lite = p.render(bf_expressions.Dialect.Sqlite)?
+    assert lite.sql == "\"users\".\"id\" = ?1"
+    assert lite.binds.len() == 1u64
+}
+
+test "the columns that are not one table's identity keep their scalars" {
+    // A composite primary key names no single value, so `post_tags` has no wrapper: its columns carry the
+    // keys they store, which is what makes the join still type-check.
+    let post: bf_select.Projection<PostsId> = post_tags.post_id.projection()
+    let tag: bf_select.Projection<TagsId> = post_tags.tag_id.projection()
+    let weight: bf_select.Projection<f64> = post_tags.weight.projection()
+    // A key to a unique column, and a key to a table this group does not declare, are ordinary columns:
+    // claiming a wrapper for either would invent an identity the schema never said it had.
+    let pinned: bf_select.Projection<Option<str>> = notes.pinned_by.nulled()
+    let tenant: bf_select.Projection<i64> = notes.tenant.projection()
+    let typed = bf_select.Select.new(bf_select.row5(post, tag, weight, pinned, tenant))
+        .from_table("post_tags")
+        .render_typed(.Postgres)?
+    assert typed.stmt.sql.contains("\"post_tags\".\"post_id\"")
+    assert typed.stmt.sql.contains("\"notes\".\"pinned_by\"")
+    // The one wrapper `notes` owns travels across tables: `notes.owner` is a user, not a note.
+    assert notes.owner.equals(users.id)?.render(bf_expressions.Dialect.Postgres)?.sql
+        == "\"notes\".\"owner\" = \"users\".\"id\""
+}
+
+test "a key filter binds the scalar its column stores, whatever that scalar is" {
+    let p = borm_codegen.Params.new()
+    bind_user_by_id(mut p, UsersId.of(7))
+    assert p.len() == 1
+    assert p.view()[0] == borm_codegen.Value.I64 { v: 7 }
+    // A foreign key binds as the referred table's key: one buffer, one cell, and no way to send a post
+    // where a user was asked for.
+    bind_posts_by_author(mut p, UsersId.of(7))
+    assert p.view()[0] == borm_codegen.Value.I64 { v: 7 }
+    bind_post_tags_for_post(mut p, PostsId.of(7))
+    assert p.view()[0] == borm_codegen.Value.I64 { v: 7 }
+    // A text key unwraps to text, so the wrapper costs the wire nothing.
+    bind_notes_by_slug(mut p, NotesId.of("welcome"))
+    assert p.len() == 1
+    assert p.view()[0] == borm_codegen.Value.Text { v: "welcome" }
+}
+
+test "a decoded row carries keys that need no unwrap to filter another table" {
+    let cells: Vec<borm_codegen.Value> = [
+        borm_codegen.Value.I64 { v: 9 },
+        borm_codegen.Value.Text { v: "a@b" },
+        borm_codegen.Value.Null
+    ]
+    let incoming = borm_codegen.Row.new(cells)
+    let row = decode_user_by_id(mut incoming)?
+    assert row == UserByIdRow { id: UsersId.of(9), email: "a@b", note: .None }
+    // The key read out of `users.id` goes straight into a bind for `notes.owner`.
+    let built = bf_expressions.eq(notes.owner.expr()?, row.id).render(bf_expressions.Dialect.Postgres)?
+    assert built.sql == "\"notes\".\"owner\" = $1"
+    assert built.binds.len() == 1u64
+    // Metadata stays in the stored shape: the wrapper is a build-time name for one column, not a type the
+    // server can answer with.
+    let shape = user_by_id_meta()
+    assert shape.params[0].logical == borm_codegen.LogicalType.BigInt
+    assert shape.projections[0].logical == borm_codegen.LogicalType.BigInt
+    assert shape.postgres.validate().is_none() && shape.sqlite.validate().is_none()
+}
+
+test "MySQL retains key types after rewriting markers and decoding optional references" {
+    let p = borm_codegen.Params.new()
+    bind_notes_by_slug_mysql(mut p, NotesId.of("welcome"))
+    assert p.view()[0] == borm_codegen.Value.Text { v: "welcome" }
+    let cells: Vec<Option<Vec<u8>>> = [.Some([57]), .Some([55]), .Some([65])]
+    let article = decode_mysql_posts_by_author(mut cells)?
+    assert article.id == PostsId.of(9)
+    assert article.editor_id == .Some(UsersId.of(7))
+    let missing: Vec<Option<Vec<u8>>> = [.Some([57]), .None, .Some([65])]
+    let second = decode_mysql_posts_by_author(mut missing)?
+    assert second.editor_id == .None
+    bind_post_tags_for_post_mysql(mut p, second.id)
+    assert p.view()[0] == borm_codegen.Value.I64 { v: 9 }
+}
+
+test "a nullable identity stays optional when MySQL reorders and repeats keys" {
+    let p = borm_codegen.Params.new()
+    bind_by_editors(mut p, .Some(UsersId.of(3)), UsersId.of(7))
+    assert p.len() == 2 && p.view()[0] == borm_codegen.Value.I64 { v: 3 }
+    bind_by_editors_mysql(mut p, .None, UsersId.of(7))
+    assert p.len() == 3
+    assert p.view()[0] == borm_codegen.Value.I64 { v: 7 }
+    assert p.view()[1] == borm_codegen.Value.Null
+    assert p.view()[2] == p.view()[0]
+}

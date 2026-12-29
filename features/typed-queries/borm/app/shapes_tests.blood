@@ -1,0 +1,242 @@
+namespace borm
+
+priv fn app_tenant_is(move t: str) -> bf_select.Fragment {
+    bf_select.Fragment.ident("tenant_id")
+        .append(bf_select.Fragment.sql(" = "))
+        .append(bf_select.Fragment.param(bf_select.Bind.Text(t)))
+}
+
+priv fn app_tenant_in(move ts: Vec<str>) -> bf_select.Fragment {
+    let parts: Vec<bf_select.Fragment> = []
+    for t in ts {
+        parts.push(bf_select.Fragment.param(bf_select.Bind.Text(t.clone())))
+    }
+    bf_select.Fragment.ident("tenant_id")
+        .append(bf_select.Fragment.sql(" IN ("))
+        .append(bf_select.join_fragments(", ", parts))
+        .append(bf_select.Fragment.sql(")"))
+}
+
+/// What an `App` read refused this query as. A `try` expression wraps one failure type and these paths
+/// name two, so the arms spell out the refusals worth telling apart.
+priv fn read_refusal(move q: bf_select.Select<i64>) -> str fails { Error, bf_select.Error } {
+    try {
+        tenant_app()?.render_select(move q, bf_select.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        Error.Unscopeable { clause, .. } => clause.clone()
+        Error.TenantReassigned { .. } => "reassigned"
+        _ => ?
+    }
+}
+
+/// The same for the update paths.
+priv fn update_refusal(move u: bf_mutations.Update) -> str fails { Error, bf_mutations.BuildError } {
+    try {
+        tenant_app()?.render_update(move u, bf_mutations.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        Error.Unscopeable { clause, .. } => clause.clone()
+        Error.WholeTableWrite { .. } => "all_rows"
+        Error.TenantReassigned { .. } => "reassigned"
+        _ => ?
+    }
+}
+
+/// The same for the delete paths.
+priv fn delete_refusal(move dl: bf_mutations.Delete) -> str fails { Error, bf_mutations.BuildError } {
+    try {
+        tenant_app()?.render_delete(move dl, bf_mutations.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        Error.Unscopeable { clause, .. } => clause.clone()
+        Error.WholeTableWrite { .. } => "all_rows"
+        Error.TenantReassigned { .. } => "reassigned"
+        _ => ?
+    }
+}
+
+test "a UNION arm reads outside the tenant, and an App will not render it" {
+    let merged = app_orders().union_all(app_archive())
+    // The preserved unscoped path shows what the shape costs: one guard, two arms.
+    let loose = Policy.for_tenant(Tenant.of("tenant_id", Value.text("t7"))?)
+        .visible()?.render_select(merged.clone(), bf_select.Dialect.Postgres)?
+    assert loose.sql == r#"SELECT "id" FROM "orders" WHERE "tenant_id" = $1 UNION ALL (SELECT "id" FROM "archive")"#
+    assert loose.binds.len() == 1
+    assert read_refusal(merged)? == "set operation"
+}
+
+test "a WITH body is its own query, so the guard never reaches it" {
+    let staged = app_orders().with_cte("recent", app_archive().into_query())
+    let loose = Policy.global().visible()?
+        .render_select(staged.clone(), bf_select.Dialect.Postgres)?
+    assert loose.sql == r#"WITH "recent" AS (SELECT "id" FROM "archive") SELECT "id" FROM "orders""#
+    assert loose.binds.is_empty()
+    assert read_refusal(staged)? == "WITH"
+}
+
+test "a subquery source and a literal source are named even beside a table" {
+    let derived = app_orders().from_query(app_archive().into_query(), "src")
+    assert read_refusal(derived)? == "subquery source"
+    let raw = app_orders().from(bf_select.Source.expr(bf_select.Fragment.sql("generate_series(1, 10)")))
+    assert read_refusal(raw)? == "literal source"
+    let lone = bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id")))
+        .from(bf_select.Source.expr(bf_select.Fragment.sql("unnest(\"ids\")")))
+    assert read_refusal(lone)? == "literal source"
+}
+
+test "an EXISTS test reads another table through the filter, so it is refused" {
+    let nested = app_orders().r#where(bf_select.Fragment.exists(app_archive().into_query()))
+    let seen = Policy.global().visible()?.render_select(nested.clone(), bf_select.Dialect.Postgres)?
+    assert seen.sql == r#"SELECT "id" FROM "orders" WHERE EXISTS (SELECT "id" FROM "archive")"#
+    assert !tenant_app()?.contains_tenant_condition(nested.clone())
+    assert read_refusal(nested)? == "nested expression"
+}
+
+test "a joined read is refused rather than guarded on one side only" {
+    let joined = app_orders().inner_join("posts", bf_select.Fragment.sql("1 = 1"))
+    assert read_refusal(joined)? == "join"
+    let crossed = app_orders().from(bf_select.Source.table("orders")).from(bf_select.Source.table("posts"))
+    assert read_refusal(crossed)? == "comma join"
+}
+
+test "a caller who names another tenant is refused, not answered with an empty page" {
+    assert read_refusal(app_orders().r#where(app_tenant_is("t8")))? == "reassigned"
+    assert read_refusal(app_orders().r#where(app_tenant_in(["t7", "t8"])))? == "reassigned"
+    assert read_refusal(app_orders().r#where(bf_select.all_of([
+        app_tenant_is("t7"), id_is(3)])))? == "rendered"
+    let same = tenant_app()?.render_select(app_orders().r#where(app_tenant_is("t7")), bf_select.Dialect.Postgres)?
+    assert same.binds == [bf_select.Bind.Text("t7"), bf_select.Bind.Text("t7")]
+}
+
+test "the multi-tenant widening a request scope allows is not reachable from an App" {
+    let span = Tenant.on("tenant_id")?.scope_within([Value.text("t7"), Value.text("t8")])?
+    let wide = span.render_select(app_orders(), bf_select.Dialect.Postgres)?
+    assert wide.sql == r#"SELECT "id" FROM "orders" WHERE "tenant_id" IN ($1, $2)"#
+    assert wide.binds.len() == 2
+    assert read_refusal(app_orders().r#where(app_tenant_in(["t7", "t8"])))? == "reassigned"
+}
+
+test "a write that opts in to every row is refused by name" {
+    let opted = app_patch().confirm_all_rows().set("status", bf_mutations.Value.Text("shipped"))
+    assert update_refusal(opted)? == "all_rows"
+    let gone = app_purge().confirm_all_rows()
+    assert delete_refusal(gone)? == "all_rows"
+}
+
+test "a raw filter is text this layer cannot read a tenant out of" {
+    let loose = app_patch().filter(bf_mutations.Predicate.Raw("tenant_id = 't8'"))
+    let outcome = try {
+        tenant_app()?.render_update(loose, bf_mutations.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        Error.Unscopeable { clause, why } => std.text.join([clause.clone(), "|", why.clone()], "")
+        _ => ?
+    }
+    assert outcome.contains("raw predicate|")
+    assert outcome.contains("tenant_id = 't8'")
+    assert delete_refusal(app_purge().filter(bf_mutations.Predicate.Raw("1 = 1")))? == "raw predicate"
+}
+
+test "a write filter naming another tenant is refused before the guard is added" {
+    let crossed = app_patch().filter(bf_mutations.Predicate.cmp(
+        bf_mutations.Op.Eq, "tenant_id", bf_mutations.Value.Text("t8")))
+    assert update_refusal(crossed)? == "reassigned"
+    let grouped = app_patch().filter(bf_mutations.Predicate.And([
+        bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "id", bf_mutations.Value.Int(1)),
+        bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "tenant_id", bf_mutations.Value.Text("t8"))
+    ]))
+    assert update_refusal(grouped)? == "reassigned"
+    let under_or = app_purge().filter(bf_mutations.Predicate.Or([
+        bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "tenant_id", bf_mutations.Value.Text("t8")),
+        bf_mutations.Predicate.is_null("deleted_at")
+    ]))
+    assert delete_refusal(under_or)? == "reassigned"
+    let negated = app_purge().filter(bf_mutations.Predicate.not(
+        bf_mutations.Predicate.cmp(bf_mutations.Op.Eq, "tenant_id", bf_mutations.Value.Text("t8"))))
+    assert delete_refusal(negated)? == "reassigned"
+    let listed = app_purge().filter(bf_mutations.Predicate.list(
+        bf_mutations.ListOp.In, "tenant_id",
+        [bf_mutations.Value.Text("t7"), bf_mutations.Value.Text("t8")]))
+    assert delete_refusal(listed)? == "reassigned"
+    let own = app_purge().filter(bf_mutations.Predicate.cmp(
+        bf_mutations.Op.Eq, "tenant_id", bf_mutations.Value.Text("t7")))
+    assert delete_refusal(own)? == "rendered"
+}
+
+test "a write to a table the guard does not fit is refused" {
+    let foreign = App.of("org_id", Value.text("t7"))?
+    assert delete_refusal_with(foreign, app_purge())? == "org_id"
+    let missing = App.of("tenant_id", Value.text("t7"))?.deleting("archived_at")?
+    assert delete_refusal_with(missing, app_purge())? == "archived_at"
+    let qualified = App.of("o.tenant_id", Value.text("t7"))?
+    assert read_refusal_with(qualified, app_orders())? == "rendered"
+    assert delete_refusal_with(qualified, app_purge())? == "qualified tenant column"
+}
+
+test "a table that declares no columns is left to the write builder" {
+    let blind = bf_mutations.Table { name: "orders" }
+    let q = tenant_app()?.render_delete(bf_mutations.Delete { table: blind }, bf_mutations.Dialect.Postgres)?
+    assert q.sql == "DELETE FROM \"orders\" WHERE \"tenant_id\" = $1 AND \"deleted_at\" IS NULL"
+}
+
+test "the unscoped APIs keep their global reach" {
+    let all = Policy.global().visible()?.render_select(app_orders(), bf_select.Dialect.Postgres)?
+    assert all.sql == r#"SELECT "id" FROM "orders""#
+    assert all.binds.is_empty()
+    let global_update = bf_mutations.Update { table: app_table() }
+        .set("status", bf_mutations.Value.Text("x"))
+    assert global_update.build(bf_mutations.Dialect.Postgres)?.sql
+        == "UPDATE \"app\".\"orders\" SET \"status\" = $1"
+    let no_parts = try {
+        Scope.empty().to_update_query(global_update, bf_mutations.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        bf_mutations.BuildError.NoPredicate { .. } => "NoPredicate"
+        _ => ?
+    }
+    assert no_parts == "NoPredicate"
+    let relaxed = Policy.for_tenant(Tenant.of("tenant_id", Value.text("t7"))?)
+        .deleting("deleted_at")?.only_deleted()?
+    assert relaxed.render_select(app_orders(), bf_select.Dialect.Postgres)?.sql
+        == r#"SELECT "id" FROM "orders" WHERE ("tenant_id" = $1) AND ("deleted_at" IS NOT NULL)"#
+    let dropped = try relaxed.dropped(TENANT_PART)
+    assert dropped.err() == .Some(Error.GuardNotDroppable { name: TENANT_PART })
+    let negated = try relaxed.negated("not_tenant")
+    assert negated.err() == .Some(Error.GuardNotNegatable { name: TENANT_PART })
+    let joined = try relaxed.or(Scope.of([Part.default("shared", Cond.eq("shared", Value.flag(true))?)])?)
+    assert joined.err() == .Some(Error.GuardInDisjunction { name: TENANT_PART })
+}
+
+test "a second guard on the tenant column cannot be smuggled in beside an App's own" {
+    let doubled = try Scope.of([
+        Part.guard(TENANT_PART, Cond.eq("tenant_id", Value.text("t8"))?),
+        Part.guard(TENANT_PART, Cond.eq("tenant_id", Value.text("t7"))?)
+    ])
+    assert doubled.err() == .Some(Error.DuplicatePart { name: TENANT_PART })
+    let stmt = tenant_app()?.render_select(app_orders().r#where(id_is(7)), bf_select.Dialect.Postgres)?
+    assert stmt.binds == [bf_select.Bind.I64(7), bf_select.Bind.Text("t7")]
+}
+
+priv fn delete_refusal_with(a: App, move dl: bf_mutations.Delete) -> str fails { Error, bf_mutations.BuildError } {
+    try {
+        a.render_delete(move dl, bf_mutations.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        Error.Unscopeable { clause, .. } => clause.clone()
+        Error.WholeTableWrite { .. } => "all_rows"
+        Error.TenantReassigned { .. } => "reassigned"
+        _ => ?
+    }
+}
+
+priv fn read_refusal_with(a: App, move q: bf_select.Select<i64>) -> str fails { Error, bf_select.Error } {
+    try {
+        a.render_select(move q, bf_select.Dialect.Postgres)?
+        "rendered"
+    } catch {
+        Error.Unscopeable { clause, .. } => clause.clone()
+        Error.TenantReassigned { .. } => "reassigned"
+        _ => ?
+    }
+}
