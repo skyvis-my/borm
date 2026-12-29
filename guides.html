@@ -72,7 +72,7 @@ applyTheme();
 <a href="#docs-comparison">PostgreSQL comparisons</a><h3>Resources</h3><a href="overview.html">Project overview ↗</a></nav>
 <main id="content" tabindex="-1"><div class="crumb"><span>Docs</span> <i>›</i> <span id="category"></span></div>
 <article id='docs-quickstart'><h1>Quickstart</h1><p>Borm is a typed SQL toolkit for Blood. Run Blood code here, then connect your own project to PostgreSQL, MySQL, SQLite or Cloudflare D1.</p><h2>Set up with an agent</h2><p>Paste this instruction into your coding agent. The integration guide is in .agents/skills/borm/SKILL.md.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>Set up Borm from https://github.com/skyvis-my/borm and read its Borm skill.
-</code></pre></div><h2>Work from the checkout</h2><p>Clone the Borm repository and run the examples from the checkout.</p><p>Use Blood 0.0.26, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>git clone --branch v0.2.0 https://github.com/skyvis-my/borm.git
+</code></pre></div><h2>Work from the checkout</h2><p>Clone the Borm repository and run the examples from the checkout.</p><p>Use Blood 0.0.26, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>git clone https://github.com/skyvis-my/borm.git
 cd borm
 blood --version
 clang --version
@@ -136,10 +136,9 @@ CREATE INDEX "products_title" ON "products" ("title");
 );
 
 CREATE INDEX "products_title" ON "products" ("title");
-</code></pre></div><p>Run make ddl to compare build/products.pg.sql and build/products.sqlite.sql. The same command writes a JSON snapshot to build/products.json.</p><h2>Check before you emit</h2><p>problems returns every way a schema would be refused, in declaration order, and each error carries a stable code and a message. validate returns the first refusal, which is what Db.ddl calls before it writes anything.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let shaky = bf_schema.Table.new("shaky")
+</code></pre></div><p>Run make ddl to compare build/products.pg.sql and build/products.sqlite.sql. The same command writes a JSON snapshot to build/products.json.</p><h2>Check before you emit</h2><p>problems returns every way a schema would be refused, in declaration order, and each error carries a stable code and a message. validate returns the first refusal, which is what Db.ddl calls before it writes anything.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let s = bf_schema.builder()
+let shaky = s.table("shaky", [s.int("id"), s.text("id")])
 shaky.schema = "crm"
-shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.int()))
-shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.text()))
 let audit = bf_schema.Db.new()
 audit.add_sequence(bf_schema.Sequence.new("shaky_id"))
 audit.add_table(shaky)
@@ -148,35 +147,28 @@ let found = audit.problems(.Sqlite)
 dialect.unsupported :: table schemas is not supported on sqlite
 name.duplicate :: duplicate column name 'id'
 </code></pre></div><h2>Write a row</h2><p>Generate the shop group from the products schema with "reads": true. Typed writes are included by default. Blood infers the struct type in .{ ... } from the method parameter and checks the field names and values. The configured sql.Db layer binds them and decodes the returned product.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let items = borm_codegen.gen.shop.products
-let saved = items.insert(.{
-    id: 42, title: "O'Brien"
-})?
+let saved = items.insert(.{ id: 42, title: "O'Brien" })?
 </code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>INSERT INTO "products" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail", "priority", "created_at"
-</code></pre></div><p>The apostrophe stays in the bound value. SQLite uses ?1 and ?2. The database supplies priority and created_at. On a patch, omit detail to keep its current value, use borm.set("First edition") to replace it, or use borm.clear() to write SQL NULL.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let edited = items.patch(saved.id, .{
-    detail: borm.clear()
-})?
-</code></pre></div><h2>React to a conflict</h2><p>For a custom conflict policy, use the lower-level builder with validated schema metadata. Keep raw expressions fixed in application code.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let table = borm.schema.writable(products.clone())?
-let upsert = bf_mutations.Insert {
+</code></pre></div><p>The apostrophe stays in the bound value. SQLite uses ?1 and ?2. The database supplies priority and created_at. On a patch, omit detail to keep its current value, use borm.set("First edition") to replace it, or use borm.clear() to write SQL NULL.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let edited = items.patch(saved.id, .{ detail: borm.clear() })?
+</code></pre></div><h2>React to a conflict</h2><p>Use the declared primary key as the conflict target. List only the columns to change and keep raw expressions fixed in application code.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let table = borm.schema.writable(products)?
+let saved = bf_mutations.Insert {
     table: table.clone()
     cols: ["id", "title"]
     rows: [[.Int(42), .Text("Rewritten")]]
-    conflict: .Some(bf_mutations.Conflict.DoUpdate {
-        target: .Columns(["id"])
-        sets: [bf_mutations.Assignment.excluded("title"),
-               bf_mutations.Assignment.raw("created_at", "current_timestamp")]
-        check: .None
-    })
+    conflict: .Some(borm.schema.on_primary_key(products, [
+        bf_mutations.Assignment.excluded("title"),
+        bf_mutations.Assignment.raw("created_at", "current_timestamp")
+    ])?)
     returning: .Only(["id", "title"])
-}
-let saved = upsert.build(.Postgres)?
+}.build(.Postgres)?
 </code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>INSERT INTO "products" ("id", "title") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "title" = excluded."title", "created_at" = current_timestamp RETURNING "id", "title"
-</code></pre></div><h2>Change and remove rows</h2><p>Update and Delete bind their values the same way and join their filters with AND.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let patch = bf_mutations.Update { table: table.clone() }
+</code></pre></div><h2>Change and remove rows</h2><p>Update and Delete bind their values the same way and join their filters with AND.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let updated = bf_mutations.Update { table }
     .set("title", .Text("Reviewed"))
-    .patch([bf_mutations.Change.clear("detail"), bf_mutations.Change.keep("priority")])
-    .filter(bf_mutations.Predicate.cmp(.Eq, "id", .Int(42)))
-let updated = patch.build(.Postgres)?
+    .set("detail", .Null)
+    .where_eq("id", .Int(42))
+    .build_strict(.Postgres)?
 </code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>UPDATE "products" SET "title" = $1, "detail" = $2 WHERE "id" = $3
-</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/products/ddl.blood.</p><div class="related"><a href="#docs-tables">Tables and constraints →</a><a href="#docs-writes">Mutation API →</a></div></article><article id='docs-named-columns'><h1>Borm and Drizzle</h1><p>Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.</p><h2>What you declare</h2><p>Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The checkout launcher generates typed columns, insert and patch inputs, and keyed deletion from that same model. Both examples use explicit SQL to create a disposable database. The highest ID defines “latest” here.</p><h2>Borm in Blood</h2><p>Save the model in its own file. The checkout example uses examples/products/notices/table.blood.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>namespace product_example.board
+</code></pre></div><p>Omitted columns keep their values. Use build_strict to reject an update or delete without a filter unless you explicitly confirm all rows.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/products/ddl.blood.</p><div class="related"><a href="#docs-tables">Tables and constraints →</a><a href="#docs-writes">Mutation API →</a></div></article><article id='docs-named-columns'><h1>Borm and Drizzle</h1><p>Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.</p><h2>What you declare</h2><p>Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The checkout launcher generates typed columns, insert and patch inputs, and keyed deletion from that same model. Both examples use explicit SQL to create a disposable database. The highest ID defines “latest” here.</p><h2>Borm in Blood</h2><p>Save the model in its own file. The checkout example uses examples/products/notices/table.blood.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>namespace product_example.board
 
 @derive(sql.Row)
 pub struct Notice {
@@ -273,24 +265,21 @@ pub struct Product {
     pub title: str
     pub detail: Option&lt;str&gt;
 }
-</code></pre></div><h2>Select by key</h2><p>The Product model supplies the SELECT list and decoder. The configured database supplies the dialect. The lookup requires exactly one row.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>pub fn find_product(id: i64) -&gt; Product needs { sql.Db } fails { borm.Error } {
-    borm.table&lt;Product&gt;("products").primary_key("id").find(id)?
-}
-</code></pre></div><h2>Emitted SQL and binds</h2><p>Position i in the bind list fills placeholder i + 1, and the dialect picks the placeholder spelling along with the clauses it accepts.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>Postgres  SELECT "id", "title", "detail" FROM "products" WHERE "id" = $1
+</code></pre></div><h2>Select by key</h2><p>Reuse the products table from Describe a table. Borm reads its name and primary key from the declaration. Product supplies the SELECT list and decoder.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let product: Product = borm.find(products, 42i64)?
+</code></pre></div><p>The configured database supplies the dialect. This runs one SELECT and requires exactly one matching row. For a composite key, filter on every key column.</p><h2>Emitted SQL and binds</h2><p>Position i in the bind list fills placeholder i + 1, and the dialect picks the placeholder spelling along with the clauses it accepts.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>Postgres  SELECT "id", "title", "detail" FROM "products" WHERE "id" = $1
 SQLite    SELECT "id", "title", "detail" FROM "products" WHERE "id" = ?1
 binds     [Bind.I64(42)]
-</code></pre></div><p>Values become parameters through compare, in_values and keyset cursors. Limit and offset are written as literals, so a page size adds no bind. A lone filter is emitted bare, and a second one is combined with AND, parenthesized on both sides.</p><p>An empty value list renders as 1 = 0, which matches nothing, rather than a filter that silently disappears, and a filter switched off with only_if leaves the statement untouched.</p><p>Names are validated and then quoted, so a name that is not a plain identifier or a dotted path of them fails with BadIdentifier before any SQL is emitted. The driver conversion refuses an unsigned bind above the signed 64-bit maximum instead of wrapping it into a negative integer.</p><h2>Decode a result</h2><p>The projection must return id, title and detail. If you alias a column, match the new name in the struct or set the sql.Row column attribute. A missing or duplicate requested name fails with sql.Error.Decode.</p><p>SQL NULL decodes into Option. Mark a nullable expression with nulled, including columns on the unmatched side of an outer join. The query_one call returns NotFound for zero rows and Decode for more than one.</p><h2>Run the example</h2><p>Run make catalog to execute the read against a temporary PostgreSQL cluster. Run make compound to see how to combine query fragments.</p><div class="related"><a href="#docs-select-api">SELECT builder →</a><a href="#docs-typed-sql">Typed SQL workflows →</a></div></article><article id='docs-expressions'><h1>Filter expressions</h1><p>bf_expressions keeps values out of the SQL text. Rendering returns a Built: the statement and an ordered bind vector.</p><h2>Write a range predicate</h2><p>Accept the endpoints in either order. least and greatest keep the comparison correct without inlining a value. A name after a colon is a hole.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let low = bf_expressions.least([bf_expressions.bind(first), bf_expressions.bind(last)])?
-let high = bf_expressions.greatest([bf_expressions.bind(first), bf_expressions.bind(last)])?
-let stmt: bf_expressions.Expr = bf_expressions"SELECT id, title, detail FROM products WHERE title = :title AND id BETWEEN ${low} AND ${high}"
-let out = stmt.fill_value("title", title)?.render(.Sqlite)?
-</code></pre></div><h2>Read the emitted SQL</h2><p>The products example prints this for the arguments 42, 41 and O'Brien ✓:</p><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>SELECT id, title, detail FROM products WHERE title = ?1 AND id BETWEEN MIN(?2, ?3) AND MAX(?4, ?5)
-</code></pre></div><p>Binds follow placeholder order: the text, then 42, 41, 42, 41. Placeholder reuse is unsupported, so each bound appears twice.</p><h2>Render for PostgreSQL</h2><p>The same fragment emits $1 through $5 and chooses LEAST and GREATEST over MIN and MAX. features/typed-queries/expressions/arithmetic/funcs_tests.blood pins that mapping.</p><h2>Check it</h2><p>Run make compound. The harness executes that statement on an in-memory database, expects one row, and confirms a title mismatch returns none.</p><div class="related"><a href="#docs-expression-api">Expression API →</a></div></article><article id='docs-pagination'><h1>Keyset pagination</h1><p>Use the last row of one page to fetch the next. A unique final key keeps rows with identical timestamps in a predictable order.</p><h2>Choose a cursor</h2><p>Order users by created_at and then id. Start with an empty cursor and a limit of ten. Return both fields in the projection so you can build the next cursor without a second query.</p><h2>Fetch the next page</h2><p>If the last row has created_at 7 and id 3, pass those values in sort order. The first row of the next page can still have created_at 7, provided its id is greater than 3.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let q = bf_select.builder()
+</code></pre></div><p>Values become parameters through compare, in_values and keyset cursors. Limit and offset are written as literals, so a page size adds no bind. A lone filter is emitted bare, and a second one is combined with AND, parenthesized on both sides.</p><p>An empty value list renders as 1 = 0, which matches nothing, rather than a filter that silently disappears, and a filter switched off with only_if leaves the statement untouched.</p><p>Names are validated and then quoted, so a name that is not a plain identifier or a dotted path of them fails with BadIdentifier before any SQL is emitted. The driver conversion refuses an unsigned bind above the signed 64-bit maximum instead of wrapping it into a negative integer.</p><h2>Decode a result</h2><p>The projection must return id, title and detail. If you alias a column, match the new name in the struct or set the sql.Row column attribute. A missing or duplicate requested name fails with sql.Error.Decode.</p><p>SQL NULL decodes into Option. Mark a nullable expression with nulled, including columns on the unmatched side of an outer join. The query_one call returns NotFound for zero rows and Decode for more than one.</p><h2>Run the example</h2><p>Run make catalog to execute the read against a temporary PostgreSQL cluster. Run make compound to see how to combine query fragments.</p><div class="related"><a href="#docs-select-api">SELECT builder →</a><a href="#docs-typed-sql">Typed SQL workflows →</a></div></article><article id='docs-expressions'><h1>Filter expressions</h1><p>Use the generated products handle to filter by title and ID. The result is a typed query you can reuse.</p><h2>Write a range predicate</h2><p>The integer column’s between method includes both endpoints. Pass them in either order.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let products = product_example.products
+let query = products.select()
+    .filter(products.title.eq(title))
+    .filter(products.id.between(first, last))
+</code></pre></div><p>Call query.all()? to fetch the matching products through the configured database. Use query.one()? when you expect exactly one row.</p><h2>Read the emitted SQL</h2><p>For endpoints 42 and 41, Borm binds the title, then 41 and 42. SQLite receives this statement.</p><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>SELECT "id", "title", "detail" FROM "products" WHERE ("title" = ?1) AND (("id" &gt;= ?2) AND ("id" &lt;= ?3))
+</code></pre></div><h2>Render for PostgreSQL</h2><p>PostgreSQL uses $1, $2 and $3 for the same values. Borm orders the endpoints before sending the query.</p><h2>Check it</h2><p>Run make compound to check the SQL and binds against SQLite. Run make catalog to execute the same filter on PostgreSQL.</p><div class="related"><a href="#docs-expression-api">Expression API →</a></div></article><article id='docs-pagination'><h1>Keyset pagination</h1><p>Use the last row of one page to fetch the next. A unique final key keeps rows with identical timestamps in a predictable order.</p><h2>Choose a cursor</h2><p>Order users by created_at and then id. Start with an empty cursor and a limit of ten. Return both fields in the projection so you can build the next cursor without a second query.</p><h2>Fetch the next page</h2><p>If the last row has created_at 7 and id 3, pass those values in sort order. The first row of the next page can still have created_at 7, provided its id is greater than 3.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let q = bf_select.builder()
 let created = q.column&lt;i64&gt;("created_at")
 let id = q.column&lt;i64&gt;("id")
 let page = q.select2(id, created)
     .from_table("users")
-    .seek([bf_select.SeekKey.asc(created), bf_select.SeekKey.asc(id)],
-          [bf_select.Bind.I64(7), bf_select.Bind.I64(3)], 10)?
+    .seek([created.seek_asc(), id.seek_asc()], [.I64(7), .I64(3)], 10)?
     .render(.Postgres)?
 </code></pre></div><h2>Inspect the SQL</h2><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>SELECT "id", "created_at" FROM "users"
 WHERE ("created_at", "id") &gt; ($1, $2)
@@ -298,16 +287,17 @@ ORDER BY "created_at" ASC, "id" ASC LIMIT 10
 </code></pre></div><p>For descending order the comparison reverses. Mixed directions expand into comparisons for each key. Keep the filter and sort order fixed between pages. If either changes, start with an empty cursor again.</p><h2>Mix sort directions</h2><p>For a leaderboard, sort by descending score and ascending id. With a cursor of 90 points and id 11, include lower scores and any remaining players with 90 points and a larger id. Bind 90, 90 and 11 in that order.</p><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>SELECT "score", "id" FROM "runs"
 WHERE ("score" &lt; $1) OR (("score" = $2) AND ("id" &gt; $3))
 ORDER BY "score" DESC, "id" ASC LIMIT 5
-</code></pre></div><h2>Order nullable values</h2><p>Choose a position for nulls to keep PostgreSQL and SQLite in agreement. Without an explicit position, a null cursor value raises Error.NullCursorValue.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let key = bf_select.SeekKey.asc(bf_select.column&lt;i64&gt;("score")).nulls(.Last)
-</code></pre></div><div class="related"><a href="#docs-select-api">SELECT builder →</a></div></article><article id='docs-relations'><h1>Eager relations</h1><p>Fetch related rows in stages. This plan from the products example loads the authors, the two newest posts for each author, and the author of every post in three statements, whatever the row count. Run make eager from the checkout to execute it on PostgreSQL.</p><h2>Build a plan</h2><p>Register each table with its columns, then name the edges. Each FieldPair maps a parent column to a child column, so a one-to-many edge and its reverse are declared separately. Start with Plan.new and add parent paths before nested paths.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let schema = bf_relations.Schema.new()
+</code></pre></div><h2>Order nullable values</h2><p>Choose a position for nulls to keep PostgreSQL and SQLite in agreement. Without an explicit position, a null cursor value raises Error.NullCursorValue.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let key = bf_select.column&lt;i64&gt;("score").seek_asc().nulls(.Last)
+</code></pre></div><div class="related"><a href="#docs-select-api">SELECT builder →</a></div></article><article id='docs-relations'><h1>Eager relations</h1><p>Fetch related rows in stages. This plan from the products example loads the authors, the two newest posts for each author, and the author of every post in three statements, whatever the row count. Run make eager from the checkout to execute it on PostgreSQL.</p><h2>Build a plan</h2><p>Register the tables, then use has_many to connect authors.id to posts.author_id. The collection takes the child table name and inverse names the reverse relation. Use with_many and with_one for custom collection names or composite keys.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let schema = bf_relations.Schema.new()
     .with_table("authors", ["id", "name"])?
     .with_table("posts", ["id", "author_id"])?
-    .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?
-    .with_one("author", "posts", "authors", [bf_relations.FieldPair.new("author_id", "id")])?
-let latest = bf_relations.Eager.all()
-    .with_order([bf_relations.OrderTerm.desc("id")]).per_parent(2)
+    .has_many(.{
+        parent: "authors", key: "id",
+        child: "posts", foreign_key: "author_id", inverse: "author"
+    })?
+let latest = bf_relations.Eager.descending("id").per_parent(2)
 let plan = bf_relations.Plan.new(schema, "authors")?
-    .with_root(bf_relations.Eager.all().with_order([bf_relations.OrderTerm.asc("id")]))?
+    .with_root(bf_relations.Eager.ascending("id"))?
     .eager(["posts"], latest)?
     .eager(["posts", "author"], bf_relations.Eager.all())?
 </code></pre></div><h2>Avoid N+1</h2><p>Call load once inside a provided sql.Db. A level turns its deduplicated, non-null parent keys into one IN list, and a capped level over several parents becomes a single window query partitioned by the foreign key, so the limit applies independently to each parent. Reading a relation the plan never named fails without issuing SQL, so no query hides behind an accessor. Choose an ordering that ends in a unique tie breaker and index the foreign key and ordering columns.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let run = borm.sql_driver.load(plan)?
@@ -330,63 +320,39 @@ assert author.value("name") == bf_relations.Value.text("Ada")
 ./build/generator generate --group lite \
     --tables features/generate-queries/codegen/fixtures/blog.tables.json \
     --queries features/generate-queries/codegen/fixtures/lite.queries.json --out features/generate-queries/codegen/gen/lite
-</code></pre></div><h2>Use the generated code</h2><p>Each group writes one namespace, borm_codegen.gen with the group name appended. Every query yields a row struct, the statement baked for both dialects, a binder and a decoder. The binder fills a caller-owned buffer and the decoder reads by position.</p><p>The email lookup in examples/generated/main.blood reads the bound value back before handing it to the driver.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let params = borm_codegen.Params.with_capacity(1)
-borm_codegen.gen.lite.bind_by_email(mut params, "o'brien@example.test")
-let result = db.all(borm_codegen.gen.lite.by_email_lite.sql, [bf_sqlite.Value.text(v)])?
-let user = result.one()?
-let row = borm_codegen.Row.new([.I64 { v: user.int(0)? }, .Text { v: user.text(1)? }])
-let record = borm_codegen.gen.lite.decode_by_email(mut row)?
+</code></pre></div><h2>Use the generated code</h2><p>Each group writes one namespace, borm_codegen.gen with the group name appended. Every query yields a row struct, the statement baked for both dialects, a binder and a decoder. The binder fills a caller-owned buffer and the decoder reads by position.</p><p>The example helper in examples/generated/reads.blood passes the email to SQLite as a bound value and decodes exactly one row with the generated decoder.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let record = generated_probe.by_email(mut db, "o'brien@example.test")?
 assert record.id == 42
 </code></pre></div><h2>Verify the output</h2><p>The check mode writes nothing and exits with code 2 if output is stale. Review the generated files alongside the input change. Use the example suite to execute a generated email lookup on PostgreSQL and SQLite.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>make codegen
 ./build/generator explain unknown_column
-</code></pre></div><p>A diagnostic names the file, the query and the offending word, and one broken input stops its group before anything is written. An unqualified column that two tables declare is reported as ambiguous_column.</p><h2>Type limits</h2><p>Generated decimal, UUID, timestamp and JSON fields currently use strings. Use the optional codec package for explicit decoding. The generated lookup and the codec library have distinct row representations.</p><div class="related"><a href="#docs-generator">Generator configuration →</a></div></article><article id='docs-postgres'><h1>PostgreSQL</h1><p>Use bf_postgres for prepared queries on a native connection. Plan repeated SQL once so placeholder scanning and cache hashing do not run per execution.</p><h2>Prepare once</h2><p>plan takes the statement text and the number of binds, and turns a mismatch into a client-side PlanError instead of a wasted round trip. The connection owns the prepared cache. Reuse one statement for additional keys and pass one value for each positional placeholder.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let stmt = bf_postgres.plan(
-    "SELECT title FROM products WHERE id = $1", 1
-)?
+</code></pre></div><p>A diagnostic names the file, the query and the offending word, and one broken input stops its group before anything is written. An unqualified column that two tables declare is reported as ambiguous_column.</p><h2>Type limits</h2><p>Generated decimal, UUID, timestamp and JSON fields currently use strings. Use the optional codec package for explicit decoding. The generated lookup and the codec library have distinct row representations.</p><div class="related"><a href="#docs-generator">Generator configuration →</a></div></article><article id='docs-postgres'><h1>PostgreSQL</h1><p>Use bf_postgres for prepared queries on a native connection. Plan repeated SQL once so placeholder scanning and cache hashing do not run per execution.</p><h2>Prepare once</h2><p>plan takes the statement text and the number of binds, and turns a mismatch into a client-side PlanError instead of a wasted round trip. The connection owns the prepared cache. Reuse one statement for additional keys and pass one value for each positional placeholder.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let stmt = bf_postgres.plan("SELECT title FROM products WHERE id = $1", 1)?
 let result = bf_postgres.query(mut conn, stmt, [pg.Param.text("100")])?
 assert result.rows[0][0] == .Some(std.bytes.of_str("first"))
 </code></pre></div><h2>Choose a server profile</h2><p>Detect the version once per physical connection from the server’s startup parameters. Rebuild the plans after reconnecting. For a proxy that can switch server versions, choose the oldest known profile or .Portable.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let profile = bf_pg_versions.detect(conn)
 let table = bf_mutations.Table { name: "products" }
 let plan = bf_pg_versions.plans(profile, table, "id", "title")?
-let change = bf_postgres.plan(plan.change, 2)?
-let updated = bf_postgres.query(mut conn, change, [
+let updated = bf_postgres.query_sql(mut conn, plan.change, [
     pg.Param.text("100"), pg.Param.text("second")
 ])?
 assert updated.rows[0][1] == .Some(std.bytes.of_str("second"))
 </code></pre></div><h2>PostgreSQL 17, 18 and 19</h2><p>plans returns a merge statement only for a tested major. Version 17 supports MERGE RETURNING, so merge_action reports which branch ran.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>if plan.merge_action is .Some(sql) {
-    let merge = bf_postgres.plan(sql, 2)?
-    let row = bf_postgres.query(mut conn, merge, [
+    let row = bf_postgres.query_sql(mut conn, sql, [
         pg.Param.text("100"), pg.Param.text("third")
     ])?
     assert row.rows[0][0] == .Some(std.bytes.of_str("UPDATE"))
 }
-</code></pre></div><p>Version 18 and later return the previous and current value in one statement with RETURNING old and new. Version 17 and the portable profile lock the prior row in a common table expression and read it during the update. Version 19 adds DO SELECT RETURNING to the insert-or-read path and needs no second lookup. Unknown and prerelease versions take the portable statements with the merge absent.</p><h2>Verify</h2><p>Run make pg-matrix from the checkout. The probe pins an expected major to the running server, executes both merge branches, and checks that a conflict leaves the original value intact. Two cached statements remain after the merge runs twice, so a reused plan adds no further prepare. A concurrent delete can leave the conflict lookup empty, and MERGE can still raise a unique violation on a competing insert, so the caller owns isolation and retry.</p><div class="related"><a href="#docs-pg-driver">PostgreSQL driver →</a><a href="#docs-pg-versions">PostgreSQL versions →</a><a href="#docs-drivers">Choosing an execution path →</a></div></article><article id='docs-sqlite'><h1>SQLite</h1><p>Use the in-process bsqlite engine for a local database. Keep the connection alive until all queries finish and close it on every exit.</p><h2>Open a database</h2><p>This example uses an in-memory database and requires Blood 0.0.26 and the bf_sqlite package. Place the close in defer so failed queries also release the connection. The database disappears when the connection closes, but returned rows own their values.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>provide { std.sys.MemFs } {
-    let db = bf_sqlite.Conn.open_memory()?
-    defer bf_sqlite.Conn.close(move db)
-    db.script("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, done)")?
-    let id = db.insert("INSERT INTO notes (title, done) VALUES (?1, ?2)",
-        [bf_sqlite.Value.text("O'Brien"), bf_sqlite.Value.bool(true)])?
-    assert id == 1
-    let rows = db.all("SELECT id, title, done FROM notes WHERE id = ?1", [bf_sqlite.Value.int(id)])?
-    let row = rows.one()?
-    assert row.int(0)? == 1
-    assert row.text(1)? == "O'Brien"
-    assert row.boolean(2)? == true
+</code></pre></div><p>Version 18 and later return the previous and current value in one statement with RETURNING old and new. Version 17 and the portable profile lock the prior row in a common table expression and read it during the update. Version 19 adds DO SELECT RETURNING to the insert-or-read path and needs no second lookup. Unknown and prerelease versions take the portable statements with the merge absent.</p><h2>Verify</h2><p>Run make pg-matrix from the checkout. The probe pins an expected major to the running server, executes both merge branches, and checks that a conflict leaves the original value intact. Two cached statements remain after the merge runs twice, so a reused plan adds no further prepare. A concurrent delete can leave the conflict lookup empty, and MERGE can still raise a unique violation on a competing insert, so the caller owns isolation and retry.</p><div class="related"><a href="#docs-pg-driver">PostgreSQL driver →</a><a href="#docs-pg-versions">PostgreSQL versions →</a><a href="#docs-drivers">Choosing an execution path →</a></div></article><article id='docs-sqlite'><h1>SQLite</h1><p>Use the in-process bsqlite engine for a local database. Keep the connection alive until all queries finish and close it on every exit.</p><h2>Open a database</h2><p>Use the in-memory provider and the generated notices handle from Borm and Drizzle. The provider closes the database when the block ends.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>provide { std.sys.Host, bf_sqlite_layer.Memory } {
+    sql.Db.exec_script("CREATE TABLE notices (id INTEGER PRIMARY KEY, title TEXT, detail TEXT, published BOOLEAN)")?
+    let notices = product_example.board.notices
+    let saved = notices.insert(.{ id: 1, title: "O'Brien", published: true })?
+    let row = notices.find(saved.id)?
+    assert row.title == "O'Brien" &amp;&amp; row.published
 }
-</code></pre></div><p>Choose insert for a row ID, run for a write, all for a result set, first for an optional row or scalar for the first cell. Calling one() on a result with multiple rows returns Error.Ambiguous.</p><h2>Bind by position</h2><p>Use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with borm.sqlite.params.</p><h2>Check compatibility</h2><p>Run make sqlite-native to execute the in-memory catalog. The native engine and a D1 Worker have different execution models. Use the Worker harness to check D1 behavior.</p><div class="related"><a href="#docs-sqlite-driver">Native SQLite →</a></div></article><article id='docs-d1'><h1>Cloudflare D1</h1><p>Compile the Blood adapter to WebAssembly and run it with the local workerd binding. The JavaScript host submits statements to D1 and returns the response to Blood for decoding.</p><h2>Build a batch</h2><p>Add one statement per prepare call and keep the values in the bind list. A numbered placeholder is addressed by index, so ?N receives binds[N - 1] regardless of the order the placeholders appear in the text.</p><p>Anonymous ?, :name, @name and $$name are refused in preflight, and so is a gap in the numbering, because D1 would answer a gap with NULL rather than an error. The bind list must cover 1 through the highest index exactly.</p><p>Statement.param appends the placeholder for the value it also binds, so the text and the list cannot drift apart, and placeholders(n) writes the list for an IN clause.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let batch = bf_d1.Batch.new()
-let seed = bf_d1.Statement.meta(
-    "INSERT INTO products (id, title, detail) VALUES (?1, ?2, ?3)"
-)
-seed.bind_i64(42)
-seed.bind_text("O'Brien")
-seed.bind_null()
-batch.add(move seed)
-let read = bf_d1.Statement.new(
-    "SELECT title, detail FROM products WHERE id = ?1"
-)
-read.bind_i64(42)
-batch.add(move read)
+</code></pre></div><h2>Bind by position</h2><p>Generated handles bind values automatically. For direct driver calls use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with borm.sqlite.params.</p><h2>Check compatibility</h2><p>Run make sqlite-native to execute the in-memory catalog. The native engine and a D1 Worker have different execution models. Use the Worker harness to check D1 behavior.</p><div class="related"><a href="#docs-sqlite-driver">Native SQLite →</a></div></article><article id='docs-d1'><h1>Cloudflare D1</h1><p>Compile the Blood adapter to WebAssembly and run it with the local workerd binding. The JavaScript host submits statements to D1 and returns the response to Blood for decoding.</p><h2>Build a batch</h2><p>Add one statement per prepare call and keep the values in the bind list. A numbered placeholder is addressed by index, so ?N receives binds[N - 1] regardless of the order the placeholders appear in the text.</p><p>Anonymous ?, :name, @name and $$name are refused in preflight, and so is a gap in the numbering, because D1 would answer a gap with NULL rather than an error. The bind list must cover 1 through the highest index exactly.</p><p>Statement.param appends the placeholder for the value it also binds, so the text and the list cannot drift apart, and placeholders(n) writes the list for an IN clause.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let batch = bf_d1.Batch.new()
+batch.exec("INSERT INTO products (id, title, detail) VALUES (?1, ?2, ?3)",
+    [.Int(42), .Text("O'Brien"), .Null])
+batch.query("SELECT title, detail FROM products WHERE id = ?1", [.Int(42)])
 let plan = bf_d1.preflight(batch)?
-</code></pre></div><p>Mark a write whose rows nobody reads as meta, and ask for column names only when a caller must map by name. Positional rows carry no name strings, so a wide result costs one index entry per cell rather than an allocation.</p><p>An atomic batch is one batch() call inside D1’s implicit transaction and costs exactly one round trip. A failure anywhere in it rolls the whole batch back, which the harness confirms by reading the database again rather than trusting the module.</p><p>Use Batch.independent only when a later failure must not undo earlier writes. This binding’s batch() takes one argument and has no noTransaction mode, so independence costs one await per statement and the harness asserts that cost instead of hiding it.</p><h2>Set the limits</h2><p>Limits.default allows 100 statements per batch, 100 bind indexes per statement, 100,000 rows, 100,000 bytes of SQL text per statement, a one million byte request envelope and one million bytes per Text or Blob bind.</p><p>Preflight runs before the request size is measured, so a breach costs zero host calls and zero round trips. The plan reports the exact envelope length, so the host allocates once.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let hosted = bf_d1.Limits.default()
+</code></pre></div><p>Use exec for changes only and query for positional rows. Positional rows carry no name strings, so a wide result costs one index entry per cell rather than an allocation.</p><p>An atomic batch is one batch() call inside D1’s implicit transaction and costs exactly one round trip. A failure anywhere in it rolls the whole batch back, which the harness confirms by reading the database again rather than trusting the module.</p><p>Use Batch.independent only when a later failure must not undo earlier writes. This binding’s batch() takes one argument and has no noTransaction mode, so independence costs one await per statement and the harness asserts that cost instead of hiding it.</p><h2>Set the limits</h2><p>Limits.default allows 100 statements per batch, 100 bind indexes per statement, 100,000 rows, 100,000 bytes of SQL text per statement, a one million byte request envelope and one million bytes per Text or Blob bind.</p><p>Preflight runs before the request size is measured, so a breach costs zero host calls and zero round trips. The plan reports the exact envelope length, so the host allocates once.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let hosted = bf_d1.Limits.default()
 hosted.max_binds = 99
 batch.with_limits(hosted)
 batch.scan_limit(1000)
@@ -403,24 +369,29 @@ export async function readProduct(env, id) {
   return out.bytes
 }
 </code></pre></div><p>Bind D1 as DB with bundling turned off, as drivers/d1/js/wrangler.json does. bf.sqlRequest carries one statement and one integer bind, so a larger Batch needs an export of your own.</p><p>Hand the returned envelope back to Blood and decode it with bf_d1.decode_response. Read cells by result, row and column with changes, i64, text_eq and is_null, and take the bookmark from the response to continue a session.</p><p>The driver prints PASS or FAIL per check and exits non-zero on any failure. It runs 95 checks and was recorded against workerd 2026-12-23 and Node.js 25.9.0.</p><h2>Measure local execution</h2><p>Run make bench-d1 to measure 200 atomic batches of three inserts over local HTTP after 20 discarded warmups. The reset statements stay outside the timer and the samples go to build/d1-samples.json.</p><p>The recorded local p95 was 16.681 ms for a 55,727 byte module. No remote D1 service was contacted, so hosted latency and hosted limits are outside this measurement.</p><p>The PostgreSQL workload named d1_batch is a five-statement pipeline on the native driver, not a D1 run. Read the two results separately.</p><div class="related"><a href="#docs-worker">D1 binding →</a><a href="#docs-d1-admin">D1 administration →</a></div></article><article id='docs-codecs'><h1>Value codecs</h1><p>Use bf_codecs when you need exact decimal text, strongly typed IDs, UUIDs, timestamps, JSON, arrays or byte payloads.</p><p>Add Dep { name: "bf_codecs" } to the package that reads rows. Blood 0.0.26 provides the decimal library, the pg driver is a test dependency only, and generated queries keep their own row representation.</p><h2>Decode by position</h2><p>Supply the type OID and the wire format the server reported for each column. Positions start at zero. Cell.of_text takes a string, Cell.text and Cell.binary take payload bytes and Cell.nil carries none, in either format.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let r = bf_codecs.Row.new()
-r.push("id", bf_codecs.Cell.of_text(20, "42"))
-r.push("balance", bf_codecs.Cell.of_text(1700, "100.0100"))
-r.push("status", bf_codecs.Cell.of_text(17001, "ready"))
-r.push("note", bf_codecs.Cell.nil(25, .Text))
+r.push_text("id", 20, "42")
+r.push_text("balance", 1700, "100.0100")
+r.push_text("status", 17001, "ready")
+r.push_null("note", 25, .Text)
 assert r.decimal_text(1)? == "100.0100"
 assert r.opt_text(3)?.is_none()
 </code></pre></div><h2>Read a typed column</h2><p>Every reader checks the OID, the format, the index and nullability before it decodes. The plain form refuses SQL NULL and the opt_ form of the same name reports it as None, so a NULL and a missing column stay different answers.</p><p>The OID constants name the numbers you pass to a cell: OID_INT8 is 20, OID_TEXT is 25 and OID_NUMERIC is 1700.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>@derive(Copy)
 priv enum Customer { Example }
-let key = bf_codecs.Row.id&lt;Customer&gt;(r, 0)?
+let key = r.id&lt;Customer&gt;(0)?
 assert key.raw == 42
 assert r.enum_index(2, ["new", "ready"])? == 1
 assert (try r.text(3)).is_err()
-</code></pre></div><p>Tag an identifier with an enum you never build, as above, and Id keeps the cost of an i64 while an order key stops fitting where a customer key is expected. Row.guid reads a uuid primary key the same way.</p><h2>Choose how much to keep</h2><p>Row.decimal holds an exact value up to 39 significant digits and 28 fractional ones and refuses NaN and infinities, which a Decimal has no room for. Use decimal_text when scale or range matters: 1.10 comes back as 1.10.</p><p>Timestamps count microseconds, Naive and Instant from 2000-01-01 and epoch_micros from the Unix epoch. Dates and times are ISO calendar text, and a leap day that did not happen, a BC date or an infinity is refused.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>assert bf_codecs.numeric_text(bf_codecs.bytes_of("1.10"), .Text)? == "1.10"
-assert bf_codecs.read_json(bf_codecs.bytes_of("[0.0100,1e3]"), .Text)?.text()? == "[0.0100,1e3]"
-assert bf_codecs.read_instant(bf_codecs.bytes_of("1970-01-01 01:00:00.123456+01"), .Text)?.epoch_micros() == 123456
-assert (try bf_codecs.read_date(bf_codecs.bytes_of("2023-02-29"), .Text)).is_err()
+</code></pre></div><p>Tag an identifier with an enum you never build, as above, and Id keeps the cost of an i64 while an order key stops fitting where a customer key is expected. Row.guid reads a uuid primary key the same way.</p><h2>Choose how much to keep</h2><p>Row.decimal holds an exact value up to 39 significant digits and 28 fractional ones and refuses NaN and infinities, which a Decimal has no room for. Use decimal_text when scale or range matters: 1.10 comes back as 1.10.</p><p>Timestamps count microseconds, Naive and Instant from 2000-01-01 and epoch_micros from the Unix epoch. Dates and times are ISO calendar text, and a leap day that did not happen, a BC date or an infinity is refused.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let values = bf_codecs.Row.new()
+values.push_text("amount", 1700, "1.10")
+values.push_text("payload", 114, "[0.0100,1e3]")
+values.push_text("created", 1184, "1970-01-01 01:00:00.123456+01")
+values.push_text("day", 1082, "2023-02-29")
+assert values.decimal_text(0)? == "1.10"
+assert values.json(1)?.text()? == "[0.0100,1e3]"
+assert values.instant(2)?.epoch_micros() == 123456
+assert (try values.date(3)).is_err()
 </code></pre></div><p>A JSON number keeps the text the server printed rather than a float. Read timestamptz with instant for the absolute value or with zoned to keep the offset the text carried; binary carries no offset, so a binary row reports zero.</p><p>Row.display takes any OID and gives the text a client would print, which is the way to read inet, money or xml until a codec exists.</p><h2>Walk an array</h2><p>An array decodes to its dimensions and its values in row-major order, so {{1,2},{3,4}} is two dimensions of two and four values, and only the shape says the last one sits at row 2, column 2.</p><p>Each element is Option because a NULL element is a hole. Call i32s, texts or array with the element kind and a reader for anything else.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let a = bf_codecs.Row.new()
-a.push_cell(bf_codecs.Cell.of_text(1007, "{{1,2,3},{4,5,6}}"))
+a.push_text("tags", 1007, "{{1,2,3},{4,5,6}}")
 let tags = a.i32s(0)?
 assert tags.ndim() == 2
 assert tags.dims[1].len == 3
@@ -431,32 +402,20 @@ assert bf_codecs.numeric_text(buf.view_of(), .Binary)? == "1.100"
 assert bf_codecs.Format.wire(.Binary) == 1
 </code></pre></div><h2>Check the codecs</h2><p>The suite decodes what the server send functions wrote and compares the text and the bytes, so a wire layout that drifts fails here rather than in an application. Run it from the checkout root in a disposable cluster. The matrix runs the same tests uncached on PostgreSQL 17, 18 and 19.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>tools/database/with-postgres --tcp tools/verify/postgres native -k bf_codecs
 make pg-matrix
-</code></pre></div><div class="related"><a href="#docs-pg-values">PostgreSQL types →</a></div></article><article id='docs-transactions'><h1>Transactions</h1><p>Commit a sequence of PostgreSQL or SQLite statements together. Supply sql.Db and an InteractiveTx witness naming the dialect behind the connection.</p><h2>Use the transaction handle</h2><p>The callback receives a linear handle. Run every statement through its scope so one repository function works on the connection or inside a transaction. Returning commits, a propagated failure rolls back, and Scope.exec returns the affected row count.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let changed = bf_transactions.transaction(|mut tx| {
-    let q = bf_transactions.Sql.literal(
-        "UPDATE products SET title = "
-    )
-    let _ = q.bind("O'Brien")?
-    q.push(" WHERE id = ")
-    let _ = q.bind(42)?
-    bf_transactions.Scope.exec(tx.scope(), move q)?
+</code></pre></div><div class="related"><a href="#docs-pg-values">PostgreSQL types →</a></div></article><article id='docs-transactions'><h1>Transactions</h1><p>Commit a sequence of PostgreSQL or SQLite statements together. Supply sql.Db and an InteractiveTx witness naming the dialect behind the connection.</p><h2>Use the transaction handle</h2><p>The callback receives a linear handle. Run every statement through its scope so one repository function works on the connection or inside a transaction. Returning commits, a propagated failure rolls back, and exec_sql returns the affected row count.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let changed = bf_transactions.transaction(|mut tx| {
+    tx.scope().exec_sql("UPDATE products SET title = $1 WHERE id = $2",
+        [.Text("O'Brien"), .Int(42)])?
 })?
-</code></pre></div><p>Bind values instead of pushing them into the text. A witness naming another dialect than the scope fails with Error.Unsupported. A batch-only wiring such as D1 declares no witness, so transaction never resolves.</p><h2>Request a begin mode</h2><p>Use transaction_with when the engine defaults are wrong. Options are validated before BEGIN, so a request the dialect cannot express fails instead of opening a transaction that ignores it. Isolation levels are PostgreSQL only and cost one extra SET TRANSACTION statement.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let snapshot = bf_transactions.BeginOptions.serializable_deferrable()
+</code></pre></div><p>Use $1 and $2 on PostgreSQL or ?1 and ?2 on SQLite. The scope checks placeholder order and bind count before execution. A witness naming another dialect than the scope fails with Error.Unsupported. A batch-only wiring such as D1 declares no witness, so transaction never resolves.</p><h2>Request a begin mode</h2><p>Use transaction_with when the engine defaults are wrong. Options are validated before BEGIN, so a request the dialect cannot express fails instead of opening a transaction that ignores it. Isolation levels are PostgreSQL only and cost one extra SET TRANSACTION statement.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let snapshot = bf_transactions.BeginOptions.serializable_deferrable()
 let total = bf_transactions.transaction_with(snapshot, |mut tx| {
-    let q = bf_transactions.Sql.literal(
-        "SELECT count(*) FROM products"
-    )
-    bf_transactions.Scope.scalar&lt;i64&gt;(tx.scope(), move q)?
+    let q = bf_transactions.Sql.literal("SELECT count(*) FROM products")
+    tx.scope().scalar&lt;i64&gt;(move q)?
 })?
 </code></pre></div><p>On SQLite use BeginLock.Immediate or BeginLock.Exclusive to claim the write lock at BEGIN rather than at the first write.</p><h2>Recover with a savepoint</h2><p>Wrap optional nested work in tx.savepoint. A failing body rolls back to the level, releases it and propagates the original error, so rows written before the savepoint survive and the transaction stays usable.</p><p>Catch the failure to carry on. Names are generated and quoted, never caller text, and levels nest through Savepoint.savepoint.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let kept = bf_transactions.transaction(|mut tx| {
-    let draft = bf_transactions.Sql.literal(
-        "INSERT INTO products(id, title) VALUES(42, 'Draft')"
-    )
-    bf_transactions.Scope.run(tx.scope(), move draft)?
-    let retried = tx.savepoint(|mut sp| {
-        let dup = bf_transactions.Sql.literal(
-            "INSERT INTO products(id, title) VALUES(42, 'dup')"
-        )
-        bf_transactions.Scope.run(sp.scope(), move dup)?
+    let insert = "INSERT INTO products(id, title) VALUES ($1, $2)"
+    let _ = tx.scope().exec_sql(insert, [.Int(42), .Text("Draft")])?
+    let retried: i64 = tx.savepoint(|mut sp| {
+        let _ = sp.scope().exec_sql(insert, [.Int(42), .Text("dup")])?
         0
     }) catch {
         sql.Error.UniqueViolation =&gt; 1
@@ -663,6 +622,7 @@ let products = s.table(&quot;products&quot;, [
 <a class="source-link" href="https://github.com/skyvis-my/borm/blob/main/features/define-schema/schema/README.md">View source on GitHub ↗</a></article>
 <article class="reference" id="docs-select-api"><h1>SELECT builder</h1>
 <p>See <a href="https://github.com/skyvis-my/borm/blob/main/examples/products/main.blood">the catalog read</a> for a complete query using <code>bf_select</code> and <code>borm.sql_driver.select_params</code>. The builder keeps the SQL and the ordered bind list separate. Pick <code>.Postgres</code> for numbered dollar placeholders, <code>.Sqlite</code> for numbered question marks or <code>.Mysql</code> for anonymous question marks and backtick-quoted names. MySQL refuses <code>DISTINCT ON</code> and <code>FULL JOIN</code>; an explicit NULL ordering is rewritten there to a leading <code>expr IS [NOT] NULL</code> sort key, because MySQL 8 has no <code>NULLS</code> clause. See the <a href="https://github.com/skyvis-my/borm/blob/main/examples/mysql/main.blood">MySQL example</a>. Run <code>make pg-matrix</code> and <code>make compound</code> at the repository root.</p>
+<p>For keyset pagination, pass <code>[created.seek_asc(), id.seek_asc()]</code> to <code>seek</code> with cursor values in the same order. Use <code>seek_desc()</code> for descending columns.</p>
 <h2 id="docs-select-api--build-a-typed-query">Build a typed query</h2>
 <div class="sample"><div class="cap">blood<button class="copy">Copy</button></div><pre><code>let q = bf_select.builder()
 let key = q.column&lt;i64&gt;(&quot;id&quot;)
@@ -726,7 +686,7 @@ let statement = query.render(.Postgres)?</code></pre></div>
 <p>Numbering follows append order and is assigned at render time, so the same fragment rendered for two dialects yields two strings that each line up with the same ordered <code>binds</code> vector. <code>sql</code>'s own <code>Query.build</code> writes SQLite parameters positionally (<code>?</code>), which is why rendering lives here; see <a href="#docs-expression-api--bridging-to-sqlquery">Expr.to_query</a> for what the bridge does and does not preserve.</p>
 <div class="sample"><div class="cap">blood<button class="copy">Copy</button></div><pre><code>let e: bf_expressions.Expr = bf_expressions.splice([
     bf_expressions.column(&quot;age&quot;)?,
-    bf_expressions.text(&quot; &gt; &quot;),
+    bf_expressions&quot; &gt; &quot;,
     bf_expressions.bind(18i64),
 ])
 let pg: bf_expressions.Built = e.render(bf_expressions.Dialect.Postgres)?   // &quot;age&quot; &gt; $1
@@ -845,6 +805,7 @@ assert pg.binds[0] == sql.int(18i64)</code></pre></div>
 <a class="source-link" href="https://github.com/skyvis-my/borm/blob/main/features/typed-queries/expressions/README.md">View source on GitHub ↗</a></article>
 <article class="reference" id="docs-writes"><h1>Mutation API</h1>
 <p>Start with <a href="https://github.com/skyvis-my/borm/blob/main/features/typed-queries/borm/README.md#write-a-generated-row">generated inserts and patches</a> for application code. Use this lower-level builder for dynamic columns, bulk operations or custom conflicts. It checks column names and values against supplied metadata at build time.</p>
+<p>For a single equality filter use <code>.where_eq("id", .Int(42))</code> on an update. Finish with <code>.build_strict(.Postgres)?</code> to catch an omitted filter. For upserts, <code>borm.schema.on_primary_key</code> takes the schema table and explicit assignments.</p>
 <p>The builder supports insert, update, patch, delete, conflict handling, returning and bulk writes. Standalone Blood <code>0.0.26</code> package, no dependencies, no driver, no runtime service.</p>
 <div class="sample"><div class="cap">sh<button class="copy">Copy</button></div><pre><code>cd mutations
 blood test
@@ -1207,6 +1168,7 @@ blood lint</code></pre></div>
 <a class="source-link" href="https://github.com/skyvis-my/borm/blob/main/features/write-records/mutations/README.md">View source on GitHub ↗</a></article>
 <article class="reference" id="docs-relations-api"><h1>Relation plans</h1>
 <p>Run <code>make eager</code> for a <a href="https://github.com/skyvis-my/borm/blob/main/examples/products/relations/relations.blood">native PostgreSQL example</a> and a <a href="https://github.com/skyvis-my/borm/blob/main/examples/products/relations/ranked.blood">SQLite query check</a>. The example selects authors, the two newest posts for each author and the author of each post. The three stages share the caller's SQL service.</p>
+<p>Use <code>schema.has_many?</code> to register both directions of one foreign key. Use <code>Eager.descending("id").per_parent(2)</code> to load the two newest posts per author.</p>
 <p>For MySQL 8, pass <code>.Mysql</code> to <code>Loader.new</code> or <code>Plan.query_at</code>. Composite keys use row-value comparisons. Bind each anonymous <code>?</code> in the order returned by <code>Query.values()</code>. The native <a href="#docs-mysql">MySQL adapter</a> exposes direct execution. The service-based loader requires a separate <code>sql.Db</code> provider.</p>
 <ol type="1">
 <li>Register the tables and one or many edges with <code>Schema</code>. Each <code>FieldPair</code> maps a parent column to a child column.</li>
@@ -1677,6 +1639,7 @@ let result = bf_pg_versions.get_or_insert(mut conn, plan, [
 <a class="source-link" href="https://github.com/skyvis-my/borm/blob/main/docs/postgres.md">View source on GitHub ↗</a></article>
 <article class="reference" id="docs-pg-values"><h1>PostgreSQL types</h1>
 <p>Add <code>Dep { name: "bf_codecs" }</code> to a workspace package. Blood 0.0.26 provides the decimal library. The pg driver is a test dependency only.</p>
+<p>For text-format inputs use <code>row.push_text("balance", 1700, "1.10")</code>. Use <code>row.push_null("note", 25, .Text)</code> for SQL NULL. Both preserve the column OID for decoding.</p>
 <p>Use a reader directly on the value bytes when the wire format is known, or populate a <code>Row</code> with <code>Cell.text</code>, <code>Cell.binary</code> and <code>Cell.nil</code> using the column OIDs and formats. The positional readers validate the OID, format, column index and nullability. A missing column and SQL NULL have different diagnostics. Optional readers accept NULL. Label lookup for enums requires the caller to supply the allowed labels.</p>
 <div class="sample"><div class="cap">blood<button class="copy">Copy</button></div><pre><code>let row = bf_codecs.Row.new()
 row.push(&quot;balance&quot;, bf_codecs.Cell.of_text(1700, &quot;100.0100&quot;))
@@ -1759,7 +1722,7 @@ let typed = db.stream_as&lt;str, bf_mysql.Bad&gt;(
 <article class="reference" id="docs-sqlite-driver"><h1>Native SQLite</h1>
 <p>Borm uses the pure Blood <code>bsqlite</code> engine for in-process queries. The workspace pins Blood 0.0.26. Run <code>make toolchain</code> to prepare the <a href="https://github.com/skyvis-my/borm/blob/main/drivers/sqlite/engine/README.md">patched engine</a> on a fresh checkout. Then run <code>blood test -k bf_sqlite</code> for the package tests without a database server. Run <code>make native</code> for the full suite, including the <a href="https://github.com/skyvis-my/borm/blob/main/examples/products/sqlite_tests.blood">catalog integration test</a>. Run <code>make sqlite-native</code> to build and execute the <a href="https://github.com/skyvis-my/borm/blob/main/examples/products/local.blood">example</a>.</p>
 <p>The <a href="https://github.com/skyvis-my/borm/blob/main/drivers/sqlite/adapter/params.blood">parameter adapter</a> converts ordered <code>sql.Val</code> values for native SQLite. It rejects driver extensions with <code>sql.Error.Usage</code>. For a local Worker binding, see the <a href="https://github.com/skyvis-my/borm/blob/main/drivers/d1/js/HARNESS.md">D1 harness</a>.</p>
-<p>Use <a href="https://github.com/skyvis-my/borm/blob/main/examples/products/expressions.blood"><code>product_example.expressions.bounded</code></a> for a range lookup on this engine. It orders the endpoints in Blood and binds three values. The upstream SQLite example using <code>BETWEEN MIN(?2, ?3) AND MAX(?4, ?5)</code> returns <code>Unsupported</code> on this build of <code>bsqlite</code>.</p>
+<p>The <a href="https://github.com/skyvis-my/borm/blob/main/examples/products/expressions.blood">product range lookup</a> uses <code>products.id.between(first, last)</code>. Borm orders the endpoints in Blood and binds each once using inclusive comparisons supported by this engine.</p>
 <h2 id="docs-sqlite-driver--the-contract">The contract</h2>
 <p>Every query in this package takes three things: <strong>SQL text, an ordered bind list, and a positional row shape.</strong></p>
 <div class="sample"><div class="cap">blood<button class="copy">Copy</button></div><pre><code>let c = Conn.open_memory()?
@@ -1900,6 +1863,7 @@ assert Row.int(row, 1)? == 4_821</code></pre></div>
 <a class="source-link" href="https://github.com/skyvis-my/borm/blob/main/drivers/sqlite/native/README.md">View source on GitHub ↗</a></article>
 <article class="reference" id="docs-worker"><h1>D1 binding</h1>
 <p>Scope 10 of <code>docs/development/PLAN.md</code>. A Blood 0.0.26 package that compiles to a <code>wasm32-unknown-unknown</code> cdylib and runs <strong>inside a Cloudflare Worker</strong> against the real <code>env.DB</code> D1 binding, plus the minimal JS host that makes that possible.</p>
+<p>Use <code>batch.exec(sql, binds)</code> for changes only and <code>batch.query(sql, binds)</code> for positional rows. Both queue statements until submission. Preflight checks placeholders and limits.</p>
 <div class="sample"><div class="cap">Text<button class="copy">Copy</button></div><pre><code>package.blood      manifest: name bf_d1, workspace toolchain 0.0.26, ffi symbols bf_d1_*
 src/value.blood    D1&#39;s storage classes, and the only type set that crosses the boundary
 src/sql.blood      ?NNN scanner, validation, densification, statement counting
@@ -2808,6 +2772,10 @@ borm studio --query &#39;SELECT 1 AS probe&#39;</code></pre></div>
 <p>For a focused check, use <code>make cli-check</code> for CLI behavior, <code>make catalog</code> for typed queries, or <code>make native</code> for the full Blood suite with disposable PostgreSQL. Plain <code>blood test</code> can omit live database coverage. To filter with a live server, run <code>tools/database/with-postgres --tcp tools/verify/postgres native -k bf_migrate</code>. Use <code>make eager</code> for relation loading, <code>make fixtures</code> for onboarding fixtures and <code>make cli-check</code> for the CLI acceptance flow. These targets prepare the required binaries and disposable databases. Run Blood commands serially in one checkout to avoid superseding another build.</p>
 <p>Install the SQLite command-line client (3.38 or newer) for the reference checks. The negative compiler test prints an expected type error. The PostgreSQL and SQLite reference tests execute checked-in migrations from both Drizzle versions. No Cloudflare credentials are required for those tests.</p>
 <p>Run <code>make bulk-plan</code> to compare a <a href="https://github.com/skyvis-my/borm/blob/main/examples/bulk/main.blood">planned bulk insert</a> with the native PostgreSQL driver on a disposable cluster. The full <code>make check</code> also runs this example.</p>
+<h2 id="docs-checks--documentation-examples">Documentation examples</h2>
+<p>Run <code>make docs-test</code> to reproduce the documentation job on pushes and pull requests. Install Blood 0.0.26, Python 3.10+, PostgreSQL, MySQL 8, SQLite, Node.js, Bun and Pandoc. The job needs network access to fetch packages. It builds a temporary checkout and starts disposable database servers.</p>
+<p>The <a href="https://github.com/skyvis-my/borm/blob/main/tools/verify/docs/check.py">runner</a> scans Markdown and the website guide. It runs both sides of the named columns comparison and checks the rendered examples against their source. It prepares or executes SQL, parses JSON and syntax-checks JavaScript and shell blocks. Only the comparison's shell commands run. Plain text and unlabelled output are skipped.</p>
+<p>The <a href="https://github.com/skyvis-my/borm/blob/main/tools/verify/docs/fixtures.py">fixtures</a> supply missing context for Blood fragments and exercise local examples. Remote D1 administration examples are compiled only. Add a fixture when adding a Blood or SQL example. Unassigned examples, unknown fence languages and skipped Blood tests fail the job.</p>
 <h2 id="docs-checks--connection-recovery">Connection recovery</h2>
 <p>For concurrent reads, see the <a href="#docs-methods--concurrent-pool-sizing">pool sizing sweep</a> and run <code>make pool-sweep</code>.</p>
 <p>Run <code>make chaos</code> to exercise the supported databases in sequence. It uses disposable instances and local workerd. Supply <code>PG17_BIN</code>, <code>PG18_BIN</code>, <code>PG19_BIN</code>, <code>MYSQL_80_BIN</code>, <code>WORKERD</code> and <code>BLOOD_WASM_LD</code> when the binaries are outside the paths used by the existing test runners. A missing engine fails the run.</p>
