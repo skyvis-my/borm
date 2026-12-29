@@ -72,6 +72,7 @@ function benchmarkChart(id, title, filters, series, metric) {
    const line=document.createElement('div');
    line.className='benchmark-bar';
    line.dataset.series=index%3;
+   if(name==='Borm'||(id==='mixed-results'&&selects[0].value==='bf_postgres')) line.classList.add('benchmark-borm');
    const label=document.createElement('span');
    label.textContent=name;
    const track=document.createElement('span');

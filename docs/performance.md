@@ -1,5 +1,10 @@
 # PostgreSQL performance
 
+Prepared Borm queries can reuse rendered SQL and a statement cache key. The
+paired benchmark measures the remaining execution path against raw Blood pg.
+Its results estimate overhead for the tested queries under local conditions.
+A passing case establishes the 1% p95 budget for that case.
+
 ## Prepared PostgreSQL performance
 
 The December 29, 2026 paired run measured 3.6 million reads against raw
