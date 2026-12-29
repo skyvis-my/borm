@@ -1,0 +1,532 @@
+namespace bf_select
+
+/// Deepest a [[Filter]] tree may nest. Resolution recurses over the tree, and a tree assembled from
+/// request data is only bounded if this says so.
+priv const MAX_DEPTH: u64 = 4
+
+/// Most values one `In` may carry for a field that names no bound of its own.
+priv const MAX_LIST: u64 = 16
+
+/// The `LIKE` escape character, spelled by code so no backslash has to survive both Blood's text and
+/// SQL's string literal: `!`, the same mark `market.search` uses.
+priv const MARK: u8 = 33
+priv const ANY: u8 = 37
+priv const ONE: u8 = 95
+
+/// The value domain one allowlisted field carries, and therefore how its text becomes a parameter.
+/// There is no floating-point kind on purpose: a price reaches this layer as integer cents and a
+/// timestamp as text, so the ordering a field takes part in is the ordering of the stored column.
+@derive(Copy, Eq, Show)
+pub enum FieldKind {
+    /// Compared or matched as written.
+    Text
+    /// A signed 64-bit integer written in decimal with at most one leading `-`. `007` and `7` are the
+    /// same value, and `i64.MIN`, the one value with a 19-digit magnitude beyond `i64.MAX`, is allowed.
+    Int
+    /// `true` or `false`, and nothing else, so `1` and `yes` are refusals rather than truths.
+    Bool
+}
+
+/// The field's text as a parameter, or `None` for text this kind cannot mean. Nothing is clamped,
+/// folded or trimmed into a value here: a filter that cannot be read exactly as written is dropped by
+/// the caller rather than aimed at a neighbouring value.
+pub fn FieldKind.decode(kind: FieldKind, text: str) -> Option<Bind> {
+    match kind {
+        .Text => .Some(Bind.Text(text.clone()))
+        .Int => {
+            let value = whole(text) ?? return .None
+            .Some(Bind.I64(value))
+        }
+        .Bool => {
+            if text == "true" { return .Some(Bind.Bool(true)) }
+            if text == "false" { return .Some(Bind.Bool(false)) }
+            .None
+        }
+    }
+}
+
+/// A decimal `i64`, or `None` for any other spelling. The byte walk admits only digits and one leading
+/// `-`, which is what lets [[std.num.parse_i64]] decide the range alone instead of also fending off
+/// `+1`, ` 5`, `1_000`, `0x5` and `1e3`.
+priv fn whole(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    let at: u64 = if text.byte(0) == '-' { 1 } else { 0 }
+    if at == text.len() { return .None }
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < '0' || b > '9' { return .None }
+        at += 1
+    }
+    let value = std.num.parse_i64(text) ?? return .None
+    .Some(value)
+}
+
+/// A predicate shape a caller may ask for. Every one of them is built from typed pieces and bound
+/// parameters below, so an operator reaches SQL from this list only, never from a caller's string.
+@derive(Copy, Eq, Show)
+pub enum FilterOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    /// `IN (…)`: one parameter per value.
+    In
+    /// `IS NULL`, which takes no value.
+    IsNull
+    /// `IS NOT NULL`, which takes no value.
+    NotNull
+    /// `LIKE '%value%'`, with the value's own wildcards escaped.
+    Contains
+    /// `LIKE 'value%'`, with the value's own wildcards escaped.
+    Starts
+}
+
+/// Every operator, in the order a route lists them to a client.
+pub fn FilterOp.all() -> Vec<FilterOp> {
+    let ops: Vec<FilterOp> = [
+        .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .In, .IsNull, .NotNull, .Contains, .Starts
+    ]
+    ops
+}
+
+/// The canonical wire spelling — which is also what [[FilterOp.parse]] accepts, so a name has one form
+/// and a route can echo it back unchanged.
+pub fn FilterOp.text(op: FilterOp) -> str {
+    match op {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+        .In => "in"
+        .IsNull => "null"
+        .NotNull => "not_null"
+        .Contains => "contains"
+        .Starts => "starts"
+    }
+}
+
+/// The operator a caller named, or `None` for anything else. A rejected spelling is a refusal, not a
+/// fall-through to equality.
+pub fn FilterOp.parse(name: str) -> Option<FilterOp> {
+    for op in FilterOp.all() {
+        if op.text() == name { return .Some(op) }
+    }
+    .None
+}
+
+/// How many values the operator reads: none, one, or two standing for `In`, whose actual limit comes
+/// from the field rather than from the operator.
+pub fn FilterOp.count(op: FilterOp) -> u64 {
+    match op {
+        .IsNull | .NotNull => 0
+        .In => 2
+        _ => 1
+    }
+}
+
+/// Whether the operator compares a column with a value. The `IS NULL` tests name a state, and the
+/// pattern tests carry an escaped term, so neither is a comparison and neither inherits one.
+pub fn FilterOp.comparison(op: FilterOp) -> bool {
+    match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true
+        _ => false
+    }
+}
+
+/// The same operator as the predicate layer's allowlist, so one comparison has one spelling, or
+/// `None` for the operators with no counterpart there.
+pub fn FilterOp.compare(op: FilterOp) -> Option<CompareOp> {
+    match op {
+        .Eq => .Some(CompareOp.Eq)
+        .Ne => .Some(CompareOp.Ne)
+        .Lt => .Some(CompareOp.Lt)
+        .Le => .Some(CompareOp.Le)
+        .Gt => .Some(CompareOp.Gt)
+        .Ge => .Some(CompareOp.Ge)
+        _ => .None
+    }
+}
+
+/// One field a caller may name, and what it may be asked to do. The wire name and the column it stands
+/// for are separate, so a route can answer `?f.price` with a `unit_price` column and the caller never
+/// learns, or aims at, a column the route did not publish.
+pub struct Field {
+    /// The name the caller uses.
+    pub name: str
+    /// The column it stands for: a bare name, or a dotted path such as `p.unit_price`. Checked with
+    /// [[is_identifier]] when the allowlist is built, so resolution can hand it straight to
+    /// [[Fragment.ident]].
+    pub column: str
+    pub kind: FieldKind
+    /// The operators this field accepts. Empty means the field exists only to be ordered by.
+    pub ops: Vec<FilterOp> = []
+    /// Whether this field may appear in an ordering.
+    pub sortable: bool = false
+    /// Where `NULL` sorts. Naming a position is what lets the field carry a `NULL` cursor value, and
+    /// the clause rides onto every ordering and seek key that uses it.
+    pub nulls: Option<NullsOrder> = .None
+    /// Most values one `In` on this field may carry.
+    pub list_max: u64 = MAX_LIST
+}
+
+/// Whether this field accepts this operator at all.
+pub fn Field.allows(f: Field, op: FilterOp) -> bool { f.ops.contains(op) }
+
+/// The columns a caller may name: the allowlist both filters and orderings are resolved against.
+pub struct Allowlist {
+    pub fields: Vec<Field> = []
+}
+
+/// Build an allowlist, or `None` if any name is unusable: a column that is not a plain identifier would
+/// fail at render time instead, and a name the caller cannot distinguish from another would silently
+/// resolve to whichever entry came first. Construction is the developer's mistake, so it is refused
+/// whole and early rather than reported per request.
+pub fn Allowlist.new(move fields: Vec<Field>) -> Option<Allowlist> {
+    let taken: Vec<str> = []
+    for f in fields {
+        if !is_identifier(f.name) || !is_identifier(f.column) { return .None }
+        if f.list_max < 1 || f.list_max > MAX_LIST { return .None }
+        if taken.contains(f.name) { return .None }
+        taken.push(f.name.clone())
+    }
+    .Some(Allowlist { fields })
+}
+
+/// The field a name stands for, or `None` for a name this allowlist never published.
+pub fn Allowlist.field(a: Allowlist, name: str) -> Option<Field> {
+    for f in a.fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// A filter a caller asked for, still as text: the field name, the operator, and the raw values. This
+/// is what a route's parsed query becomes, so no caller-written SQL and no decoded value reaches
+/// [[resolve]].
+pub struct Condition {
+    pub field: str
+    pub op: FilterOp
+    pub values: Vec<str> = []
+}
+
+/// `field = value`.
+pub fn Condition.eq(name: str, value: str) -> Condition {
+    Condition { field: name.clone(), op: .Eq, values: [value.clone()] }
+}
+
+/// A condition with the operator and value list a caller supplied.
+pub fn Condition.of(name: str, op: FilterOp, move values: Vec<str>) -> Condition {
+    Condition { field: name.clone(), op, values }
+}
+
+/// A composed filter: allowlisted field conditions, ANDed, ORed and negated as a tree. Composition is
+/// the caller's, so a route can widen one clause with an access rule it did not put in the allowlist —
+/// and every leaf still has to be a field and operator this allowlist published.
+pub enum Filter {
+    /// One allowlisted condition.
+    Term(Condition)
+    /// Every part must hold. No parts leaves no condition at all.
+    All(Vec<Filter>)
+    /// At least one part must hold. No parts matches nothing.
+    Any(Vec<Filter>)
+    /// None of the parts may hold. No parts leaves no condition at all, which is what an absent
+    /// exclusion should leave behind.
+    Not(Vec<Filter>)
+}
+
+/// One field condition.
+pub fn Filter.term(move c: Condition) -> Filter {
+    .Term(c)
+}
+
+/// `field = value` for a field the allowlist opens to equality.
+pub fn Filter.equals(name: str, value: str) -> Filter {
+    .Term(Condition.eq(name, value))
+}
+
+/// Every part must hold.
+pub fn Filter.all(move parts: Vec<Filter>) -> Filter {
+    .All(parts)
+}
+
+/// At least one part must hold.
+pub fn Filter.any(move parts: Vec<Filter>) -> Filter {
+    .Any(parts)
+}
+
+/// None of the parts may hold.
+pub fn Filter.not(move parts: Vec<Filter>) -> Filter {
+    .Not(parts)
+}
+
+/// Why a request was refused. The detail exists for a route that answers `400` with a reason; a
+/// read layer that only refuses does not have to carry it out.
+@derive(Eq, Show)
+pub enum ResolveError {
+    /// The name is not in the allowlist.
+    UnknownField { name: str }
+    /// The field is allowlisted but this operator is not, including a field that exists only to be
+    /// ordered by.
+    DeniedOp { field: str, op: FilterOp }
+    /// The operator takes no value and the caller supplied one.
+    UnexpectedValue { field: str }
+    /// The operator needs a value and the caller supplied none, or more than one.
+    MissingValue { field: str }
+    /// A value this field's kind cannot mean.
+    BadValue { field: str }
+    /// An `In` longer than the field allows.
+    ListTooLong { field: str, given: u64, max: u64 }
+    /// A tree nested past [[MAX_DEPTH]].
+    TooDeep { depth: u64 }
+    /// A group with no parts inside a composition that has to hold: [[Filter.any]], or the parts a
+    /// [[Filter.not]] excludes. Refused rather than rendered as a condition that matches everything,
+    /// or nothing, by accident.
+    EmptyGroup
+    /// The field may not appear in an ordering.
+    NotSortable { field: str }
+}
+
+/// The filter as one predicate.
+pub fn resolve(a: Allowlist, f: Filter) -> Fragment fails { ResolveError } {
+    step(a, f, 0)?
+}
+
+/// Every condition must hold. No conditions leaves no condition at all.
+pub fn resolve_all(a: Allowlist, move parts: Vec<Condition>) -> Fragment fails { ResolveError } {
+    let grouped: Vec<Filter> = []
+    for c in parts {
+        grouped.push(Filter.term(c.clone()))
+    }
+    resolve(a, .All(grouped))?
+}
+
+/// At least one condition must hold. None at all matches nothing, so it is refused.
+pub fn resolve_any(a: Allowlist, move parts: Vec<Condition>) -> Fragment fails { ResolveError } {
+    let grouped: Vec<Filter> = []
+    for c in parts {
+        grouped.push(Filter.term(c.clone()))
+    }
+    resolve(a, .Any(grouped))?
+}
+
+priv fn step(a: Allowlist, f: Filter, depth: u64) -> Fragment fails { ResolveError } {
+    if depth >= MAX_DEPTH {
+        if f is .Term(condition) { return leaf(a, condition)? }
+        fail ResolveError.TooDeep { depth }
+    }
+    match f {
+        .Term(condition) => leaf(a, condition)?
+        .All(parts) => {
+            let kept: Vec<Fragment> = []
+            for part in parts {
+                let clause = step(a, part, depth + 1)?
+                if !clause.is_empty() { kept.push(clause) }
+            }
+            all_of(kept)
+        }
+        .Any(parts) => {
+            let kept: Vec<Fragment> = []
+            for part in parts {
+                let clause = step(a, part, depth + 1)?
+                if clause.is_empty() { fail ResolveError.EmptyGroup }
+                kept.push(clause)
+            }
+            if kept.is_empty() { fail ResolveError.EmptyGroup }
+            any_of(kept)
+        }
+        .Not(parts) => {
+            if parts.is_empty() { return Fragment {} }
+            let kept: Vec<Fragment> = []
+            for part in parts {
+                let clause = step(a, part, depth + 1)?
+                if !clause.is_empty() { kept.push(clause) }
+            }
+            if parts.len() != kept.len() { fail ResolveError.EmptyGroup }
+            negate(any_of(kept))
+        }
+    }
+}
+
+priv fn leaf(a: Allowlist, c: Condition) -> Fragment fails { ResolveError } {
+    let field = a.field(c.field) ?? fail ResolveError.UnknownField { name: c.field.clone() }
+    if !field.allows(c.op) { fail ResolveError.DeniedOp { field: c.field.clone(), op: c.op } }
+    let expr = Fragment.ident(field.column)
+    let many = c.values.len() > 1
+    if c.op is .IsNull || c.op is .NotNull {
+        if !c.values.is_empty() { fail ResolveError.UnexpectedValue { field: c.field.clone() } }
+        return if c.op is .IsNull { is_null_expr(expr) } else { is_not_null_expr(expr) }
+    }
+    if c.values.is_empty() || (c.op.count() == 1 && many) {
+        fail ResolveError.MissingValue { field: c.field.clone() }
+    }
+    if c.op is .In {
+        if c.values.len() > field.list_max {
+            fail ResolveError.ListTooLong {
+                field: c.field.clone(), given: c.values.len(), max: field.list_max
+            }
+        }
+        return in_values_expr(expr, binds(field, c.values.clone())?)
+    }
+    if c.op is .Contains || c.op is .Starts { return like(expr, field, c)? }
+    let op = FilterOp.compare(c.op) ?? fail ResolveError.DeniedOp { field: c.field.clone(), op: c.op }
+    let value = first(field, c.values) ?? fail ResolveError.MissingValue { field: c.field.clone() }
+    compare_expr(expr, op, decode(field, value)?)
+}
+
+/// The value list as parameters. The list is refused before any value is read, so a caller who sends a
+/// thousand states is told the bound rather than paying for a thousand rejections.
+priv fn binds(field: Field, move values: Vec<str>) -> Vec<Bind> fails { ResolveError } {
+    let out: Vec<Bind> = []
+    for text in values {
+        out.push(decode(field, text)?)
+    }
+    out
+}
+
+priv fn first(field: Field, values: Vec<str>) -> Option<str> {
+    if values.is_empty() { return .None }
+    .Some(values[0].clone())
+}
+
+/// A value as its field's kind, or a refusal naming the field and not the value: a rejected filter term
+/// is somebody else's data.
+priv fn decode(field: Field, text: str) -> Bind fails { ResolveError } {
+    FieldKind.decode(field.kind, text) ?? fail ResolveError.BadValue { field: field.name.clone() }
+}
+
+/// The pattern test for one value: the term escaped, wrapped, and bound as a parameter beside the
+/// `LIKE … ESCAPE` clause that reads it.
+priv fn like(move expr: Fragment, field: Field, c: Condition) -> Fragment fails { ResolveError } {
+    let text = first(field, c.values) ?? fail ResolveError.MissingValue { field: field.name.clone() }
+    let _ = decode(field, text)?
+    let pattern = match field.kind {
+        .Text => wrapped(c.op, text)
+        _ => fail ResolveError.DeniedOp { field: field.name.clone(), op: c.op }
+    }
+    if c.op is .Contains {
+        return Fragment.sql("LOWER(").append(expr).append(Fragment.sql(") LIKE LOWER("))
+            .append(Fragment.param(.Text(pattern))).append(Fragment.sql(") ESCAPE '!'"))
+    }
+    expr.append(Fragment.sql(" LIKE "))
+        .append(Fragment.param(.Text(pattern)))
+        .append(Fragment.sql(" ESCAPE '!'"))
+}
+
+/// The bound term: wrapped for "contains", suffixed for "starts", with every wildcard and the mark
+/// itself preceded by the mark, so a term of `100%` is matched as `100%`.
+priv fn wrapped(op: FilterOp, term: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(term.len() + 4)
+    if op is .Contains { out.push_byte(ANY) }
+    for at in 0..term.len() {
+        let b = term.byte(at)
+        if b == ANY || b == ONE || b == MARK { out.push_byte(MARK) }
+        out.push_byte(b)
+    }
+    out.push_byte(ANY)
+    out.into_str_lossy()
+}
+
+/// `expr IS NULL` for an expression rather than a projected value.
+priv fn is_null_expr(move expr: Fragment) -> Fragment {
+    expr.append(Fragment.sql(" IS NULL"))
+}
+
+/// `expr IS NOT NULL` for an expression rather than a projected value.
+priv fn is_not_null_expr(move expr: Fragment) -> Fragment {
+    expr.append(Fragment.sql(" IS NOT NULL"))
+}
+
+/// `expr IN (…)` for an expression rather than a projected value, keeping the predicate layer's rule
+/// that an empty list matches nothing rather than vanishing.
+priv fn in_values_expr(move expr: Fragment, values: Vec<Bind>) -> Fragment {
+    if values.is_empty() { return Fragment.sql("1 = 0") }
+    let parts: Vec<Fragment> = []
+    for b in values {
+        parts.push(Fragment.param(b.clone()))
+    }
+    expr.append(Fragment.sql(" IN (")).append(join_fragments(", ", parts)).append(Fragment.sql(")"))
+}
+
+/// `expr op $n` for an expression rather than a projected value.
+priv fn compare_expr(move expr: Fragment, op: CompareOp, move value: Bind) -> Fragment {
+    expr.append(Fragment.sql(" ${op.text()} ")).append(Fragment.param(value))
+}
+
+/// One ordering request: an allowlisted field and the direction it sorts in.
+pub struct SortKey {
+    pub field: str
+    pub dir: OrderDir = .Asc
+}
+
+/// Ascending.
+pub fn SortKey.asc(name: str) -> SortKey {
+    SortKey { field: name.clone() }
+}
+
+/// Descending.
+pub fn SortKey.desc(name: str) -> SortKey {
+    SortKey { field: name.clone(), dir: .Desc }
+}
+
+/// The ordering a caller asked for, with every field checked against the allowlist first. A name that is
+/// absent, or present but not orderable, fails: an ordering that silently disappears leaves the database's
+/// own row order, which is not an order a page can be taken from.
+pub fn resolve_order(a: Allowlist, move keys: Vec<SortKey>) -> Vec<Order> fails { ResolveError } {
+    let ordered: Vec<Order> = []
+    for k in keys {
+        ordered.push(order_of(a, k)?)
+    }
+    ordered
+}
+
+/// One ordering entry.
+pub fn order_of(a: Allowlist, k: SortKey) -> Order fails { ResolveError } {
+    let field = required(a, k)?
+    Order { expr: Fragment.ident(field.column), dir: k.dir, nulls: field.nulls }
+}
+
+/// The same keys as keyset seek keys, so an allowlisted ordering is also a paginable one.
+pub fn resolve_seek(a: Allowlist, move keys: Vec<SortKey>) -> Vec<SeekKey> fails { ResolveError } {
+    let walked: Vec<SeekKey> = []
+    for k in keys {
+        walked.push(seek_of(a, k)?)
+    }
+    walked
+}
+
+/// One key as a seek key.
+pub fn seek_of(a: Allowlist, k: SortKey) -> SeekKey fails { ResolveError } {
+    let field = required(a, k)?
+    SeekKey { expr: Fragment.ident(field.column), dir: k.dir, nulls: field.nulls }
+}
+
+/// `keys`, with `tie` — the field this table's uniqueness lives in — appended unless the caller already
+/// ordered by it. A caller who asks for `price` descending still gets a stable page, and one who already
+/// spelled out `price, id` is not sent `id` twice.
+pub fn with_tie(keys: Vec<SortKey>, tie: SortKey) -> Vec<SortKey> {
+    for k in keys {
+        if k.field == tie.field { return keys.clone() }
+    }
+    let out = keys.clone()
+    out.push(tie.clone())
+    out
+}
+
+priv fn required(a: Allowlist, k: SortKey) -> Field fails { ResolveError } {
+    let field = a.field(k.field) ?? fail ResolveError.UnknownField { name: k.field.clone() }
+    if !field.sortable { fail ResolveError.NotSortable { field: k.field.clone() } }
+    field
+}
+
+pub fn Select.filtered_by<Row>(move s: Select<Row>, a: Allowlist, f: Filter) -> Select<Row> fails { ResolveError } {
+    s.r#where(resolve(a, f)?)
+}
+
+pub fn Select.ordered_by<Row>(move s: Select<Row>, a: Allowlist, move keys: Vec<SortKey>) -> Select<Row> fails { ResolveError } {
+    for order in resolve_order(a, keys)? { s.query.order_by.push(order.clone()) }
+    s
+}

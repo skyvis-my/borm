@@ -1,0 +1,273 @@
+namespace bf_select
+
+test "a comparison resolves to one bind and no caller text" {
+    let a = allowed()
+    let s = resolve(a, Filter.equals("state", "new")).render(.Postgres)?
+    assert s.sql == r#""status" = $1"#
+    assert s.binds == [Bind.Text("new")]
+    assert resolve(a, Filter.equals("state", "new")).render(.Sqlite)?.sql == r#""status" = ?1"#
+}
+
+test "a wire name is not a column name" {
+    let a = allowed()
+    let clause = resolve(a, Filter.all([
+        Filter.equals("state", "new"),
+        Filter.term(Condition.of("price", .Ge, ["100"]))
+    ]))?
+    let s = clause.render(.Postgres)?
+    assert s.sql == r#"("status" = $1) AND ("unit_price" >= $2)"#
+    assert s.binds == [Bind.Text("new"), Bind.I64(100)]
+}
+
+test "every operator has one spelling in each direction" {
+    for op in FilterOp.all() {
+        let named = FilterOp.parse(op.text()).get()?
+        assert named == op
+        assert op.text() == named.text()
+    }
+    assert FilterOp.parse("EQ").is_none()
+    assert FilterOp.parse("eq ").is_none()
+    assert FilterOp.parse("").is_none()
+    assert FilterOp.Eq.compare() == .Some(CompareOp.Eq)
+    assert FilterOp.Ge.compare() == .Some(CompareOp.Ge)
+    assert FilterOp.Contains.compare().is_none()
+    assert FilterOp.IsNull.count() == 0
+    assert FilterOp.In.count() == 2
+    assert FilterOp.Eq.count() == 1
+    assert FilterOp.Eq.comparison() && !FilterOp.Contains.comparison()
+}
+
+test "the null tests carry no value and refuse one" {
+    let a = allowed()
+    let s = resolve(a, Filter.term(Condition.of("note", .IsNull, []))).render(.Postgres)?
+    assert s.sql == r#""note" IS NULL"#
+    assert s.binds.is_empty()
+    let b = resolve(a, Filter.term(Condition.of("note", .NotNull, []))).render(.Postgres)?
+    assert b.sql == r#""note" IS NOT NULL"#
+    let stray = try resolve(a, Filter.term(Condition.of("note", .IsNull, ["x"])))
+    assert stray.err() == .Some(ResolveError.UnexpectedValue { field: "note" })
+    let missing = try resolve(a, Filter.term(Condition.of("state", .Eq, [])))
+    assert missing.err() == .Some(ResolveError.MissingValue { field: "state" })
+}
+
+test "a value list becomes one parameter per value, inside its bound" {
+    let a = allowed()
+    let s = resolve(a, Filter.term(Condition.of("state", .In, ["new", "open", "new"])))
+        .render(.Postgres)?
+    assert s.sql == r#""status" IN ($1, $2, $3)"#
+    assert s.binds == [Bind.Text("new"), Bind.Text("open"), Bind.Text("new")]
+    let narrow = Allowlist.new([
+        Field { name: "state", column: "status", kind: .Text, ops: [.In], list_max: 2 }
+    ]).get()?
+    let past = try resolve(narrow, Filter.term(Condition.of("state", .In, ["a", "b", "c"])))
+    assert past.err() == .Some(ResolveError.ListTooLong { field: "state", given: 3, max: 2 })
+    let exact = resolve(narrow, Filter.term(Condition.of("state", .In, ["a", "b"]))).render(.Sqlite)?
+    assert exact.sql == r#""status" IN (?1, ?2)"#
+}
+
+test "a pattern term is escaped, bound, and never read as wildcards" {
+    let a = allowed()
+    let s = resolve(a, Filter.term(Condition.of("title", .Contains, ["100%_!"])))
+        .render(.Postgres)?
+    assert s.sql == r#"LOWER("title") LIKE LOWER($1) ESCAPE '!'"#
+    assert s.binds == [Bind.Text("%100!%!_!!%")]
+    let head = resolve(a, Filter.term(Condition.of("title", .Starts, ["hot tea"])))
+        .render(.Postgres)?
+    assert head.sql == r#""title" LIKE $1 ESCAPE '!'"#
+    assert head.binds == [Bind.Text("hot tea%")]
+    let wide = resolve(a, Filter.term(Condition.of("title", .Contains, ["%商品"])))
+        .render(.Sqlite)?
+    assert wide.sql.contains("LIKE LOWER(")
+    assert wide.binds == [Bind.Text("%!%商品%")]
+}
+
+test "only the kinds a field declares can be compared" {
+    let a = allowed()
+    let text = resolve(a, Filter.term(Condition.of("title", .Gt, ["zz"]))).render(.Postgres)?
+    assert text.sql == r#""title" > $1"#
+    let bad = try resolve(a, Filter.term(Condition.of("price", .Ge, ["1.5"])))
+    assert bad.err() == .Some(ResolveError.BadValue { field: "price" })
+    let words = try resolve(a, Filter.term(Condition.of("price", .Ge, ["ten"])))
+    assert words.err() == .Some(ResolveError.BadValue { field: "price" })
+    let pattern = try resolve(a, Filter.term(Condition.of("price", .Contains, ["10"])))
+    assert pattern.err() == .Some(ResolveError.DeniedOp { field: "price", op: .Contains })
+}
+
+test "integers are decimal, bounded, and signed by a leading dash alone" {
+    assert FieldKind.decode(.Int, "0") == .Some(Bind.I64(0))
+    assert FieldKind.decode(.Int, "-0") == .Some(Bind.I64(0))
+    assert FieldKind.decode(.Int, "007") == .Some(Bind.I64(7))
+    assert FieldKind.decode(.Int, "-9223372036854775808") == .Some(Bind.I64(std.i64.MIN))
+    assert FieldKind.decode(.Int, "9223372036854775807") == .Some(Bind.I64(std.i64.MAX))
+    assert FieldKind.decode(.Int, "9223372036854775808").is_none()
+    assert FieldKind.decode(.Int, "-9223372036854775809").is_none()
+    for text in ["", "-", "+1", " 1", "1 ", "1.0", "1e3", "0x5", "1_000", "--1", "99999999999999999999"] {
+        assert FieldKind.decode(.Int, text).is_none()
+    }
+    assert FieldKind.decode(.Bool, "true") == .Some(Bind.Bool(true))
+    assert FieldKind.decode(.Bool, "false") == .Some(Bind.Bool(false))
+    for text in ["True", "TRUE", "1", "0", "yes", "", " true"] {
+        assert FieldKind.decode(.Bool, text).is_none()
+    }
+    assert FieldKind.decode(.Text, "  ") == .Some(Bind.Text("  "))
+}
+
+test "an allowlisted group keeps its shape" {
+    let a = allowed()
+    let clause = Filter.all([
+        Filter.equals("state", "new"),
+        Filter.any([Filter.equals("title", "tea"), Filter.term(Condition.of("note", .IsNull, []))])
+    ])
+    let s = resolve(a, clause).render(.Postgres)?
+    assert s.sql == r#"("status" = $1) AND (("title" = $2) OR ("note" IS NULL))"#
+    assert s.binds.len() == 2
+    let absent = resolve(a, Filter.all([])).render(.Postgres)?
+    assert absent.sql == ""
+    assert absent.binds.is_empty()
+}
+
+test "an exclusion drops the alternatives it names" {
+    let a = allowed()
+    let s = resolve(a, Filter.not([Filter.equals("state", "new"), Filter.equals("state", "open")]))
+        .render(.Postgres)?
+    assert s.sql == r#"NOT (("status" = $1) OR ("status" = $2))"#
+    assert s.binds == [Bind.Text("new"), Bind.Text("open")]
+    let alone = resolve(a, Filter.not([Filter.equals("state", "new")])).render(.Postgres)?
+    assert alone.sql == r#"NOT ("status" = $1)"#
+    let nothing = resolve(a, Filter.not([])).render(.Postgres)?
+    assert nothing.sql == ""
+    let emptied = try resolve(a, Filter.not([Filter.all([])]))
+    assert emptied.err() == .Some(ResolveError.EmptyGroup)
+}
+
+test "a group that must hold cannot be left empty" {
+    let a = allowed()
+    let any = try resolve(a, Filter.any([]))
+    assert any.err() == .Some(ResolveError.EmptyGroup)
+    let mixed = try resolve(a, Filter.any([Filter.all([]),Filter.equals("state","ok")]))
+    assert mixed.err() == .Some(ResolveError.EmptyGroup)
+    let deep = try resolve(a, nest(MAX_DEPTH + 1))
+    assert deep.err() == .Some(ResolveError.TooDeep { depth: MAX_DEPTH })
+    let exact = resolve(a, nest(MAX_DEPTH)).render(.Postgres)?
+    assert exact.sql == r#""status" = $1"#
+}
+
+/// `n` nested single-part groups around one condition.
+priv fn nest(n: u64) -> Filter {
+    let out = Filter.equals("state", "new")
+    for _ in 0..n {
+        out = Filter.all([out])
+    }
+    out
+}
+
+test "a leaf outside the allowlist is refused, not dropped" {
+    let a = allowed()
+    let gone = try resolve(a, Filter.equals("password_hash", "x"))
+    assert gone.err() == .Some(ResolveError.UnknownField { name: "password_hash" })
+    let denied = try resolve(a, Filter.term(Condition.of("state", .Contains, ["x"])))
+    assert denied.err() == .Some(ResolveError.DeniedOp { field: "state", op: .Contains })
+    let quiet = try resolve(a, Filter.term(Condition.of("note", .Gt, ["x"])))
+    assert quiet.err() == .Some(ResolveError.DeniedOp { field: "note", op: .Gt })
+    let nested = try resolve(a, Filter.any([Filter.equals("state", "new"), Filter.equals("x", "y")]))
+    assert nested.err() == .Some(ResolveError.UnknownField { name: "x" })
+}
+
+test "a name that cannot be quoted cannot enter an allowlist" {
+    assert Allowlist.new([Field { name: "id", column: r#"users" --"#, kind: .Int }]).is_none()
+    assert Allowlist.new([Field { name: "a b", column: "ab", kind: .Int }]).is_none()
+    assert Allowlist.new([
+        Field { name: "id", column: "id", kind: .Int },
+        Field { name: "id", column: "other", kind: .Int }
+    ]).is_none()
+    assert Allowlist.new([Field { name: "id", column: "id", kind: .Int, list_max: 0 }]).is_none()
+    let dotted = Allowlist.new([Field { name: "price", column: "p.unit_price", kind: .Int, ops: [.Eq] }])
+    let s = resolve(dotted ?? return, Filter.equals("price", "5")).render(.Postgres)?
+    assert s.sql == r#""p"."unit_price" = $1"#
+}
+
+test "a filter joins a caller's own predicate with and" {
+    let a = allowed()
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("products")
+        .r#where(compare(column<i64>("tenant"), .Eq, Bind.I64(4)))
+        .filtered_by(a, Filter.equals("state", "new"))?
+        .limit(2)
+        .render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "id" FROM "products" WHERE ("tenant" = $1) AND ("status" = $2) LIMIT 2"#
+    assert s.binds == [Bind.I64(4), Bind.Text("new")]
+}
+
+test "a denied filter leaves the query untouched" {
+    let a = allowed()
+    let s = Select.new(row1(column<i64>("id"))).from_table("products")
+    let failed = try s.clone().filtered_by(a, Filter.equals("stock", "1"))
+    assert failed.err() == .Some(ResolveError.UnknownField { name: "stock" })
+    let out = s.render(.Postgres)?
+    assert out.sql == r#"SELECT "id" FROM "products""#
+    assert out.binds.is_empty()
+}
+
+test "an ordering is allowlisted field by field" {
+    let a = allowed()
+    let ordered = resolve_order(a, [SortKey.desc("price"), SortKey.asc("state")])?
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("products")
+        .ordered_by(a, [SortKey.asc("state"), SortKey.desc("price")])?
+        .render(.Postgres)?
+    assert s.sql == r#"SELECT "id" FROM "products" ORDER BY "status" ASC, "unit_price" DESC"#
+    assert ordered.len() == 2
+    let quiet = try Select.new(row1(column<i64>("id"))).from_table("products").ordered_by(
+        a, [SortKey.asc("stock")]
+    )
+    assert quiet.err() == .Some(ResolveError.UnknownField { name: "stock" })
+    let listed = try resolve_order(a, [SortKey.asc("title")])
+    assert listed.err() == .Some(ResolveError.NotSortable { field: "title" })
+}
+
+test "an ordering carries where null sorts into the clause and the seek keys" {
+    let a = Allowlist.new([
+        Field { name: "note", column: "note", kind: .Text, nulls: .Some(.Last), sortable: true }
+    ]).get()?
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .ordered_by(a, [SortKey.asc("note")])?
+        .render(.Postgres)?
+    assert s.sql == r#"SELECT "id" FROM "t" ORDER BY "note" ASC NULLS LAST"#
+    let page = Select.new(row1(column<i64>("id")))
+        .from_table("t")
+        .seek(resolve_seek(a, [SortKey.asc("note")])?, [Bind.Null], 10)?
+        .render(.Postgres)?
+    assert page.sql == r#"SELECT "id" FROM "t" WHERE 1 = 0 ORDER BY "note" ASC NULLS LAST LIMIT 10"#
+}
+
+test "a seek over an allowlisted ordering ends on the unique key" {
+    let a = allowed()
+    let keys = with_tie([SortKey.desc("price")], SortKey.asc("id"))
+    let s = Select.new(row1(column<i64>("id")))
+        .from_table("products")
+        .seek(resolve_seek(a, keys)?, [Bind.I64(900), Bind.I64(7)], 10)?
+        .render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "id" FROM "products" WHERE ("unit_price" < $1) OR (("unit_price" = $2) AND ("id" > $3)) ORDER BY "unit_price" DESC, "id" ASC LIMIT 10"#
+    assert s.binds == [Bind.I64(900), Bind.I64(900), Bind.I64(7)]
+    let spelled = with_tie([SortKey.desc("price"), SortKey.asc("id")], SortKey.asc("id"))
+    assert spelled.len() == 2
+    let none = with_tie([], SortKey.asc("id"))
+    assert none.len() == 1 && none[0].field == "id"
+}
+
+/// The catalog these tests resolve against: a renamed column, an order-only field, a field with one
+/// operator, and a field that sorts `NULL` last.
+priv fn allowed() -> Allowlist {
+    let fields: Vec<Field> = [
+        Field { name: "state", column: "status", kind: .Text, ops: [.Eq, .Ne, .In, .IsNull, .NotNull], sortable: true },
+        Field { name: "price", column: "unit_price", kind: .Int, ops: [.Eq, .Gt, .Ge, .Lt, .Le], sortable: true },
+        Field { name: "title", column: "title", kind: .Text, ops: [.Eq, .Gt, .Contains, .Starts] },
+        Field { name: "note", column: "note", kind: .Text, ops: [.IsNull, .NotNull] },
+        Field { name: "active", column: "is_active", kind: .Bool, ops: [.Eq], sortable: true },
+        Field { name: "id", column: "id", kind: .Int, sortable: true }
+    ]
+    Allowlist { fields }
+}

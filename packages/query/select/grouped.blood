@@ -1,0 +1,267 @@
+namespace bf_select
+
+/// Grouping columns of a grouped aggregate query, in select-list order. `Row` is the grouping tuple:
+/// one column gives its own type, two or three give a tuple, like `row1` … `row3`.
+///
+/// A grouping is written once and used twice — the select list and `GROUP BY` are both built from it,
+/// so neither clause can name a column the other dropped. A key expression that carries a bind is
+/// therefore written twice and takes two placeholders: group on columns and parameter-free
+/// expressions.
+pub struct Grouping<Row> {
+    pub slots: Vec<Slot> = []
+}
+
+/// Group on one column.
+pub fn grouping1<A>(a: Projection<A>) -> Grouping<A> {
+    Grouping<A> { slots: [a.slot.clone()] }
+}
+
+/// Group on two columns.
+pub fn grouping2<A, B>(a: Projection<A>, b: Projection<B>) -> Grouping<(A, B)> {
+    Grouping<(A, B)> { slots: [a.slot.clone(), b.slot.clone()] }
+}
+
+/// Group on three columns.
+pub fn grouping3<A, B, C>(
+    a: Projection<A>,
+    b: Projection<B>,
+    c: Projection<C>
+) -> Grouping<(A, B, C)> {
+    Grouping<(A, B, C)> { slots: [a.slot.clone(), b.slot.clone(), c.slot.clone()] }
+}
+
+/// A `COUNT` or a `SUM` for a grouped select list. Only the helpers below build one, and only
+/// `Grouped.append` places it, so a grouped query cannot project a column its `GROUP BY` leaves out:
+/// a bare column reaches a select list through `Select.project`, not through a grouped query.
+///
+/// `T` is the type the caller decodes. A helper whose expression can answer `NULL` carries
+/// `Option<T>` and reports the slot as nullable, so an empty group cannot be read as a number by
+/// accident; `count_all` and `sum_zero` carry `T`.
+pub struct Aggregate<T> {
+    pub slot: Slot
+}
+
+/// `COUNT(*)`: rows per group. A grouped query only answers for a group that has rows, and a grand
+/// total answers zero, so this is never `NULL`.
+pub fn count_all() -> Aggregate<i64> {
+    aggregate_of(count_star())
+}
+
+/// `COUNT(expr)`: non-`NULL` values per group.
+pub fn count_of<T>(p: Projection<T>) -> Aggregate<i64> {
+    aggregate_of(count(p))
+}
+
+/// `COUNT(DISTINCT expr)`.
+pub fn count_unique<T>(p: Projection<T>) -> Aggregate<i64> {
+    aggregate_of(count_distinct(p))
+}
+
+/// `SUM(expr)`: `NULL` for a group holding nothing to add up, which is what the databases answer.
+pub fn sum_of<T>(p: Projection<T>) -> Aggregate<Option<T>> {
+    aggregate_of(sum(p))
+}
+
+/// `COALESCE(SUM(expr), 0)`: the same total, read as zero for a group of `NULL` values. Prefer this
+/// where a missing row and a zero would otherwise be conflated downstream.
+pub fn sum_zero<T>(p: Projection<T>) -> Aggregate<T> {
+    Aggregate<T> { slot: Slot { expr: wrap("COALESCE(", wrap("SUM(", p.slot.expr, ")"), ", 0)") } }
+}
+
+/// Name the aggregate's output column. `GROUP BY` and `HAVING` keep repeating the expression, which
+/// every dialect accepts, so an alias only labels the reply.
+pub fn Aggregate.aliased<T>(move a: Aggregate<T>, alias: str) -> Aggregate<T> {
+    a.slot.alias = .Some(alias.clone())
+    a
+}
+
+priv fn aggregate_of<T>(move p: Projection<T>) -> Aggregate<T> {
+    Aggregate<T> { slot: p.slot }
+}
+
+/// A grouped aggregate query. `Row` is the row the caller decodes: the grouping columns first, in
+/// `grouping…` order, then one value per aggregate in the order it was appended. `key_width` and
+/// `aggregate_width` report that shape, which is as far as a builder can check a row type it was
+/// handed.
+///
+/// Like `Select`, this only assembles SQL, so one query can be rendered for any dialect and its
+/// parameters stay in the bind list rather than in the text.
+pub struct Grouped<Row> {
+    pub built: Select<Row>
+}
+
+/// Group the rows of a query by `keys`, projecting them: `SELECT a, b FROM t GROUP BY a, b`. Append
+/// count and sum expressions to widen the row past the keys.
+pub fn Grouped.new<Row, K>(keys: Grouping<K>) -> Grouped<Row> {
+    let slots: Vec<Slot> = []
+    let groups: Vec<Fragment> = []
+    for s in keys.slots {
+        slots.push(s.clone())
+        groups.push(s.expr.clone())
+    }
+    let select: Select<Row> = Select.dynamic(slots)
+    for expr in groups {
+        select = select.group_expr(expr.clone())
+    }
+    Grouped<Row> { built: select }
+}
+
+/// One aggregate row for the whole result set: no `GROUP BY`, so the database always answers a single
+/// row and a count over no matching rows reads as zero instead of being absent.
+pub fn Grouped.grand<Row>() -> Grouped<Row> {
+    Grouped<Row> { built: Select.dynamic([]) }
+}
+
+/// Append one aggregate after the grouping columns.
+pub fn Grouped.append<Row, T>(move g: Grouped<Row>, move a: Aggregate<T>) -> Grouped<Row> {
+    g.built.query.projections.push(a.slot)
+    g
+}
+
+/// `HAVING <aggregate> >= least`, with the threshold bound as a parameter — a limit that arrives from
+/// a request stays out of the SQL text. Repeated calls combine with `AND`, like `Select.having`.
+///
+/// The expression is the one the aggregate projects, so the filter and the column cannot disagree
+/// about what they are counting or summing. A group whose sum is `NULL` fails the comparison and drops
+/// out, which is the reading "at least" wants.
+pub fn Grouped.having_at_least<Row, T>(
+    move g: Grouped<Row>,
+    move a: Aggregate<T>,
+    least: i64
+) -> Grouped<Row> {
+    let clause = a.slot.expr.append(Fragment.sql(" >= ")).append(Fragment.param(Bind.I64(least)))
+    Grouped<Row> { built: g.built.having(clause) }
+}
+
+/// Read from a table or view.
+pub fn Grouped.from_table<Row>(move g: Grouped<Row>, name: str) -> Grouped<Row> {
+    Grouped<Row> { built: g.built.from_table(name) }
+}
+
+/// Read from a table or view under an alias.
+pub fn Grouped.from_aliased<Row>(move g: Grouped<Row>, name: str, alias: str) -> Grouped<Row> {
+    Grouped<Row> { built: g.built.from_aliased(name, alias) }
+}
+
+/// Add a `WHERE` condition, combined with `AND` over the ones already there. Grouping a filtered
+/// subset is how a per-category listing stays inside the rows the caller may read.
+pub fn Grouped.r#where<Row>(move g: Grouped<Row>, f: Fragment) -> Grouped<Row> {
+    Grouped<Row> { built: g.built.r#where(f) }
+}
+
+/// Add a `HAVING` condition this builder does not model, combined with `AND`.
+pub fn Grouped.having<Row>(move g: Grouped<Row>, f: Fragment) -> Grouped<Row> {
+    Grouped<Row> { built: g.built.having(f) }
+}
+
+/// Add one `ORDER BY` entry. An ordinal — `Order.by(Fragment.sql("2"), .Desc)` — names a position in
+/// this query's own select list, which is how a grouped listing ranks by an aggregate it projects.
+pub fn Grouped.order<Row>(move g: Grouped<Row>, move order: Order) -> Grouped<Row> {
+    Grouped<Row> { built: g.built.order(order) }
+}
+
+/// `LIMIT n`, as a literal: the widest listing is a build-time choice, so a page of groups keeps one
+/// statement shape for the prepared cache.
+pub fn Grouped.limit<Row>(move g: Grouped<Row>, n: u64) -> Grouped<Row> {
+    Grouped<Row> { built: g.built.limit(n) }
+}
+
+/// Grouping columns in the select list, which is the leading width of `Row`.
+pub fn Grouped.key_width<Row>(g: Grouped<Row>) -> u64 {
+    g.built.query.group_by.len()
+}
+
+/// Aggregates in the select list, after the grouping columns.
+pub fn Grouped.aggregate_width<Row>(g: Grouped<Row>) -> u64 {
+    g.built.query.projections.len() - g.key_width()
+}
+
+/// Hand the query to a reader that takes a `Select`, such as an adapter binding it for a driver.
+pub fn Grouped.into_select<Row>(move g: Grouped<Row>) -> Select<Row> {
+    g.built
+}
+
+/// Render this query. A grouped query with no aggregate projects nothing and fails.
+pub fn Grouped.render<Row>(g: Grouped<Row>, dialect: Dialect) -> Statement fails { Error } {
+    g.built.render(dialect)?
+}
+
+test "grouping keys are projected and grouped from one source" {
+    let q: Grouped<(str, i64, i64, Option<i64>)> = Grouped.new<(str,i64,i64,Option<i64>),(str,i64)>(grouping2(column<str>("kind"), column<i64>("bucket")))
+        .from_aliased("runs", "r")
+        .r#where(compare(column<str>("tenant"), .Eq, .Text("tenant-a")))
+        .append(count_all())
+        .append(sum_of(column<i64>("amount")))
+    let s = q.render(.Postgres)?
+    assert s.sql == r#"SELECT "kind", "bucket", COUNT(*), SUM("amount") FROM "runs" AS "r" WHERE "tenant" = $1 GROUP BY "kind", "bucket""#
+    assert s.binds == [Bind.Text("tenant-a")]
+    assert q.key_width() == 2 && q.aggregate_width() == 2
+}
+
+test "aggregates stay out of GROUP BY and keep their nullability" {
+    let amount = column<i64>("amount")
+    let q: Grouped<(str, i64, i64, Option<i64>)> = Grouped.new<(str,i64,i64,Option<i64>),str>(grouping1(column<str>("kind")))
+        .from_table("orders")
+        .append(count_of(amount.clone()))
+        .append(sum_of(amount.clone()))
+        .append(sum_zero(amount))
+    assert q.built.query.group_by.len() == 1
+    assert q.built.query.projections.len() == 4
+    assert q.render(.Sqlite)?.sql ==
+        r#"SELECT "kind", COUNT("amount"), SUM("amount"), COALESCE(SUM("amount"), 0) FROM "orders" GROUP BY "kind""#
+    assert !(count_of(column<i64>("amount")).slot.nullability is .Nullable)
+    assert !(sum_zero(column<i64>("amount")).slot.nullability is .Nullable)
+    assert sum_of(column<i64>("amount")).slot.nullability is .Nullable
+}
+
+test "a grand total has no GROUP BY and one aggregate column" {
+    let q: Grouped<i64> = Grouped.grand<i64>()
+        .from_table("orders")
+        .r#where(compare(column<str>("tenant"), .Eq, .Text("tenant-a")))
+        .append(count_all())
+    assert q.key_width() == 0
+    assert q.render(.Postgres)?.sql == r#"SELECT COUNT(*) FROM "orders" WHERE "tenant" = $1"#
+    let owed: Grouped<i64> = Grouped.grand<i64>().from_table("orders").append(sum_zero(column<i64>("amount")))
+    assert owed.render(.Postgres)?.sql == r#"SELECT COALESCE(SUM("amount"), 0) FROM "orders""#
+    assert owed.render(.Postgres)?.binds.is_empty()
+}
+
+test "a having threshold is a bind after the filter binds" {
+    let q: Grouped<(str, i64)> = Grouped.new<(str,i64),str>(grouping1(column<str>("kind")))
+        .from_table("orders")
+        .r#where(compare(column<str>("tenant"), .Eq, .Text("tenant-a")))
+        .append(count_all())
+        .having_at_least(count_all(), 25)
+    let s = q.render(.Postgres)?
+    assert s.sql ==
+        r#"SELECT "kind", COUNT(*) FROM "orders" WHERE "tenant" = $1 GROUP BY "kind" HAVING COUNT(*) >= $2"#
+    assert s.binds == [Bind.Text("tenant-a"), Bind.I64(25)]
+}
+
+test "an aliased aggregate labels the reply and keeps the grouping bare" {
+    let q: Grouped<(str, i64)> = Grouped.new<(str,i64),str>(grouping1(column<str>("kind")))
+        .from_table("orders")
+        .append(count_all().aliased("orders"))
+        .order(Order.by(Fragment.sql("2"), .Desc))
+        .order(Order.by(Fragment.sql("1"), .Asc))
+        .limit(50)
+    assert q.render(.Postgres)?.sql ==
+        r#"SELECT "kind", COUNT(*) AS "orders" FROM "orders" GROUP BY "kind" ORDER BY 2 DESC, 1 ASC LIMIT 50"#
+    assert q.key_width() == 1 && q.aggregate_width() == 1
+}
+
+test "a grouped query with nothing projected refuses to render" {
+    let q: Grouped<i64> = Grouped.grand<i64>().from_table("orders")
+    assert refused_without_aggregate(q)?
+}
+
+/// Whether this grouped query failed for having an empty select list, rather than rendering.
+priv fn refused_without_aggregate<Row>(g: Grouped<Row>) -> bool fails { Error } {
+    try {
+        g.render(.Postgres)?
+        false
+    } catch {
+        Error.EmptySelectList => true
+        _ => ?
+    }
+}
