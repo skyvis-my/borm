@@ -37,7 +37,7 @@ dialects yields two strings that each line up with the same ordered `binds` vect
 ```blood
 let e: bf_expressions.Expr = bf_expressions.splice([
     bf_expressions.column("age")?,
-    bf_expressions.text(" > "),
+    bf_expressions" > ",
     bf_expressions.bind(18i64),
 ])
 let pg: bf_expressions.Built = e.render(bf_expressions.Dialect.Postgres)?   // "age" > $1

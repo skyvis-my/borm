@@ -20,6 +20,24 @@ Run `make bulk-plan` to compare a [planned bulk insert](../../examples/bulk/main
 with the native PostgreSQL driver on a disposable cluster. The full `make check`
 also runs this example.
 
+## Documentation examples
+
+Run `make docs-test` to reproduce the documentation job on pushes and pull requests.
+Install Blood 0.0.26, Python 3.10+, PostgreSQL, MySQL 8, SQLite, Node.js, Bun
+and Pandoc. The job needs network access to fetch packages. It builds a temporary
+checkout and starts disposable database servers.
+
+The [runner](../../tools/verify/docs/check.py) scans Markdown and the website
+guide. It runs both sides of the named columns comparison and checks the rendered
+examples against their source. It prepares or executes SQL, parses JSON and
+syntax-checks JavaScript and shell blocks. Only the comparison's shell commands
+run. Plain text and unlabelled output are skipped.
+
+The [fixtures](../../tools/verify/docs/fixtures.py) supply missing context for
+Blood fragments and exercise local examples. Remote D1 administration examples
+are compiled only. Add a fixture when adding a Blood or SQL example. Unassigned
+examples, unknown fence languages and skipped Blood tests fail the job.
+
 ## Connection recovery
 
 For concurrent reads, see the [pool sizing sweep](../../benchmarks/README.md#concurrent-pool-sizing) and run `make pool-sweep`.

@@ -3,6 +3,10 @@ check: CATALOG_FLAGS = --inspect
 check: layout native cli-check generated-check sqlite-native oracle acceptance-build catalog bulk-plan compound roundtrip migration-check fixtures eager host-check
 	tests/scripts/negative.sh --native
 
+.PHONY: docs-test
+docs-test:
+	tools/database/with-postgres --tcp tools/database/with-mysql python3 -B tools/verify/docs/check.py
+
 layout:
 	tools/maintenance/check-layout
 
