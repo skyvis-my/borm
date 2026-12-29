@@ -17,7 +17,7 @@ Paste this instruction into your coding agent or read the [Borm skill](.agents/s
 ## Run a typed query
 
 Declare a Blood model and [query it directly](features/typed-queries/borm/README.md#read-a-blood-model).
-The model supplies the SELECT list and decoder. No generator is required.
+Reuse the [table declaration](examples/products/ddl.blood) for its name and primary key. The model supplies the SELECT list and decoder. No generator is required.
 
 ```blood
 @derive(sql.Row)
@@ -28,7 +28,7 @@ pub struct Product {
 }
 
 pub fn find_product(id: i64) -> Product needs { sql.Db } fails { borm.Error } {
-    borm.table<Product>("products").primary_key("id").find(id)?
+    borm.find(product_example.ddl.products(), id)?
 }
 ```
 

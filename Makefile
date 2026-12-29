@@ -174,6 +174,7 @@ codegen: generated-check
 generated-check: generated-build generator-build ddl
 	python3 apps/cli/tests/codegen.py
 	bin/borm codegen examples/products/notices/table.blood --check
+	bin/borm codegen --read-only examples/products/model/product.blood --check
 	cmp build/products.json features/generate-queries/codegen/fixtures/reads/products.json
 	./build/generator generate --config features/generate-queries/codegen/fixtures/codegen.json --check
 	tools/database/with-postgres --tcp ./build/generated-probe

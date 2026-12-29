@@ -23,7 +23,8 @@ VERBOSE=0
 
 cd "$root"
 mkdir -p "$sandbox/features/typed-queries" "$sandbox/features/write-records" "$sandbox/shared"
-mkdir -p "$sandbox/features/generate-queries"
+mkdir -p "$sandbox/features/generate-queries" "$sandbox/features/define-schema"
+cp -R features/define-schema/schema "$sandbox/features/define-schema/"
 cp -R features/typed-queries/select "$sandbox/features/typed-queries/"
 cp -R features/typed-queries/expressions "$sandbox/features/typed-queries/"
 cp -R features/write-records/mutations "$sandbox/features/write-records/"
@@ -37,6 +38,7 @@ cat >"$sandbox/workspace.blood" <<'WORKSPACE'
 Workspace {
     toolchain: "0.0.26",
     members: [
+        "features/define-schema/schema",
         "features/typed-queries/select",
         "features/typed-queries/expressions",
         "features/write-records/mutations",

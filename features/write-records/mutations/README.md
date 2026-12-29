@@ -2,6 +2,8 @@
 
 Start with [generated inserts and patches](../../typed-queries/borm/README.md#write-a-generated-row) for application code. Use this lower-level builder for dynamic columns, bulk operations or custom conflicts. It checks column names and values against supplied metadata at build time.
 
+For a single equality filter use `.where_eq("id", .Int(42))` on an update. Finish with `.build_strict(.Postgres)?` to catch an omitted filter. For upserts, `borm.schema.on_primary_key` takes the schema table and explicit assignments.
+
 The builder supports insert, update, patch, delete, conflict handling,
 returning and bulk writes. Standalone Blood `0.0.26` package, no dependencies, no driver, no
 runtime service.

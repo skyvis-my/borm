@@ -24,7 +24,7 @@ test "the PostgreSQL product lookup also runs through the SQLite Db layer" {
 test "model reads use typed predicates, ordering and a text lookup key" {
     provide { std.sys.Host, bf_sqlite_layer.Memory } {
         sql.Db.exec_script("CREATE TABLE products (id integer PRIMARY KEY, title text UNIQUE, detail text, hidden text); INSERT INTO products VALUES (1, 'draft', NULL, 'x'), (2, 'O''Brien', 'published', 'y'), (3, 'other', NULL, 'z');")?
-        let products = product_example.products()
+        let products = borm.table<product_example.Product>("products").primary_key("id")
         let title = borm.column<str>("title")
         let by_title = borm.table<product_example.Product>("products").typed_key(title)
         assert by_title.find("O'Brien")?.id == 2
@@ -35,5 +35,38 @@ test "model reads use typed predicates, ordering and a text lookup key" {
         let wrong = borm.table<product_example.Product>("products").primary_key("hidden")
         let result = try wrong.find(1)
         assert result is .Err(.BadColumn { .. })
+    }
+}
+
+test "schema lookup uses the declared text key and refuses ambiguous keys" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        let s = bf_schema.builder()
+        let catalog = s.table("inventory", [
+            s.int("id"), s.text("title").primary_key(), s.text("detail").optional()
+        ])
+        let db = bf_schema.Db.new()
+        db.add_table(catalog)
+        sql.Db.exec_script(db.ddl(.Sqlite)?)?
+        sql.Db.exec_script("INSERT INTO inventory VALUES (9, 'O''Brien', NULL);")?
+        let row: product_example.Product = borm.find(catalog, "O'Brien")?
+        assert row.id == 9
+        let missing = s.table("inventory", [s.int("id")])
+        let composite = s.table("inventory", [s.int("id").primary_key(), s.text("title").primary_key()])
+        for invalid in [missing, composite] {
+            let result = try borm.find<product_example.Product, i64>(invalid, 9)
+            assert result is .Err(.InvalidPrimaryKey { .. })
+        }
+    }
+}
+
+test "integer ranges include both ends in either order and allow a single point" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script("CREATE TABLE products (id integer PRIMARY KEY, title text, detail text); INSERT INTO products (id, title) VALUES (-2,'a'),(-1,'a'),(0,'b'),(1,'a'),(2,'a');")?
+        let products = product_example.products
+        let rows = products.select().filter(products.title.eq("a"))
+            .filter(products.id.between(1, -1)).order_by(products.id.asc()).all()?
+        assert rows.len() == 2 && rows[0].id == -1 && rows[1].id == 1
+        assert products.select().filter(products.id.between(0, 0)).one()?.id == 0
+        assert products.select().filter(products.id.between(-1, 1)).all()?.len() == 3
     }
 }

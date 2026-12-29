@@ -9,6 +9,8 @@ names. MySQL refuses `DISTINCT ON` and `FULL JOIN`; an explicit NULL ordering is
 leading `expr IS [NOT] NULL` sort key, because MySQL 8 has no `NULLS` clause.
 See the [MySQL example](../../../examples/mysql/main.blood). Run `make pg-matrix` and `make compound` at the repository root.
 
+For keyset pagination, pass `[created.seek_asc(), id.seek_asc()]` to `seek` with cursor values in the same order. Use `seek_desc()` for descending columns.
+
 ## Build a typed query
 
 ```blood

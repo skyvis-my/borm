@@ -4,17 +4,19 @@ priv fn authors() -> bf_relations.Schema fails { bf_relations.RelationsError } {
     bf_relations.Schema.new()
         .with_table("authors", ["id", "name"])?
         .with_table("posts", ["id", "author_id"])?
-        .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?
-        .with_one("author", "posts", "authors", [bf_relations.FieldPair.new("author_id", "id")])?
+        .has_many(.{
+            parent: "authors", key: "id",
+            child: "posts", foreign_key: "author_id", inverse: "author"
+        })?
         .with_unique_keys("authors", ["id"])?
         .with_unique_keys("posts", ["id"])?
 }
 
 pub fn recent() -> bf_relations.Plan fails { bf_relations.RelationsError } {
     let schema = authors()?
-    let latest = bf_relations.Eager.all().with_order([bf_relations.OrderTerm.desc("id")]).per_parent(2)
+    let latest = bf_relations.Eager.descending("id").per_parent(2)
     bf_relations.Plan.new(schema, "authors")?
-        .with_root(bf_relations.Eager.all().with_order([bf_relations.OrderTerm.asc("id")]))?
+        .with_root(bf_relations.Eager.ascending("id"))?
         .eager(["posts"], latest)?
         .eager(["posts", "author"], bf_relations.Eager.all())?
 }
@@ -39,9 +41,9 @@ pub fn main() fails { NotFound, sql.Error, bf_relations.RelationsError } {
             assert run.trees[2].many("posts")?.is_empty()
 
             // A child restriction must leave Cara visible even with no matching posts.
-            let root = bf_relations.Eager.all().with_order([bf_relations.OrderTerm.asc("id")])
+            let root = bf_relations.Eager.ascending("id")
                 .with_filters([bf_relations.Filter.Cmp { column: "name", op: .Ne, value: .Text("Ben") }])
-            let posts_only = bf_relations.Eager.all().with_order([bf_relations.OrderTerm.desc("id")])
+            let posts_only = bf_relations.Eager.descending("id")
                 .with_filters([bf_relations.Filter.Cmp { column: "id", op: .Ne, value: .Int(11) }])
             let scoped = bf_relations.Plan.new(authors()?, "authors")?.with_root(root)?
                 .eager(["posts"], posts_only)?.eager(["posts", "author"], bf_relations.Eager.all())?

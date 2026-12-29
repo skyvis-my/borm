@@ -55,7 +55,10 @@ def prepare(blocks, sqlite_ddl):
         "queries",
         "product_example.docs",
         *product,
-        case("schema", schema, ddl, conflict, update),
+        case(
+            "schema", schema, ddl, conflict, update,
+            'assert updated.binds == [.Text("Reviewed"), .Null, .Int(42)]',
+        ),
         case("invalid schema", shaky, "assert found.len() == 3"),
         case("schema readme", *read("features/define-schema/schema")),
         case(
@@ -170,7 +173,6 @@ def prepare(blocks, sqlite_ddl):
             "provide { std.sys.MemFs } {",
             "let db = bf_sqlite.Conn.open_memory()?\ndefer db.close()",
             "db.script(\"CREATE TABLE users(id bigint, email text); INSERT INTO users VALUES(42, 'o''brien@example.test')\")?",
-            'let v = "o\'brien@example.test"',
             *guide("codegen"),
             "}",
         ),
@@ -209,7 +211,13 @@ def prepare(blocks, sqlite_ddl):
             "}",
         ),
     )
-    write("drivers/d1/src", "d1", "bf_d1", case("batch", *guide("d1", 2)))
+    write(
+        "drivers/d1/src", "d1", "bf_d1",
+        case(
+            "batch", *guide("d1", 2),
+            "assert !batch.stmts[0].wants_rows() && batch.stmts[1].wants_rows()",
+        ),
+    )
     query, cte = read("features/write-records/mutations", 2)
     write(
         products,
@@ -259,7 +267,11 @@ def prepare(blocks, sqlite_ddl):
             provide { TxState.Live, sql.pg.Pooled(pool), InteractiveTx.ForDialect(.Postgres) } {
             sql.Db.exec_script("CREATE TEMP TABLE products(id bigint primary key, title text)")?""",
             *tx,
-            "assert kept == 1\n}\n}",
+            """assert kept == 1
+            let title = Sql.literal("SELECT title FROM products WHERE id = 42")
+            assert Scope.conn().scalar<str>(move title)? == "Draft"
+            }
+            }""",
         ),
     )
     write(

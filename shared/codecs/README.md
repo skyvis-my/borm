@@ -3,6 +3,8 @@
 Add `Dep { name: "bf_codecs" }` to a workspace package. Blood 0.0.26
 provides the decimal library. The pg driver is a test dependency only.
 
+For text-format inputs use `row.push_text("balance", 1700, "1.10")`. Use `row.push_null("note", 25, .Text)` for SQL NULL. Both preserve the column OID for decoding.
+
 Use a reader directly on the value bytes when the wire format is known,
 or populate a `Row` with `Cell.text`, `Cell.binary` and `Cell.nil` using
 the column OIDs and formats. The positional readers validate the OID,

@@ -9,7 +9,7 @@ Set up Borm from https://github.com/skyvis-my/borm and read its Borm skill.
 Clone the Borm repository and run the examples from the checkout.
 Use Blood 0.0.26, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.
 ~~~Shell
-git clone --branch v0.2.0 https://github.com/skyvis-my/borm.git
+git clone https://github.com/skyvis-my/borm.git
 cd borm
 blood --version
 clang --version
@@ -147,10 +147,9 @@ Run make ddl to compare build/products.pg.sql and build/products.sqlite.sql. The
 ## Check before you emit
 problems returns every way a schema would be refused, in declaration order, and each error carries a stable code and a message. validate returns the first refusal, which is what Db.ddl calls before it writes anything.
 ~~~Blood
-let shaky = bf_schema.Table.new("shaky")
+let s = bf_schema.builder()
+let shaky = s.table("shaky", [s.int("id"), s.text("id")])
 shaky.schema = "crm"
-shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.int()))
-shaky.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.text()))
 let audit = bf_schema.Db.new()
 audit.add_sequence(bf_schema.Sequence.new("shaky_id"))
 audit.add_table(shaky)
@@ -166,36 +165,29 @@ name.duplicate :: duplicate column name 'id'
 Generate the shop group from the products schema with "reads": true. Typed writes are included by default. Blood infers the struct type in .{ ... } from the method parameter and checks the field names and values. The configured sql.Db layer binds them and decodes the returned product.
 ~~~Blood
 let items = borm_codegen.gen.shop.products
-let saved = items.insert(.{
-    id: 42, title: "O'Brien"
-})?
+let saved = items.insert(.{ id: 42, title: "O'Brien" })?
 ~~~
 ~~~SQL
 INSERT INTO "products" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail", "priority", "created_at"
 ~~~
 The apostrophe stays in the bound value. SQLite uses ?1 and ?2. The database supplies priority and created_at. On a patch, omit detail to keep its current value, use borm.set("First edition") to replace it, or use borm.clear() to write SQL NULL.
 ~~~Blood
-let edited = items.patch(saved.id, .{
-    detail: borm.clear()
-})?
+let edited = items.patch(saved.id, .{ detail: borm.clear() })?
 ~~~
 ## React to a conflict
-For a custom conflict policy, use the lower-level builder with validated schema metadata. Keep raw expressions fixed in application code.
+Use the declared primary key as the conflict target. List only the columns to change and keep raw expressions fixed in application code.
 ~~~Blood
-let table = borm.schema.writable(products.clone())?
-let upsert = bf_mutations.Insert {
+let table = borm.schema.writable(products)?
+let saved = bf_mutations.Insert {
     table: table.clone()
     cols: ["id", "title"]
     rows: [[.Int(42), .Text("Rewritten")]]
-    conflict: .Some(bf_mutations.Conflict.DoUpdate {
-        target: .Columns(["id"])
-        sets: [bf_mutations.Assignment.excluded("title"),
-               bf_mutations.Assignment.raw("created_at", "current_timestamp")]
-        check: .None
-    })
+    conflict: .Some(borm.schema.on_primary_key(products, [
+        bf_mutations.Assignment.excluded("title"),
+        bf_mutations.Assignment.raw("created_at", "current_timestamp")
+    ])?)
     returning: .Only(["id", "title"])
-}
-let saved = upsert.build(.Postgres)?
+}.build(.Postgres)?
 ~~~
 ~~~SQL
 INSERT INTO "products" ("id", "title") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "title" = excluded."title", "created_at" = current_timestamp RETURNING "id", "title"
@@ -203,16 +195,16 @@ INSERT INTO "products" ("id", "title") VALUES ($1, $2) ON CONFLICT ("id") DO UPD
 ## Change and remove rows
 Update and Delete bind their values the same way and join their filters with AND.
 ~~~Blood
-let patch = bf_mutations.Update { table: table.clone() }
+let updated = bf_mutations.Update { table }
     .set("title", .Text("Reviewed"))
-    .patch([bf_mutations.Change.clear("detail"), bf_mutations.Change.keep("priority")])
-    .filter(bf_mutations.Predicate.cmp(.Eq, "id", .Int(42)))
-let updated = patch.build(.Postgres)?
+    .set("detail", .Null)
+    .where_eq("id", .Int(42))
+    .build_strict(.Postgres)?
 ~~~
 ~~~SQL
 UPDATE "products" SET "title" = $1, "detail" = $2 WHERE "id" = $3
 ~~~
-Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.
+Omitted columns keep their values. Use build_strict to reject an update or delete without a filter unless you explicitly confirm all rows.
 ## Run the example
 Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/products/ddl.blood.
 # named-columns||Borm and Drizzle
@@ -346,12 +338,11 @@ pub struct Product {
 }
 ~~~
 ## Select by key
-The Product model supplies the SELECT list and decoder. The configured database supplies the dialect. The lookup requires exactly one row.
+Reuse the products table from Describe a table. Borm reads its name and primary key from the declaration. Product supplies the SELECT list and decoder.
 ~~~Blood
-pub fn find_product(id: i64) -> Product needs { sql.Db } fails { borm.Error } {
-    borm.table<Product>("products").primary_key("id").find(id)?
-}
+let product: Product = borm.find(products, 42i64)?
 ~~~
+The configured database supplies the dialect. This runs one SELECT and requires exactly one matching row. For a composite key, filter on every key column.
 ## Emitted SQL and binds
 Position i in the bind list fills placeholder i + 1, and the dialect picks the placeholder spelling along with the clauses it accepts.
 ~~~Text
@@ -368,25 +359,25 @@ SQL NULL decodes into Option. Mark a nullable expression with nulled, including 
 ## Run the example
 Run make catalog to execute the read against a temporary PostgreSQL cluster. Run make compound to see how to combine query fragments.
 # expressions||Filter expressions
-bf_expressions keeps values out of the SQL text. Rendering returns a Built: the statement and an ordered bind vector.
+Use the generated products handle to filter by title and ID. The result is a typed query you can reuse.
 ## Write a range predicate
-Accept the endpoints in either order. least and greatest keep the comparison correct without inlining a value. A name after a colon is a hole.
+The integer column’s between method includes both endpoints. Pass them in either order.
 ~~~Blood
-let low = bf_expressions.least([bf_expressions.bind(first), bf_expressions.bind(last)])?
-let high = bf_expressions.greatest([bf_expressions.bind(first), bf_expressions.bind(last)])?
-let stmt: bf_expressions.Expr = bf_expressions"SELECT id, title, detail FROM products WHERE title = :title AND id BETWEEN ${low} AND ${high}"
-let out = stmt.fill_value("title", title)?.render(.Sqlite)?
+let products = product_example.products
+let query = products.select()
+    .filter(products.title.eq(title))
+    .filter(products.id.between(first, last))
 ~~~
+Call query.all()? to fetch the matching products through the configured database. Use query.one()? when you expect exactly one row.
 ## Read the emitted SQL
-The products example prints this for the arguments 42, 41 and O'Brien ✓:
+For endpoints 42 and 41, Borm binds the title, then 41 and 42. SQLite receives this statement.
 ~~~SQL
-SELECT id, title, detail FROM products WHERE title = ?1 AND id BETWEEN MIN(?2, ?3) AND MAX(?4, ?5)
+SELECT "id", "title", "detail" FROM "products" WHERE ("title" = ?1) AND (("id" >= ?2) AND ("id" <= ?3))
 ~~~
-Binds follow placeholder order: the text, then 42, 41, 42, 41. Placeholder reuse is unsupported, so each bound appears twice.
 ## Render for PostgreSQL
-The same fragment emits $1 through $5 and chooses LEAST and GREATEST over MIN and MAX. features/typed-queries/expressions/arithmetic/funcs_tests.blood pins that mapping.
+PostgreSQL uses $1, $2 and $3 for the same values. Borm orders the endpoints before sending the query.
 ## Check it
-Run make compound. The harness executes that statement on an in-memory database, expects one row, and confirms a title mismatch returns none.
+Run make compound to check the SQL and binds against SQLite. Run make catalog to execute the same filter on PostgreSQL.
 # pagination||Keyset pagination
 Use the last row of one page to fetch the next. A unique final key keeps rows with identical timestamps in a predictable order.
 ## Choose a cursor
@@ -399,8 +390,7 @@ let created = q.column<i64>("created_at")
 let id = q.column<i64>("id")
 let page = q.select2(id, created)
     .from_table("users")
-    .seek([bf_select.SeekKey.asc(created), bf_select.SeekKey.asc(id)],
-          [bf_select.Bind.I64(7), bf_select.Bind.I64(3)], 10)?
+    .seek([created.seek_asc(), id.seek_asc()], [.I64(7), .I64(3)], 10)?
     .render(.Postgres)?
 ~~~
 ## Inspect the SQL
@@ -420,22 +410,23 @@ ORDER BY "score" DESC, "id" ASC LIMIT 5
 ## Order nullable values
 Choose a position for nulls to keep PostgreSQL and SQLite in agreement. Without an explicit position, a null cursor value raises Error.NullCursorValue.
 ~~~Blood
-let key = bf_select.SeekKey.asc(bf_select.column<i64>("score")).nulls(.Last)
+let key = bf_select.column<i64>("score").seek_asc().nulls(.Last)
 ~~~
 # relations||Eager relations
 Fetch related rows in stages. This plan from the products example loads the authors, the two newest posts for each author, and the author of every post in three statements, whatever the row count. Run make eager from the checkout to execute it on PostgreSQL.
 ## Build a plan
-Register each table with its columns, then name the edges. Each FieldPair maps a parent column to a child column, so a one-to-many edge and its reverse are declared separately. Start with Plan.new and add parent paths before nested paths.
+Register the tables, then use has_many to connect authors.id to posts.author_id. The collection takes the child table name and inverse names the reverse relation. Use with_many and with_one for custom collection names or composite keys.
 ~~~Blood
 let schema = bf_relations.Schema.new()
     .with_table("authors", ["id", "name"])?
     .with_table("posts", ["id", "author_id"])?
-    .with_many("posts", "authors", "posts", [bf_relations.FieldPair.new("id", "author_id")])?
-    .with_one("author", "posts", "authors", [bf_relations.FieldPair.new("author_id", "id")])?
-let latest = bf_relations.Eager.all()
-    .with_order([bf_relations.OrderTerm.desc("id")]).per_parent(2)
+    .has_many(.{
+        parent: "authors", key: "id",
+        child: "posts", foreign_key: "author_id", inverse: "author"
+    })?
+let latest = bf_relations.Eager.descending("id").per_parent(2)
 let plan = bf_relations.Plan.new(schema, "authors")?
-    .with_root(bf_relations.Eager.all().with_order([bf_relations.OrderTerm.asc("id")]))?
+    .with_root(bf_relations.Eager.ascending("id"))?
     .eager(["posts"], latest)?
     .eager(["posts", "author"], bf_relations.Eager.all())?
 ~~~
@@ -476,14 +467,9 @@ make generator-build
 ~~~
 ## Use the generated code
 Each group writes one namespace, borm_codegen.gen with the group name appended. Every query yields a row struct, the statement baked for both dialects, a binder and a decoder. The binder fills a caller-owned buffer and the decoder reads by position.
-The email lookup in examples/generated/main.blood reads the bound value back before handing it to the driver.
+The example helper in examples/generated/reads.blood passes the email to SQLite as a bound value and decodes exactly one row with the generated decoder.
 ~~~Blood
-let params = borm_codegen.Params.with_capacity(1)
-borm_codegen.gen.lite.bind_by_email(mut params, "o'brien@example.test")
-let result = db.all(borm_codegen.gen.lite.by_email_lite.sql, [bf_sqlite.Value.text(v)])?
-let user = result.one()?
-let row = borm_codegen.Row.new([.I64 { v: user.int(0)? }, .Text { v: user.text(1)? }])
-let record = borm_codegen.gen.lite.decode_by_email(mut row)?
+let record = generated_probe.by_email(mut db, "o'brien@example.test")?
 assert record.id == 42
 ~~~
 ## Verify the output
@@ -500,9 +486,7 @@ Use bf_postgres for prepared queries on a native connection. Plan repeated SQL o
 ## Prepare once
 plan takes the statement text and the number of binds, and turns a mismatch into a client-side PlanError instead of a wasted round trip. The connection owns the prepared cache. Reuse one statement for additional keys and pass one value for each positional placeholder.
 ~~~Blood
-let stmt = bf_postgres.plan(
-    "SELECT title FROM products WHERE id = $1", 1
-)?
+let stmt = bf_postgres.plan("SELECT title FROM products WHERE id = $1", 1)?
 let result = bf_postgres.query(mut conn, stmt, [pg.Param.text("100")])?
 assert result.rows[0][0] == .Some(std.bytes.of_str("first"))
 ~~~
@@ -512,8 +496,7 @@ Detect the version once per physical connection from the server’s startup para
 let profile = bf_pg_versions.detect(conn)
 let table = bf_mutations.Table { name: "products" }
 let plan = bf_pg_versions.plans(profile, table, "id", "title")?
-let change = bf_postgres.plan(plan.change, 2)?
-let updated = bf_postgres.query(mut conn, change, [
+let updated = bf_postgres.query_sql(mut conn, plan.change, [
     pg.Param.text("100"), pg.Param.text("second")
 ])?
 assert updated.rows[0][1] == .Some(std.bytes.of_str("second"))
@@ -522,8 +505,7 @@ assert updated.rows[0][1] == .Some(std.bytes.of_str("second"))
 plans returns a merge statement only for a tested major. Version 17 supports MERGE RETURNING, so merge_action reports which branch ran.
 ~~~Blood
 if plan.merge_action is .Some(sql) {
-    let merge = bf_postgres.plan(sql, 2)?
-    let row = bf_postgres.query(mut conn, merge, [
+    let row = bf_postgres.query_sql(mut conn, sql, [
         pg.Param.text("100"), pg.Param.text("third")
     ])?
     assert row.rows[0][0] == .Some(std.bytes.of_str("UPDATE"))
@@ -535,25 +517,18 @@ Run make pg-matrix from the checkout. The probe pins an expected major to the ru
 # sqlite||SQLite
 Use the in-process bsqlite engine for a local database. Keep the connection alive until all queries finish and close it on every exit.
 ## Open a database
-This example uses an in-memory database and requires Blood 0.0.26 and the bf_sqlite package. Place the close in defer so failed queries also release the connection. The database disappears when the connection closes, but returned rows own their values.
+Use the in-memory provider and the generated notices handle from Borm and Drizzle. The provider closes the database when the block ends.
 ~~~Blood
-provide { std.sys.MemFs } {
-    let db = bf_sqlite.Conn.open_memory()?
-    defer bf_sqlite.Conn.close(move db)
-    db.script("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, done)")?
-    let id = db.insert("INSERT INTO notes (title, done) VALUES (?1, ?2)",
-        [bf_sqlite.Value.text("O'Brien"), bf_sqlite.Value.bool(true)])?
-    assert id == 1
-    let rows = db.all("SELECT id, title, done FROM notes WHERE id = ?1", [bf_sqlite.Value.int(id)])?
-    let row = rows.one()?
-    assert row.int(0)? == 1
-    assert row.text(1)? == "O'Brien"
-    assert row.boolean(2)? == true
+provide { std.sys.Host, bf_sqlite_layer.Memory } {
+    sql.Db.exec_script("CREATE TABLE notices (id INTEGER PRIMARY KEY, title TEXT, detail TEXT, published BOOLEAN)")?
+    let notices = product_example.board.notices
+    let saved = notices.insert(.{ id: 1, title: "O'Brien", published: true })?
+    let row = notices.find(saved.id)?
+    assert row.title == "O'Brien" && row.published
 }
 ~~~
-Choose insert for a row ID, run for a write, all for a result set, first for an optional row or scalar for the first cell. Calling one() on a result with multiple rows returns Error.Ambiguous.
 ## Bind by position
-Use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with borm.sqlite.params.
+Generated handles bind values automatically. For direct driver calls use ?1, ?2 and subsequent numbered parameters. The driver accepts bare question marks and rejects named parameters. Read columns by zero-based position. For a shared query, convert the ordered values with borm.sqlite.params.
 ## Check compatibility
 Run make sqlite-native to execute the in-memory catalog. The native engine and a D1 Worker have different execution models. Use the Worker harness to check D1 behavior.
 # d1||Cloudflare D1
@@ -564,21 +539,12 @@ Anonymous ?, :name, @name and $$name are refused in preflight, and so is a gap i
 Statement.param appends the placeholder for the value it also binds, so the text and the list cannot drift apart, and placeholders(n) writes the list for an IN clause.
 ~~~Blood
 let batch = bf_d1.Batch.new()
-let seed = bf_d1.Statement.meta(
-    "INSERT INTO products (id, title, detail) VALUES (?1, ?2, ?3)"
-)
-seed.bind_i64(42)
-seed.bind_text("O'Brien")
-seed.bind_null()
-batch.add(move seed)
-let read = bf_d1.Statement.new(
-    "SELECT title, detail FROM products WHERE id = ?1"
-)
-read.bind_i64(42)
-batch.add(move read)
+batch.exec("INSERT INTO products (id, title, detail) VALUES (?1, ?2, ?3)",
+    [.Int(42), .Text("O'Brien"), .Null])
+batch.query("SELECT title, detail FROM products WHERE id = ?1", [.Int(42)])
 let plan = bf_d1.preflight(batch)?
 ~~~
-Mark a write whose rows nobody reads as meta, and ask for column names only when a caller must map by name. Positional rows carry no name strings, so a wide result costs one index entry per cell rather than an allocation.
+Use exec for changes only and query for positional rows. Positional rows carry no name strings, so a wide result costs one index entry per cell rather than an allocation.
 An atomic batch is one batch() call inside D1’s implicit transaction and costs exactly one round trip. A failure anywhere in it rolls the whole batch back, which the harness confirms by reading the database again rather than trusting the module.
 Use Batch.independent only when a later failure must not undo earlier writes. This binding’s batch() takes one argument and has no noTransaction mode, so independence costs one await per statement and the harness asserts that cost instead of hiding it.
 ## Set the limits
@@ -627,10 +593,10 @@ Add Dep { name: "bf_codecs" } to the package that reads rows. Blood 0.0.26 provi
 Supply the type OID and the wire format the server reported for each column. Positions start at zero. Cell.of_text takes a string, Cell.text and Cell.binary take payload bytes and Cell.nil carries none, in either format.
 ~~~Blood
 let r = bf_codecs.Row.new()
-r.push("id", bf_codecs.Cell.of_text(20, "42"))
-r.push("balance", bf_codecs.Cell.of_text(1700, "100.0100"))
-r.push("status", bf_codecs.Cell.of_text(17001, "ready"))
-r.push("note", bf_codecs.Cell.nil(25, .Text))
+r.push_text("id", 20, "42")
+r.push_text("balance", 1700, "100.0100")
+r.push_text("status", 17001, "ready")
+r.push_null("note", 25, .Text)
 assert r.decimal_text(1)? == "100.0100"
 assert r.opt_text(3)?.is_none()
 ~~~
@@ -640,7 +606,7 @@ The OID constants name the numbers you pass to a cell: OID_INT8 is 20, OID_TEXT 
 ~~~Blood
 @derive(Copy)
 priv enum Customer { Example }
-let key = bf_codecs.Row.id<Customer>(r, 0)?
+let key = r.id<Customer>(0)?
 assert key.raw == 42
 assert r.enum_index(2, ["new", "ready"])? == 1
 assert (try r.text(3)).is_err()
@@ -650,10 +616,15 @@ Tag an identifier with an enum you never build, as above, and Id keeps the cost 
 Row.decimal holds an exact value up to 39 significant digits and 28 fractional ones and refuses NaN and infinities, which a Decimal has no room for. Use decimal_text when scale or range matters: 1.10 comes back as 1.10.
 Timestamps count microseconds, Naive and Instant from 2000-01-01 and epoch_micros from the Unix epoch. Dates and times are ISO calendar text, and a leap day that did not happen, a BC date or an infinity is refused.
 ~~~Blood
-assert bf_codecs.numeric_text(bf_codecs.bytes_of("1.10"), .Text)? == "1.10"
-assert bf_codecs.read_json(bf_codecs.bytes_of("[0.0100,1e3]"), .Text)?.text()? == "[0.0100,1e3]"
-assert bf_codecs.read_instant(bf_codecs.bytes_of("1970-01-01 01:00:00.123456+01"), .Text)?.epoch_micros() == 123456
-assert (try bf_codecs.read_date(bf_codecs.bytes_of("2023-02-29"), .Text)).is_err()
+let values = bf_codecs.Row.new()
+values.push_text("amount", 1700, "1.10")
+values.push_text("payload", 114, "[0.0100,1e3]")
+values.push_text("created", 1184, "1970-01-01 01:00:00.123456+01")
+values.push_text("day", 1082, "2023-02-29")
+assert values.decimal_text(0)? == "1.10"
+assert values.json(1)?.text()? == "[0.0100,1e3]"
+assert values.instant(2)?.epoch_micros() == 123456
+assert (try values.date(3)).is_err()
 ~~~
 A JSON number keeps the text the server printed rather than a float. Read timestamptz with instant for the absolute value or with zoned to keep the offset the text carried; binary carries no offset, so a binary row reports zero.
 Row.display takes any OID and gives the text a client would print, which is the way to read inet, money or xml until a codec exists.
@@ -662,7 +633,7 @@ An array decodes to its dimensions and its values in row-major order, so {{1,2},
 Each element is Option because a NULL element is a hole. Call i32s, texts or array with the element kind and a reader for anything else.
 ~~~Blood
 let a = bf_codecs.Row.new()
-a.push_cell(bf_codecs.Cell.of_text(1007, "{{1,2,3},{4,5,6}}"))
+a.push_text("tags", 1007, "{{1,2,3},{4,5,6}}")
 let tags = a.i32s(0)?
 assert tags.ndim() == 2
 assert tags.dims[1].len == 3
@@ -687,28 +658,21 @@ make pg-matrix
 # transactions|Manage data|Transactions
 Commit a sequence of PostgreSQL or SQLite statements together. Supply sql.Db and an InteractiveTx witness naming the dialect behind the connection.
 ## Use the transaction handle
-The callback receives a linear handle. Run every statement through its scope so one repository function works on the connection or inside a transaction. Returning commits, a propagated failure rolls back, and Scope.exec returns the affected row count.
+The callback receives a linear handle. Run every statement through its scope so one repository function works on the connection or inside a transaction. Returning commits, a propagated failure rolls back, and exec_sql returns the affected row count.
 ~~~Blood
 let changed = bf_transactions.transaction(|mut tx| {
-    let q = bf_transactions.Sql.literal(
-        "UPDATE products SET title = "
-    )
-    let _ = q.bind("O'Brien")?
-    q.push(" WHERE id = ")
-    let _ = q.bind(42i64)?
-    bf_transactions.Scope.exec(tx.scope(), move q)?
+    tx.scope().exec_sql("UPDATE products SET title = $1 WHERE id = $2",
+        [.Text("O'Brien"), .Int(42)])?
 })?
 ~~~
-Bind values instead of pushing them into the text. A witness naming another dialect than the scope fails with Error.Unsupported. A batch-only wiring such as D1 declares no witness, so transaction never resolves.
+Use $1 and $2 on PostgreSQL or ?1 and ?2 on SQLite. The scope checks placeholder order and bind count before execution. A witness naming another dialect than the scope fails with Error.Unsupported. A batch-only wiring such as D1 declares no witness, so transaction never resolves.
 ## Request a begin mode
 Use transaction_with when the engine defaults are wrong. Options are validated before BEGIN, so a request the dialect cannot express fails instead of opening a transaction that ignores it. Isolation levels are PostgreSQL only and cost one extra SET TRANSACTION statement.
 ~~~Blood
 let snapshot = bf_transactions.BeginOptions.serializable_deferrable()
 let total = bf_transactions.transaction_with(snapshot, |mut tx| {
-    let q = bf_transactions.Sql.literal(
-        "SELECT count(*) FROM products"
-    )
-    bf_transactions.Scope.scalar<i64>(tx.scope(), move q)?
+    let q = bf_transactions.Sql.literal("SELECT count(*) FROM products")
+    tx.scope().scalar<i64>(move q)?
 })?
 ~~~
 On SQLite use BeginLock.Immediate or BeginLock.Exclusive to claim the write lock at BEGIN rather than at the first write.
@@ -717,15 +681,10 @@ Wrap optional nested work in tx.savepoint. A failing body rolls back to the leve
 Catch the failure to carry on. Names are generated and quoted, never caller text, and levels nest through Savepoint.savepoint.
 ~~~Blood
 let kept = bf_transactions.transaction(|mut tx| {
-    let draft = bf_transactions.Sql.literal(
-        "INSERT INTO products(id, title) VALUES(42, 'Draft')"
-    )
-    bf_transactions.Scope.run(tx.scope(), move draft)?
+    let insert = "INSERT INTO products(id, title) VALUES ($1, $2)"
+    let _ = tx.scope().exec_sql(insert, [.Int(42), .Text("Draft")])?
     let retried: i64 = tx.savepoint(|mut sp| {
-        let dup = bf_transactions.Sql.literal(
-            "INSERT INTO products(id, title) VALUES(42, 'dup')"
-        )
-        bf_transactions.Scope.run(sp.scope(), move dup)?
+        let _ = sp.scope().exec_sql(insert, [.Int(42), .Text("dup")])?
         0
     }) catch {
         sql.Error.UniqueViolation => 1

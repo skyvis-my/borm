@@ -5,6 +5,8 @@ and a [SQLite query check](../../../examples/products/relations/ranked.blood). T
 selects authors, the two newest posts for each author and the author of
 each post. The three stages share the caller's SQL service.
 
+Use `schema.has_many?` to register both directions of one foreign key. Use `Eager.descending("id").per_parent(2)` to load the two newest posts per author.
+
 For MySQL 8, pass `.Mysql` to `Loader.new` or `Plan.query_at`. Composite keys
 use row-value comparisons. Bind each anonymous `?` in the order returned
 by `Query.values()`. The native [MySQL adapter](../../../drivers/mysql/native/README.md) exposes

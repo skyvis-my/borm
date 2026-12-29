@@ -11,10 +11,9 @@ The [parameter adapter](../adapter/params.blood) converts ordered `sql.Val`
 values for native SQLite. It rejects driver extensions with `sql.Error.Usage`.
 For a local Worker binding, see the [D1 harness](../../d1/js/HARNESS.md).
 
-Use [`product_example.expressions.bounded`](../../../examples/products/expressions.blood) for a
-range lookup on this engine. It orders the endpoints in Blood and binds three
-values. The upstream SQLite example using `BETWEEN MIN(?2, ?3) AND MAX(?4, ?5)`
-returns `Unsupported` on this build of `bsqlite`.
+The [product range lookup](../../../examples/products/expressions.blood) uses
+`products.id.between(first, last)`. Borm orders the endpoints in Blood and
+binds each once using inclusive comparisons supported by this engine.
 
 ## The contract
 

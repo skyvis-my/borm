@@ -46,3 +46,24 @@ test "schema defaults may be omitted and computed fields cannot be assigned" {
     let result = try bad.build(.Postgres)
     assert result.is_err()
 }
+
+/// Target exactly the declared primary key, preserving composite key order.
+pub fn on_primary_key(t: bf_schema.Table, move sets: Vec<bf_mutations.Assignment>) -> bf_mutations.Conflict fails { bf_schema.Error } {
+    let .Some(pk) = t.primary_key else { fail bf_schema.Error.EmptyList { what: "primary key" } }
+    if pk.columns.is_empty() { fail bf_schema.Error.EmptyList { what: "primary key" } }
+    for name in pk.columns {
+        if !t.has_column(name) {
+            fail bf_schema.Error.UnknownColumn { table: t.qualified_name(), column: name.clone() }
+        }
+    }
+    .DoUpdate { target: .Columns(pk.columns.clone()), sets, check: .None }
+}
+
+test "upsert target keeps both declared keys and refuses a keyless table" {
+    let s = bf_schema.builder()
+    let t = s.table("posts", [s.int("tenant").primary_key(), s.int("number").primary_key(), s.text("title")])
+    let conflict = on_primary_key(t, [bf_mutations.Assignment.excluded("title")])?
+    let .DoUpdate { target, .. } = conflict else { fail NotFound {} }
+    assert target == bf_mutations.ConflictTarget.Columns(["tenant", "number"])
+    assert (try on_primary_key(s.table("posts", [s.int("id")]), [])).is_err()
+}

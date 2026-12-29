@@ -28,10 +28,22 @@ for itself. Applications using the typed query helpers declare `borm` with
 
 ## Read a Blood model
 
-Use `@derive(sql.Row)` on the [result struct](../../../examples/products/main.blood).
+Use `@derive(sql.Row)` on the [result struct](../../../examples/products/model/product.blood).
 The table reads the names from `T.columns()` and selects those columns in order.
-The decoder handles nullable fields. This path needs only `borm`, `sql` and your
-database layer. It uses no generated sources or JSON schema.
+The decoder handles nullable fields. If you already have a [schema table](../../../examples/products/ddl.blood),
+pass it directly. The result type selects the decoder.
+
+```blood
+let product: Product = borm.find(products, 42i64)?
+```
+
+Borm reads the table name and single primary key locally, then runs one SELECT.
+A missing, composite or unknown key returns `InvalidPrimaryKey` before execution.
+The key must appear in the row model. Supply a value matching the database
+column type. The schema is a runtime value, so Blood cannot check that match.
+Use a scoped read for tenant filters.
+
+Without a schema declaration, create a typed handle once and reuse it.
 
 ```blood
 let products = borm.table<Product>("products").primary_key("id")
@@ -53,6 +65,22 @@ column name and type because `sql.Row` exposes names and decoding only.
 Borm does not inspect the database to verify types or uniqueness. A key lookup
 does not apply tenant filters automatically. Use [scopes](scope/README.md) for
 request-specific visibility rules.
+
+## Filter an integer range
+
+With the [generated products handle](../../../examples/products/model/product_borm.blood),
+`between` accepts either endpoint order and includes both ends.
+
+```blood
+let rows = products.select()
+    .filter(products.title.eq(title))
+    .filter(products.id.between(first, last))
+    .all()?
+```
+
+Borm binds the title once and the lower and upper bounds once each.
+Regenerate this read-only handle with
+`bin/borm codegen --read-only examples/products/model/product.blood`.
 
 ## Use named columns
 
