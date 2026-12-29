@@ -90,7 +90,7 @@ test "filters are AND-joined and checked against the table" {
     let q = Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], filters: [Predicate.cmp(.Eq, "id", Value.Int(1)), Predicate.list(.In, "email", [Value.Text("a"), .Text("b")])] }.build(.Postgres)?
     assert q.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1 WHERE \"id\" = $2 AND \"email\" IN ($3, $4)"
     assert q.binds == [Value.Text("z"), Value.Int(1), Value.Text("a"), Value.Text("b")]
-    let gone = try Update { table: users(), sets: [Assignment.set("nick", Value.Text("z"))], filters: [Predicate.is_null("nope")] }.build(.Postgres)
+    let gone = try (Update { table: users() }).set("nick", .Text("z")).where_is_null("nope").build_strict(.Postgres)
     assert gone.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "nope" })
 }
 
@@ -102,6 +102,13 @@ test "an update has no second statement to split into" {
 }
 
 test "set and filter helpers append in call order" {
-    let built = Update { table: users() }.set("nick", Value.Text("a")).set("score", Value.Float(1.0)).filter(Predicate.cmp(.Eq, "id", Value.Int(5)))
-    assert built.build(.Postgres)?.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1, \"score\" = $2 WHERE \"id\" = $3"
+    let built = (Update { table: users() })
+        .set("nick", Value.Text("a"))
+        .set("score", Value.Float(1.0))
+        .where_is_null("nick")
+        .where_eq("id", .Int(5))
+        .where_is_not_null("score")
+        .build_strict_upto(.Postgres, 3)?
+    assert built.sql == "UPDATE \"app\".\"users\" SET \"nick\" = $1, \"score\" = $2 WHERE \"nick\" IS NULL AND \"id\" = $3 AND \"score\" IS NOT NULL"
+    assert built.binds == [Value.Text("a"), Value.Float(1.0), Value.Int(5)]
 }

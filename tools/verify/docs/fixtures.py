@@ -148,6 +148,18 @@ def prepare(blocks, sqlite_ddl):
         "cli",
         "board",
         cli_read,
+        *read("features/typed-queries/borm/app", 3),
+        case(
+            "request boundary",
+            memory(
+                notice,
+                '''sql.Db.exec_script("ALTER TABLE notices ADD COLUMN tenant_id TEXT; INSERT INTO notices VALUES(42, 'News', NULL, false, 'a')")?''',
+                'let app = borm.App.of("tenant_id", .Text("a"))?',
+                'provide { borm.TenantDb.For(app, ["notices"]) } { assert publish(42)?.published }',
+                'assert lookup_for_request("a", 42)?.is_some()',
+                'assert lookup_for_request("b", 42)?.is_none()',
+            ),
+        ),
         case("root crud", memory(notice, crud, "assert latest.len() == 1")),
         case("cli crud", memory(notice, cli_write, "assert removed.id == 42")),
         case("model writes", memory(notice, writes)),

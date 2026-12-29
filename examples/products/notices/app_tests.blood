@@ -1,0 +1,125 @@
+namespace product_example.board
+
+test "request reads and writes preserve caller filters, tenant and deletion guards" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script("""
+            CREATE TABLE notices (
+                tenant_id TEXT, id INTEGER, title TEXT, detail TEXT, published BOOLEAN,
+                deleted_at TEXT, PRIMARY KEY (tenant_id, id)
+            );
+            INSERT INTO notices VALUES
+                ('a', 1, 'Draft', NULL, false, NULL),
+                ('a', 2, 'Hidden', NULL, true, 'yesterday'),
+                ('a', 3, 'Live', NULL, true, NULL),
+                ('b', 1, 'Private', NULL, false, NULL);
+        """)?
+        let app = borm.App.of("tenant_id", .Text("a"))?.deleting("deleted_at")?
+        let published = app.all(notices.select().filter(notices.published.eq(true)))?
+        assert published.len() == 1 && published[0].id == 3
+        assert app.optional(notices.select().filter(notices.id.eq(2)))?.is_none()
+        assert app.one(notices.select().filter(notices.id.eq(1)))?.title == "Draft"
+
+        let update = bf_mutations.Update { table: .{ name: "notices" } }
+            .set("published", .Bool(true))
+        let delete = bf_mutations.Delete { table: .{ name: "notices" } }
+        let unfiltered = try borm.update_one<Notice>(update.clone())
+        assert unfiltered is .Err(.Write(.NoPredicate { .. }))
+        let unguarded = try borm.delete_one<Notice>(delete.clone())
+        assert unguarded is .Err(.Write(.NoPredicate { .. }))
+        let tenant_wide = try app.update_one<Notice>(update.clone())
+        assert tenant_wide is .Err(.Write(.NoPredicate { .. }))
+        let remove_all = try app.delete_one<Notice>(delete.clone())
+        assert remove_all is .Err(.Write(.NoPredicate { .. }))
+
+        assert app.update_one<Notice>(update.where_eq("id", .Int(1)))?.published
+        let hidden = try app.delete_one<Notice>(delete.clone().where_eq("id", .Int(2)))
+        assert hidden is .Err(.Database(.NotFound))
+        assert app.delete_one<Notice>(delete.where_eq("id", .Int(1)))?.title == "Draft"
+        let other = notices.find(1)?
+        assert other.title == "Private" && !other.published
+        assert notices.find(2)?.title == "Hidden"
+        assert notices.find(3)?.title == "Live"
+    }
+}
+
+/// No raw database capability, tenant argument or caller-supplied tenant filter.
+priv fn tenant_work() needs { borm.TenantDb } fails { borm.Error } {
+    let rows = borm.tenant_all(notices.select())?
+    assert rows.len() == 1 && rows[0].title == "Mine"
+    assert borm.tenant_optional(notices.select().filter(notices.id.eq(2)))?.is_none()
+    let wrong_table = try borm.tenant_all(borm.select_from<Notice>("archive"))
+    assert wrong_table is .Err(.Unscopeable { .. })
+    let insert = bf_mutations.Insert {
+        table: .{ name: "notices" }, cols: ["id", "title", "published"],
+        rows: [[.Int(2), .Text("New"), .Bool(false)]]
+    }
+    let override = insert.clone()
+    override.cols.push("tenant_id")
+    override.rows[0].push(.Text("b"))
+    assert (try borm.tenant_insert<Notice>(move override)) is .Err(.Unscopeable { .. })
+    let replace = insert.clone()
+    replace.mode = .Replace
+    assert (try borm.tenant_insert<Notice>(move replace)) is .Err(.Unscopeable { .. })
+    assert borm.tenant_insert<Notice>(move insert)?.id == 2
+    let update = bf_mutations.Update { table: .{ name: "notices" } }.where_eq("id", .Int(2))
+    let transfer = update.clone().set("tenant_id", .Text("b"))
+    assert (try borm.tenant_update<Notice>(move transfer)) is .Err(.Unscopeable { .. })
+    assert borm.tenant_update<Notice>(update.set("published", .Bool(true)))?.published
+    let delete = bf_mutations.Delete { table: .{ name: "notices" } }
+    assert (try borm.tenant_delete<Notice>(delete.clone())) is .Err(.Write(.NoPredicate { .. }))
+    assert (try borm.tenant_delete<Notice>(delete.where_eq("id", .Int(1)))) is .Err(.Unscopeable { clause: "DELETE", .. })
+    let writer = borm.row_write<Notice>("notices", [])
+    assert writer.tenant_hide("id", .Int(1), .Text("today"))?.title == "Mine"
+    let upsert = bf_mutations.Insert {
+        table: .{ name: "notices" }, cols: ["id", "title", "published"],
+        rows: [[.Int(2), .Text("Revised"), .Bool(true)]],
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["tenant_id", "id"]),
+            sets: [bf_mutations.Assignment.excluded("title")], check: .None
+        })
+    }
+    assert borm.tenant_upsert<Notice>(move upsert)?.title == "Revised"
+    assert borm.tenant_one(notices.select())?.title == "Revised"
+}
+
+priv fn isolated_requests() needs { sql.Db } fails { sql.Error, borm.Error } {
+    let create = if sql.Db.dialect() is .Postgres { "CREATE TEMP TABLE" } else { "CREATE TABLE" }
+    sql.Db.exec_script("""
+        $create notices (
+            tenant_id TEXT NOT NULL, id INTEGER, title TEXT, detail TEXT, published BOOLEAN,
+            deleted_at TEXT, PRIMARY KEY (tenant_id, id)
+        );
+        INSERT INTO notices VALUES
+            ('a', 1, 'Mine', NULL, false, NULL),
+            ('a', 3, 'Hidden', NULL, false, 'yesterday'),
+            ('b', 1, 'Other', NULL, false, NULL),
+            ('b', 2, 'Private', NULL, false, NULL);
+    """)?
+    let app = borm.App.of("tenant_id", .Text("a"))?.deleting("deleted_at")?
+    provide { borm.TenantDb.For(app, ["notices"]) } { tenant_work()? }
+    let other = borm.App.of("tenant_id", .Text("b"))?
+    provide { borm.TenantDb.For(other, ["notices"]) } {
+        let rows = borm.tenant_all(notices.select().order_by(notices.id.asc()))?
+        assert rows.len() == 2 && rows[0].title == "Other"
+        assert rows[1].title == "Private" && !rows[1].published
+    }
+}
+
+test "tenant-only handlers on SQLite" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } { isolated_requests()? }
+}
+
+test "an empty tenant table list refuses every operation before driver dispatch" {
+    let app = borm.App.of("tenant_id", .Text("a"))?
+    provide { sql.Recorder(.Postgres), borm.TenantDb.For(app, []) } {
+        let insert = bf_mutations.Insert { table: .{ name: "notices" }, cols: ["id"], rows: [[.Int(1)]] }
+        let update = bf_mutations.Update { table: .{ name: "notices" } }
+            .set("published", .Bool(true)).where_eq("id", .Int(1))
+        let delete = bf_mutations.Delete { table: .{ name: "notices" } }.where_eq("id", .Int(1))
+        assert (try borm.tenant_all(notices.select())) is .Err(.Unscopeable { clause: "table", .. })
+        assert (try borm.tenant_insert<Notice>(move insert)) is .Err(.Unscopeable { clause: "table", .. })
+        assert (try borm.tenant_update<Notice>(move update)) is .Err(.Unscopeable { clause: "table", .. })
+        assert (try borm.tenant_delete<Notice>(move delete)) is .Err(.Unscopeable { clause: "table", .. })
+        assert sql.RecorderCtrl.call_count() == 0u64
+    }
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $PGHOST == /tmp/borm-pg.* && $PGDATA == "$PGHOST/data" ]]
+password=$(openssl rand -hex 24)
+psql -Xq -v ON_ERROR_STOP=1 <<SQL
+CREATE ROLE ctx_runtime LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$password';
+CREATE TABLE unguarded (tenant_id text);
+GRANT SELECT ON unguarded TO ctx_runtime;
+CREATE TABLE projects (tenant_id text NOT NULL, id bigint, title text NOT NULL,
+    updated_by text, PRIMARY KEY(tenant_id, id));
+INSERT INTO projects (tenant_id, id, title) VALUES ('alpha',1,'Alpha'), ('beta',1,'Beta'), ('beta',2,'Secret');
+CREATE FUNCTION check_audit() RETURNS trigger LANGUAGE plpgsql AS '
+BEGIN
+    NEW.updated_by := current_setting(''app.actor'');
+    IF NEW.updated_by IS DISTINCT FROM ''member'' OR current_setting(''app.workspace_id'') IS DISTINCT FROM ''workspace''
+        OR current_setting(''app.correlation_id'') IS DISTINCT FROM ''fixture-request'' THEN
+        RAISE EXCEPTION ''missing request context'';
+    END IF;
+    RETURN NEW;
+END';
+CREATE TRIGGER audit BEFORE UPDATE ON projects FOR EACH ROW EXECUTE FUNCTION check_audit();
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE projects FORCE ROW LEVEL SECURITY;
+CREATE POLICY projects_scope ON projects TO ctx_runtime
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true),''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true),''));
+GRANT SELECT, INSERT, UPDATE, DELETE ON projects TO ctx_runtime;
+SQL
+export BORM_TEST_URL="postgres://ctx_runtime:$password@127.0.0.1:$PGPORT/$PGDATABASE?sslmode=disable"
+exec blood test borm_bloodline_probe

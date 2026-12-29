@@ -1,0 +1,153 @@
+namespace borm
+
+@derive(Copy, Eq, Show)
+pub enum StatementKind { Query, Exec, Returning, Batch, Script }
+
+@derive(Copy, Eq, Show)
+pub enum StatementOutcome { Success, Failed, Expired }
+
+/// One driver submission. No SQL, bind values, error messages or result data.
+@derive(Eq, Show)
+pub struct Observation {
+    pub request_id: str
+    pub trace_id: str
+    pub kind: StatementKind
+    pub binds: u64
+    pub duration_ns: u64
+    pub outcome: StatementOutcome
+    pub rows: i64
+}
+
+pub service Observations {
+    fn events() -> Vec<Observation>
+    fn dropped() -> u64
+}
+
+priv struct ObservationLog {
+    events: Vec<Observation>
+    dropped: u64
+}
+
+priv fn observation_log() -> std.sync.Mutex<ObservationLog> {
+    std.sync.Mutex.new(ObservationLog { events: [], dropped: 0 })
+}
+
+priv fn record_submission(log: std.sync.Mutex<ObservationLog>, ctx: RequestContext,
+    kind: StatementKind, binds: u64, start: u64, outcome: StatementOutcome, rows: i64)
+    needs { std.sys.Clock } {
+    let end = std.sys.Clock.now()
+    let duration_ns = if end >= start { end - start } else { 0u64 }
+    log.with(|mut data: ObservationLog| -> () {
+        if data.events.len() < 64 {
+            data.events.push(Observation {
+                request_id: ctx.request_id(), trace_id: ctx.trace_id(), kind, binds,
+                duration_ns, outcome, rows
+            })
+        } else { data.dropped += 1 }
+    })
+}
+
+priv fn start_submission(log: std.sync.Mutex<ObservationLog>, ctx: RequestContext,
+    kind: StatementKind, binds: u64) -> u64 needs { std.sys.Clock } fails { sql.Error } {
+    let start = std.sys.Clock.now()
+    if (try ctx.admit(start)).is_err() {
+        record_submission(log, ctx, kind, binds, start, .Expired, 0)
+        fail sql.Error.Timeout
+    }
+    start
+}
+
+priv fn check_transaction_deadline(ctx: RequestContext) needs { std.sys.Clock } fails { sql.Error } {
+    if (try ctx.admit(std.sys.Clock.now())).is_err() { fail sql.Error.Timeout }
+}
+
+priv fn submitted_rows(out: sql.BatchOut) -> i64 {
+    match out {
+        .Exec { changes } => changes,
+        .Rows { rows } => rows.len().to_i64(),
+    }
+}
+
+/// Wrap the request's driver once. Admission does not interrupt work already dispatched.
+/// Retain the first 64 statement, script or batch submissions. Transaction controls
+/// are checked separately and rollback remains available for cleanup.
+pub layer Observed(ctx: RequestContext): sql.Db, Observations needs { sql.Db, std.sys.Clock } {
+    let log: std.sync.Mutex<ObservationLog> = observation_log()
+
+    fn events() -> Vec<Observation> {
+        log.with(|mut data: ObservationLog| -> Vec<Observation> { data.events.clone() })
+    }
+
+    fn dropped() -> u64 {
+        log.with(|mut data: ObservationLog| -> u64 { data.dropped })
+    }
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        let operation: StatementKind = match kind {
+            .Query => .Query,
+            .Exec => .Exec,
+            .Returning => .Returning,
+        }
+        let start = start_submission(log, ctx, operation, params.len())?
+        let out = sql.Db.run(tx, kind, s, params, stmt_id) catch {
+            e => {
+                record_submission(log, ctx, operation, params.len(), start, .Failed, 0)
+                fail e
+            }
+        }
+        record_submission(log, ctx, operation, params.len(), start, .Success, submitted_rows(out))
+        out
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let binds: u64 = 0
+        for op in ops { binds += op.params.len() }
+        let start = start_submission(log, ctx, .Batch, binds)?
+        let results = sql.Db.run_batch(tx, ops) catch {
+            e => {
+                record_submission(log, ctx, .Batch, binds, start, .Failed, 0)
+                fail e
+            }
+        }
+        let rows: i64 = 0
+        for out in results { rows = std.i64.saturating_add(rows, submitted_rows(out)) }
+        record_submission(log, ctx, .Batch, binds, start, .Success, rows)
+        results
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let start = start_submission(log, ctx, .Script, 0)?
+        sql.Db.exec_script(s) catch {
+            e => {
+                record_submission(log, ctx, .Script, 0, start, .Failed, 0)
+                fail e
+            }
+        }
+        record_submission(log, ctx, .Script, 0, start, .Success, 0)
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        check_transaction_deadline(ctx)?
+        sql.Db.begin(mode)?
+    }
+
+    fn begin_with_foreign_keys(mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        check_transaction_deadline(ctx)?
+        sql.Db.begin_with_foreign_keys(mode)?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        check_transaction_deadline(ctx)?
+        sql.Db.commit(tx_id)?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        if !(op is .Rollback) { check_transaction_deadline(ctx)? }
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}

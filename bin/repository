@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Generate or verify a Bloodline project's Borm repositories and initial migration."""
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+TOOLS = Path(__file__).resolve().parent
+SOURCE = Path("hp/model.blood")
+MIGRATION = Path("sql/01_projects.sql")
+
+
+def main(args):
+    if args not in (["check"], ["generate"]) and not (len(args) == 2 and args[0] == "explain"):
+        raise ValueError("expected check, generate or explain Projects.find")
+    profile = Path(".bloodline-profile").read_text().strip()
+    if profile not in ("borm-tenant", "borm-repo"):
+        raise ValueError("expected a Bloodline repository project")
+    tenant = profile == "borm-tenant"
+    code = runpy.run_path(str(TOOLS / "codegen"))
+    _, models = code["parse"](SOURCE.read_text(), SOURCE)
+    config = code["read_settings"](SOURCE)
+    tenants = code["overrides"](config.get("tenant", []), models)
+    tables = code["overrides"](config.get("table", []), models)
+    if (tenant and tenants.get("Project") != "tenant_id") or (not tenant and tenants):
+        raise ValueError("Project policy does not match the installed request provider")
+    if "Project" not in models or tables.get("Project", "projects") != "projects":
+        raise ValueError("the starter requires Project mapped to projects")
+    sql = runpy.run_path(str(TOOLS / "policy-sql"))["render"](SOURCE, tenant) + "\n"
+    generate = args == ["generate"]
+    if MIGRATION.exists() and MIGRATION.read_text() != sql:
+        raise ValueError(f"{MIGRATION} differs from the model. Review migration history before replacing the initial schema")
+    if not generate and not MIGRATION.exists():
+        raise ValueError(f"missing {MIGRATION}")
+    cmd = [sys.executable, str(TOOLS / "codegen"), str(SOURCE), "--repositories"]
+    subprocess.run(cmd if generate else cmd + ["--check"], check=True, stdout=subprocess.DEVNULL)
+    if generate and not MIGRATION.exists():
+        with MIGRATION.open("x") as output:
+            output.write(sql)
+    if args[0] == "explain":
+        service, _, method = args[1].partition(".")
+        bindings = Path("hp/model_borm.blood").read_text()
+        for model in models:
+            table = tables.get(model, code["plural"](model))
+            name = "".join(piece[:1].upper() + piece[1:] for piece in table.split("_"))
+            block = bindings.partition(f"pub service {name} {{\n")[2].partition("\n}")[0]
+            if service == name and any(line.startswith(f"    fn {method}(") for line in block.splitlines()):
+                print(json.dumps(dict(operation=args[1], table=table, tenant_column=tenants.get(model),
+                    access="read" if method in ("find", "find_optional", "list", "count") else "write",
+                    provider="borm.TenantDb" if model in tenants else "sql.Db",
+                    soft_delete=code["overrides"](config.get("soft_delete", []), models).get(model),
+                    requires_rls=model in tenants), indent=2))
+                return
+        raise ValueError(f"unknown repository operation {args[1]}")
+    print(f"{profile}: {len(models)} model(s), bindings and initial PostgreSQL migration agree")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"borm repository: {error}")

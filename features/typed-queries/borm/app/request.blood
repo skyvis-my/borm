@@ -1,0 +1,212 @@
+namespace borm
+
+/// Only the wiring layer receives sql.Db. Application handlers need TenantDb alone.
+pub service TenantDb {
+    fn count(table: str) -> i64 fails { Error }
+    fn policy(table: str, tenant: str, deletion: Option<str>) fails { Error }
+    fn load(move plan: bf_relations.Plan) -> bf_relations.LoaderRun fails { Error, bf_relations.RelationsError, sql.Error }
+    fn upsert(move statement: bf_mutations.Insert) -> sql.Rows fails { Error }
+    fn hide(move statement: bf_mutations.Update, move at: Value) -> sql.Rows fails { Error }
+    fn read(move query: bf_select.Query) -> sql.Rows fails { Error }
+    fn insert(move statement: bf_mutations.Insert) -> sql.Rows fails { Error }
+    fn update(move statement: bf_mutations.Update) -> sql.Rows fails { Error }
+    fn delete(move statement: bf_mutations.Delete) -> sql.Rows fails { Error }
+}
+
+pub layer TenantDb.For(app: App, tables: Vec<str>): TenantDb needs { sql.Db } {
+    fn count(table: str) -> i64 fails { Error } {
+        if !tables.contains(table) { fail tenant_target_error() }
+        let read = Read<()> { query: bf_select.Select.dynamic<()>([]).from_table(table) }
+        let scoped = scoped_read(app, move read)?
+        scoped.query.query.projections = [bf_select.count_all().aliased("total").slot]
+        let stmt = prepare(scoped)?
+        let rows = tenant_run(.Query, stmt.sql, parameters(stmt)?)?
+        tenant_single<CountResult>(rows)?.total
+    }
+
+    fn policy(table: str, tenant: str, deletion: Option<str>) fails { Error } {
+        if !tables.contains(table) || tenant != app.tenant_column() || deletion != app.deletion_column() {
+            fail Error.Unscopeable { clause: "policy", why: "the generated model and request provider disagree" }
+        }
+    }
+
+    fn load(move plan: bf_relations.Plan) -> bf_relations.LoaderRun fails { Error, bf_relations.RelationsError, sql.Error } {
+        tenant_load_plan(app, tables.view_of(), move plan)?
+    }
+
+    fn upsert(move statement: bf_mutations.Insert) -> sql.Rows fails { Error } {
+        check_target(tables.view_of(), statement.table)?
+        let scoped = scoped_upsert(app, move statement)?
+        let d = write_dialect()?
+        let q = scoped.build(d) catch { e => fail Error.Write(e) }
+        tenant_returning(move q)?
+    }
+
+    fn hide(move statement: bf_mutations.Update, move at: Value) -> sql.Rows fails { Error } {
+        check_target(tables.view_of(), statement.table)?
+        if statement.filters.is_empty() { fail Error.Write(.NoPredicate { table: statement.table.qualified_name() }) }
+        if !statement.sets.is_empty() {
+            fail Error.Unscopeable { clause: "SET", why: "hide supplies its own deletion marker" }
+        }
+        let tomb = app_tombstone(app)?
+        let stamped = tomb.to_update(move at, move statement)
+        let scoped = scoped_update(app, move stamped, .Live)?
+        let d = write_dialect()?
+        let q = scoped.build_strict(d) catch { e => fail Error.Write(e) }
+        tenant_returning(move q)?
+    }
+
+    fn read(move query: bf_select.Query) -> sql.Rows fails { Error } {
+        if query.from.len() != 1 { fail tenant_target_error() }
+        let .Table { name, .. } = query.from[0] else { fail tenant_target_error() }
+        if !tables.contains(name) { fail tenant_target_error() }
+        // The service carries the query shape. The typed caller decodes the result.
+        let read = Read<()> { query: bf_select.Select<()> { query } }
+        let scoped = scoped_read(app, move read)?
+        let stmt = prepare(scoped)?
+        tenant_run(.Query, stmt.sql, parameters(stmt)?)?
+    }
+
+    fn insert(move statement: bf_mutations.Insert) -> sql.Rows fails { Error } {
+        check_target(tables.view_of(), statement.table)?
+        let scoped = scoped_insert(app, move statement)?
+        let d = write_dialect()?
+        let q = scoped.build(d) catch { e => fail Error.Write(e) }
+        tenant_returning(move q)?
+    }
+
+    fn update(move statement: bf_mutations.Update) -> sql.Rows fails { Error } {
+        check_target(tables.view_of(), statement.table)?
+        if statement.filters.is_empty() { fail Error.Write(.NoPredicate { table: statement.table.qualified_name() }) }
+        for item in statement.sets { check_managed_field(app, item.column)? }
+        let scoped = scoped_update(app, move statement, .Live)?
+        let d = write_dialect()?
+        let q = scoped.build_strict(d) catch { e => fail Error.Write(e) }
+        tenant_returning(move q)?
+    }
+
+    fn delete(move statement: bf_mutations.Delete) -> sql.Rows fails { Error } {
+        check_target(tables.view_of(), statement.table)?
+        if statement.filters.is_empty() { fail Error.Write(.NoPredicate { table: statement.table.qualified_name() }) }
+        if app.has_deletion() {
+            fail Error.Unscopeable { clause: "DELETE", why: "use hide for a soft-deleting table" }
+        }
+        let scoped = scoped_delete(app, move statement, .Live)?
+        let d = write_dialect()?
+        let q = scoped.build_strict(d) catch { e => fail Error.Write(e) }
+        tenant_returning(move q)?
+    }
+}
+
+/// Generated methods check the declared policy before calling any provider operation.
+pub fn require_policy(table: str, tenant: str, deletion: Option<str>) needs { TenantDb } fails { Error } {
+    TenantDb.policy(table, tenant, deletion)?
+}
+
+@derive(sql.Row, Copy)
+priv struct CountResult { pub total: i64 }
+
+priv fn check_target(tables: [str], table: bf_mutations.Table) fails { Error } {
+    if table.name.contains(".") { fail tenant_target_error() }
+    if table.schema is .Some(schema) && schema.contains(".") { fail tenant_target_error() }
+    for name in tables { if name == table.qualified_name() { return } }
+    fail tenant_target_error()
+}
+
+priv fn tenant_target_error() -> Error {
+    .Unscopeable { clause: "table", why: "use one table configured for this tenant provider" }
+}
+
+priv fn check_managed_field(app: App, name: str) fails { Error } {
+    let column = std.text.lower(name)
+    if name.len() > 63 || column == "rowid" || column == "_rowid_" || column == "oid" {
+        fail Error.Unscopeable { clause: "column", why: "use an unambiguous column name" }
+    }
+    if app.deletion is .Some(marker) && column == std.text.lower(marker.column) {
+        fail Error.Unscopeable { clause: "deletion marker", why: "use hide to mark live rows" }
+    }
+}
+
+priv fn scoped_insert(a: App, move i: bf_mutations.Insert) -> bf_mutations.Insert fails { Error } {
+    check_write_shape(a, i.table, [], false)?
+    if i.mode != .Plain || i.conflict.is_some() || i.rows.len() != 1 {
+        fail Error.Unscopeable { clause: "INSERT", why: "use one plain row without conflict handling" }
+    }
+    for name in i.cols {
+        check_managed_field(a, name)?
+        if std.text.lower(name) == std.text.lower(a.tenant.column) {
+            fail Error.Unscopeable { clause: "INSERT", why: "the provider supplies the tenant column" }
+        }
+    }
+    let identity = a.identity() ?? fail Error.UnboundTenant { column: a.tenant.column.clone() }
+    i.cols.push(a.tenant.column.clone())
+    i.rows[0].push(identity.to_write())
+    i
+}
+
+priv fn tenant_returning(move q: bf_mutations.Query) -> sql.Rows needs { sql.Db } fails { Error } {
+    tenant_run(.Returning, q.sql, borm.sql_driver.take_params(move q.binds))?
+}
+
+priv fn tenant_run(kind: sql.BatchKind, text: str, move params: Vec<sql.Val>) -> sql.Rows
+    needs { sql.Db } fails { Error } {
+    let out = sql.Db.run(.Auto, kind, text, params.view_of(), 0) catch { e => fail Error.Database(e) }
+    let .Rows(rows) = out else { fail Error.Database(.Decode) }
+    rows
+}
+
+priv fn tenant_decode<T: sql.Row>(rows: sql.Rows) -> Vec<T> fails { Error } {
+    let names = T.columns()
+    let map = sql.resolve_columns(names.view_of(), rows.columns.view_of()) catch { e => fail Error.Database(e) }
+    let result = Vec.with_capacity<T>(rows.items.len())
+    for row in rows.items {
+        let item = T.from_indexed(row, map.view_of()) catch { e => fail Error.Database(e) }
+        result.push(move item)
+    }
+    result
+}
+
+priv fn tenant_maybe<T: sql.Row>(rows: sql.Rows) -> Option<T> fails { Error } {
+    if rows.len() > 1 { fail Error.Database(.Decode) }
+    let names = T.columns()
+    let map = sql.resolve_columns(names.view_of(), rows.columns.view_of()) catch { e => fail Error.Database(e) }
+    if rows.is_empty() { return .None }
+    let item = T.from_indexed(rows.items[0], map.view_of()) catch { e => fail Error.Database(e) }
+    .Some(item)
+}
+
+priv fn tenant_single<T: sql.Row>(rows: sql.Rows) -> T fails { Error } {
+    tenant_maybe<T>(rows)? ?? fail Error.Database(.NotFound)
+}
+
+pub fn tenant_all<T: sql.Row>(move read: Read<T>) -> Vec<T> needs { TenantDb } fails { Error } {
+    tenant_decode<T>(TenantDb.read(move read.query.query)?)?
+}
+
+pub fn tenant_one<T: sql.Row>(move read: Read<T>) -> T needs { TenantDb } fails { Error } {
+    tenant_single<T>(TenantDb.read(move read.query.query)?)?
+}
+
+pub fn tenant_optional<T: sql.Row>(move read: Read<T>) -> Option<T> needs { TenantDb } fails { Error } {
+    tenant_maybe<T>(TenantDb.read(move read.query.query)?)?
+}
+
+pub fn tenant_insert<T: sql.Row>(move statement: bf_mutations.Insert) -> T needs { TenantDb } fails { Error } {
+    if statement.returning is .Omit { statement.returning = .Only(T.columns()) }
+    tenant_single<T>(TenantDb.insert(move statement)?)?
+}
+
+pub fn tenant_update<T: sql.Row>(move statement: bf_mutations.Update) -> T needs { TenantDb } fails { Error } {
+    if statement.returning is .Omit { statement.returning = .Only(T.columns()) }
+    tenant_single<T>(TenantDb.update(move statement)?)?
+}
+
+pub fn tenant_delete<T: sql.Row>(move statement: bf_mutations.Delete) -> T needs { TenantDb } fails { Error } {
+    if statement.returning is .Omit { statement.returning = .Only(T.columns()) }
+    tenant_single<T>(TenantDb.delete(move statement)?)?
+}
+
+pub fn tenant_upsert<T: sql.Row>(move statement: bf_mutations.Insert) -> T needs { TenantDb } fails { Error } {
+    if statement.returning is .Omit { statement.returning = .Only(T.columns()) }
+    tenant_single<T>(TenantDb.upsert(move statement)?)?
+}

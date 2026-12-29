@@ -1,18 +1,49 @@
 #!/usr/bin/env python3
-from collections import Counter
-from pathlib import Path
+import argparse
+from collections import defaultdict
+import os
+from pathlib import PurePosixPath
 import subprocess
 import sys
 
 
-repository = sys.argv[1] if len(sys.argv) > 1 else "."
-tracked = subprocess.check_output(
-    ["git", "-C", repository, "ls-files", "-z"]
-).decode().split("\0")
-counts = Counter(Path(name).parent for name in tracked if name)
-violations = sorted((directory, count) for directory, count in counts.items() if count > 9)
-for directory, count in violations:
-    print(f"{directory}: {count} tracked files (maximum 9)", file=sys.stderr)
-if violations:
-    sys.exit(1)
-print(f"{repository}: {len(counts)} directories, at most nine tracked files each")
+MAX_FILES = 9
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=f"Check that each directory has at most {MAX_FILES} tracked files."
+    )
+    parser.add_argument("repository", nargs="?", default=".", help="path inside the Git checkout")
+    repository = parser.parse_args().repository
+
+    try:
+        tracked = subprocess.check_output(
+            ["git", "-C", repository, "ls-files", "--full-name", "-z", "--", ":/"]
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        parser.exit(2, f"check-layout: could not read tracked files in {repository!r}: {error}\n")
+
+    directories = defaultdict(list)
+    # An unresolved merge can put multiple index entries at a single path.
+    for name in sorted(set(tracked.split(b"\0")) - {b""}):
+        path = PurePosixPath(os.fsdecode(name))
+        directories[path.parent].append(path.name)
+
+    violations = [directory for directory, files in directories.items() if len(files) > MAX_FILES]
+    for directory in sorted(violations):
+        files = directories[directory]
+        excess = len(files) - MAX_FILES
+        print(f"{str(directory)!r}: {len(files)} tracked files (maximum {MAX_FILES})", file=sys.stderr)
+        for name in files:
+            print(f"  {name!r}", file=sys.stderr)
+        print(f"  Move at least {excess} to a subdirectory and stage the moves.", file=sys.stderr)
+
+    if violations:
+        return 1
+    print(f"{repository}: {len(directories)} directories, at most {MAX_FILES} tracked files each")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

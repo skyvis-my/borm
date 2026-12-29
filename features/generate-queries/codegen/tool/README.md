@@ -60,7 +60,7 @@ With `"reads": true`, writes are enabled by default. Set `"write_models": false`
 for read-only output. Groups without generated reads can still request standalone
 write models with `"write_models": true`. Use inferred literals for writable tables,
 such as `products.insert(.{ id: 42, title: "Welcome" })?` in the shop group.
-A single primary key column also enables `products.patch(42, .{ title: .Some("Updated") })?`.
+A single primary key enables `products.find_optional(42)?` for zero or one row. For writable models it also enables `products.patch(42, .{ title: .Some("Updated") })?`.
 These calls use
 `RETURNING` on PostgreSQL and SQLite. MySQL 8 rejects this operation before
 execution. Use the generated input's `.statement()` for non-returning writes.

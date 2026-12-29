@@ -1,0 +1,53 @@
+namespace borm
+
+test "request metadata checks required fields and an optional workspace" {
+    let missing = try RequestContext.checked("", "req", "trace", .None, .None)
+    assert missing is .Err(.Missing { field: "actor" })
+    let control = try RequestContext.checked("actor", "r\n", "trace", .None, .None)
+    assert control is .Err(.BadByte { field: "request_id", at: 1 })
+    let long_trace = try RequestContext.checked("actor", "req", std.text.repeat("t", 513), .None, .None)
+    assert long_trace is .Err(.TooLong { field: "trace_id", .. })
+    let workspace = try RequestContext.checked("actor", "req", "trace", .None, .Some(""))
+    assert workspace is .Err(.Missing { field: "workspace" })
+}
+
+test "bound request metadata exposes the checked context and admits only before the deadline" {
+    let ctx = RequestContext.checked("actor", "req", "trace", .Some(10), .Some("west"))?
+    provide { RequestMeta.Bound(ctx) } {
+        let current = RequestMeta.current()
+        assert current.actor() == "actor" && current.request_id() == "req" && current.trace_id() == "trace"
+        assert current.deadline_ns() == .Some(10) && current.workspace() == .Some("west")
+        RequestMeta.admit(9)?
+        let spent = try RequestMeta.admit(10)
+        assert spent is .Err(.DeadlineExceeded)
+    }
+    let unbounded = RequestContext.checked("actor", "req", "trace", .None, .None)?
+    unbounded.admit(10)?
+}
+
+test "request keys isolate typed tenants and frame caller supplied components" {
+    let ctx = RequestContext.checked("actor", "req", "trace", .None, .Some("west"))?
+    let text_app = App.of("tenant_id", Value.text("7"))?
+    let int_app = App.of("tenant_id", Value.int(7))?
+    let bytes_app = App.of("tenant_id", Value.bytes([55]))?
+    let other_column = App.of("owner_id", Value.text("7"))?
+    let base = ctx.cache_key(text_app, "a:b", "c")
+    assert base != ctx.cache_key(text_app, "a", "b:c")
+    assert base != ctx.cache_key(int_app, "a:b", "c")
+    assert base != ctx.cache_key(bytes_app, "a:b", "c")
+    assert base != ctx.cache_key(other_column, "a:b", "c")
+    assert base != ctx.idempotency_key(text_app, "a:b", "c")
+}
+
+test "idempotency keys survive retries and distinguish workspaces actors and operations" {
+    let app = App.of("tenant_id", Value.int(7))?
+    let ctx = RequestContext.checked("actor", "req", "trace", .Some(10), .Some("west"))?
+    let retry = RequestContext.checked("actor", "other-req", "other-trace", .Some(20), .Some("west"))?
+    let other_workspace = RequestContext.checked("actor", "req", "trace", .None, .None)?
+    let other_actor = RequestContext.checked("other-actor", "req", "trace", .None, .Some("west"))?
+    let base = ctx.idempotency_key(app, "reserve", "token")
+    assert base == retry.idempotency_key(app, "reserve", "token")
+    assert base != other_workspace.idempotency_key(app, "reserve", "token")
+    assert base != other_actor.idempotency_key(app, "reserve", "token")
+    assert base != ctx.idempotency_key(app, "cancel", "token")
+}

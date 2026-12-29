@@ -20,31 +20,55 @@ pub fn RowWrite.insert<T: sql.Row>(move row: RowWrite<T>) -> T needs { sql.Db } 
     let rows: Vec<Vec<bf_mutations.Value>> = []
     if !row.values.is_empty() { rows.push(move row.values) }
     insert_one<T>(bf_mutations.Insert {
-        table: row.table, cols: row.names, rows, returning: .Only(T.columns())
+        table: row.table, cols: row.names, rows
     })?
 }
 
 pub fn RowWrite.patch<T: sql.Row>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value) -> T
     needs { sql.Db } fails { Error } {
+    update_one<T>(patch_statement(move row, key, move value))?
+}
+
+priv fn patch_statement<T>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value) -> bf_mutations.Update {
     let sets = Vec.with_capacity<bf_mutations.Assignment>(row.values.len())
     let i: u64 = 0
     for cell in move row.values {
         sets.push(bf_mutations.Assignment.set(row.names[i], move cell))
         i += 1
     }
-    update_one<T>(bf_mutations.Update {
-        table: row.table, sets, returning: .Only(T.columns()),
+    bf_mutations.Update {
+        table: row.table, sets,
         filters: [bf_mutations.Predicate.cmp(.Eq, key, move value)]
-    })?
+    }
 }
 
 pub fn RowWrite.delete<T: sql.Row>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value) -> T
     needs { sql.Db } fails { Error } {
     let statement = bf_mutations.Delete {
-        table: row.table, returning: .Only(T.columns()),
+        table: row.table,
         filters: [bf_mutations.Predicate.cmp(.Eq, key, move value)]
     }
-    let dialect = write_dialect()?
-    let q = statement.build(dialect) catch { e => fail Error.Write(e) }
-    returned<T>(move q)?
+    delete_one<T>(move statement)?
+}
+
+pub fn RowWrite.tenant_insert<T: sql.Row>(move row: RowWrite<T>) -> T needs { TenantDb } fails { Error } {
+    borm.tenant_insert<T>(bf_mutations.Insert {
+        table: row.table, cols: row.names, rows: [row.values]
+    })?
+}
+
+pub fn RowWrite.tenant_patch<T: sql.Row>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value) -> T
+    needs { TenantDb } fails { Error } {
+    tenant_update<T>(patch_statement(move row, key, move value))?
+}
+
+pub fn RowWrite.tenant_delete<T: sql.Row>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value) -> T
+    needs { TenantDb } fails { Error } {
+    borm.tenant_delete<T>(bf_mutations.Delete { table: row.table }.where_eq(key, move value))?
+}
+
+pub fn RowWrite.tenant_hide<T: sql.Row>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value, move at: Value) -> T
+    needs { TenantDb } fails { Error } {
+    let u = bf_mutations.Update { table: row.table, returning: .Only(T.columns()) }.where_eq(key, move value)
+    tenant_single<T>(TenantDb.hide(move u, move at)?)?
 }

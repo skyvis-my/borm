@@ -1,0 +1,85 @@
+namespace borm
+
+@derive(Eq, Show)
+pub enum TransactionError {
+    /// The provider could not confirm rollback of this transaction.
+    Rollback { tx_id: u64, cause: sql.Error }
+    /// Savepoint cleanup failed and the enclosing transaction requires rollback.
+    Poisoned { tx_id: u64 }
+    /// A savepoint could not be safely released or undone.
+    Savepoint { tx_id: u64, cause: sql.Error }
+}
+
+/// An active transaction owned by the callback boundary.
+pub linear struct Transaction {
+    priv id: u64
+    priv sequence: u64
+    priv handled: bool
+    priv poisoned: bool
+}
+
+pub fn Transaction.id(tx: Transaction) -> u64 { tx.id }
+
+/// Run trusted host code on the transaction opened by the active `sql.Db`.
+/// Provide `Pinned(tx.id())` inside the callback before making database calls.
+/// Commits on success. On callback failure it attempts rollback and preserves the callback error.
+@inline
+pub fn transaction<T>(body: |mut Transaction| -> T from { body } fails E) -> T
+    needs { sql.Db } fails { sql.Error, TransactionError, E } {
+    let tx_id = sql.Db.begin(.Deferred)?
+    let tx = Transaction { id: tx_id, sequence: 0, handled: false, poisoned: false }
+    defer {
+        let Transaction { id, sequence: _, handled, poisoned: _ } = move tx
+        if !handled { let _ = (try sql.Db.rollback(id)).ok() }
+    }
+    let value: T = body(mut tx)?
+    tx.handled = true
+    if tx.poisoned {
+        rollback_transaction(tx_id)?
+        fail TransactionError.Poisoned { tx_id }
+    }
+    sql.Db.commit(tx_id) catch { e => {
+        rollback_transaction(tx_id)?
+        fail e
+    } }
+    value
+}
+
+priv fn rollback_transaction(tx_id: u64) needs { sql.Db } fails { TransactionError } {
+    sql.Db.rollback(tx_id) catch { e => fail TransactionError.Rollback { tx_id, cause: e } }
+}
+
+/// Run trusted host code in a savepoint within the active pinned transaction.
+@inline
+pub fn savepoint<T>(mut tx: Transaction, body: |mut Transaction| -> T from { body } fails E) -> T
+    needs { sql.Db, TransactionPin } fails { sql.Error, TransactionError, E } {
+    let tx_id = tx.id
+    if TransactionPin.id() != tx_id { fail sql.Error.Usage }
+    if tx.poisoned || tx.sequence == std.u64.MAX { fail sql.Error.Transaction }
+    tx.sequence += 1u64
+    let seq = tx.sequence
+    sql.Db.run_savepoint(tx_id, .Save, seq)?
+    let handled = false
+    defer {
+        if !handled && !tx.poisoned {
+            if (try finish_savepoint(mut tx, .Rollback, seq)).is_ok() {
+                let _ = (try finish_savepoint(mut tx, .Release, seq)).ok()
+            }
+        }
+    }
+    let value: T = body(mut tx)?
+    handled = true
+    if tx.poisoned { fail TransactionError.Poisoned { tx_id } }
+    finish_savepoint(mut tx, .Release, seq)?
+    value
+}
+
+priv fn finish_savepoint(mut tx: Transaction, op: sql.SavepointOp, seq: u64)
+    needs { sql.Db, TransactionPin } fails { TransactionError } {
+    let tx_id = tx.id
+    sql.Db.run_savepoint(tx_id, op, seq) catch { e => {
+        tx.poisoned = true
+        TransactionPin.poison()
+        fail TransactionError.Savepoint { tx_id, cause: e }
+    } }
+}

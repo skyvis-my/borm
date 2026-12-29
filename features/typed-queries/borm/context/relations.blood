@@ -1,0 +1,23 @@
+namespace borm
+
+/// Validate every level before the first query, even when no parent rows would match.
+priv fn tenant_load_plan(a: App, tables: [str], move plan: bf_relations.Plan) -> bf_relations.LoaderRun
+    needs { sql.Db } fails { Error, bf_relations.RelationsError, sql.Error } {
+    for stage in plan.stages() {
+        // A stage's reference cannot distinguish a schema prefix from a literal dot.
+        if stage.table.contains(".") { fail tenant_target_error() }
+        let allowed = false
+        for table in tables {
+            if table == stage.table { allowed = true; break }
+        }
+        if !allowed { fail tenant_target_error() }
+    }
+    let scoped = app_scope(a, .Live)?.to_plan(move plan)?
+    borm.sql_driver.load(move scoped)?
+}
+
+/// Load a batched or joined plan under the provider's tenant and live-row policy.
+pub fn tenant_load(move plan: bf_relations.Plan) -> bf_relations.LoaderRun
+    needs { TenantDb } fails { Error, bf_relations.RelationsError, sql.Error } {
+    TenantDb.load(move plan)?
+}

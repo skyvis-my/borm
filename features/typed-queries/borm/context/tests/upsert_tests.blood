@@ -1,0 +1,75 @@
+namespace borm
+
+priv fn notice_upsert() -> bf_mutations.Insert {
+    bf_mutations.Insert {
+        table: .{ name: "notices" }, cols: ["id", "title"], rows: [[.Int(1), .Text("New")]],
+        conflict: .Some(.DoUpdate {
+            target: .Columns(["tenant_id", "id"]),
+            sets: [bf_mutations.Assignment.excluded("title"), bf_mutations.Assignment.set("published", .Bool(true))],
+            check: .None
+        })
+    }
+}
+
+test "upsert binds the tenant on both branches and guards stored tombstones" {
+    let app = App.of("tenant_id", .Text("a"))?.deleting("deleted_at")?
+    let row = scoped_upsert(app, notice_upsert())?
+    let pg = row.build(.Postgres)?
+    assert pg.sql.ends_with(r#"ON CONFLICT ("tenant_id", "id") DO UPDATE SET "title" = excluded."title", "published" = $4 WHERE ("notices"."tenant_id" = $5 AND "notices"."deleted_at" IS NULL)"#)
+    let expected: Vec<bf_mutations.Value> = [.Int(1), .Text("New"), .Text("a"), .Bool(true), .Text("a")]
+    assert pg.binds == expected
+    let sqlite = row.build(.Sqlite)?
+    assert sqlite.sql.ends_with(r#"WHERE ("tenant_id" = ?5 AND "deleted_at" IS NULL)"#)
+    assert sqlite.binds == pg.binds
+}
+
+test "tenant upsert requires an explicit tenant key and a provider-owned guard" {
+    let app = App.of("tenant_id", .Text("a"))?
+    let row = notice_upsert()
+    assert (try scoped_insert(app, row.clone())) is .Err(.Unscopeable { .. })
+    row.conflict = .None
+    assert (try scoped_upsert(app, row.clone())) is .Err(.Unscopeable { .. })
+    row.conflict = .Some(.DoNothing(.Columns(["tenant_id", "id"])))
+    assert (try scoped_upsert(app, row.clone())) is .Err(.Unscopeable { .. })
+    let targets: Vec<bf_mutations.ConflictTarget> = [
+        .Any, .Constraint("notices_pk"), .Expressions { exprs: ["tenant_id", "id"], predicate: .None },
+        .Columns(["id"]), .Columns(["tenant_id", "missing"])
+    ]
+    for target in targets {
+        row.conflict = .Some(.DoUpdate {
+            target: target.clone(), sets: [bf_mutations.Assignment.excluded("title")], check: .None
+        })
+        assert (try scoped_upsert(app, row.clone())) is .Err(.Unscopeable { .. })
+    }
+    row.conflict = .Some(.DoUpdate {
+        target: .Columns(["tenant_id", "id"]), sets: [bf_mutations.Assignment.excluded("title")],
+        check: .Some(.Raw("TRUE"))
+    })
+    assert (try scoped_upsert(app, move row)) is .Err(.Unscopeable { .. })
+}
+
+test "tenant upsert refuses unsafe values in either branch" {
+    let app = App.of("tenant_id", .Text("a"))?.deleting("deleted_at")?
+    for name in ["TENANT_ID", "DELETED_AT"] {
+        let row = notice_upsert()
+        row.cols.push(name.clone())
+        row.rows[0].push(.Text("b"))
+        assert (try scoped_upsert(app, move row)) is .Err(.Unscopeable { .. })
+    }
+    let rejected: Vec<bf_mutations.Assignment> = [
+        bf_mutations.Assignment.set("TENANT_ID", .Text("b")),
+        bf_mutations.Assignment.set("DELETED_AT", .Null),
+        bf_mutations.Assignment.set("_ROWID_", .Int(2)),
+        bf_mutations.Assignment.set("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl", .Int(2)),
+        bf_mutations.Assignment.raw("title", "now()"),
+        bf_mutations.Assignment.excluded("missing"),
+        bf_mutations.Assignment { column: "title", to: .Excluded("tenant_id") }
+    ]
+    for item in rejected {
+        let row = notice_upsert()
+        row.conflict = .Some(.DoUpdate {
+            target: .Columns(["tenant_id", "id"]), sets: [item.clone()], check: .None
+        })
+        assert (try scoped_upsert(app, move row)) is .Err(.Unscopeable { .. })
+    }
+}

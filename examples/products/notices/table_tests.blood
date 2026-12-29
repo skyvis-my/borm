@@ -20,6 +20,33 @@ test "find_by keeps filters already applied to a read" {
     }
 }
 
+test "optional lookups keep filters and reject invalid or multiple matches" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script("""
+            CREATE TABLE notices (id INTEGER PRIMARY KEY, title TEXT, detail TEXT, published BOOLEAN);
+            INSERT INTO notices VALUES (1, 'News', NULL, false), (2, 'News', NULL, true);
+        """)?
+        let table = borm.table<Notice>("notices")
+        let keyed = borm.table<Notice>("notices").primary_key("id")
+        assert keyed.find_optional(1)?.is_some()
+        assert notices.find_optional(2)?.is_some()
+        assert notices.find_optional(999)?.is_none()
+        let redirected = NoticeTable { id: borm.int("missing") }
+        assert redirected.find(2)?.id == 2
+        assert redirected.find_optional(2)?.is_some()
+
+        let published = notices.select().filter(notices.published.eq(true))
+        assert published.find_by_optional(notices.id, 1)?.is_none()
+        let by_title = notices.select().filter(notices.published.eq(true))
+        assert by_title.find_by_optional(notices.title, "News")?.is_some()
+
+        let bad = try notices.select().find_by_optional(borm.int("missing"), 1)
+        assert bad is .Err(.BadColumn { .. })
+        let duplicate = try table.find_by_optional(notices.title, "News")
+        assert duplicate is .Err(.Database(.Decode))
+    }
+}
+
 priv fn round_trip() needs { sql.Db } fails { sql.Error, borm.Error } {
     let create = if sql.Db.dialect() is .Postgres { "CREATE TEMP TABLE" } else { "CREATE TABLE" }
     sql.Db.exec_script("""
@@ -57,6 +84,10 @@ test "row model writes on PostgreSQL" {
         }
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } { round_trip()? }
+        provide { sql.pg.Pooled(pool) } {
+            round_trip()?
+            sql.Db.exec_script("DROP TABLE pg_temp.notices;")?
+            isolated_requests()?
+        }
     }
 }

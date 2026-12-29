@@ -1,0 +1,61 @@
+namespace borm
+
+/// The transaction ID supplied by the trusted host through Pinned.
+pub service TransactionPin {
+    fn id() -> u64
+    priv fn poison()
+}
+
+/// Route statements through an open transaction on the enclosing sql.Db.
+/// Supply the ID returned by that Db. The host owns commit and rollback outside
+/// this layer. Give tenant handlers TenantDb as their database capability.
+pub layer Pinned(tx_id: u64): sql.Db, TransactionPin needs { sql.Db } {
+    let state: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn id() -> u64 { tx_id }
+
+    fn poison() {
+        state.with({ (mut pin: bool) -> () =>
+            pin = true
+        })
+    }
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, text: str, params: [sql.Val], stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } {
+        let pinned = pin_scope(scope, tx_id)?
+        if pin_is_poisoned(state) { fail sql.Error.Transaction }
+        sql.Db.run(pinned, kind, text, params, stmt_id)?
+    }
+
+    fn run_batch(scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let pinned = pin_scope(scope, tx_id)?
+        if pin_is_poisoned(state) { fail sql.Error.Transaction }
+        sql.Db.run_batch(pinned, ops)?
+    }
+
+    fn exec_script(_text: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn begin_with_foreign_keys(_mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    fn commit(_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn run_savepoint(id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        if id != tx_id || seq == 0u64 { fail sql.Error.Usage }
+        if pin_is_poisoned(state) { fail sql.Error.Transaction }
+        sql.Db.run_savepoint(id, op, seq)?
+    }
+}
+
+priv fn pin_is_poisoned(state: std.sync.Mutex<bool>) -> bool {
+    state.with({ (mut pin: bool) -> bool => pin })
+}
+
+priv fn pin_scope(scope: sql.TxScope, tx_id: u64) -> sql.TxScope fails { sql.Error } {
+    if scope is .In(requested) {
+        if requested != tx_id { fail sql.Error.Usage }
+    }
+    .In(tx_id)
+}

@@ -287,15 +287,17 @@ pub fn migrate(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Pro
     }
     if !detail.is_empty() { human.push(detail) }
     human.push(recovery_line(p, recovery))
+    let destructive = uint(risks, "count")
+    if destructive > 0 && args.has("fail-on-destructive") {
+        fail confirm("$destructive destructive statement(s) in pending migrations",
+            "Inspect the risks with borm migrate --dry-run without --fail-on-destructive.", data)
+    }
     if dry { return report(data, "${human}  dry run: nothing executed\n") }
     let allowed = args.has("allow-destructive") || bool_or(p.doc, "allowDestructive", false) || args.has("skip-risk-check")
-    if uint(risks, "count") > 0 && (!allowed || args.has("fail-on-destructive")) {
-        let hint = if mysql {
-            "Review them, then re-run with --allow-destructive. MySQL commits each statement as it runs, so nothing rolls back afterwards."
-        } else {
-            "Review them, then re-run with --allow-destructive."
-        }
-        fail confirm("${pending.len()} pending migration(s) contain destructive statements", hint, data)
+    if destructive > 0 && !allowed {
+        let hint = "Review with borm migrate --dry-run, then pass --allow-destructive to apply the reviewed changes."
+        if mysql { hint.push(" MySQL commits DDL separately, so earlier changes remain if a later statement fails.") }
+        fail confirm("$destructive destructive statement(s) in pending migrations", hint, data)
     }
     let result = migration_run("apply", p, url, object([])) catch { error => {
         let left = if mysql { partial_state(p, url, data) } else { data.clone() }

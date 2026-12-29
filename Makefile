@@ -1,7 +1,22 @@
+# Blood builds share checkout state. Even inherited -j flags can supersede a build.
+.NOTPARALLEL:
+
 .PHONY: check layout native toolchain
 check: CATALOG_FLAGS = --inspect
 check: layout native cli-check generated-check sqlite-native oracle acceptance-build catalog bulk-plan compound roundtrip migration-check fixtures eager host-check
 	tests/scripts/negative.sh --native
+
+.PHONY: help
+help:
+	@echo 'Run make <target> from the checkout root. Use one invocation at a time.'
+	@echo '  toolchain    Check Blood and prepare SQLite'
+	@echo '  layout       Check tracked file counts'
+	@echo '  check        Run the default local integration suite'
+	@echo '  docs-test    Verify documentation examples'
+	@echo
+	@awk -F '|' '/^\| Area .*Make targets/ { table=1; next } \
+		table && !/^\|/ { exit } \
+		table && /^\| [A-Za-z]/ { gsub(/`/, "", $$4); printf " %-29s %s\n", $$2, $$4 }' AGENTS.md
 
 .PHONY: docs-test
 docs-test:
@@ -173,7 +188,9 @@ codegen: generated-check
 .PHONY: generated-check
 generated-check: generated-build generator-build ddl
 	python3 apps/cli/tests/codegen.py
+	python3 apps/cli/tests/policy_sql.py
 	bin/borm codegen examples/products/notices/table.blood --check
+	bin/borm codegen examples/products/notices/tenant/model.blood --check
 	bin/borm codegen --read-only examples/products/model/product.blood --check
 	cmp build/products.json features/generate-queries/codegen/fixtures/reads/products.json
 	./build/generator generate --config features/generate-queries/codegen/fixtures/codegen.json --check

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Exercise local Borm with a local Bloodline checkout, leaving both lockfiles intact.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+line=${1:-${BLOODLINE_ROOT:-}}
+if [[ -z "$line" || ! -f "$line/bloodline/package.blood" || ! -f "$line/extensions/borm/runtime/package.blood" ]]; then
+    echo "usage: tools/verify/bloodline/run PATH_TO_BLOODLINE (or set BLOODLINE_ROOT)" >&2
+    exit 2
+fi
+root=$(cd "$here/../../.." && pwd)
+work=$(mktemp -d /tmp/borm-bloodline.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+
+cp -R "$line/bloodline" "$line/extensions/borm/runtime" "$work/"
+# Only the scratch copy of the runtime should resolve its Borm dependencies locally.
+manifest="$work/runtime/package.blood"
+sed -E 's|, source: \.Git \{ url: "https://github.com/skyvis-my/borm\.git", [^}]*\}||g' \
+    "$line/extensions/borm/runtime/package.blood" > "$manifest"
+if grep -q '\.Git' "$manifest"; then
+    echo "Unexpected Git dependency in Bloodline Borm runtime" >&2
+    exit 1
+fi
+# Include the SQLite engine and its adapter for bf_transactions.test_deps.
+members='"bloodline", "runtime", "probe"'
+for path in features/typed-queries/{borm,select,expressions} features/run-transactions/transactions \
+    features/write-records/mutations features/define-schema/schema features/load-relations/relations \
+    shared/{sql-adapter,codecs} drivers/sqlite/engine; do
+    cp -R "$root/$path" "$work/"
+    members+=", \"${path##*/}\""
+done
+cat > "$work/workspace.blood" <<EOF
+Workspace {
+    toolchain: "0.0.26"
+    members: [$members, "engine/adapter"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+EOF
+mkdir "$work/probe"
+cp "$here/package.in" "$work/probe/package.blood"
+cp "$here/probe.in" "$work/probe/probe.blood"
+sed 's/^namespace hp$/namespace borm_bloodline_probe/' "$line/extensions/borm/context/adapter.in" > "$work/probe/adapter.blood"
+sed 's/^namespace hp$/namespace borm_bloodline_probe/' "$line/extensions/borm/context/savepoints.in" > "$work/probe/savepoints.blood"
+cp "$here/models.in" "$work/probe/models.blood"
+"$root/bin/borm" codegen "$work/probe/models.blood" --tenant Project=tenant_id --managed Project=updated_by
+cd "$work"
+./engine/prepare
+blood pkg lock
+blood check
+# A protected field must be absent even when a caller constructs the patch directly.
+for field in tenant_id updated_by; do
+    cat >probe/forbidden.blood <<EOF
+namespace borm_bloodline_probe
+priv fn forbidden() -> ProjectPatch { ProjectPatch { $field: .Some("caller") } }
+EOF
+    if blood check >diagnostic 2>&1; then
+        echo "ProjectPatch accepted $field" >&2
+        exit 1
+    fi
+    if ! grep -F "rejected extra_struct_field: $field " diagnostic | grep -F 'probe/forbidden.blood' >/dev/null; then
+        cat diagnostic >&2
+        exit 1
+    fi
+    echo "refused ProjectPatch.$field as expected"
+    rm probe/forbidden.blood
+done
+blood check
+blood test bloodline_borm
+BLOOD_NO_VERDICT_CACHE=1 "$root/tools/database/with-postgres" --tcp "$here/fixture"

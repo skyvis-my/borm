@@ -1,0 +1,115 @@
+namespace borm
+
+@derive(Eq, Show)
+pub enum RequestMetaError {
+    Missing { field: str }
+    TooLong { field: str, limit: u64, got: u64 }
+    BadByte { field: str, at: u64 }
+    DeadlineExceeded
+}
+
+/// Metadata supplied by a trusted request boundary. The tenant comes from App.
+@derive(Eq, Show)
+pub struct RequestContext {
+    actor: str
+    request_id: str
+    trace_id: str
+    deadline_ns: Option<u64>
+    workspace: Option<str>
+}
+
+priv const MAX_REQUEST_FIELD: u64 = 512
+
+/// The deadline, when supplied, is an absolute reading on the monotonic clock.
+pub fn RequestContext.checked(actor: str, request_id: str, trace_id: str,
+    deadline_ns: Option<u64>, workspace: Option<str>) -> RequestContext fails { RequestMetaError } {
+    check_request_field(actor, "actor")?
+    check_request_field(request_id, "request_id")?
+    check_request_field(trace_id, "trace_id")?
+    if workspace is .Some(value) { check_request_field(value, "workspace")? }
+    RequestContext {
+        actor: actor.clone(), request_id: request_id.clone(), trace_id: trace_id.clone(),
+        deadline_ns: deadline_ns, workspace: workspace.clone()
+    }
+}
+
+priv fn check_request_field(value: str, field: str) -> () fails { RequestMetaError } {
+    let size = value.len()
+    if value.trim().is_empty() { fail .Missing { field: field.clone() } }
+    if size > MAX_REQUEST_FIELD { fail .TooLong { field: field.clone(), limit: MAX_REQUEST_FIELD, got: size } }
+    for i in 0..size {
+        let byte = value.byte(i)
+        if byte < 32 || byte == 127 { fail .BadByte { field: field.clone(), at: i } }
+    }
+}
+
+pub fn RequestContext.actor(ctx: RequestContext) -> str { ctx.actor.clone() }
+pub fn RequestContext.request_id(ctx: RequestContext) -> str { ctx.request_id.clone() }
+pub fn RequestContext.trace_id(ctx: RequestContext) -> str { ctx.trace_id.clone() }
+pub fn RequestContext.deadline_ns(ctx: RequestContext) -> Option<u64> { ctx.deadline_ns }
+pub fn RequestContext.workspace(ctx: RequestContext) -> Option<str> { ctx.workspace.clone() }
+
+/// Admit work before the deadline against a reading from the same monotonic clock.
+pub fn RequestContext.admit(ctx: RequestContext, now_ns: u64) -> () fails { RequestMetaError } {
+    if ctx.deadline_ns is .Some(deadline) {
+        if now_ns >= deadline { fail .DeadlineExceeded }
+    }
+}
+
+pub service RequestMeta {
+    fn current() -> RequestContext
+    fn admit(now_ns: u64) -> () fails { RequestMetaError }
+}
+
+pub layer RequestMeta.Bound(ctx: RequestContext): RequestMeta {
+    fn current() -> RequestContext { ctx.clone() }
+    fn admit(now_ns: u64) -> () fails { RequestMetaError } { ctx.admit(now_ns)? }
+}
+
+/// Scope a caller's cache key to the App, actor, and optional workspace.
+pub fn RequestContext.cache_key(ctx: RequestContext, app: App, namespace_name: str, key: str) -> str {
+    scoped_request_key(ctx, app, "cache", namespace_name, key)
+}
+
+/// Scope a caller's retry token to the App, actor, optional workspace, and operation.
+pub fn RequestContext.idempotency_key(ctx: RequestContext, app: App, operation: str, token: str) -> str {
+    scoped_request_key(ctx, app, "idempotency", operation, token)
+}
+
+priv fn scoped_request_key(ctx: RequestContext, app: App, kind: str, name: str, key: str) -> str {
+    let parts: Vec<str> = ["borm-request-v1", kind.clone(), app.tenant_column()]
+    if app.identity() is .Some(value) {
+        parts.push(value.kind_name())
+        parts.push(request_key_value(value))
+    }
+    parts.push(app.deletion_column() ?? "")
+    parts.push(ctx.workspace.clone() ?? "")
+    parts.push(ctx.actor.clone())
+    parts.push(name.clone())
+    parts.push(key.clone())
+    let encoded = ""
+    for part in parts { encoded.push(frame_request_key(part)) }
+    encoded
+}
+
+priv fn frame_request_key(value: str) -> str { "${value.len()}:${value}" }
+
+priv fn request_key_value(value: Value) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        .Int(number) => std.text.show(number),
+        .Float(number) => std.text.show(if number == 0.0 { 0u64 } else { std.f64.to_bits(number) }),
+        .Bool(flag) => if flag { "true" } else { "false" },
+        .Bytes(bytes) => {
+            let digits = "0123456789abcdef"
+            let encoded = ""
+            for byte in bytes {
+                let high = (byte / 16).to_u64()
+                let low = (byte % 16).to_u64()
+                encoded.push(digits[high..high + 1])
+                encoded.push(digits[low..low + 1])
+            }
+            encoded
+        }
+    }
+}

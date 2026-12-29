@@ -49,6 +49,10 @@ pub fn find(id: i64) -> Notice needs { sql.Db } fails { borm.Error } {
     notices.find(id)?
 }
 
+pub fn find_optional(id: i64) -> Option<Notice> needs { sql.Db } fails { borm.Error } {
+    notices.find_optional(id)?
+}
+
 pub fn latest() -> Vec<Notice> needs { sql.Db } fails { borm.Error } {
     notices.select().filter(notices.published.eq(true))
         .order_by(notices.id.desc()).limit(20).all()?
@@ -64,8 +68,9 @@ nullable predicates. Run `blood check` to verify the generated names and
 types with the rest of the application.
 
 Generated `find` calls use fixed SQL for PostgreSQL, SQLite and MySQL.
-Only the key value is bound at runtime. Keep a pooled `sql.Db` provider
-at the application boundary. In a Bloodline starter, reuse the existing
+Only the key value is bound at runtime. `find_optional` returns `.None` when
+the key has no match. Keep a pooled `sql.Db` provider at the application
+boundary. In a Bloodline starter, reuse the existing
 `bloodline_borm.Session(pool)` and keep every Borm package on the same
 revision. A lookup by key does not include authorization predicates.
 Use a scoped read for tenant-specific access.
@@ -82,13 +87,15 @@ borm codegen src/models.blood --table Notice=announcements --key Notice=slug
 borm codegen src/models.blood --table Notice=announcements --key Notice=slug --check
 ```
 
-This writes `src/models_borm.blood` and gives `announcements.find` a
-`str` argument. Repeat flags for other models. For one model, the
-`Notice=` prefix is optional. The table name also names the constant.
+This writes `src/models_borm.blood` and gives `announcements.find` and
+`announcements.find_optional` a `str` argument. Repeat flags for other models.
+For one model, the `Notice=` prefix is optional. The table name also names the
+constant.
 With no `id` or explicit key, the handle has `select()` and `insert()` only.
 A key-only model has no patchable fields, so it omits `patch()`.
 A key must be non-null. The marker does not enforce uniqueness or add
-tenant filters. Use a scoped read with `find_by` to preserve existing filters.
+tenant filters. Call `find_by` or `find_by_optional` on a scoped read to
+preserve its filters.
 
 Run `--check` in CI with the same source and overrides. Missing or stale
 bindings return exit code 2 without writing. Generation refuses to replace
@@ -165,6 +172,21 @@ database. PostgreSQL `drift --against replay` creates and drops its own scratch
 database, so the role needs `CREATEDB`. The default snapshot comparison
 requires no such privilege. Run `make cli-check` in the checkout to test both workflows.
 
+## Preview schema changes before applying
+
+| Goal | Preview | Write |
+| --- | --- | --- |
+| Create versioned migration files | `borm generate --dry-run` | `borm generate` writes SQL and metadata |
+| Apply pending migration files | `borm migrate --dry-run` | `borm migrate` applies SQL and records history |
+| Sync the database directly to the project schema | `borm push --dry-run --json` | `borm push` applies the planned SQL |
+| Record migration history for an existing schema | `borm baseline --dry-run` | `borm baseline --yes` records the selected files |
+
+Use the same config and database options for preview and apply. Use
+`--fail-on-destructive` with `plan`, `diff`, `generate`, `migrate` or `push` to
+exit 5 when the command detects destructive changes, including in dry runs.
+For a reviewed destructive apply, `--allow-destructive` permits those changes
+in `migrate` and `push`. An explicit `--fail-on-destructive` still takes precedence.
+
 ## Rename review in previews
 
 `borm plan` and `borm generate --dry-run` list the rename candidates the diff planner
@@ -239,3 +261,32 @@ Use client configuration for credentials and a password-free URL such as
 
 Run `make cli-check` for SQLite and PostgreSQL and `make mysql-push` for
 the disposable MySQL 8 integration tests.
+
+## Generate tenant models
+
+Place `model.borm.json` beside `model.blood` and run `bin/borm codegen path/to/model.blood`
+from the checkout root. See the [working example](../../examples/products/notices/tenant/model.borm.json).
+
+```json
+{"tenant":["Project=tenant_id"],"soft_delete":["Project=deleted_at"],"managed":["Project=updated_by"]}
+```
+
+The equivalent options are `--tenant Project=tenant_id`, `--soft-delete Project=deleted_at`
+and `--managed Project=updated_by`. Omit policies for ordinary models.
+Managed fields stay out of generated write inputs. Supply database defaults or
+triggers for them. Generation does not migrate the database. Review policy
+changes before using `--replace-policy` to override the existing output's
+protection against policy removal or replacement.
+
+Add `--repositories` to generate a service and provider per model. For a
+`Project` mapped to `projects`, handlers declare `needs { Projects }` and call
+`Projects.find(id)?`. The `BormProjects` provider uses the model's configured
+database capability. See the [Bloodline starter](../../features/typed-queries/borm/context/README.md#start-a-bloodline-application).
+
+Use `bin/borm policy-sql path/to/model.blood --require-classification` to
+print an initial PostgreSQL migration. Declare shared models with
+`"global":["Currency"]`. Strict mode rejects missing classifications.
+Tenant tables get a composite primary key when the model defines a key,
+forced RLS and tenant checks on reads and writes. The migration generator
+supports the managed actor field `updated_by`. Review additional constraints,
+foreign keys, grants and subsequent migrations separately.

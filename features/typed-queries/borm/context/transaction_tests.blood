@@ -1,0 +1,67 @@
+namespace borm
+
+priv fn recover_savepoint(mut tx: Transaction) -> i64 needs { sql.Db, TransactionPin }
+    fails { sql.Error, TransactionError } {
+    let abandoned: i64 = savepoint(mut tx, |mut _inner| {
+        let _ = sql.exec("INSERT INTO notices VALUES (1)", [])?
+        fail sql.Error.Constraint
+    }) catch { sql.Error.Constraint => 0i64, e => fail e }
+    assert abandoned == 0
+    let _ = sql.exec("INSERT INTO notices VALUES (2)", [])?
+    7i64
+}
+
+priv fn record_savepoint_recovery() needs { sql.Db, sql.RecorderCtrl }
+    fails { sql.Error, TransactionError } {
+    sql.RecorderCtrl.push_begin(42)
+    let value: i64 = transaction(|mut tx| {
+        let tx_id = tx.id()
+        provide { Pinned(tx_id) } { recover_savepoint(mut tx)? }
+    })?
+    assert value == 7
+    assert sql.RecorderCtrl.calls() == [
+        .Begin { mode: .Deferred },
+        .TxExec { tx_id: 42, sql: "SAVEPOINT sp_1", params: [] },
+        .TxExec { tx_id: 42, sql: "INSERT INTO notices VALUES (1)", params: [] },
+        .TxExec { tx_id: 42, sql: "ROLLBACK TO SAVEPOINT sp_1", params: [] },
+        .TxExec { tx_id: 42, sql: "RELEASE SAVEPOINT sp_1", params: [] },
+        .TxExec { tx_id: 42, sql: "INSERT INTO notices VALUES (2)", params: [] },
+        .Commit { tx_id: 42 },
+    ]
+}
+
+test "a failed savepoint rolls back on the pinned connection and the transaction can commit" {
+    provide { sql.Recorder(.Postgres) } { record_savepoint_recovery()? }
+}
+
+priv fn catch_savepoint_error(mut tx: Transaction) -> bool needs { sql.Db, TransactionPin }
+    fails { sql.Error, TransactionError } {
+    let caught: bool = savepoint(mut tx, |mut _inner| { fail sql.Error.Constraint }) catch {
+        sql.Error.Constraint => true,
+        e => fail e,
+    }
+    assert caught
+    false
+}
+
+priv fn record_failed_savepoint_undo() needs { sql.Db, sql.RecorderCtrl }
+    fails { sql.Error, TransactionError } {
+    sql.RecorderCtrl.push_begin(42)
+    sql.RecorderCtrl.push_exec(0)
+    sql.RecorderCtrl.push_exec_err(.Connection)
+    let rolled_back: bool = transaction(|mut tx| {
+        let tx_id = tx.id()
+        provide { Pinned(tx_id) } { catch_savepoint_error(mut tx)? }
+    }) catch { TransactionError.Poisoned { tx_id: 42 } => true, e => fail e }
+    assert rolled_back
+    assert sql.RecorderCtrl.calls() == [
+        .Begin { mode: .Deferred },
+        .TxExec { tx_id: 42, sql: "SAVEPOINT sp_1", params: [] },
+        .TxExec { tx_id: 42, sql: "ROLLBACK TO SAVEPOINT sp_1", params: [] },
+        .Rollback { tx_id: 42 },
+    ]
+}
+
+test "failed savepoint cleanup forces full rollback even when the callback handles its error" {
+    provide { sql.Recorder(.Postgres) } { record_failed_savepoint_undo()? }
+}

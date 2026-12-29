@@ -2,7 +2,11 @@
 
 Start with [generated inserts and patches](../../typed-queries/borm/README.md#write-a-generated-row) for application code. Use this lower-level builder for dynamic columns, bulk operations or custom conflicts. It checks column names and values against supplied metadata at build time.
 
-For a single equality filter use `.where_eq("id", .Int(42))` on an update. Finish with `.build_strict(.Postgres)?` to catch an omitted filter. For upserts, `borm.schema.on_primary_key` takes the schema table and explicit assignments.
+Use `.where_eq("id", .Int(42))`, `.where_is_null("nick")` or
+`.where_is_not_null("nick")` to add a filter to an update or delete.
+Chained filters are joined with `AND`. Finish with `.build_strict(.Postgres)?`
+to catch an omitted filter. For upserts, `borm.schema.on_primary_key` takes the
+schema table and explicit assignments.
 
 The builder supports insert, update, patch, delete, conflict handling,
 returning and bulk writes. Standalone Blood `0.0.26` package, no dependencies, no driver, no
@@ -61,8 +65,8 @@ pub struct Query {
 | `assign.blood` | `Assigned`, `Assignment.set`/`excluded`/`raw`, `Change`, `Change.keep`/`clear`/`to` |
 | `insert.blood` | `InsertMode`, `ConflictTarget`, `Conflict`, `Insert`, `with_rows`, `build`, `build_upto`, `chunks`, `chunks_upto` |
 | `insert_select.blood` | `InsertSelect`, `build`, `build_upto` |
-| `update.blood` | `Update`, `set`, `patch`, `filter`, `build`, `build_upto`, `all_rows` |
-| `delete.blood` | `Delete`, `filter`, `build`, `build_upto`, `all_rows` |
+| `update.blood` | `Update`, `set`, `patch`, `filter`, `where_eq`, `where_is_null`, `where_is_not_null`, `build`, `build_upto`, `all_rows` |
+| `delete.blood` | `Delete`, `filter`, `where_eq`, `where_is_null`, `where_is_not_null`, `build`, `build_upto`, `all_rows` |
 | `write_cte.blood` | `WriteStep`, `CteStage`, `CteInsert`, `CteTail`, `WriteCte`, `then`, `build`, `build_upto`, `projection` |
 | `strict.blood` | `Update.build_strict`/`build_strict_upto`/`confirm_all_rows`, same on `Delete` |
 | `bounds.blood` | `RowBounds`, `Bounded`, `BoundsError`, `Update.expect_rows`/`build_bounded`/`build_bounded_upto`, same on `Delete`, `Bounded.verify`, `RowBounds.check` |

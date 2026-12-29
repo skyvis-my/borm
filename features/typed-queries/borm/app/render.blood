@@ -1,5 +1,25 @@
 namespace borm
 
+/// Require exactly one live row in this tenant using the caller's `sql.Db`.
+pub fn App.one<T: sql.Row>(a: App, move r: Read<T>) -> T needs { sql.Db } fails { Error } {
+    scoped_read(a, move r)?.one()?
+}
+
+/// Decode zero or one live row in this tenant. Multiple rows are an error.
+pub fn App.optional<T: sql.Row>(a: App, move r: Read<T>) -> Option<T> needs { sql.Db } fails { Error } {
+    scoped_read(a, move r)?.optional()?
+}
+
+/// Decode the matching live rows in this tenant using the caller's `sql.Db`.
+pub fn App.all<T: sql.Row>(a: App, move r: Read<T>) -> Vec<T> needs { sql.Db } fails { Error } {
+    scoped_read(a, move r)?.all()?
+}
+
+priv fn scoped_read<T>(a: App, move r: Read<T>) -> Read<T> fails { Error } {
+    r.query = a.scoped_select(r.query, Rows.Live)?
+    r
+}
+
 /// The statement for a live-row read of this tenant.
 ///
 /// The guard is applied here, not handed over: there is no `App` method that returns a `Select`,
@@ -43,8 +63,18 @@ pub fn App.render_update(a: App, move u: bf_mutations.Update, d: bf_mutations.Di
 
 /// The statement for an update of this tenant's rows at visibility `r`.
 pub fn App.render_update_rows(a: App, move u: bf_mutations.Update, r: Rows, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    scoped_update(a, move u, r)?.build_strict(d)?
+}
+
+priv fn scoped_update(a: App, move u: bf_mutations.Update, r: Rows) -> bf_mutations.Update fails { Error } {
     check_patch(a, u)?
-    app_scope(a, r)?.to_update_query(u, d)?
+    app_scope(a, r)?.to_update(move u)?
+}
+
+/// Require the caller's own filter before adding the tenant and live-row guards.
+pub fn App.update_one<T: sql.Row>(a: App, move u: bf_mutations.Update) -> T needs { sql.Db } fails { Error } {
+    if u.filters.is_empty() { fail Error.Write(.NoPredicate { table: u.table.qualified_name() }) }
+    borm.update_one<T>(scoped_update(a, move u, Rows.Live)?)?
 }
 
 /// The statement for a delete restricted to this tenant's live rows.
@@ -55,8 +85,18 @@ pub fn App.render_delete(a: App, move dl: bf_mutations.Delete, d: bf_mutations.D
 /// A delete at visibility `r` — `OnlyDeleted` is the tombstone purge, `Live` the hard delete of rows a
 /// table without a deletion column cannot soft-delete.
 pub fn App.render_delete_rows(a: App, move dl: bf_mutations.Delete, r: Rows, d: bf_mutations.Dialect) -> bf_mutations.Query fails { Error, bf_mutations.BuildError } {
+    scoped_delete(a, move dl, r)?.build_strict(d)?
+}
+
+priv fn scoped_delete(a: App, move dl: bf_mutations.Delete, r: Rows) -> bf_mutations.Delete fails { Error } {
     check_write_shape(a, dl.table, dl.filters, dl.all_rows)?
-    app_scope(a, r)?.to_delete_query(dl, d)?
+    app_scope(a, r)?.to_delete(move dl)?
+}
+
+/// Require the caller's own filter before adding the tenant and live-row guards.
+pub fn App.delete_one<T: sql.Row>(a: App, move dl: bf_mutations.Delete) -> T needs { sql.Db } fails { Error } {
+    if dl.filters.is_empty() { fail Error.Write(.NoPredicate { table: dl.table.qualified_name() }) }
+    borm.delete_one<T>(scoped_delete(a, move dl, Rows.Live)?)?
 }
 
 /// Hide a row instead of removing it: `SET <tombstone> = at`, over this tenant's live rows only.

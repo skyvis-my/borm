@@ -1,0 +1,65 @@
+namespace borm
+
+priv fn tenant_target_refused(move plan: bf_relations.Plan) -> bool
+    needs { TenantDb } fails { Error, bf_relations.RelationsError, sql.Error } {
+    try {
+        tenant_load(move plan)?
+        false
+    } catch {
+        Error.Unscopeable { clause: "table", .. } => true
+        _ => ?
+    }
+}
+
+test "a forbidden child or ambiguous table reference stops the request before the root read" {
+    let plan = bf_relations.Plan.new(app_graph()?, "authors")?
+        .eager(["posts"], bf_relations.Eager.all())?
+    let dotted = bf_relations.Schema.new().with_table("app.authors", ["tenant_id", "deleted_at"])?
+    let app = tenant_app()?
+    provide { sql.Recorder(.Postgres), TenantDb.For(app, ["authors", "app.authors"]) } {
+        assert tenant_target_refused(move plan)?
+        assert tenant_target_refused(bf_relations.Plan.new(dotted, "app.authors")?)?
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "the tenant provider scopes the executed child query after deriving parent keys" {
+    let plan = bf_relations.Plan.new(app_graph()?, "authors")?
+        .with_root(bf_relations.Eager.only(["id"]))?
+        .eager(["posts"], bf_relations.Eager.only(["id"]))?
+    let app = tenant_app()?
+    provide { sql.Recorder(.Postgres), TenantDb.For(app, ["authors", "posts"]) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(3)] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "author_id"], items: [] })
+        let run = tenant_load(move plan)?
+        assert run.stats.by_stage == [1, 1]
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[0] is .Dialect
+        assert calls[1] == sql.RecordedCall.Query {
+            sql: r#"SELECT "authors"."id" FROM "authors" WHERE "authors"."tenant_id" = $1 AND "authors"."deleted_at" IS NULL"#,
+            params: [.Text("t7")]
+        }
+        assert calls[2] == sql.RecordedCall.Query {
+            sql: r#"SELECT "posts"."id", "posts"."author_id" FROM "posts" WHERE "posts"."author_id" IN ($1) AND "posts"."tenant_id" = $2 AND "posts"."deleted_at" IS NULL"#,
+            params: [.Int(3), .Text("t7")]
+        }
+    }
+}
+
+test "a joined tenant load dispatches the guarded join as one statement" {
+    let plan = bf_relations.Plan.new(app_graph()?, "authors")?
+        .eager(["posts"], bf_relations.Eager.all())?
+        .with_strategy(.Joined)?
+    let app = tenant_app()?
+    let expected = app.render_plan(plan.clone(), .Postgres)?
+    provide { sql.Recorder(.Postgres), TenantDb.For(app, ["authors", "posts"]) } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: [], items: [] })
+        let run = tenant_load(move plan)?
+        assert run.stats.queries == 1
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[0] is .Dialect
+        assert calls[1] == sql.RecordedCall.Query {
+            sql: expected.sql, params: [.Text("t7"), .Text("t7")]
+        }
+    }
+}

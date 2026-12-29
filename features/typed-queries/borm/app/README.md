@@ -1,15 +1,57 @@
 # Tenant-bound application interface
 
-Run `blood test borm` for the checks on this page. `App` is one request's tenant
-as a value that cannot be built without it:
-[`app.blood`](app.blood) holds the type and its constructors,
-[`shapes.blood`](shapes.blood) the refusals, [`render.blood`](render.blood) the
-statement paths.
-[`../scope/README.md`](../scope/README.md)
-describes the layers this sits on: `Scope`, `Tenant` and `Policy` describe a
-visibility rule a caller may apply or skip, and an `App` applies it and renders
-in the same step. What is guaranteed here is the statement that comes out, not the
-caller's intentions.
+Tenant isolation is opt-in. Ordinary applications can use `sql.Db` directly.
+For shared tables, let trusted request wiring choose the authenticated
+identity, tenant column and allowed tables. Give repository functions only
+[`borm.TenantDb`](request.blood). Blood will reject a direct `notices.find(id)`,
+`notices.patch(...)` or raw `sql.Db` call in those functions.
+
+## Wire once per request
+
+```blood
+pub fn lookup_for_request(authenticated_id: str, id: i64) -> Option<Notice>
+    needs { sql.Db } fails { borm.Error } {
+    let app = borm.App.of("tenant_id", .Text(authenticated_id.clone()))?
+    provide { borm.TenantDb.For(app, ["notices"]) } {
+        find_visible_notice(id)?
+    }
+}
+```
+
+Obtain `authenticated_id` from verified request context. Keep the provider
+and table list in trusted code. An empty list grants no tables. Configure
+`.deleting("deleted_at")?` when all listed tables use that marker.
+
+| Handler call | Result |
+| --- | --- |
+| `borm.tenant_all(read)?` | Matching rows in this tenant |
+| `borm.tenant_one(read)?` | Exactly one row |
+| `borm.tenant_optional(read)?` | Zero or one row |
+| `borm.tenant_insert<Notice>(move insert)?` | One inserted row with the tenant supplied by the provider |
+| `borm.tenant_update<Notice>(move update)?` | One updated row |
+| `borm.tenant_delete<Notice>(move delete)?` | One physically deleted row |
+
+Use a single plain `bf_mutations.Insert` without the tenant column. The
+provider refuses caller-supplied identities, conflict clauses, replacement
+and bulk rows. Updates cannot assign the tenant. The provider accepts only
+structured operations and checks the target before execution.
+
+Use `borm.tenant_upsert<T>` for a single DO UPDATE with an explicit conflict
+target including the tenant. The provider supplies the stored-row guard and
+rejects caller checks. Use `borm.TenantDb.count(table)` for live rows and
+`borm.tenant_load` for a relation plan. Every level must use an allowed,
+unqualified table. See [request wiring](../context/README.md).
+
+**Schema contract.** List only tables with the configured non-null tenant
+column, using the same type and equality semantics as your identity system.
+Use tenant-aware unique constraints and foreign keys, including cascades.
+Check triggers, views and database permissions separately. Borm cannot
+isolate code granted another database connection or fix an incorrect
+identity, schema or provider. Use database-level isolation for those paths.
+
+See the [two-tenant integration tests](../../../../examples/products/notices/app_tests.blood)
+and [compile-time checks](../../../../tests/scripts/negative.sh). The lower-level
+`App` methods remain available to trusted code with `sql.Db`.
 
 ## Construction
 
@@ -31,7 +73,45 @@ There is no way to change the tenant afterwards, and no path from here to
 `Tenant.scope_within`, the widening used by a principal that spans tenants.
 `App.allows`, `App.identity` and `App.contains_tenant_condition` report the boundary without
 handing out the `Tenant`. The condition check only detects a matching fragment.
-An `OR` branch may still admit other rows. Always render through `App` for enforcement.
+An `OR` branch may still admit other rows. Use the execution and rendering
+methods on `App` to enforce the boundary.
+
+## Read through the application's provider
+
+Pass a `borm.Read<T>` from a native or generated table to the tenant helpers. The same shape checks used for rendering run
+before execution. The methods preserve caller filters, apply the tenant
+guard and hide tombstones when the `App` declares a deletion column.
+
+```blood
+pub fn find_visible_notice(id: i64) -> Option<Notice>
+    needs { borm.TenantDb } fails { borm.Error } {
+    borm.tenant_optional(notices.select().filter(notices.id.eq(id)))?
+}
+```
+
+Use the rendering methods below in trusted code to inspect SQL and binds
+or choose a different `Rows` visibility.
+
+## Write through the same boundary
+
+Use a database-enforced unique key within the tenant. Both methods require a
+caller filter before adding the tenant and live-row conditions. They reject
+`confirm_all_rows()`. A broad filter can still change multiple rows before
+the driver checks the result count.
+
+```blood
+pub fn publish(id: i64) -> Notice
+    needs { borm.TenantDb } fails { borm.Error } {
+    let update = bf_mutations.Update { table: .{ name: "notices" } }
+        .set("published", .Bool(true)).where_eq("id", .Int(id))
+    borm.tenant_update<Notice>(move update)?
+}
+```
+
+Use `borm.tenant_delete<Notice>(move statement)?` with a filtered
+`bf_mutations.Delete` for a **hard delete**. With a deletion marker the provider refuses hard deletion. Use the generated `hide` method for soft deletion.
+The single-row helpers use PostgreSQL or SQLite `RETURNING`. When omitted,
+the returning columns come from the result model.
 
 ## Rendering
 
@@ -47,10 +127,9 @@ An `OR` branch may still admit other rows. Always render through `App` for enfor
 path), `WithDeleted` for an audit list, `OnlyDeleted` for a trash view or a purge.
 The tenant guard is present in all three; only the hidden-rows default moves.
 
-No method returns a `Select`, `Update`, `Delete` or `Plan`. An `App` hands back
-SQL text and a bind list, so a scoped builder cannot be taken to a renderer that
-drops the scope. The guard is minted by one private function that every path
-calls, and a read re-checks the assembled `WHERE` still holds it.
+The rendering methods return SQL text and a bind list. Every path constructs
+the guard from the request's tenant, and a read re-checks the assembled `WHERE`
+before rendering or executing it.
 
 Bind order follows the scope rules: the caller's own filters first, then the
 guard and the hidden-rows test. `mark` binds the deletion stamp ahead of both.
@@ -83,9 +162,9 @@ the tenant the request is bound to. Constraining it to *this* identity is allowe
 
 ## Limits
 
-- Nothing here runs a statement, as in `scope/`. The checks are the rendered text
-  and the bind list; no `App` holds a connection.
-- Enforcement is at this layer's render. A caller who renders through
+- `App` uses the caller's database provider for live-row reads, updates and deletes. Use the
+  rendering methods with a caller-supplied executor for other statements.
+- Enforcement is at this layer's execution and rendering. A caller who renders through
   `bf_select`/`bf_mutations`/`bf_relations` directly keeps that reach — asserted
   by "the unscoped APIs keep their global reach", which is also why the
   `Scope`/`Policy`/`Tenant` surface stays unchanged for global use.

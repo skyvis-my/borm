@@ -1,0 +1,59 @@
+namespace product_example.board
+
+priv fn pinned_tenant_work() needs { borm.TenantDb } fails { borm.Error } {
+    let insert = bf_mutations.Insert {
+        table: .{ name: "notices" }, cols: ["id", "title", "published"],
+        rows: [[.Int(2), .Text("Inside"), .Bool(false)]]
+    }
+    assert borm.tenant_insert<Notice>(move insert)?.title == "Inside"
+    let rows = borm.tenant_all(notices.select().order_by(notices.id.asc()))?
+    assert rows.len() == 2 && rows[0].title == "Mine" && rows[1].title == "Inside"
+}
+
+test "tenant provider reads its transaction writes and the host rolls them back" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script("""
+            CREATE TABLE notices (
+                tenant_id TEXT NOT NULL, id INTEGER, title TEXT, detail TEXT, published BOOLEAN,
+                PRIMARY KEY (tenant_id, id)
+            );
+            INSERT INTO notices VALUES ('a', 1, 'Mine', NULL, false), ('b', 2, 'Private', NULL, false);
+        """)?
+        let app = borm.App.of("tenant_id", .Text("a"))?
+        let tx_id = sql.Db.begin(.Immediate)?
+        provide { borm.Pinned(tx_id), borm.TenantDb.For(app.clone(), ["notices"]) } {
+            assert borm.TransactionPin.id() == tx_id
+            pinned_tenant_work()?
+        }
+        sql.Db.rollback(tx_id)?
+        provide { borm.TenantDb.For(app, ["notices"]) } {
+            assert borm.tenant_one(notices.select())?.title == "Mine"
+        }
+        assert notices.find(2)?.title == "Private"
+    }
+}
+
+test "pinned database routes batches and rejects conflicting scopes and lifecycle operations" {
+    provide { sql.Recorder(.Postgres), borm.Pinned(7u64) } {
+        assert (try sql.Db.run(.In(8u64), .Exec, "DELETE FROM notices", [], 0u64)) is .Err(.Usage)
+        assert (try sql.Db.run_batch(.In(8u64), [])) is .Err(.Usage)
+        assert (try sql.Db.exec_script("COMMIT")) is .Err(.Usage)
+        assert (try sql.Db.begin(.Deferred)) is .Err(.Usage)
+        assert (try sql.Db.begin_with_foreign_keys(.On)) is .Err(.Usage)
+        assert (try sql.Db.commit(7u64)) is .Err(.Usage)
+        assert (try sql.Db.rollback(7u64)) is .Err(.Usage)
+        assert (try sql.Db.run_savepoint(8u64, .Save, 1u64)) is .Err(.Usage)
+        assert (try sql.Db.run_savepoint(7u64, .Save, 0u64)) is .Err(.Usage)
+        assert sql.RecorderCtrl.call_count() == 0u64
+
+        let _ = sql.Db.run(.In(7u64), .Query, "SELECT 1", [], 0u64)?
+        let batch: Vec<sql.BatchOp> = [.{ kind: .Exec, sql: "DELETE FROM notices WHERE id = $1", params: [.Int(9)] }]
+        let _ = sql.Db.run_batch(.Auto, batch.view_of())?
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 2
+        assert calls[0] == sql.RecordedCall.TxQuery { tx_id: 7u64, sql: "SELECT 1", params: [] }
+        assert calls[1] == sql.RecordedCall.TxExec {
+            tx_id: 7u64, sql: "DELETE FROM notices WHERE id = $1", params: [.Int(9)]
+        }
+    }
+}

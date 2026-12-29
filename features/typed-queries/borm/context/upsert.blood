@@ -1,0 +1,40 @@
+namespace borm
+
+/// The incoming row and the stored row each need their own guard. Only a
+/// column target lets us verify the conflict is local to this tenant.
+priv fn scoped_upsert(app: App, move i: bf_mutations.Insert) -> bf_mutations.Insert fails { Error } {
+    let conflict = i.conflict.clone() ?? fail upsert_target_error()
+    let .DoUpdate { target, sets, check } = conflict else { fail upsert_target_error() }
+    let .Columns(keys) = target else { fail upsert_target_error() }
+    if !keys.contains(app.tenant.column) { fail upsert_target_error() }
+    if check.is_some() || sets.is_empty() {
+        fail Error.Unscopeable { clause: "DO UPDATE", why: "supply assignments and let the provider guard the stored row" }
+    }
+
+    i.conflict = .None
+    let row = scoped_insert(app, move i)?
+    for key in keys {
+        if !row.cols.contains(key) { fail upsert_target_error() }
+    }
+    for name in row.cols { check_managed_field(app, name)? }
+    for item in sets {
+        check_managed_field(app, item.column)?
+        if item.to is .Excluded(name) {
+            if name != item.column || !row.cols.contains(name) {
+                fail Error.Unscopeable { clause: "excluded", why: "use the incoming value for the same supplied column" }
+            }
+        }
+    }
+
+    // Reuse the update checks for raw assignments and tenant reassignment.
+    let patch = bf_mutations.Update { table: row.table.clone(), sets: sets.clone() }
+    let guarded = scoped_update(app, move patch, .Live)?
+    row.conflict = .Some(.DoUpdate {
+        target: .Columns(keys.clone()), sets: guarded.sets, check: .Some(.And(guarded.filters))
+    })
+    row
+}
+
+priv fn upsert_target_error() -> Error {
+    .Unscopeable { clause: "ON CONFLICT", why: "use DO UPDATE with supplied key columns including the tenant" }
+}

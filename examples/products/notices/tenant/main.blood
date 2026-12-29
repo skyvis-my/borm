@@ -1,0 +1,42 @@
+namespace product_example.board.tenant
+
+priv fn handle_notices() needs { borm.TenantDb } fails { borm.Error } {
+    assert tenant_notices.count()? == 1
+    let visible = tenant_notices.list()?
+    assert visible.len() == 1 && visible[0].title == "Mine"
+    assert tenant_notices.find(1)?.title == "Mine"
+    assert tenant_notices.find_optional(2)?.is_none()
+    assert tenant_notices.find_optional(3)?.is_none()
+
+    let inserted = tenant_notices.insert(.{ id: 2, title: "New" })?
+    assert inserted.tenant_id == "a" && inserted.deleted_at.is_none()
+    assert tenant_notices.patch(2, .{ title: .Some("Updated") })?.title == "Updated"
+    assert tenant_notices.hide(2, .Text("today"))?.deleted_at == .Some("today")
+    assert tenant_notices.find_optional(2)?.is_none()
+}
+
+pub fn main() fails { sql.Error, borm.Error } {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script("""
+            CREATE TABLE tenant_notices (
+                tenant_id TEXT NOT NULL, id INTEGER NOT NULL, title TEXT NOT NULL,
+                deleted_at TEXT, PRIMARY KEY (tenant_id, id)
+            );
+            INSERT INTO tenant_notices VALUES
+                ('a', 1, 'Mine', NULL), ('b', 1, 'Other', NULL),
+                ('b', 2, 'Private', NULL), ('a', 3, 'Hidden', 'yesterday');
+        """)?
+        let app = borm.App.of("tenant_id", .Text("a"))?
+        provide { borm.TenantDb.For(app, ["tenant_notices"]) } {
+            assert (try tenant_notices.list()).is_err()
+        }
+        let policy = app.deleting("deleted_at")?
+        provide { borm.TenantDb.For(policy, ["tenant_notices"]) } { handle_notices()? }
+
+        let other = borm.App.of("tenant_id", .Text("b"))?.deleting("deleted_at")?
+        provide { borm.TenantDb.For(other, ["tenant_notices"]) } {
+            assert tenant_notices.find(1)?.title == "Other"
+            assert tenant_notices.find(2)?.title == "Private"
+        }
+    }
+}

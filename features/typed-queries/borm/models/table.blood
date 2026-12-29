@@ -11,6 +11,18 @@ pub fn table<T: sql.Row>(name: str) -> Table<T> {
 /// Resolve a single declared key locally and infer the row from the result.
 pub fn find<T: sql.Row, K: FilterValue>(source: bf_schema.Table, value: K) -> T
     needs { sql.Db } fails { Error } {
+    lookup<T, K>(source, value)?.one()?
+}
+
+/// Find zero or one row using the schema's single declared primary key.
+pub fn find_optional<T: sql.Row, K: FilterValue>(source: bf_schema.Table, value: K) -> Option<T>
+    needs { sql.Db } fails { Error } {
+    lookup<T, K>(source, value)?.optional()?
+}
+
+/// Build a read filtered by the schema's single declared primary key.
+pub fn lookup<T: sql.Row, K: FilterValue>(source: bf_schema.Table, value: K) -> Read<T>
+    fails { Error } {
     let key = match source.primary_key {
         .Some(pk) => pk,
         .None => fail Error.InvalidPrimaryKey { table: source.qualified_name() },
@@ -18,7 +30,7 @@ pub fn find<T: sql.Row, K: FilterValue>(source: bf_schema.Table, value: K) -> T
     if key.columns.len() != 1 || !source.has_column(key.columns[0]) {
         fail Error.InvalidPrimaryKey { table: source.qualified_name() }
     }
-    table<T>(source.qualified_name()).find_by(column<K>(key.columns[0]), value)?
+    table_lookup(table<T>(source.qualified_name()), column<K>(key.columns[0]), value)?
 }
 
 /// Infer the row model from the enclosing function's return type.
@@ -36,6 +48,12 @@ priv fn project_model<T>(t: Table<T>, names: Vec<str>) -> Read<T> {
         slots.push(bf_select.Slot { expr: bf_select.Fragment.ident(name) })
     }
     Read<T> { query: bf_select.Select.dynamic<T>(move slots).from_table(t.name) }
+}
+
+/// Return the SQL and ordered bind values for this read without executing it.
+pub fn Read.render<T>(r: Read<T>, dialect: bf_select.Dialect) -> bf_select.Statement
+    fails { bf_select.Error } {
+    r.query.render(dialect)?
 }
 
 pub struct Keyed<T, K> {
@@ -60,12 +78,29 @@ pub fn Keyed.find<T: sql.Row, K: FilterValue>(t: Keyed<T, K>, key: K) -> T
     t.source.find_by(t.key, key)?
 }
 
+/// Find zero or one row by the declared key.
+pub fn Keyed.find_optional<T: sql.Row, K: FilterValue>(t: Keyed<T, K>, key: K) -> Option<T>
+    needs { sql.Db } fails { Error } {
+    t.source.find_by_optional(t.key, key)?
+}
+
 /// Require exactly one match using the handle declared on a native table.
 pub fn Table.find_by<T: sql.Row, K: FilterValue>(t: Table<T>, field: Column<K>, value: K) -> T
     needs { sql.Db } fails { Error } {
+    table_lookup(t, field, value)?.one()?
+}
+
+/// Find zero or one row using a column in the model.
+pub fn Table.find_by_optional<T: sql.Row, K: FilterValue>(t: Table<T>, field: Column<K>, value: K) -> Option<T>
+    needs { sql.Db } fails { Error } {
+    table_lookup(t, field, value)?.optional()?
+}
+
+priv fn table_lookup<T: sql.Row, K: FilterValue>(t: Table<T>, field: Column<K>, value: K) -> Read<T>
+    fails { Error } {
     let names: Vec<str> = T.columns()
     check_field(names, field.name)?
-    project_model(t, names).filter(field.eq(value)).one()?
+    project_model(t, names).filter(field.eq(value))
 }
 
 priv fn check_field(names: Vec<str>, name: str) fails { Error } {
@@ -77,4 +112,31 @@ pub fn Read.find_by<T: sql.Row, K: FilterValue>(move r: Read<T>, field: Column<K
     needs { sql.Db } fails { Error } {
     check_field(T.columns(), field.name)?
     r.filter(field.eq(value)).one()?
+}
+
+/// Keep the read's filters and find zero or one matching row.
+pub fn Read.find_by_optional<T: sql.Row, K: FilterValue>(move r: Read<T>, field: Column<K>, value: K) -> Option<T>
+    needs { sql.Db } fails { Error } {
+    check_field(T.columns(), field.name)?
+    r.filter(field.eq(value)).optional()?
+}
+
+@derive(sql.Row)
+priv struct RenderReadRow {
+    pub id: i64
+    pub title: str
+}
+
+test "a table read renders its filters, order and limit with binds in order" {
+    let id = int("id")
+    let title = text("title")
+    let read = table<RenderReadRow>("notices").select()
+        .filter(title.eq("Welcome"))
+        .filter(id.gt(4))
+        .order_by(id.desc())
+        .limit(2)
+
+    let stmt = read.render(.Postgres)?
+    assert stmt.sql == r#"SELECT "id", "title" FROM "notices" WHERE ("title" = $1) AND ("id" > $2) ORDER BY "id" DESC LIMIT 2"#
+    assert stmt.binds == [bf_select.Bind.Text("Welcome"), bf_select.Bind.I64(4)]
 }

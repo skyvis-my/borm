@@ -1,0 +1,81 @@
+namespace borm
+
+/// Install a text tenant in the current PostgreSQL transaction for RLS policies
+/// that use app.tenant_id. The effective role must be subject to the table's
+/// policies and must lack SUPERUSER and BYPASSRLS.
+pub fn install_tenant(app: App) needs { sql.Db, TransactionPin } fails { Error } {
+    if sql.Db.dialect() != .Postgres { fail Error.TenantContextRequiresPostgres }
+    let .Some(.Text(tenant)) = app.identity() else { fail Error.TenantContextRequiresText }
+
+    let before = tenant_context_row("""
+        SELECT rolsuper OR rolbypassrls, NULLIF(pg_catalog.current_setting('app.tenant_id', true), '')
+        FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER
+        """, [])?
+    if before.vals.len() != 2 { fail Error.TenantContextVerificationFailed }
+    let .Bool(bypasses_rls) = before.vals[0] else { fail Error.TenantContextVerificationFailed }
+    if bypasses_rls { fail Error.TenantContextBypassesRls }
+    match before.vals[1] {
+        .Null => {},
+        .Text(value) => { if value != tenant { fail Error.TenantContextConflict } },
+        _ => fail Error.TenantContextVerificationFailed,
+    }
+
+    let _ = tenant_context_row("SELECT pg_catalog.set_config('app.tenant_id', $1, true)", [.Text(tenant.clone())])?
+    let after = tenant_context_row("SELECT pg_catalog.current_setting('app.tenant_id', true)", [])?
+    if after.vals.len() != 1 { fail Error.TenantContextVerificationFailed }
+    let .Text(installed) = after.vals[0] else { fail Error.TenantContextVerificationFailed }
+    if installed != tenant { fail Error.TenantContextVerificationFailed }
+}
+
+priv fn tenant_context_row(statement: str, params: [sql.Val]) -> sql.Record
+    needs { sql.Db, TransactionPin } fails { Error } {
+    let result = sql.Db.run(.In(TransactionPin.id()), .Query, statement, params, 0u64) catch {
+        error => fail Error.Database(error)
+    }
+    let .Rows { rows } = result else { fail Error.TenantContextVerificationFailed }
+    if rows.items.len() != 1 { fail Error.TenantContextVerificationFailed }
+    rows.items[0].clone()
+}
+
+/// Install request-local audit fields. Only permit tables for which PostgreSQL
+/// applies RLS to this effective role. Policy definitions remain migration-owned.
+pub fn install_request(app: App, tables: [str])
+    needs { sql.Db, TransactionPin, RequestMeta, std.sys.Clock } fails { Error } {
+    if tables.is_empty() { fail tenant_target_error() }
+    let ctx = RequestMeta.current()
+    if ctx.deadline_ns() is .Some(end) {
+        let now = std.sys.Clock.now()
+        if now >= end { fail Error.Database(.Timeout) }
+        let ms = (end - now - 1) / 1000000 + 1
+        if sql.Db.dialect() != .Postgres { fail Error.TenantContextRequiresPostgres }
+        let _ = tenant_context_row("""
+            SELECT pg_catalog.set_config('statement_timeout',
+                LEAST(NULLIF(setting::bigint, 0), ($1::text)::bigint, 2147483647)::text, true)
+            FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'
+            """, [.Text(std.text.show(ms))])?
+    }
+    install_tenant(app)?
+    let _ = tenant_context_row("""
+        SELECT pg_catalog.set_config('app.actor', $1, true) AS actor,
+               pg_catalog.set_config('app.workspace_id', $2, true) AS workspace,
+               pg_catalog.set_config('app.correlation_id', $3, true) AS correlation,
+               pg_catalog.set_config('app.trace_id', $4, true) AS trace
+        """, [.Text(ctx.actor()), .Text(ctx.workspace() ?? ""), .Text(ctx.request_id()), .Text(ctx.trace_id())])?
+    for table in tables {
+        let names = table.split(".")
+        if names.len() > 2 { fail tenant_target_error() }
+        let quoted: Vec<str> = []
+        for name in names {
+            if name.len() > 63 { fail tenant_target_error() }
+            check_column(name)?
+            let ident = bf_mutations.Dialect.Postgres.quote(name) catch { e => fail Error.Write(e) }
+            quoted.push(move ident)
+        }
+        let active = tenant_context_row("""
+            SELECT pg_catalog.row_security_active(pg_catalog.to_regclass($1))
+            """, [.Text(std.text.join(quoted, "."))])?
+        if active.vals.len() != 1 || !(active.vals[0] is .Bool(true)) {
+            fail Error.TenantContextVerificationFailed
+        }
+    }
+}

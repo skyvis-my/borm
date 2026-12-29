@@ -77,3 +77,6 @@ The timeout test interrupts a running query. The separate supervisor
 check verifies that PostgreSQL accepts a cancellation request for a
 connected backend. Neither check covers cancellation during COPY,
 connection pool reuse, failover or client disconnects.
+
+For handlers that should have only tenant-scoped database access, use the
+[request-bound facade](../../typed-queries/borm/context/README.md).

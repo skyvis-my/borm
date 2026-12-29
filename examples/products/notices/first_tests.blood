@@ -1,0 +1,23 @@
+namespace product_example.board
+
+test "first takes one row in caller order and preserves pagination" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script("""
+            CREATE TABLE notices (id INTEGER PRIMARY KEY, title TEXT, detail TEXT, published BOOLEAN);
+            INSERT INTO notices VALUES
+                (1, 'First', NULL, true), (2, 'Latest', NULL, true), (3, 'Draft', NULL, false);
+        """)?
+        let published = notices.select()
+            .filter(notices.published.eq(true))
+            .order_by(notices.id.desc())
+        let duplicate = try published.optional()
+        assert duplicate is .Err(.Database(.Decode))
+
+        let latest = published.clone().first()?
+        assert latest is .Some(Notice { id: 2, .. })
+        let next = published.clone().offset(1).first()?
+        assert next is .Some(Notice { id: 1, .. })
+        assert published.clone().offset(2).first()?.is_none()
+        assert published.limit(0).first()?.is_none()
+    }
+}

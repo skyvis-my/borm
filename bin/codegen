@@ -1,5 +1,6 @@
 """Generate typed Borm read and write handles from a dedicated Blood model file."""
 import argparse
+import json
 from pathlib import Path
 import re
 import sys
@@ -85,6 +86,17 @@ def overrides(items, models):
     return result
 
 
+def global_models(items, models, tenants):
+    result = set()
+    for name in items:
+        if name not in models or name in result:
+            raise ValueError(f"expected a unique global model name, got {name!r}")
+        if name in tenants:
+            raise ValueError(f"{name}: a model cannot be both global and tenant-scoped")
+        result.add(name)
+    return result
+
+
 def plural(name):
     stem = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
     stem = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", stem).lower()
@@ -111,25 +123,77 @@ def lookup_methods(model, fields, table, key):
         columns = ", ".join(f"{quote}{name}{quote}" for name in fields)
         return f"SELECT {columns} FROM {quote}{table}{quote} WHERE {quote}{key}{quote} = {marker}"
 
+    handle = model + "Table"
     kind = fields[key]
     tag = {"str": "Text", "Vec<u8>": "Bytes", "i64": "Int", "bool": "Bool", "f64": "Real"}[kind]
     value = "value.clone()" if kind in ("str", "Vec<u8>") else "value"
-    lines = ["", f"pub fn {model}Table.find(_t: {model}Table, value: {kind}) -> {model}",
+    lines = ["", f"priv fn {handle}.lookup_statement(_t: {handle}, value: {kind}) -> (str, Vec<sql.Val>)",
              "    needs { sql.Db } fails { borm.Error } {",
              "    let query = match sql.Db.dialect() {"]
     for dialect, quote, marker in [("Postgres", '"', "$1"), ("Sqlite", '"', "?1"), ("Mysql", "`", "?")]:
         lines.append(f'        .{dialect} => r#"{statement(quote, marker)}"#,')
-    return lines + [
+    lines.extend([
         "        _ => fail borm.Error.Database(sql.Error.Usage),",
         "    }",
         f"    let params: Vec<sql.Val> = [.{tag}({value})]",
-        f"    sql.query_one<{model}>(query, params.view_of()) catch {{ e => fail borm.Error.Database(e) }}",
+        "    (query, params)",
+        "}",
+    ])
+    for method, result, query_fn in [("find", model, "query_one"),
+                                     ("find_optional", f"Option<{model}>", "query_opt")]:
+        lines.extend([
+            "",
+            f"pub fn {handle}.{method}(t: {handle}, value: {kind}) -> {result}",
+            "    needs { sql.Db } fails { borm.Error } {",
+            "    let (query, params) = t.lookup_statement(value)?",
+            f"    sql.{query_fn}<{model}>(query, params.view_of()) catch {{ e => fail borm.Error.Database(e) }}",
+            "}",
+        ])
+    return lines
+
+
+def tenant_read_methods(model, fields, table, key, policy):
+    handle = model + "Table"
+    lines = [
+        "",
+        f"priv fn {handle}.read(_t: {handle}) -> borm.Read<{model}> {{",
+        f'    borm.select_from("{table}")',
+        "}",
+        "",
+        f"pub fn {handle}.list(t: {handle}) -> Vec<{model}>",
+        "    needs { borm.TenantDb } fails { borm.Error } {",
+        policy,
+        "    borm.tenant_all(t.read())?",
+        "}",
+        "",
+        f"pub fn {handle}.count(_t: {handle}) -> i64",
+        "    needs { borm.TenantDb } fails { borm.Error } {",
+        policy,
+        f'    borm.TenantDb.count("{table}")?',
         "}",
     ]
+    if key:
+        kind = fields[key]
+        read = f't.read().filter(borm.column<{kind}>("{key}").eq(value))'
+        for method, result, fetch in [("find", model, "tenant_one"),
+                                      ("find_optional", f"Option<{model}>", "tenant_optional")]:
+            lines.extend([
+                "",
+                f"pub fn {handle}.{method}(t: {handle}, value: {kind}) -> {result}",
+                "    needs { borm.TenantDb } fails { borm.Error } {",
+                policy,
+                f"    borm.{fetch}({read})?",
+                "}",
+            ])
+    return lines
 
 
-def write_methods(model, fields, table, key):
+def write_methods(model, fields, writable, table, key, policy, deletion):
     handle = model + "Table"
+    capability = "borm.TenantDb" if policy else "sql.Db"
+    effect = f"    needs {{ {capability} }} fails {{ borm.Error }} {{"
+    policy_check = [policy] if policy else []
+    action_prefix = "tenant_" if policy else ""
     lines = ["", f"priv fn {handle}.writer(_t: {handle}) -> borm.RowWrite<{model}> {{",
              f'    borm.row_write<{model}>("{table}", [']
     for field, kind in fields.items():
@@ -139,12 +203,12 @@ def write_methods(model, fields, table, key):
     lines.extend(["    ])", "}"])
     for action in ("insert", "patch"):
         patch = action == "patch"
-        if patch and (not key or len(fields) == 1):
+        if patch and (not key or len(writable) == 1):
             continue
         record = model + action.title()
         lines.extend(["", f"pub struct {record} {{"])
         body = ["    let row = t.writer()"]
-        for field, kind in fields.items():
+        for field, kind in writable.items():
             if patch and field == key:
                 continue
             optional = patch or kind.startswith("Option<")
@@ -157,20 +221,67 @@ def write_methods(model, fields, table, key):
                 body.append(f'    row.bind("{field}", {bind_value(kind, "data." + field)})')
         param = f"key: {fields[key]}, " if patch else ""
         args = f'"{key}", {bind_value(fields[key], "key")}' if patch else ""
-        lines.extend(["}", "", f"pub fn {handle}.{action}(t: {handle}, {param}data: {record}) -> {model}",
-                      "    needs { sql.Db } fails { borm.Error } {", *body,
-                      f"    row.{action}({args})?", "}"])
+        data = "data" if writable else "_data"
+        lines.extend(["}", "", f"pub fn {handle}.{action}(t: {handle}, {param}{data}: {record}) -> {model}",
+                      effect, *policy_check, *body,
+                      f"    row.{action_prefix}{action}({args})?", "}"])
     if key:
-        lines.extend(["", f"pub fn {handle}.delete(t: {handle}, key: {fields[key]}) -> {model}",
-                      "    needs { sql.Db } fails { borm.Error } {",
-                      f'    t.writer().delete("{key}", {bind_value(fields[key], "key")})?', "}"])
+        action = "hide" if deletion else "delete"
+        stamp = ", move at: borm.Value" if deletion else ""
+        args = f'"{key}", {bind_value(fields[key], "key")}'
+        if deletion:
+            args += ", move at"
+        lines.extend(["", f"pub fn {handle}.{action}(t: {handle}, key: {fields[key]}{stamp}) -> {model}",
+                      effect, *policy_check, f"    t.writer().{action_prefix}{action}({args})?", "}"])
     return lines
+
+
+def repository_methods(model, table, service, key, kind, tenant, deletion, writes, patch):
+    methods = []
+
+    def method(name, parameters, arguments, result):
+        signature = f"    fn {name}({parameters}) -> {result} fails {{ borm.Error }}"
+        # A parameter such as `data` can shadow the table constant of that name.
+        receiver = f"({model}Table {{}})" if table in arguments.replace("move ", "").split(", ") else table
+        methods.append((signature, f"{receiver}.{name}({arguments})?"))
+
+    if tenant:
+        method("list", "", "", f"Vec<{model}>")
+        method("count", "", "", "i64")
+    if key:
+        method("find", f"{key}: {kind}", key, model)
+        method("find_optional", f"{key}: {kind}", key, f"Option<{model}>")
+    if writes:
+        method("insert", f"data: {model}Insert", "data", model)
+        if patch:
+            method("patch", f"key: {kind}, data: {model}Patch", "key, data", model)
+        if deletion and key:
+            method("hide", f"key: {kind}, move at: borm.Value", "key, move at", model)
+        elif key:
+            method("delete", f"key: {kind}", "key", model)
+
+    capability = "borm.TenantDb" if tenant else "sql.Db"
+    lines = ["", f"pub service {service} {{"]
+    lines.extend(signature for signature, _ in methods)
+    lines.extend(["}", "", f"pub layer Borm{service}: {service} needs {{ {capability} }} {{"])
+    for signature, call in methods:
+        lines.extend([signature + " {", f"        {call}", "    }"])
+    return lines + ["}"]
 
 
 def render(source, args):
     namespace, models = parse(source, args.source)
     tables = overrides(args.table, models)
     keys = overrides(args.key, models)
+    tenants = overrides(args.tenant, models)
+    deletions = overrides(args.soft_delete, models)
+    global_models(args.global_models, models, tenants)
+    managed = {}
+    for item in args.managed:
+        for name, column in overrides([item], models).items():
+            if column not in models[name]:
+                raise ValueError(f"{name}: unknown managed field {column}")
+            managed.setdefault(name, set()).add(column)
     lines = [HEADER + "namespace " + namespace]
     names = set(models)
     for model, fields in models.items():
@@ -179,11 +290,37 @@ def render(source, args):
         key = keys.get(model, "id" if "id" in fields else None)
         if key and (key not in fields or fields[key].startswith("Option<")):
             raise ValueError(f"{model}: key {key} must name a non-null field")
+        tenant = tenants.get(model)
+        deletion = deletions.get(model)
+        if tenant and (tenant not in fields or fields[tenant].startswith("Option<")):
+            raise ValueError(f"{model}: tenant {tenant} must name a non-null field")
+        if deletion and not tenant:
+            raise ValueError(f"{model}: --soft-delete requires --tenant")
+        if deletion and (deletion not in fields or not fields[deletion].startswith("Option<")):
+            raise ValueError(f"{model}: soft-delete column {deletion} must name a nullable field")
+        if key and key == tenant:
+            raise ValueError(f"{model}: the lookup key must differ from the tenant column")
+        protected = managed.get(model, set())
+        if key in protected:
+            raise ValueError(f"{model}: the lookup key cannot be a managed field")
+        writable = {field: kind for field, kind in fields.items()
+                    if field not in (tenant, deletion) and field not in protected}
+        if tenant or protected:
+            lines.append(f"// borm-policy {model} {tenant or '-'} {deletion or '-'} {','.join(sorted(protected)) or '-'}")
+        policy = None
+        if tenant:
+            marker = f'.Some("{deletion}")' if deletion else ".None"
+            policy = f'    borm.require_policy("{table}", "{tenant}", {marker})?'
         generated = [table, handle]
+        has_patch = bool(key and len(writable) > 1 and not args.read_only)
         if not args.read_only:
             generated.append(model + "Insert")
-            if key and len(fields) > 1:
+            if has_patch:
                 generated.append(model + "Patch")
+        has_repository = args.repositories and (tenant or key or not args.read_only)
+        if has_repository:
+            service = re.sub(r"(?:^|_+)([A-Za-z])", lambda match: match[1].upper(), table)
+            generated.extend([service, "Borm" + service])
         for name in generated:
             if name in names:
                 raise ValueError(f"{model}: conflicting generated name {name}")
@@ -194,18 +331,48 @@ def render(source, args):
             if field == key:
                 init = f"borm.primary_key({init})"
             lines.append(f"    pub {field}: borm.Column<{kind}> = {init}")
-        lines.extend([
-            "}", "",
-            f"pub const {table}: {handle} = {handle} {{}}", "",
-            f"pub fn {handle}.select(_t: {handle}) -> borm.Read<{model}> {{",
-            f'    borm.select_from("{table}")',
-            "}",
-        ])
-        if key:
-            lines.extend(lookup_methods(model, fields, table, key))
+        lines.extend(["}", "", f"pub const {table}: {handle} = {handle} {{}}"])
+        if policy:
+            lines.extend(tenant_read_methods(model, fields, table, key, policy))
+        else:
+            lines.extend([
+                "", f"pub fn {handle}.select(_t: {handle}) -> borm.Read<{model}> {{",
+                f'    borm.select_from("{table}")',
+                "}",
+            ])
+            if key:
+                lines.extend(lookup_methods(model, fields, table, key))
         if not args.read_only:
-            lines.extend(write_methods(model, fields, table, key))
+            lines.extend(write_methods(model, fields, writable, table, key, policy, deletion))
+        if has_repository:
+            lines.extend(repository_methods(model, table, service, key, fields.get(key), tenant,
+                                            deletion, not args.read_only, has_patch))
     return "\n".join(lines) + "\n"
+
+
+def unique_settings(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"duplicate policy option {name}")
+        result[name] = value
+    return result
+
+
+def read_settings(source):
+    config = source.with_suffix(".borm.json")
+    if not config.exists():
+        return {}
+    settings = json.loads(config.read_text(encoding="utf-8"), object_pairs_hook=unique_settings)
+    if not isinstance(settings, dict):
+        raise ValueError(f"{config}: expected an object")
+    for name, values in settings.items():
+        if name not in ("tenant", "soft_delete", "managed", "key", "table", "global"):
+            raise ValueError(f"{config}: unknown policy option {name}")
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            expected = "model names" if name == "global" else "Model=identifier"
+            raise ValueError(f"{config}: expected a list of {expected} for {name}")
+    return settings
 
 
 def main():
@@ -213,8 +380,14 @@ def main():
     parser.add_argument("source", type=Path, nargs="?", default=Path("models.blood"), help="model file (default models.blood)")
     parser.add_argument("--table", action="append", default=[], metavar="Model=table", help="SQL table and constant name")
     parser.add_argument("--key", action="append", default=[], metavar="Model=field", help="lookup field (default id when present)")
+    parser.add_argument("--tenant", action="append", default=[], metavar="Model=field", help="generate tenant-scoped operations")
+    parser.add_argument("--soft-delete", action="append", default=[], metavar="Model=field", help="use a soft-delete marker on a tenant-scoped model")
+    parser.add_argument("--managed", action="append", default=[], metavar="Model=field", help="exclude a database-managed field from writes")
+    parser.add_argument("--replace-policy", action="store_true", help="deliberately replace an existing generated model policy")
     parser.add_argument("--read-only", action="store_true", help="omit mutation types and methods")
+    parser.add_argument("--repositories", action="store_true", help="generate repository services and Borm layers")
     parser.add_argument("--check", action="store_true", help="exit 2 on drift without writing")
+    parser.set_defaults(global_models=[])
     args = parser.parse_args()
     source = args.source
     if not source.is_file():
@@ -222,6 +395,8 @@ def main():
     target = source.with_name(source.stem + "_borm.blood")
     if source.suffix != ".blood" or source == target or target.is_symlink():
         raise ValueError("expected a .blood source and a non-symlink output")
+    for name, values in read_settings(source).items():
+        getattr(args, "global_models" if name == "global" else name).extend(values)
     data = render(source.read_text(encoding="utf-8"), args).encode()
     current = target.read_bytes() if target.exists() else None
     if current == data:
@@ -232,6 +407,10 @@ def main():
     if args.check:
         print(f"{target} is missing or stale", file=sys.stderr)
         return 2
+    if current and not args.replace_policy:
+        old = {line for line in current.splitlines() if line.startswith(b"// borm-policy ")}
+        if not old.issubset(data.splitlines()):
+            raise ValueError("refusing to remove or change protected model policy. Review the config or pass --replace-policy")
     with tempfile.TemporaryDirectory(dir=target.parent) as directory:
         temp = Path(directory) / target.name
         temp.write_bytes(data)

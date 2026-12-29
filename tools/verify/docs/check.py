@@ -186,6 +186,8 @@ if __name__ == "__main__":
             "--",
             "*.blood",
             "*.md",
+            "*.borm.json",
+            "tools/verify/bloodline/*",
         ],
         text=True,
     )

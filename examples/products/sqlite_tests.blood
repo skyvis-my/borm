@@ -50,13 +50,29 @@ test "schema lookup uses the declared text key and refuses ambiguous keys" {
         sql.Db.exec_script("INSERT INTO inventory VALUES (9, 'O''Brien', NULL);")?
         let row: product_example.Product = borm.find(catalog, "O'Brien")?
         assert row.id == 9
+        let absent: Option<product_example.Product> = borm.find_optional(catalog, "other")?
+        assert absent.is_none()
         let missing = s.table("inventory", [s.int("id")])
         let composite = s.table("inventory", [s.int("id").primary_key(), s.text("title").primary_key()])
         for invalid in [missing, composite] {
             let result = try borm.find<product_example.Product, i64>(invalid, 9)
             assert result is .Err(.InvalidPrimaryKey { .. })
+            let optional = try borm.find_optional<product_example.Product, i64>(invalid, 9)
+            assert optional is .Err(.InvalidPrimaryKey { .. })
         }
     }
+}
+
+test "a schema lookup renders the declared key before a caller filter" {
+    let s = bf_schema.builder()
+    let catalog = s.table("inventory", [
+        s.int("id"), s.text("title").primary_key(), s.text("detail").optional()
+    ])
+    let read = borm.lookup<product_example.Product, str>(catalog, "O'Brien")?
+        .filter(borm.int("id").gt(4))
+    let stmt = read.render(.Sqlite)?
+    assert stmt.sql == r#"SELECT "id", "title", "detail" FROM "inventory" WHERE ("title" = ?1) AND ("id" > ?2)"#
+    assert stmt.binds == [bf_select.Bind.Text("O'Brien"), bf_select.Bind.I64(4)]
 }
 
 test "integer ranges include both ends in either order and allow a single point" {

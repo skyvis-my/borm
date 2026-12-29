@@ -10,6 +10,8 @@ For code changes, see the [design principles](development/architecture.md#design
 
 ## Build an application
 
+[Bind a Bloodline request to one tenant](../features/typed-queries/borm/context/README.md) with generated models and PostgreSQL row-level security.
+
 | Task | Guide | Package references |
 | --- | --- | --- |
 | Define and query tables | [Typed SQL workflows](typed-workflows.md) | [Facade imports](../features/typed-queries/borm/README.md), [Schema](../features/define-schema/schema/README.md), [expressions](../features/typed-queries/expressions/README.md), [SELECT](../features/typed-queries/select/README.md), [mutations](../features/write-records/mutations/README.md), [generator](../features/generate-queries/codegen/tool/README.md) |

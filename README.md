@@ -6,7 +6,30 @@ Borm is an experimental database toolkit for **Blood 0.0.26**. Build
 typed queries for PostgreSQL, [MySQL 8](drivers/mysql/native/README.md), SQLite and Cloudflare D1, generate binders
 and decoders, and review migrations before applying them.
 
-Blood cryptography and TLS are pre-alpha. Use synthetic data and disposable databases.
+Blood cryptography and TLS are pre-alpha. Use synthetic data and disposable
+databases while evaluating Borm.
+
+## Safe defaults
+
+- Try `bin/borm quickstart` with in-memory SQLite or `make catalog` with a
+  disposable PostgreSQL cluster. Keep credentials out of source and fixtures.
+- Provide `sql.Db` at the application boundary. Bind user input through typed
+  builders or a [generated binder](features/generate-queries/codegen/tool/README.md).
+- Apply tenant and authorization filters through a typed
+  [scope](features/typed-queries/borm/scope/README.md). A key lookup alone
+  does not enforce those filters. Use database-enforced unique keys for
+  generated patches and deletes.
+- Check pending migrations with `bin/borm migrate --dry-run --fail-on-destructive`.
+  Detected destructive statements give exit code 5. Rehearse changes on a
+  disposable database before applying them.
+
+For shared tables, [wire TenantDb at the request boundary](features/typed-queries/borm/app/README.md#wire-once-per-request).
+Declare only `needs { borm.TenantDb }` on handlers so unrestricted reads and
+writes fail to compile. Applications without tenants can keep using `sql.Db`.
+Use `bloodline-cli new shop --with-borm` and add `--tenant` for tenant isolation.
+See [Bloodline request wiring](features/typed-queries/borm/context/README.md) for the checkout integration.
+On a global table, `notices.find_optional(id)?` returns `.None` for a missing
+row and rejects duplicates.
 
 ## Set up with an agent
 
@@ -56,8 +79,9 @@ let latest = notices.select().filter(notices.published.eq(true))
 ```
 
 Run `bin/borm quickstart` with Blood 0.0.26, Clang 16 or later, Python 3 and Make.
-It fetches dependencies and runs the [native example](examples/products/quickstart/main.blood)
-in memory on SQLite. Expect product 42. Use `bin/borm quickstart --generated`
+It checks the toolchain, fetches dependencies and runs the
+[native example](examples/products/quickstart/main.blood) in memory on SQLite.
+Expect product 42. Use `bin/borm quickstart --generated`
 to check the optional [generated workflow](examples/generated/reads.blood).
 See [generated writes](apps/cli/README.md#insert-patch-and-delete) for nullable
 fields, keyed deletion and the PostgreSQL and SQLite requirements. Add

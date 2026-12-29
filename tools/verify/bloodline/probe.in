@@ -1,0 +1,84 @@
+namespace borm_bloodline_probe
+
+priv fn tenant_handler(command: str) -> http.Response needs { borm.TenantDb, borm.RequestMeta } fails { borm.Error } {
+    assert borm.RequestMeta.current().actor() == "member"
+    if command == "rollback" || command == "commit" {
+        let _ = projects.patch(1, .{ title: .Some("Changed") })?
+        if command == "rollback" { return http.Response.text(409, "cancelled") }
+        return http.Response.text(200, "saved")
+    }
+    let id = if command == "2" { 2i64 } else { 1i64 }
+    let row = projects.find(id)?
+    http.Response.text(200, row.title)
+}
+
+priv struct Member { tenant: str }
+
+priv fn verify(req: http.Request) -> Result<Member, bloodline.Fault> {
+    // Test fixture only. No request-supplied tenant identity.
+    let token = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Authorization") ?? return .Err(.Denied)
+    if token == "fixture-a" { return .Ok(Member { tenant: "alpha" }) }
+    if token == "fixture-b" { return .Ok(Member { tenant: "beta" }) }
+    .Err(.Denied)
+}
+
+@derive(std.Json)
+priv struct Lookup { tenant: str, id: str }
+
+priv fn prepare(req: http.Request, member: Member) -> Result<str, bloodline.Fault> {
+    .Ok(std.json.encode(Lookup { tenant: member.tenant.clone(), id: bloodline.param(req, "id")? }))
+}
+
+priv fn prepare_read(req: http.Request, member: Member) -> Result<str, bloodline.Fault> {
+    let id = bloodline.param(req, "id")?
+    if id != "1" && id != "2" && id != "expired" { return .Err(.Denied) }
+    prepare(req, member)
+}
+
+priv layer Api(move site: bloodline.Locked<Member>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv layer Backend: bloodline.Backend needs { sql.Db, std.sys.Clock } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let cmd = std.json.decode<Lookup>(key) ?? return .Err(.Internal)
+        let who = bloodline_borm.VerifiedIdentity.from_verified("member", "workspace", cmd.tenant) ?? return .Err(.Denied)
+        let deadline = if cmd.id == "expired" { 0u64 } else { std.sys.Clock.now() + 5000000000u64 }
+        let ctx = bloodline_borm.RequestContext.from_verified(who, "fixture-request", .None, .Some(deadline)) ?? return .Err(.Denied)
+        let reply = dispatch_tenant(ctx, TenantPolicy { column: "tenant_id", tables: ["projects"] }, cmd.id)
+        if cmd.id == "expired" { assert reply.events.is_empty() } else {
+            assert reply.events.len() >= 4 && reply.events[0].request_id == "fixture-request"
+        }
+        reply.response
+    }
+}
+
+test "guarded Bloodline requests pin the tenant through commit rollback and reuse" {
+    provide { std.sys.Host } {
+        let pool = bloodline_borm.Pool.open(std.sys.Env.var("BORM_TEST_URL").get()?, "1", "1000")?
+        defer pool.close()
+        let feature = bloodline.guarded<Member>("projects", "/projects", verify)
+        feature.service_route(.Get, "/{id}", prepare_read)
+        feature.service_route(.Post, "/{id}", prepare)
+        provide { bloodline_borm.Session(pool), Backend, Api(bloodline.locked(move feature)) } {
+            assert http.call_req(http.TestReq.get("/projects/1")).status == 403
+            assert http.call_req(http.TestReq.get("/projects/commit").header("Authorization", "fixture-a")).status == 403
+            let spoof = http.TestReq.get("/projects/1?tenant=beta").header("Authorization", "fixture-a").header("X-Tenant", "beta")
+            assert http.call_req(spoof).body == b"Alpha"
+            assert http.call_req(http.TestReq.get("/projects/2").header("Authorization", "fixture-a")).status == 404
+            assert http.call_req(http.TestReq.get("/projects/expired").header("Authorization", "fixture-a")).status == 503
+            assert http.call_req(http.TestReq.post("/projects/rollback").header("Authorization", "fixture-a")).status == 409
+            assert http.call_req(http.TestReq.get("/projects/1").header("Authorization", "fixture-a")).body == b"Alpha"
+            assert http.call_req(http.TestReq.post("/projects/commit").header("Authorization", "fixture-a")).status == 200
+            assert http.call_req(http.TestReq.get("/projects/1").header("Authorization", "fixture-b")).body == b"Beta"
+            assert http.call_req(http.TestReq.get("/projects/1").header("Authorization", "fixture-a")).body == b"Changed"
+            assert sql.scalar<i64>("SELECT count(*) FROM projects", [])? == 0
+            assert sql.scalar_opt<str>("SELECT NULLIF(current_setting('app.actor', true), '')", [])?.is_none()
+            let who = bloodline_borm.VerifiedIdentity.from_verified("member", "workspace", "alpha").get()?
+            let ctx = bloodline_borm.RequestContext.from_verified(who, "request").get()?
+            let refused = dispatch_tenant(ctx, TenantPolicy { column: "tenant_id", tables: ["unguarded"] }, "1")
+            assert refused.response is .Err(.Internal)
+        }
+    }
+}

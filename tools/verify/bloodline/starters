@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Exercise the public CLI, including its generated lockfile and live tenant test.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd -P)
+line=${1:-${BLOODLINE_ROOT:-}}
+[[ -x "$line/bloodline-cli" ]] || { echo "usage: $0 PATH_TO_BLOODLINE" >&2; exit 2; }
+cli=$(cd "$line" && pwd -P)/bloodline-cli
+tmp=$(mktemp -d /tmp/borm-starters.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+for profile in ordinary tenant; do
+    args=(--with-borm)
+    if [[ $profile == tenant ]]; then args+=(--tenant); fi
+    "$cli" new "$tmp/$profile" "${args[@]}"
+    (
+        cd "$tmp/$profile"
+        blood pkg fetch --frozen
+        blood check
+        blood test hp
+        blood build hp.main --release -o server
+        "$cli" doctor
+        "$cli" policy check
+        "$cli" explain Projects.find
+        "$cli" explain Projects.patch
+        if [[ $profile == tenant ]]; then
+            "$root/tools/database/with-postgres" --tcp sh -c 'HP_TEST_DATABASE_URL=$BORM_TEST_URL "$1" test isolation' _ "$cli"
+            # A new unclassified model cannot silently become global.
+            printf '\n@derive(sql.Row)\npub struct Extra { pub id: i64 }\n' >>hp/model.blood
+            if "$cli" policy check >failure 2>&1; then exit 1; fi
+            grep -F 'missing tenant or global classification for Extra' failure
+        else
+            if "$cli" test isolation >failure 2>&1; then exit 1; fi
+            grep -F 'test isolation requires' failure
+        fi
+    )
+done
+cmp "$tmp/ordinary/hp/handler.blood" "$tmp/tenant/hp/handler.blood"

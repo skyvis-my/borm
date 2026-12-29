@@ -78,6 +78,37 @@ BLOOD
     grep -q 'type_mismatch' result
     grep -q 'field_tests.blood' result
     rm borm/field_tests.blood
+    # The same typed handlers must work with TenantDb and fail if they call
+    # the ordinary SQL helpers. Check each direction independently.
+    for operation in read write; do
+      if [[ $operation == read ]]; then
+        scoped='tenant_all(select_from<BoundaryRow>("items"))'
+        direct='select_from<BoundaryRow>("items").all()'
+      else
+        scoped='tenant_delete<BoundaryRow>(move statement)'
+        direct='delete_one<BoundaryRow>(move statement)'
+      fi
+      cat >borm/boundary_tests.blood <<BLOOD
+namespace borm
+@derive(sql.Row, Copy)
+priv struct BoundaryRow { pub id: i64 }
+
+priv fn boundary(move statement: bf_mutations.Delete) needs { TenantDb } fails { Error } {
+    let _ = $scoped?
+}
+BLOOD
+      blood check
+      sed "s|let _ = .*|let _ = $direct?|" borm/boundary_tests.blood >bad
+      mv bad borm/boundary_tests.blood
+      if blood check >result 2>&1; then
+        echo "Tenant handler accepted an unrestricted $operation" >&2
+        exit 1
+      fi
+      grep -q 'service_wiring' result || { cat result; exit 1; }
+      grep -q 'sql.Db' result
+      grep -q 'boundary_tests.blood' result
+      rm borm/boundary_tests.blood
+    done
     sed 's/, 42, lookup)/, "wrong", lookup)/' examples/native/main.blood >bad
     mv bad examples/native/main.blood
     if blood check >result 2>&1; then

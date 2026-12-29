@@ -1,0 +1,70 @@
+namespace product_example.board
+
+priv fn rls_request(app: borm.App) needs { sql.Db, borm.TransactionPin }
+    fails { sql.Error, borm.Error } {
+    let privileged = try borm.install_tenant(app)
+    assert privileged is .Err(.TenantContextBypassesRls)
+
+    sql.exec("SET LOCAL ROLE borm_notice_rls_reader", [])?
+    assert sql.scalar<i64>("SELECT count(*) FROM public.borm_notice_rls_fixture", [])? == 0
+    borm.install_tenant(app)?
+    let rows = sql.query_as<Notice>("SELECT id, title, detail, published FROM public.borm_notice_rls_fixture", [])?
+    assert rows.len() == 1 && rows[0].title == "Visible"
+    assert sql.exec("UPDATE public.borm_notice_rls_fixture SET title = 'Wrong' WHERE id = 2", [])? == 0
+
+    let other = borm.App.of("tenant_id", .Text("south"))?
+    let switched = try borm.install_tenant(other)
+    assert switched is .Err(.TenantContextConflict)
+    assert sql.scalar<str>("SELECT pg_catalog.current_setting('app.tenant_id', true)", [])? == "north"
+}
+
+priv fn exercise_rls() needs { sql.Db } fails { sql.Error, borm.Error } {
+    let pid = sql.scalar<i64>("SELECT pg_catalog.pg_backend_pid()::bigint", [])?
+    let user = sql.scalar<str>("SELECT CURRENT_USER::text", [])?
+    let app = borm.App.of("tenant_id", .Text("north"))?
+    let tx_id = sql.Db.begin(.Deferred)?
+    let rolled_back = false
+    defer { if !rolled_back { let _ = (try sql.Db.rollback(tx_id)).ok() } }
+    provide { borm.Pinned(tx_id) } {
+        assert sql.scalar<i64>("SELECT pg_catalog.pg_backend_pid()::bigint", [])? == pid
+        sql.exec("CREATE ROLE borm_notice_rls_reader NOLOGIN NOSUPERUSER NOBYPASSRLS", [])?
+        sql.exec("""
+            CREATE TABLE public.borm_notice_rls_fixture (
+                id BIGINT PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT NOT NULL,
+                detail TEXT, published BOOLEAN NOT NULL
+            )
+            """, [])?
+        sql.exec("""
+            INSERT INTO public.borm_notice_rls_fixture VALUES
+                (1, 'north', 'Visible', NULL, true), (2, 'south', 'Private', NULL, true),
+                (3, '', 'Unassigned', NULL, false)
+            """, [])?
+        sql.exec("ALTER TABLE public.borm_notice_rls_fixture ENABLE ROW LEVEL SECURITY", [])?
+        sql.exec("ALTER TABLE public.borm_notice_rls_fixture FORCE ROW LEVEL SECURITY", [])?
+        sql.exec("GRANT SELECT, UPDATE ON public.borm_notice_rls_fixture TO borm_notice_rls_reader", [])?
+        sql.exec("""
+            CREATE POLICY tenant_boundary ON public.borm_notice_rls_fixture
+                TO borm_notice_rls_reader
+                USING (tenant_id = NULLIF(pg_catalog.current_setting('app.tenant_id', true), ''))
+            """, [])?
+        rls_request(app)?
+    }
+    sql.Db.rollback(tx_id)?
+    rolled_back = true
+    assert sql.scalar<i64>("SELECT pg_catalog.pg_backend_pid()::bigint", [])? == pid
+    assert sql.scalar<str>("SELECT CURRENT_USER::text", [])? == user
+    assert sql.scalar_opt<str>("SELECT NULLIF(pg_catalog.current_setting('app.tenant_id', true), '')", [])?.is_none()
+}
+
+test "PostgreSQL RLS tenant context stays on one transaction and clears on rollback" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("BORM_TEST_URL") ?? ""
+        let host = std.sys.Env.var("PGHOST") ?? ""
+        if url.is_empty() || !host.starts_with("/tmp/borm-pg.") || std.sys.Env.var("PGDATA") != .Some("$host/data") {
+            std.test.skip("run tools/database/with-postgres --tcp")
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { exercise_rls()? }
+    }
+}

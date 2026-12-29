@@ -66,6 +66,27 @@ test "a UNION arm reads outside the tenant, and an App will not render it" {
     assert read_refusal(merged)? == "set operation"
 }
 
+@derive(sql.Row, Copy)
+priv struct AppReadRow {
+    pub id: i64
+}
+
+priv fn app_compound_read() -> Read<AppReadRow> {
+    let orders = select_from<AppReadRow>("orders")
+    let archive = select_from<AppReadRow>("archive")
+    Read<AppReadRow> { query: orders.query.union_all(archive.query) }
+}
+
+test "App read methods reject an unscoped UNION arm before calling the provider" {
+    provide { sql.Recorder(.Postgres) } {
+        let app = tenant_app()?
+        assert (try app.one(app_compound_read())) is .Err(.Unscopeable { clause: "set operation", .. })
+        assert (try app.optional(app_compound_read())) is .Err(.Unscopeable { clause: "set operation", .. })
+        assert (try app.all(app_compound_read())) is .Err(.Unscopeable { clause: "set operation", .. })
+        assert sql.RecorderCtrl.call_count() == 0u64
+    }
+}
+
 test "a WITH body is its own query, so the guard never reaches it" {
     let staged = app_orders().with_cte("recent", app_archive().into_query())
     let loose = Policy.global().visible()?

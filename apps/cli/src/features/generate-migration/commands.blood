@@ -47,6 +47,11 @@ pub fn diff_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails
     let description = describe_changes(changes)
     let changed = !steps.is_empty() || !description.is_empty()
     let rendered = render_sql(steps, txt(after, "dialect") != "mysql", [])
+    let stats = plan_summary(steps)
+    let count = uint(stats, "destructive")
+    if args.has("fail-on-destructive") && count > 0 {
+        fail confirm("diff contains $count destructive change(s)", "Inspect the changes with borm diff without --fail-on-destructive or --output.", .Null)
+    }
     if args.has("fail-on-change") && changed {
         let reasons = if description.is_empty() { "${steps.len()} plan step(s)" } else { std.text.join(description, "\n  ") }
         fail Error { code: 3, message: "documents differ: $to\n  $reasons", hint: "Drop --fail-on-change to accept the difference." }
@@ -54,7 +59,7 @@ pub fn diff_command(p: Project, args: Args) -> Report needs { std.sys.Fs } fails
     let data = object([
         ("before", object([("path", string(from)), ("origin", string("schema")), ("summary", schema_summary(before))])),
         ("after", object([("path", string(to)), ("origin", string("schema")), ("summary", schema_summary(after))])),
-        ("impact", impact), ("changed", boolean(changed)), ("structural", changes), ("summary", plan_summary(steps)),
+        ("impact", impact), ("changed", boolean(changed)), ("structural", changes), ("summary", stats),
         ("steps", array(steps)), ("sql", string(rendered)),
     ])
     let human = if args.has("sql-only") { rendered.clone() } else { "diff $from -> $to\n" }

@@ -4,7 +4,7 @@ The `borm` package is the intended entry point for applications. It provides
 execution helpers in [`query.blood`](query.blood) and [`lib.blood`](lib.blood),
 typed scopes in [`scope/`](scope/README.md) that hold a request's
 visibility rules, and `App` in [`app/`](app/README.md) — one request's tenant
-as a value that cannot be built without it and renders only scoped. Builders,
+with checked reads, updates and deletes. Builders,
 schema helpers and driver bridges still live in their own packages.
 
 Each dotted package has its own manifest. The query helpers use
@@ -57,7 +57,8 @@ Use these calls in a function with `needs { sql.Db } fails { borm.Error }`.
 `primary_key` declares an `i64` key. For a text key use
 `.typed_key(borm.column<str>("slug"))`. The key must appear in the model.
 `find` checks its name before execution and requires exactly one row.
-For optional results use `products.select().filter(products.key.eq(id)).optional()?`.
+For zero or one row use `products.find_optional(id)?`. With a schema table,
+use `let product: Option<Product> = borm.find_optional(products, id)?`.
 For a composite key, chain filters for every component.
 
 Blood checks values against the declared handle type. The caller supplies the
@@ -146,11 +147,23 @@ let notice = published.find_by(notices.id, 42)?
 ```
 
 `find_by` checks the column against the model before querying and requires
-exactly one match. Blood checks the argument against the handle type. For
+exactly one match. Use `published.find_by_optional(notices.id, 42)?` to return
+`.None` when the row is absent or hidden. Multiple matches still fail. Blood checks the argument against the handle type. For
 example, `notices.published.eq("true")` fails to compile. Keep handle types
 aligned with the model when changing the schema.
 
 Run `blood run product_example.board.main` for the [SQLite example](../../../examples/products/notices/main.blood).
+
+## Enforce a request boundary
+
+For shared tables, [wire TenantDb once per request](app/README.md#wire-once-per-request)
+using the authenticated identity and a list of tenant tables. Declare only
+`needs { borm.TenantDb }` on handlers. Blood then rejects unrestricted
+lookups and writes. Use `borm.tenant_optional(notices.select().filter(notices.id.eq(id)))?`
+or build a key read with `borm.lookup<Notice, i64>(schema, id)?`.
+Use `borm.tenant_insert`, `borm.tenant_update` and `borm.tenant_delete` for writes.
+Keep ordinary `sql.Db` handlers for applications without tenant isolation or
+trusted global operations.
 
 ## Write a generated row
 
@@ -169,6 +182,12 @@ Blood infers the input struct from the method parameter. The dot in `.{ ... }` i
 Each call issues one statement with bound values and requires one returned row.
 Patch and delete require a database-enforced unique key. Use [scopes](scope/README.md) for
 additional authorization filters. A key alone does not enforce tenant isolation.
+When you omit `returning`, `borm.insert_one`, `borm.update_one` and
+`borm.delete_one` select the result model’s columns automatically.
+The lower-level `borm.update_one` and `borm.delete_one` require a filter or
+explicit `confirm_all_rows()`. Use a unique predicate. The returned row count
+is checked after execution and cannot prevent a broad write.
+
 Supply all non-null fields on insert. Omit a nullable field to use its database default. A patch preserves every omitted field.
 For a nullable field, use `detail: borm.set("First edition")` to store a value
 or `detail: borm.clear()` to write SQL NULL. Both helpers construct the
@@ -192,12 +211,19 @@ let latest = notices.select()
     .all()?
 ```
 
-`find` requires exactly one row. For a missing row that should return `.None`,
-use `notices.select().filter(notices.id.eq(id)).optional()?`. Both `one()` and
-`optional()` reject multiple rows. Only an explicit `limit` truncates results.
-Repeated filters combine with AND. Inspect `read.query.render(.Postgres)?`
-for the SQL and ordered binds before execution. The [running example](../../../examples/generated/reads.blood)
-uses the same reads with PostgreSQL and SQLite.
+Choose the result method by how many rows you expect.
+`all()` returns every match,
+`one()` requires exactly one, and `optional()` returns `.None` for no match
+but still rejects multiple matches. Use `first()` for at most one row and
+`order_by` to choose which row. An explicit limit of zero stays zero.
+`find` requires exactly one row. Use `find_optional` when absence is valid.
+Repeated filters combine with AND. Use `notices.id.in_values([1, 2])` for
+a list of bound values. An empty list matches no rows.
+
+To inspect SQL and ordered binds before execution, call
+`read.render(.Postgres)?` (or the dialect you want to inspect). The
+[running example](../../../examples/generated/reads.blood) uses the same reads
+with PostgreSQL and SQLite.
 
 ## Execute a typed query
 

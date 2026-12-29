@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Emit an initial PostgreSQL migration for a Borm model file."""
+import argparse
+from pathlib import Path
+import runpy
+import sys
+
+
+PG_TYPES = {
+    "i64": "bigint",
+    "str": "text",
+    "bool": "boolean",
+    "f64": "double precision",
+    "Vec<u8>": "bytea",
+}
+
+
+def ident(name):
+    # The shared codegen parser validates the spelling. PostgreSQL otherwise
+    # truncates long identifiers, which can change the target of a policy.
+    if len(name) > 63:
+        raise ValueError(f"PostgreSQL identifier exceeds 63 bytes: {name!r}")
+    return f'"{name}"'
+
+
+def table_sql(table, fields, key, tenant):
+    columns = []
+    for field, kind in fields.items():
+        nullable = kind.startswith("Option<")
+        sql_type = PG_TYPES[kind[7:-1] if nullable else kind]
+        required = "" if nullable else " NOT NULL"
+        columns.append(f"    {ident(field)} {sql_type}{required}")
+    if key:
+        key_fields = [tenant, key] if tenant else [key]
+        primary = ", ".join(ident(field) for field in key_fields)
+        columns.append(f"    PRIMARY KEY ({primary})")
+    return f"CREATE TABLE {table} (\n" + ",\n".join(columns) + "\n);"
+
+
+def tenant_sql(table, column):
+    guard = f"{ident(column)} = NULLIF(pg_catalog.current_setting('app.tenant_id', true), '')"
+    return f"""ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
+ALTER TABLE {table} FORCE ROW LEVEL SECURITY;
+CREATE POLICY borm_tenant_access ON {table} AS PERMISSIVE FOR ALL TO PUBLIC
+    USING ({guard}) WITH CHECK ({guard});
+CREATE POLICY borm_tenant_boundary ON {table} AS RESTRICTIVE FOR ALL TO PUBLIC
+    USING ({guard}) WITH CHECK ({guard});"""
+
+
+def actor_sql(table, name):
+    function = f'"public".{ident(name + "_borm_stamp_actor")}'
+    return f"""CREATE FUNCTION {function}() RETURNS trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog
+AS $borm_actor$
+BEGIN
+    NEW."updated_by" := NULLIF(pg_catalog.current_setting('app.actor', true), '');
+    RETURN NEW;
+END;
+$borm_actor$;
+CREATE TRIGGER borm_stamp_actor BEFORE INSERT OR UPDATE ON {table}
+    FOR EACH ROW EXECUTE FUNCTION {function}();"""
+
+
+def render(source, require_classification):
+    codegen = runpy.run_path(str(Path(__file__).resolve().with_name("codegen")))
+    _, models = codegen["parse"](source.read_text(encoding="utf-8"), source)
+    settings = codegen["read_settings"](source)
+    overrides = codegen["overrides"]
+    tables = overrides(settings.get("table", []), models)
+    keys = overrides(settings.get("key", []), models)
+    tenants = overrides(settings.get("tenant", []), models)
+    deletions = overrides(settings.get("soft_delete", []), models)
+    global_models = codegen["global_models"](settings.get("global", []), models, tenants)
+    if require_classification:
+        missing = models.keys() - tenants.keys() - global_models
+        if missing:
+            raise ValueError(f"missing tenant or global classification for {', '.join(sorted(missing))}")
+
+    managed = {}
+    for item in settings.get("managed", []):
+        for model, column in overrides([item], models).items():
+            if column != "updated_by" or models[model].get(column) not in ("str", "Option<str>"):
+                raise ValueError(f"{model}: managed PostgreSQL fields must be updated_by of type str or Option<str>")
+            managed[model] = column
+
+    statements = [
+        "-- Generated Borm PostgreSQL migration. Apply in a migration transaction.",
+    ]
+    seen_tables = set()
+    for model, fields in models.items():
+        name = tables.get(model, codegen["plural"](model))
+        if name in seen_tables:
+            raise ValueError(f"{model}: duplicate PostgreSQL table {name}")
+        seen_tables.add(name)
+        table = f'"public".{ident(name)}'
+        key = keys.get(model, "id" if "id" in fields else None)
+        tenant = tenants.get(model)
+        deletion = deletions.get(model)
+        if key and (key not in fields or fields[key].startswith("Option<")):
+            raise ValueError(f"{model}: key {key} must name a non-null field")
+        if tenant and fields.get(tenant) != "str":
+            raise ValueError(f"{model}: PostgreSQL tenant column {tenant} must be a non-null str field")
+        if deletion and not tenant:
+            raise ValueError(f"{model}: soft_delete requires a tenant model")
+        if deletion and not fields.get(deletion, "").startswith("Option<"):
+            raise ValueError(f"{model}: soft-delete column {deletion} must name a nullable field")
+        if key and key in (tenant, managed.get(model)):
+            raise ValueError(f"{model}: key {key} cannot be a tenant or managed field")
+        if model in managed and deletion == managed[model]:
+            raise ValueError(f"{model}: soft-delete column cannot also be a managed actor field")
+
+        statements.append(table_sql(table, fields, key, tenant))
+        if tenant:
+            statements.append(tenant_sql(table, tenant))
+        if model in managed:
+            statements.append(actor_sql(table, name))
+    return "\n\n".join(statements)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("source", type=Path, help="dedicated Blood row model file")
+    parser.add_argument("--require-classification", action="store_true",
+                        help="require each model to be declared tenant or global")
+    args = parser.parse_args()
+    if args.source.suffix != ".blood":
+        raise ValueError("expected a .blood model file")
+    print(render(args.source, args.require_classification))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(f"borm policy-sql: {error}")

@@ -1,0 +1,65 @@
+namespace borm
+
+test "observed submissions preserve transaction routing, driver errors and safe metadata" {
+    let ctx = RequestContext.checked("actor", "req", "trace", .Some(1), .None)?
+    provide { std.sys.Clock.Fixed, sql.Recorder(.Postgres), Observed(ctx) } {
+        sql.RecorderCtrl.push_rows(sql.Rows {
+            columns: ["name"], items: [sql.Record { vals: [sql.text("private result")] }]
+        })
+        let out = sql.Db.run(.In(7), .Query, "SELECT $1 AS name", [sql.text("private bind")], 12)?
+        assert out is .Rows(_)
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[0] == sql.RecordedCall.TxQuery {
+            tx_id: 7, sql: "SELECT $1 AS name", params: [sql.text("private bind")]
+        }
+        sql.RecorderCtrl.push_exec_err(sql.Error.Connection)
+        assert (try sql.Db.run(.Auto, .Exec, "DELETE FROM records", [], 0)) is .Err(sql.Error.Connection)
+        let events = Observations.events()
+        assert events.len() == 2
+        assert events[0] == Observation {
+            request_id: "req", trace_id: "trace", kind: .Query, binds: 1,
+            duration_ns: 0, outcome: .Success, rows: 1
+        }
+        assert events[1].outcome == .Failed && events[1].rows == 0
+    }
+}
+
+test "deadline blocks all new database work and still permits rollback" {
+    let ctx = RequestContext.checked("actor", "req", "trace", .Some(0), .None)?
+    provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), Observed(ctx) } {
+        assert (try sql.Db.run(.Auto, .Exec, "DELETE FROM records", [], 0)) is .Err(sql.Error.Timeout)
+        assert (try sql.Db.run_batch(.Auto, [])) is .Err(sql.Error.Timeout)
+        assert (try sql.Db.exec_script("SELECT 1")) is .Err(sql.Error.Timeout)
+        assert (try sql.Db.begin(.Deferred)) is .Err(sql.Error.Timeout)
+        assert (try sql.Db.begin_with_foreign_keys(.Off)) is .Err(sql.Error.Timeout)
+        assert (try sql.Db.run_savepoint(7, .Save, 1)) is .Err(sql.Error.Timeout)
+        assert (try sql.Db.commit(7)) is .Err(sql.Error.Timeout)
+        assert sql.RecorderCtrl.call_count() == 0
+        let events = Observations.events()
+        assert events.len() == 3
+        for event in events { assert event.outcome == .Expired }
+        sql.RecorderCtrl.push_rollback_ok()
+        sql.Db.rollback(7)?
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[0] == sql.RecordedCall.Rollback { tx_id: 7 }
+    }
+}
+
+test "batch counts once and a full observation log still forwards work" {
+    let ctx = RequestContext.checked("actor", "req", "trace", .None, .None)?
+    provide { std.sys.Clock.Fixed, sql.Recorder(.Sqlite), Observed(ctx) } {
+        sql.RecorderCtrl.push_exec(2)
+        sql.RecorderCtrl.push_exec(3)
+        let op = sql.BatchOp { kind: .Exec, sql: "DELETE FROM records WHERE id = ?", params: [sql.int(1)], stmt_id: 0 }
+        let result = sql.Db.run_batch(.Auto, [op.clone(), move op])?
+        assert result.len() == 2
+        for _ in 0..64 {
+            sql.RecorderCtrl.push_script_ok()
+            sql.Db.exec_script("SELECT 1")?
+        }
+        let events = Observations.events()
+        assert events.len() == 64 && Observations.dropped() == 1
+        assert events[0].kind == .Batch && events[0].binds == 2 && events[0].rows == 5
+        assert sql.RecorderCtrl.call_count() == 66
+    }
+}

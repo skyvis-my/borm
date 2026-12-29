@@ -25,8 +25,9 @@ README and tests. Find package paths in
 
 ## Find the focused check
 
-Run `make <target>` for the affected behavior. Run Blood commands serially
-in one checkout because a new build can supersede an active one.
+Use `make help` to list these checks and `make <target>` to run one.
+Make serializes targets within one invocation. Run separate Make and Blood
+commands one at a time per checkout because a new build can supersede an active one.
 
 | Area | Start in | Make targets |
 | --- | --- | --- |
