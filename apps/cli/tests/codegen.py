@@ -12,10 +12,11 @@ with tempfile.TemporaryDirectory() as directory:
     def run(*args, status=0):
         result = subprocess.run([launcher, "codegen", *args], cwd=root, capture_output=True)
         assert result.returncode == status, (args, result)
+        return result.stderr.decode()
 
     source.write_text("""namespace shop
 // @derive(sql.Row) pub struct Fake { pub id: i64 }
-@derive(sql.Row)
+@derive(std.Json, sql.Row)
 pub struct ProductCategory { pub slug: str, pub note: Option<str> }
 @derive(sql.Row)
 pub struct Match { pub score: f64 }
@@ -40,7 +41,10 @@ pub struct Match { pub score: f64 }
     source.write_text(source.read_text().replace("score: f64", "score: bool"))
     run(*opts, "--check", status=2)
     source.write_text(source.read_text().replace("score: bool", "score: Unknown"))
-    run(status=1)
+    error = run(status=1)
+    assert "models.blood:6:" in error and "score: Unknown" in error
+    source.write_text(source.read_text().replace("std.Json, sql.Row", "std.Json"))
+    assert "add sql.Row" in run(status=1)
     assert output.read_text() == custom
     source.write_text("namespace shop\n@derive(sql.Row) pub struct Entry { pub id: i64 }")
     output.write_text("// handwritten")

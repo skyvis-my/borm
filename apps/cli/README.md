@@ -56,8 +56,8 @@ pub fn latest() -> Vec<Notice> needs { sql.Db } fails { borm.Error } {
 ```
 
 The generator reads source directly so it can regenerate missing bindings
-before the project compiles. It accepts `//` comments, the exact derive
-shown above, and public fields of type `i64`, `str`, `bool`, `f64`,
+before the project compiles. It accepts `//` comments, a derive list containing
+`sql.Row` (for example `@derive(sql.Row, std.Json)`), and public fields of type `i64`, `str`, `bool`, `f64`,
 `Vec<u8>` or a single `Option` around one of those types. Field names are
 SQL column names. Use `notices.detail.is_null()` or `is_not_null()` for
 nullable predicates. Run `blood check` to verify the generated names and

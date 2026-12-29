@@ -99,6 +99,17 @@ A nullable handle drops the key marker. Column `primary_key()` records
 metadata available through `is_primary_key()`. It creates no database
 constraint. The lookup still names its key explicitly.
 
+For offset pagination, apply a stable order before the limit and offset.
+
+```blood
+let page = notices.select()
+    .filter(notices.published.eq(true))
+    .order_by(notices.id.desc())
+    .limit(20)
+    .offset(20)
+    .all()?
+```
+
 To keep existing filters, call `find_by` on the filtered read.
 
 ```blood
@@ -124,7 +135,7 @@ let saved = notices.insert(.{
     id: 42, title: "O'Brien", published: true
 })?
 let edited = notices.patch(saved.id, .{
-    detail: .Some(.Some("First edition"))
+    detail: borm.set("First edition")
 })?
 ```
 
@@ -133,7 +144,10 @@ Each call issues one statement with bound values and requires one returned row.
 The patch uses the declared primary key. Use [scopes](scope/README.md) for
 additional authorization filters. A key alone does not enforce tenant isolation.
 Omit a field to keep its default on insert or leave it unchanged on patch.
-For nullable fields, `.Some(.None)` explicitly writes SQL NULL.
+For a nullable field, use `detail: borm.set("First edition")` to store a value
+or `detail: borm.clear()` to write SQL NULL. Both helpers construct the
+nested options expected by the generated input. Existing `.Some(.None)`
+and `.Some(.Some(value))` expressions remain valid.
 The compiler checks the generated input type. Regenerate when the schema changes.
 See the [executable example](../../../examples/generated/reads.blood).
 

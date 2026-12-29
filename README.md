@@ -55,7 +55,7 @@ Blood infers the input type from each method.
 ```blood
 let products = borm_codegen.gen.shop.products
 let saved = products.insert(.{ id: 42, title: "O'Brien" })?
-let edited = products.patch(saved.id, .{ title: .Some("Updated") })?
+let edited = products.patch(saved.id, .{ detail: borm.set("First edition") })?
 ```
 
 For a rendering-only example, try the
