@@ -32,7 +32,7 @@ applyTheme();
 <a class="overview" href="./">Home</a>
 </header>
 <div class="layout">
-<nav id="sidebar" aria-label="Guides"><h3>Start here</h3><a href='#docs-quickstart'>Quickstart</a><a href='#docs-cli'>CLI and Studio</a><h3>Write queries</h3><a href='#docs-schema'>Schema and mutations</a><a href='#docs-select'>Select and bind</a><a href='#docs-expressions'>Filter expressions</a><a href='#docs-pagination'>Keyset pagination</a><a href='#docs-relations'>Eager relations</a><a href='#docs-codegen'>Static query generation</a><h3>Database adapters</h3><a href='#docs-postgres'>PostgreSQL</a><a href='#docs-sqlite'>SQLite</a><a href='#docs-d1'>Cloudflare D1</a><a href='#docs-codecs'>Value codecs</a><h3>Manage data</h3><a href='#docs-transactions'>Transactions</a><a href='#docs-migrations'>Migrations and drift</a><a href='#docs-introspection'>Inspect a database</a><h3>Verification</h3><a href='#docs-verification'>Testing and benchmarks</a><h3>Query reference</h3>
+<nav id="sidebar" aria-label="Guides"><h3>Start here</h3><a href='#docs-quickstart'>Quickstart</a><a href='#docs-cli'>CLI and Studio</a><h3>Write queries</h3><a href='#docs-schema'>Schema and mutations</a><a href='#docs-named-columns'>Borm and Drizzle</a><a href='#docs-select'>Select and bind</a><a href='#docs-expressions'>Filter expressions</a><a href='#docs-pagination'>Keyset pagination</a><a href='#docs-relations'>Eager relations</a><a href='#docs-codegen'>Static query generation</a><h3>Database adapters</h3><a href='#docs-postgres'>PostgreSQL</a><a href='#docs-sqlite'>SQLite</a><a href='#docs-d1'>Cloudflare D1</a><a href='#docs-codecs'>Value codecs</a><h3>Manage data</h3><a href='#docs-transactions'>Transactions</a><a href='#docs-migrations'>Migrations and drift</a><a href='#docs-introspection'>Inspect a database</a><h3>Verification</h3><a href='#docs-verification'>Testing and benchmarks</a><h3>Query reference</h3>
 <a href="#docs-typed-sql">Typed SQL workflows</a>
 <a href="#docs-tables">Tables and constraints</a>
 <a href="#docs-select-api">SELECT builder</a>
@@ -181,7 +181,108 @@ let saved = upsert.build(.Postgres)?
     .filter(bf_mutations.Predicate.cmp(.Eq, "id", .Int(42)))
 let updated = patch.build(.Postgres)?
 </code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>UPDATE "notices" SET "title" = $1, "detail" = $2 WHERE "id" = $3
-</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.</p><div class="related"><a href="#docs-tables">Tables and constraints →</a><a href="#docs-writes">Mutation API →</a></div></article><article id='docs-select'><h1>Select and bind</h1><p>Build a typed query with a separate list of bound values. The driver matches the projected column names to the fields in your result type.</p><h2>Define a row</h2><p>The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>@derive(sql.Row, std.Json)
+</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.</p><div class="related"><a href="#docs-tables">Tables and constraints →</a><a href="#docs-writes">Mutation API →</a></div></article><article id='docs-named-columns'><h1>Borm and Drizzle</h1><p>Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.</p><h2>What you declare</h2><p>Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The separate Notices struct gives you typed handles for fields used in filters and ordering. You can read detail without declaring a handle for it.</p><p>Both examples use explicit SQL to create the disposable database. Neither needs a generation step. The highest ID defines “latest” in this example.</p><h2>Borm in Blood</h2><p>Preview of the native table API. The public main branch does not yet include these Borm helpers. This example uses stock Blood, borm and the in-memory bf_sqlite_layer adapter. On a checkout with the feature, run the example with the following command.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>blood run product_example.board.main
+</code></pre></div><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>namespace product_example.board
+
+@derive(sql.Row)
+pub struct Notice {
+    pub id: i64
+    pub title: str
+    pub detail: Option&lt;str&gt;
+    pub published: bool
+}
+
+pub struct Notices {
+    priv source: borm.Table&lt;Notice&gt; = borm.table&lt;Notice&gt;("notices")
+    pub id: borm.Column&lt;i64&gt; = borm.column&lt;i64&gt;("id")
+    pub title: borm.Column&lt;str&gt; = borm.column&lt;str&gt;("title")
+    pub published: borm.Column&lt;bool&gt; = borm.column&lt;bool&gt;("published")
+}
+
+pub fn Notices.new() -&gt; Notices { Notices {} }
+
+pub fn Notices.find(t: Notices, id: i64) -&gt; Notice needs { sql.Db } fails { borm.Error } {
+    t.source.find_by(t.id, id)?
+}
+
+pub fn Notices.select(t: Notices) -&gt; borm.Read&lt;Notice&gt; {
+    t.source.select()
+}
+
+pub fn main() fails { borm.Error, sql.Error } {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script(r#"
+        CREATE TABLE notices (
+          id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+          detail TEXT, published INTEGER NOT NULL
+        );
+        INSERT INTO notices VALUES
+          (41, 'First', NULL, true),
+          (42, 'O''Brien', 'note', true),
+          (43, 'Draft', NULL, false);
+        "#)?
+        let notices = Notices.new()
+        let notice = notices.find(42)?
+        assert notice.detail == .Some("note")
+        let latest = notices.select()
+            .filter(notices.published.eq(true))
+            .order_by(notices.id.desc())
+            .limit(20)
+            .all()?
+        assert latest.len() == 2 &amp;&amp; latest[0].id == 42 &amp;&amp; latest[1].id == 41
+        assert latest[1].detail.is_none()
+        assert notices.select().filter(notices.title.eq("O'Brien")).one()?.id == notice.id
+    }
+}
+</code></pre></div><h2>Drizzle in TypeScript</h2><p>In an empty directory, save the TypeScript below as notices.ts. Run these commands with Bun.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>bun add drizzle-orm@0.45.1
+bun notices.ts
+</code></pre></div><div class='sample'><div class='cap'>TypeScript<button class='copy'>Copy</button></div><pre><code>import { Database } from "bun:sqlite";
+import { strict as assert } from "node:assert";
+import { desc, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+const notices = sqliteTable("notices", {
+  id: integer("id").primaryKey(),
+  title: text("title").notNull(),
+  detail: text("detail"),
+  published: integer("published", { mode: "boolean" }).notNull(),
+});
+type Notice = typeof notices.$inferSelect;
+
+const sqlite = new Database(":memory:");
+const db = drizzle(sqlite);
+sqlite.exec(`
+  CREATE TABLE notices (
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+    detail TEXT, published INTEGER NOT NULL
+  );
+  INSERT INTO notices VALUES
+    (41, 'First', NULL, true),
+    (42, 'O''Brien', 'note', true),
+    (43, 'Draft', NULL, false);
+`);
+
+function find(id: number): Notice {
+  const row = db.select().from(notices).where(eq(notices.id, id)).get();
+  if (!row) throw new Error("Notice not found");
+  return row;
+}
+
+const notice = find(42);
+const latest = db.select().from(notices)
+  .where(eq(notices.published, true))
+  .orderBy(desc(notices.id))
+  .limit(20)
+  .all();
+
+assert.equal(notice.detail, "note");
+assert.deepEqual(latest.map(row =&gt; row.id), [42, 41]);
+assert.equal(latest[1].detail, null);
+assert.equal(db.select().from(notices)
+  .where(eq(notices.title, "O'Brien")).get()?.id, notice.id);
+sqlite.close();
+</code></pre></div><h2>Lookup and type checks</h2><p>Borm find_by requires exactly one row. Drizzle get returns the first match or undefined. The primary key guarantees at most one match, and the TypeScript helper throws if the row is missing.</p><p>Both compilers check comparison values against the declared column type. Blood checks the handle you wrote. It cannot verify that the handle matches the row field or database column. Drizzle derives the handle and result type from the same declaration.</p><p>Both programs finish silently when their assertions pass.</p></article><article id='docs-select'><h1>Select and bind</h1><p>Build a typed query with a separate list of bound values. The driver matches the projected column names to the fields in your result type.</p><h2>Define a row</h2><p>The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>@derive(sql.Row, std.Json)
 pub struct Notice {
     pub id: i64
     pub title: str
