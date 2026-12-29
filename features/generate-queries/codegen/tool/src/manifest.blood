@@ -1,0 +1,174 @@
+namespace bf_gen
+
+pub const contract_version: u64 = 1
+priv const tool_id: str = "bf_gen"
+
+pub struct Plan {
+    write: Vec<str> = []
+    unchanged: Vec<str> = []
+    prune: Vec<str> = []
+    foreign: Vec<str> = []
+    stale_manifest: bool = false
+    unreadable: bool = false
+}
+
+pub fn Plan.changed(plan: Plan) -> bool {
+    plan.stale_manifest || !plan.write.is_empty() || !plan.prune.is_empty()
+}
+
+pub fn Plan.describe(plan: Plan) -> str {
+    let summary = "foreign=${plan.foreign.len()} prune=${plan.prune.len()} unchanged=${plan.unchanged.len()} write=${plan.write.len()}"
+    if plan.stale_manifest { summary.push(" manifest=rewrite") }
+    summary
+}
+
+pub fn digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+pub fn sorted_keys(values: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in values.keys_view() { out.push(key.clone()) }
+    out.sort()
+    out
+}
+
+pub fn manifest_text(inputs: Map<str, str>, files: Map<str, str>) -> str {
+    let out = "{\n  \"contract\": $contract_version,\n  \"files\": {"
+    let file_keys = sorted_keys(files)
+    for i in 0..file_keys.len() {
+        let key = file_keys[i]
+        let text = files.get(key) ?? ""
+        if i > 0 { out.push(",") }
+        out.push("\n    ${std.json.encode(key)}: {\n      \"bytes\": ${text.len()},\n      \"sha256\": ${std.json.encode(digest(text))}\n    }")
+    }
+    if !file_keys.is_empty() { out.push("\n  ") }
+    out.push("},\n  \"inputs\": {")
+    let input_keys = sorted_keys(inputs)
+    for i in 0..input_keys.len() {
+        let key = input_keys[i]
+        if i > 0 { out.push(",") }
+        out.push("\n    ${std.json.encode(key)}: ${std.json.encode(inputs.get(key) ?? "")}")
+    }
+    if !input_keys.is_empty() { out.push("\n  ") }
+    out.push("},\n  \"tool\": ${std.json.encode(tool_id)}\n}\n")
+    out
+}
+
+priv fn query_path(file: str) -> str {
+    "queries/${file[2..3]}/$file"
+}
+
+priv fn owned_output(rel: str) -> bool {
+    if !rel.ends_with(".blood") || rel.contains("\\") { return false }
+    let parts = rel.split("/")
+    if parts.len() == 1 { return true }
+    if parts.len() != 3 { return false }
+    let file = parts[2]
+    if !file.starts_with("q_") || file.len() < 9 { return false }
+    let bucket = file.byte(2)
+    let allowed = (bucket >= 97 && bucket <= 122) || (bucket >= 48 && bucket <= 57)
+    allowed && rel == query_path(file)
+}
+
+priv fn apply(out: str, files: Map<str, str>, inputs: Map<str, str>, check: bool, prune: bool, mut diags: Diagnostics) -> Plan needs { std.sys.Fs } {
+    let manifest = std.path.join(out, "manifest.json")
+    let desired = manifest_text(inputs, files)
+    let result = plan_outputs(out, manifest, desired, files)
+    if check || !result.changed() { return result }
+    let empty = Source { path: "" }
+    std.sys.Fs.make_dir_all(out) catch {
+        std.sys.IoError { .. } => {
+            diags.error("write_failed", "$out: could not create output directory", empty)
+            return result
+        }
+    }
+    let errors = diags.errors
+    for rel in result.write {
+        let full = std.path.join(out, rel)
+        let text = files.get(rel) ?? ""
+        let parent = std.path.parent(full) ?? out
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => {
+                diags.error("write_failed", "$parent: could not create output directory", empty)
+                continue
+            }
+        }
+        std.sys.write_text(full, text) catch {
+            std.sys.IoError { .. } => diags.error("write_failed", "$full: could not write generated output", empty)
+        }
+    }
+    if diags.errors != errors { return result }
+    if prune {
+        for rel in result.prune {
+            let full = std.path.join(out, rel)
+            std.sys.Fs.remove(full) catch {
+                std.sys.IoError { .. } => diags.error("write_failed", "$full: could not remove stale output", empty)
+            }
+        }
+    }
+    if diags.errors == errors && result.stale_manifest {
+        std.sys.write_text(manifest, desired) catch {
+            std.sys.IoError { .. } => diags.error("write_failed", "$manifest: could not write incremental manifest", empty)
+        }
+    }
+    result
+}
+
+priv fn plan_outputs(out: str, manifest: str, desired: str, files: Map<str, str>) -> Plan needs { std.sys.Fs } {
+    let result = Plan {}
+    let owned: Set<str> = Set.new()
+    let known: Set<str> = Set.new()
+    let previous = std.sys.Fs.read_text(manifest) ?? ""
+    result.stale_manifest = previous != desired
+    if std.sys.Fs.exists(manifest) ?? false {
+        let decoded = std.json.Value.parse(previous) ?? .Null
+        let saved_files = field(decoded, "files")
+        if saved_files is .Object { keys: keys, values: values } {
+            let owner = string_field(decoded, "tool")
+            if owner == tool_id || owner == "packages/tooling/codegen/tool" {
+                for i in 0..keys.len() {
+                    let key = keys[i]
+                    if owned_output(key) && values[i].is_object() {
+                        owned.insert(key.clone())
+                    }
+                }
+            }
+        } else {
+            result.unreadable = true
+        }
+    }
+    let file_keys = sorted_keys(files)
+    for rel in file_keys {
+        known.insert(rel.clone())
+        let full = std.path.join(out, rel)
+        let have = std.sys.Fs.read_text(full) ?? ""
+        if have == (files.get(rel) ?? "") {
+            result.unchanged.push(rel.clone())
+        } else {
+            result.write.push(rel.clone())
+        }
+    }
+    for rel in owned.items_view() {
+        known.insert(rel.clone())
+        if !files.contains(rel) && (std.sys.Fs.exists(std.path.join(out, rel)) ?? false) {
+            result.prune.push(rel.clone())
+        }
+    }
+    result.prune.sort()
+    read_foreign(out, "", known, mut result.foreign)
+    result.foreign.sort()
+    result
+}
+
+priv fn read_foreign(out: str, prefix: str, known: Set<str>, mut foreign: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(out) ?? []
+    for entry in entries {
+        let rel = "$prefix${entry.name}"
+        if entry.kind == std.sys.FileKind.Dir {
+            read_foreign(std.path.join(out, entry.name), "$rel/", known, mut foreign)
+        } else if rel.ends_with(".blood") && !known.contains(rel) {
+            foreign.push(move rel)
+        }
+    }
+}

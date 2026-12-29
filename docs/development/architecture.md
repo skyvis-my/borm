@@ -1,36 +1,37 @@
 # Borm architecture
 
-Borm is a workspace of Blood packages. [`workspace.blood`](../../workspace.blood)
-lists the build units. Each package manifest declares its dependencies and
-capabilities. The [package map](../../AGENTS.md) lists focused verification targets.
+Borm organizes code around the operation a caller is trying to perform. Each
+directory under [`features/`](../../features) owns a capability. Its packages
+keep the implementation, package documentation, and focused tests together.
+[`workspace.blood`](../../workspace.blood) lists the compiler entry points.
 
-| Responsibility | Code and ownership |
+| Capability | Owns |
 | --- | --- |
-| Define tables and build statements | [Schema](../../packages/query/schema/README.md) owns table definitions, [expressions](../../packages/query/expressions/README.md) owns typed expressions, and [select](../../packages/query/select/README.md) and [mutations](../../packages/query/mutations/README.md) build read and write statements. |
-| Generate typed query code | [Codegen](../../packages/tooling/codegen/tool/README.md) turns schemas and static queries into binders and decoders. Edit generator inputs or implementation and regenerate the fixtures. |
-| Execute and decode | [PostgreSQL](../../packages/runtime/postgres/README.md), [MySQL](../../packages/runtime/mysql/README.md), [SQLite](../../packages/runtime/sqlite/README.md), and [D1](../../packages/runtime/d1/README.md) handle engine behavior. [Codecs](../../packages/runtime/codecs/README.md) handle value decoding. |
-| Manage request and transaction scope | [Integration](../../packages/runtime/integration/README.md) supplies request-scoped wiring, [relations](../../packages/query/relations/README.md) loads related rows, and [transactions](../../packages/runtime/transactions/scope/tx.blood) owns portable transaction scopes and their lifecycle. |
-| Evolve schemas | [Introspection](../../packages/schema/introspect/README.md) reads live catalogs, [snapshots](../../packages/schema/snapshots/README.md) normalize schema state, [diff](../../packages/schema/diff/README.md) plans changes, and [migrate](../../packages/schema/migrate/README.md) applies migration files and records progress. [D1 administration](../../packages/schema/d1kit/README.md) handles the Worker-specific path. |
-| Expose tooling | The [CLI](../../packages/tooling/cli/README.md) handles project discovery, commands, and reporting. The [site](../../site/README.md) assembles guides and the playground. |
+| [Define schemas](../../features/define-schema) | Table and column definitions, validation, and DDL. |
+| [Build typed queries](../../features/typed-queries) | The public facade, expressions, SELECT construction, filtering, grouping, and pagination. |
+| [Load relations](../../features/load-relations) | Relation planning, fetching, and assembling loaded rows. |
+| [Write records](../../features/write-records) | Inserts, updates, deletes, bulk writes, upserts, and guarded changes. |
+| [Run transactions](../../features/run-transactions) | Portable transaction scopes and PostgreSQL-specific transaction handling. |
+| [Scope requests](../../features/scope-requests) | Request wiring, tenant scope, cancellation, and request telemetry. |
+| [Inspect schemas](../../features/inspect-schema) | Catalog reads and schema snapshots. |
+| [Evolve schemas](../../features/evolve-schema) | Schema comparison and applying migrations, including D1 administration. |
+| [Generate queries](../../features/generate-queries) | Static query compilation, output publication, and generated fixtures. |
 
-## Checkout layout
+## Boundaries
 
-- `packages/query/` contains public query construction and relation loading.
-- `packages/runtime/` contains drivers, adapters, decoding, and transaction scope.
-- `packages/schema/` contains introspection, snapshots, diffing, and migrations.
-- `packages/tooling/` contains the CLI and code generator.
-- `examples/`, `acceptance/`, `testing/`, and `fixtures/` hold executable examples and verification.
-- `benchmarks/`, `comparison/`, `site/`, and `docs/` hold measurements and documentation.
+- [Drivers](../../drivers) own database connections and engine-specific execution.
+  [Shared packages](../../shared) contain codecs and adapters reused across features.
+- [Apps](../../apps) provide entry points. The CLI dispatches to command slices under
+  [its feature directory](../../apps/cli/src/features). Schema pull, schema push,
+  and drift detection each have their own command implementation. The CLI's
+  process-level tests use a [separate test package](../../apps/cli/tests)
+  with the capabilities needed to exercise CLI commands.
+- [Examples](../../examples), [acceptance tests](../../acceptance), and
+  [testing tools](../../testing) exercise workflows that cross package boundaries.
+  [Benchmarks](../../benchmarks) and [comparisons](../../comparison) own measurement code.
 
-## Where changes belong
-
-Keep SQL construction and parameter ordering with the builder that creates the
-statement. Keep connection, transaction, and error recovery behavior at the
-execution boundary. Keep schema comparison in the diff package and migration
-history in the migration runner. The CLI calls those packages and formats their
-results. This keeps the same behavior available to callers outside the CLI.
-
-Examples exercise public entry points. Acceptance tests exercise complete
-workflows against disposable databases. Start with the package's own tests
-when changing its behavior and use [cross-package checks](verification.md)
-when a change crosses one of these boundaries.
+Follow the operation when deciding where to make a change. A new filter belongs
+with query filtering and its tests. A new schema push safeguard belongs with
+schema push and its acceptance tests. Share code across slices when they need
+the same contract, such as a database driver or a schema representation.
+Use the [verification guide](verification.md) for cross-package checks.

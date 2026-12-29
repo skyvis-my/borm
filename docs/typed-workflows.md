@@ -11,14 +11,14 @@ and keeps explicit result declarations for expressions it cannot infer. For dyna
 SQL, `bf_select.row1` through `row12` preserve the projected types in order.
 `bf_expressions.Filters` collects optional predicates before rendering.
 
-The [blog group](../packages/tooling/codegen/fixtures/codegen.json) enables `pg_codecs`, `pg_wire` and
+The [blog group](../features/generate-queries/codegen/fixtures/codegen.json) enables `pg_codecs`, `pg_wire` and
 `write_models`. Run the following after editing its SQL or schema.
 
 ```sh
-blood run bf_gen.main -- generate --config packages/tooling/codegen/fixtures/codegen.json
+blood run bf_gen.main -- generate --config features/generate-queries/codegen/fixtures/codegen.json
 make generated-check
-bin/borm prepare --config packages/tooling/codegen/fixtures/codegen.json \
-  --schema packages/tooling/codegen/fixtures/blog.pg.sql --out build/blog.prepared.json
+bin/borm prepare --config features/generate-queries/codegen/fixtures/codegen.json \
+  --schema features/generate-queries/codegen/fixtures/blog.pg.sql --out build/blog.prepared.json
 ```
 
 The checkout launcher uses Python 3, pg_config and libpq. It runs trusted schema DDL
@@ -64,7 +64,7 @@ and `Plan.junction_rows` for two-hop loads. Include a unique key in the sort ord
 when limiting children per parent. For nested writes, `bf_transactions.Graph`
 passes generated integer keys into child bind slots, checks affected counts, and
 rolls back the unit on failure. Supply `TxState.Live` alongside the database and
-interactive transaction layers. See [graph tests](../packages/runtime/transactions/scope/graph_tests.blood).
+interactive transaction layers. See [graph tests](../features/run-transactions/transactions/scope/graph_tests.blood).
 
 PostgreSQL `Cursor.fold` visits bounded batches. A callback can stop early, and a
 row cap of zero allows the full result. Check `Lease.health` after cancellation

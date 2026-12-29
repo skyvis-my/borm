@@ -1,0 +1,139 @@
+namespace bf_cli
+
+priv fn verified(name: str, status: str, detail: str, details: [std.json.Value]) -> std.json.Value {
+    object([("name", string(name)), ("status", string(status)), ("detail", string(detail)), ("details", array(details))])
+}
+
+priv fn verify_snapshots(p: Project, mut checks: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } {
+    let log = journal(p) catch { error => {
+        checks.push(verified("snapshots", "fail", error.message, []))
+        return .Null
+    } }
+    let entries = items(get(log, "entries"))
+    let files = snapshot_files(p)
+    let missing: Vec<str> = []
+    let bad: Vec<str> = []
+    for entry in entries {
+        let tag = txt(entry, "tag")
+        let path = snapshot_path(p, tag)
+        if !exists(path) { missing.push(move tag) }
+        else {
+            let _ = schema_file(path) catch { error => {
+                bad.push("$path: ${error.message}")
+                .Null
+            } }
+        }
+    }
+    let baseline = generation_baseline(p, entries, files)
+    let orphans = texts(get(baseline, "orphans"))
+    let refusal = if bool_or(baseline, "refused", false) { "unusable generation baseline: ${txt(baseline, "reason")}" } else { "" }
+    let state = if !bad.is_empty() || !refusal.is_empty() { "fail" } else if !missing.is_empty() || !orphans.is_empty() { "warn" } else { "pass" }
+    let details: Vec<std.json.Value> = []
+    for message in missing { details.push(object([("message", string("missing snapshot for $message"))])) }
+    for message in bad { details.push(object([("message", string(message))])) }
+    for path in orphans { details.push(object([("message", string("orphan snapshot ${leaf(path)} has no journal entry"))])) }
+    let rejected: Vec<std.json.Value> = []
+    if !refusal.is_empty() {
+        rejected.push(object([("path", string(p.meta)), ("message", string(refusal))]))
+        details.push(object([("message", string(refusal))]))
+    }
+    let counts = "${entries.len()} journal entries, ${files.len()} snapshot files"
+    let detail = if refusal.is_empty() { counts } else { "$counts; $refusal" }
+    checks.push(verified("snapshots", state, detail, details))
+    object([
+        ("entries", unsigned(entries.len())), ("files", unsigned(files.len())), ("missing", strings(missing)),
+        ("unreadable", strings(bad)), ("orphans", strings(orphans)), ("rejected", array(rejected)),
+        ("baseline", baseline),
+    ])
+}
+
+priv fn compare_live(name: str, p: Project, args: Args, url: str, target: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let (actual, _) = live_schema(p, url, false)?
+    let declared = renames(p, args)?
+    let changes = plan_steps(actual, target, declared)?
+    let reverse = plan_steps(target, actual, "")?
+    for item in reverse { changes.push(item.clone()) }
+    let status = if changes.is_empty() { "pass" } else { "fail" }
+    verified(name, status, "${changes.len()} differences between database and schema", changes)
+}
+
+priv fn replay_for_verify(p: Project, args: Args, target: std.json.Value, url: str, mut checks: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Error } {
+    if p.dialect == "postgresql" {
+        let (before, _) = live_schema(p, url, true)?
+        if !items(get(before, "tables")).is_empty() {
+            fail invalid("scratch database must be empty")
+        }
+    }
+    let first = migration_run("apply", p, url, object([]))?
+    checks.push(verified("replay", "pass", "${items(get(first, "applied")).len()} file(s) applied into a scratch ${p.dialect} database", []))
+    let snapshot = migration_run("status", p, url, object([]))?
+    let pending = items(get(snapshot, "pending")).len()
+    checks.push(verified("history", if pending == 0 { "pass" } else { "fail" }, "$pending pending", []))
+    let again = migration_run("apply", p, url, object([]))?
+    let reapplied = items(get(again, "applied")).len()
+    checks.push(verified("idempotence", if reapplied == 0 { "pass" } else { "fail" }, "second apply executed $reapplied migration(s)", []))
+    if target is .Null { checks.push(verified("schemaMatch", "skip", "no target schema to compare", [])) }
+    else {
+        checks.push(compare_live("schemaMatch", p, args, url, target) catch { error => verified("schemaMatch", "fail", error.message, []) })
+    }
+}
+
+pub fn verify(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Error } {
+    let checks: Vec<std.json.Value> = []
+    let files = migration_files(p)?
+    let issues = integrity(p, files)?
+    let tally = issue_counts(issues)
+    checks.push(verified("integrity", if uint(tally, "errors") == 0 { "pass" } else { "fail" },
+        "${uint(tally, "errors")} error(s), ${uint(tally, "warnings")} warning(s)", issues))
+    let target = match try project_schema(p, args) {
+        .Ok(value) => {
+            checks.push(verified("schema", "pass", "${items(get(value.model, "tables")).len()} table(s)", []))
+            value.model.clone()
+        },
+        .Err(error) => {
+            checks.push(verified("schema", "fail", error.message, []))
+            std.json.Value.Null
+        },
+    }
+    let snapshots = verify_snapshots(p, mut checks)
+    if files.is_empty() || args.has("skip-replay") || p.dialect == "d1" || (p.dialect == "postgresql" && !args.has("scratch-url")) {
+        let reason = if files.is_empty() { "no migration files" }
+        else if args.has("skip-replay") { "--skip-replay" }
+        else if p.dialect == "d1" { "d1 has no local replay harness" }
+        else { "postgresql replay needs --scratch-url with an empty database" }
+        checks.push(verified("replay", "skip", reason, []))
+    } else if p.dialect == "sqlite" {
+        let tmp = std.r#test.TempDir.with_prefix("borm-verify") catch { _ => fail failure("cannot create scratch directory") }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let url = std.path.join(tmp.path(), "replay.sqlite")
+        replay_for_verify(p, args, target, url, mut checks) catch { error => checks.push(verified("replay", "fail", error.message, [])) }
+    } else {
+        let url = args.opt("scratch-url")
+        replay_for_verify(p, args, target, url, mut checks) catch { error => checks.push(verified("replay", "fail", error.message, [])) }
+    }
+    if args.has("live") {
+        let result = if target is .Null { verified("live", "fail", "--live needs a target schema: none could be compiled", []) }
+            else { match try database_url(p, args) {
+                .Err(error) => verified("live", "fail", "--live needs a connection: ${error.message}", []),
+                .Ok(url) => compare_live("live", p, args, url, target) catch { error => verified("live", "fail", error.message, []) },
+            } }
+        checks.push(move result)
+    }
+    let human = "verify ${p.directory} (${p.dialect})\n"
+    let counts = Map.new<str, u64>()
+    for check in checks {
+        let status = txt(check, "status")
+        counts.insert(status.clone(), (counts.get(status) ?? 0) + 1)
+        human.push("  [$status] ${txt(check, "name")} ${txt(check, "detail")}\n")
+    }
+    let values = std.json.object()
+    for state in ["pass", "fail", "warn", "skip"] { values.push(state, unsigned(counts.get(state) ?? 0)) }
+    Report {
+        data: object([
+            ("directory", string(p.directory)), ("dialect", string(p.dialect)), ("files", unsigned(files.len())),
+            ("snapshots", snapshots), ("checks", array(checks)), ("counts", values.finish()),
+        ]),
+        human: human,
+        code: if (counts.get("fail") ?? 0) != 0 { 3 } else { 0 },
+    }
+}

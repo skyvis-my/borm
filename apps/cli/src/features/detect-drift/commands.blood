@@ -1,0 +1,87 @@
+namespace bf_cli
+
+priv fn scratch_command(url: str, statement: str) -> str needs { std.sys.Process } fails { Error } {
+    run("psql", ["-X", "-qAt", "--no-password", "--set=ON_ERROR_STOP=1", "--dbname", url.clone(), "--command", statement.clone()])?.trim().clone()
+}
+
+priv fn scratch_postgres_url(url: str, name: str) -> str {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let separator = if url.contains("?") { "&" } else { "?" }
+        return "$url${separator}dbname=$name"
+    }
+    "$url dbname=$name"
+}
+
+priv fn replay_postgres(p: Project, url: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let tmp = std.r#test.TempDir.with_prefix("borm-replay") catch { _ => fail failure("cannot allocate a scratch database name") }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let key = checksum(tmp.path())
+    let name = "borm_replay_${key[0..24]}"
+    let scratch = scratch_postgres_url(url, name)
+    let _ = scratch_command(url, "CREATE DATABASE $name TEMPLATE template0") catch {
+        error => fail Error {
+            code: 1, message: "could not create disposable PostgreSQL replay database: ${error.message}",
+            hint: "The configured PostgreSQL role needs CREATE DATABASE. Use --against snapshot or schema to compare without replay.",
+        }
+    }
+    let result = try {
+        if scratch_command(scratch, "SELECT pg_catalog.current_database()")? != name {
+            fail failure("the PostgreSQL replay connection did not select its newly created scratch database")
+        }
+        let _ = migration_run("apply", p, scratch, object([]))?
+        let (model, _) = live_schema(p, scratch, false)?
+        model
+    }
+    let _ = scratch_command(url, "DROP DATABASE $name WITH (FORCE)") catch {
+        error => fail failure("could not remove disposable PostgreSQL replay database '$name': ${error.message}")
+    }
+    result?
+}
+
+pub fn drift(p: Project, args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let against = args.pick("against", "snapshot")
+    let url = database_url(p, args)?
+    let (actual, excluded) = live_schema(p, url, false)?
+    let (expected, origin) = if against == "schema" {
+        (project_schema(p, args)?.model, "project schema")
+    } else if against == "replay" {
+        if migration_files(p)?.is_empty() { fail invalid("${p.directory} has no migration files") }
+        if p.dialect == "postgresql" {
+            (replay_postgres(p, url)?, "replayed migrations")
+        } else {
+            if p.dialect != "sqlite" { fail failure("replay is not supported for ${p.dialect}") }
+            let tmp = std.r#test.TempDir.with_prefix("borm-drift") catch { _ => fail failure("cannot create scratch directory") }
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let scratch = std.path.join(tmp.path(), "replay.sqlite")
+            let _ = migration_run("apply", p, scratch, object([]))?
+            let (model, _) = live_schema(p, scratch, false)?
+            (model, "replayed migrations")
+        }
+    } else {
+        let latest = latest_snapshot(p)
+        if latest.is_empty() { fail failure("no snapshot in ${p.meta} to compare against") }
+        (schema_file(latest)?, latest)
+    }
+    let declared = renames(p, args)?
+    let forward = plan_steps(actual, expected, declared)?
+    let backward = plan_steps(expected, actual, "")?
+    let diff = structural(actual, expected)
+    let tables = get(diff, "tables")
+    let drifted = !forward.is_empty() || !backward.is_empty()
+    let code: u8 = if drifted && !args.has("zero-on-drift") { 4 } else { 0 }
+    let human = "drift check ${txt(connection(p, url, true), "target")} vs $origin\n"
+    if drifted { human.push("  DRIFT FOUND\n${describe_plan(forward)}") }
+    else { human.push("  no drift: database matches the expected schema\n") }
+    Report {
+        code: code, human: human,
+        data: object([
+            ("connection", connection(p, url, true)), ("against", string(against)), ("expectedOrigin", string(origin)),
+            ("drift", boolean(drifted)), ("databaseTables", unsigned(items(get(actual, "tables")).len())),
+            ("expectedTables", unsigned(items(get(expected, "tables")).len())), ("excluded", strings(excluded)),
+            ("missingInDatabase", get(tables, "added")), ("extraInDatabase", get(tables, "removed")),
+            ("repair", array(forward)), ("reverse", array(backward)), ("structural", strings(describe_changes(diff))),
+            ("summary", object([("missing", plan_summary(forward)), ("extra", plan_summary(backward))])),
+        ]),
+    }
+}

@@ -63,7 +63,7 @@ export async function sweep(adapter, version, open, count = 4096) {
       }
       // SQLite permits one writer. Include the wait for it in request latency.
       if (fileWrites) {
-        const { sqliteWriter } = await import('../../packages/runtime/adapters/mixed-pools.mjs')
+        const { sqliteWriter } = await import('./mixed-pools.mjs')
         const writeOne = sqliteWriter()
         for (const [i, run] of slots.entries()) {
           const gated = write => {

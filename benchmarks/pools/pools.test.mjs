@@ -20,14 +20,14 @@ test('mixed sizing protects the write-heavy mix even when reads dominate total t
 })
 
 test('mixed defaults respect the per-instance budget and reject unmeasured versions', async () => {
-  const { mixedLimit } = await import('../../packages/runtime/adapters/mixed-pools.mjs')
+  const { mixedLimit } = await import('./mixed-pools.mjs')
   assert.equal(mixedLimit('bf_postgres', '17.12', 3), 3)
   assert.throws(() => mixedLimit('bf_postgres', '20.0', 32), RangeError)
   assert.throws(() => mixedLimit('mysql', '8.0.46', 0), RangeError)
 })
 
 test('one failed SQLite writer releases the queue without overlapping its successor', async () => {
-  const { sqliteWriter } = await import('../../packages/runtime/adapters/mixed-pools.mjs')
+  const { sqliteWriter } = await import('./mixed-pools.mjs')
   const enqueue = sqliteWriter()
   const events = []
   const first = enqueue(async () => {

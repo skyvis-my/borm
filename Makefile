@@ -101,7 +101,7 @@ d1-wasm: toolchain
 	blood build bf_d1 $(D1_BUILD_FLAGS) --emit cdylib --target wasm32-unknown-unknown -o build/bf_d1.wasm
 
 d1-worker: d1-wasm
-	node packages/runtime/d1/js/harness.mjs
+	node drivers/d1/js/harness.mjs
 
 .PHONY: sqlite-native
 sqlite-native: toolchain
@@ -157,7 +157,7 @@ codegen: generated-check
 
 .PHONY: generated-check
 generated-check: generated-build generator-build
-	./build/generator generate --config packages/tooling/codegen/fixtures/codegen.json --check
+	./build/generator generate --config features/generate-queries/codegen/fixtures/codegen.json --check
 	tools/database/with-postgres --tcp ./build/generated-probe
 
 .PHONY: cli-check
@@ -186,11 +186,11 @@ site: toolchain
 	mkdir -p build/site/assets
 	blood build flow_site.main -o build/flow-site
 	./build/flow-site >build/guide-shell.html
-	python3 site/reference.py <build/guide-shell.html >build/site/guides.html
-	cp site/templates/home.html build/site/index.html
-	cp site/assets/home.css site/assets/home.js build/site/assets/
+	python3 apps/site/reference.py <build/guide-shell.html >build/site/guides.html
+	cp apps/site/templates/home.html build/site/index.html
+	cp apps/site/assets/home.css apps/site/assets/home.js build/site/assets/
 	./build/flow-site overview >build/site/overview.html
-	cp site/assets/docs.css site/assets/docs.js site/assets/highlight.js site/assets/search.js site/assets/query.js site/assets/blood-compiler.js site/assets/examples.js build/site/assets/
+	cp apps/site/assets/docs.css apps/site/assets/docs.js apps/site/assets/highlight.js apps/site/assets/search.js apps/site/assets/query.js apps/site/assets/blood-compiler.js apps/site/assets/examples.js build/site/assets/
 	blood build flow_play --emit cdylib --target wasm32-unknown-unknown -o build/site/query.wasm
 	mkdir -p build/site/docs
 	./build/flow-site docs >build/site/docs/index.html.tmp
@@ -221,7 +221,7 @@ bench-matrix: bench-build
 
 bench-d1: D1_BUILD_FLAGS = --release
 bench-d1: d1-wasm
-	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node packages/runtime/d1/js/harness.mjs
+	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node drivers/d1/js/harness.mjs
 	python3 -B testing/scripts/d1_timings.py build/d1-samples.json >build/d1-summary.json
 
 bench-resources: toolchain
@@ -237,13 +237,13 @@ mysql-native: toolchain
 
 .PHONY: mysql-migrations
 mysql-migrations: cli-build
-	tools/database/with-mysql packages/tooling/cli/tests/mysql/migrations
-	tools/database/with-mysql packages/tooling/cli/tests/mysql/diff
+	tools/database/with-mysql apps/cli/tests/mysql/migrations
+	tools/database/with-mysql apps/cli/tests/mysql/diff
 
 .PHONY: mysql-push
 mysql-push: cli-build
-	tools/database/with-mysql packages/tooling/cli/tests/mysql/push
-	tools/database/with-mysql packages/tooling/cli/tests/mysql/push-recovery
+	tools/database/with-mysql apps/cli/tests/mysql/push
+	tools/database/with-mysql apps/cli/tests/mysql/push-recovery
 
 .PHONY: prepare-check dialect-matrix matrix-tests
 prepare-check: toolchain
@@ -264,7 +264,7 @@ cert-sqlite: toolchain
 	python3 -B testing/scripts/cert_sqlite.py
 
 cert-mysql: generator-build
-	build/generator generate --group lite --tables packages/tooling/codegen/fixtures/blog.tables.json --queries packages/tooling/codegen/fixtures/lite.queries.json --out build/cert-mysql --mysql
+	build/generator generate --group lite --tables features/generate-queries/codegen/fixtures/blog.tables.json --queries features/generate-queries/codegen/fixtures/lite.queries.json --out build/cert-mysql --mysql
 	tools/database/with-mysql tools/database/cert-mysql
 
 # Serialize the benchmarks so compilation and certification do not compete with timing.
@@ -305,7 +305,7 @@ pool-mixed:
 
 .PHONY: pool-mixed-verify
 pool-mixed-verify:
-	BF_POOL_PROFILE=packages/runtime/adapters/mixed-pools.json $(MAKE) pool-mixed
+	BF_POOL_PROFILE=benchmarks/pools/mixed-pools.json $(MAKE) pool-mixed
 
 .PHONY: bench-stream-rss
 bench-stream-rss: toolchain

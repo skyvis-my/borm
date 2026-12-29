@@ -1,0 +1,103 @@
+namespace bf_cli
+
+pub fn issue_counts(issues: [std.json.Value]) -> std.json.Value {
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for issue in issues {
+        match txt(issue, "severity") {
+            "error" => errors += 1,
+            "warning" => warnings += 1,
+            _ => {},
+        }
+    }
+    object([("errors", unsigned(errors)), ("warnings", unsigned(warnings))])
+}
+
+pub fn siblings() -> std.json.Value {
+    let entry = object([("available", boolean(true)), ("error", .Null)])
+    object([("snapshots", entry.clone()), ("diff", entry.clone()), ("introspect", entry.clone()), ("migrate", entry)])
+}
+
+pub fn check(args: Args) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let loaded = try project(args, true)
+    let issues: Vec<std.json.Value> = []
+    let findings = match loaded {
+        .Err(error) => {
+            issues.push(check_finding("error", "borm.json", error.message))
+            return check_report(.Null, "", "", .Null, .Null, .Null, issues, args)
+        },
+        .Ok(value) => value.clone(),
+    }
+    let p = findings
+    let keys = "dialect schema out meta db dbUrl db_url dbEnv db_url_env snapshotVersion strict allowDestructive studio projectName historyTable ignoreTables telemetry".split(" ")
+    for entry in fields(p.doc) {
+        if !keys.contains(entry.0) {
+            issues.push(check_finding("warning", "${p.path}.${entry.0}", "unknown config key (ignored)"))
+        }
+    }
+    if txt(p.doc, "dialect").is_empty() {
+        issues.push(check_finding("warning", p.path, "dialect is missing; it will be inferred from the connection URL"))
+    }
+    if configured_url(p.doc).is_empty() && txt_or(p.doc, "dbEnv", txt(p.doc, "db_url_env")).is_empty() {
+        issues.push(check_finding("warning", p.path, "no connection URL configured (db/dbEnv)"))
+    }
+    if generation_pending(p) {
+        issues.push(check_finding("error", p.meta, "incomplete migration publication. Run borm generate to recover"))
+        return check_report(string(p.path), p.root, p.dialect, .Null, .Null, .Null, issues, args)
+    }
+    let files = migration_files(p)?
+    let summary: std.json.Value = .Null
+    let pending: std.json.Value = .Null
+    match try project_schema(p, args) {
+        .Err(error) => issues.push(check_finding("error", p.root, "schema merge failed: ${error.message}")),
+        .Ok(target) => {
+            summary = schema_summary(target.model)
+            let _ = plan_steps(target.model, target.model, "") catch { error => {
+                issues.push(check_finding("error", target.source, error.message))
+                Vec.new<std.json.Value>()
+            } }
+            let latest = latest_snapshot(p)
+            if latest.is_empty() {
+                pending = object([
+                    ("snapshot", .Null), ("changed", boolean(uint(summary, "tables") > 0)),
+                    ("detail", string("no snapshot yet; the first generate will create one")),
+                ])
+            } else {
+                match try schema_file(latest) {
+                    .Err(error) => issues.push(check_finding("warning", latest, error.message)),
+                    .Ok(base) => {
+                        let steps = plan_steps(base, target.model, "")?
+                        pending = object([("snapshot", string(latest)), ("changed", boolean(!steps.is_empty())), ("steps", unsigned(steps.len()))])
+                    },
+                }
+            }
+        },
+    }
+    for issue in integrity(p, files)? { issues.push(issue.clone()) }
+    let reconciled = reconciliation(p, files) catch { error => {
+        issues.push(check_finding("error", p.meta, error.message))
+        .Null
+    } }
+    check_report(string(p.path), p.root, p.dialect, summary, reconciled, pending, issues, args)
+}
+
+priv fn check_report(config: std.json.Value, root: str, dialect: str, schema: std.json.Value,
+                     migrations: std.json.Value, pending: std.json.Value, issues: [std.json.Value], args: Args) -> Report {
+    let counts = issue_counts(issues)
+    let errors = uint(counts, "errors")
+    let warnings = uint(counts, "warnings")
+    let failed = errors > 0 || (args.has("strict") && warnings > 0) || (args.has("pending") && bool_or(pending, "changed", false))
+    let human = "check ${text(config)}\n  findings: $errors error(s), $warnings warning(s)\n"
+    for issue in issues {
+        human.push("    [${txt(issue, "severity")}] ${txt(issue, "path")}: ${txt(issue, "message")}\n")
+    }
+    Report {
+        data: object([
+            ("config", config.clone()), ("root", string(root)), ("dialect", nullable(dialect)),
+            ("schema", schema.clone()), ("migrations", migrations.clone()), ("pendingChanges", pending.clone()),
+            ("siblings", siblings()), ("counts", counts), ("findings", array(issues)), ("strict", boolean(args.has("strict"))),
+        ]),
+        human: human,
+        code: if failed { 3 } else { 0 },
+    }
+}

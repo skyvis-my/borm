@@ -165,7 +165,7 @@ before applying these sizes to a different workload.
 ## Mixed reads and writes
 
 Run `make pool-mixed` for new samples, or `make pool-mixed-verify` to replay
-[the mixed defaults](../packages/runtime/adapters/mixed-pools.json). The same local binaries
+[the mixed defaults](pools/mixed-pools.json). The same local binaries
 and environment variables as the read sweep are required. Each trial has
 128 outstanding callers. Every fifth request writes in the 80/20 trial,
 and every second request writes in the 50/50 trial. Reads use a stable
@@ -193,7 +193,7 @@ Use `bf_postgres.Pool.open_mixed(url, server_version, budget)` for the
 native PostgreSQL pool. It retains full session resets. Existing explicit
 pool configurations take precedence by continuing to use `Pool.open`.
 For external connection managers, import `mixedLimit` from
-[the adapter helper](../packages/runtime/adapters/mixed-pools.mjs) and pass the adapter
+[the adapter helper](pools/mixed-pools.mjs) and pass the adapter
 key, exact version and available per-instance budget. It rejects untested
 versions. Share one `sqliteWriter()` queue per file within the process.
 The D1 limit is concurrent requests per instance on the measured workerd

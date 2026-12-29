@@ -1,7 +1,7 @@
 # Borm documentation
 
 Start with the [typed query example](../README.md#run-a-typed-query) or
-[try the CLI with SQLite](../packages/tooling/cli/README.md#use-the-checkout-cli).
+[try the CLI with SQLite](../apps/cli/README.md#use-the-checkout-cli).
 For code changes, see the [architecture guide](development/architecture.md) and the
 [package and test map](../AGENTS.md).
 
@@ -9,10 +9,10 @@ For code changes, see the [architecture guide](development/architecture.md) and 
 
 | Task | Guide | Package references |
 | --- | --- | --- |
-| Define and query tables | [Typed SQL workflows](typed-workflows.md) | [Schema](../packages/query/schema/README.md), [expressions](../packages/query/expressions/README.md), [SELECT](../packages/query/select/README.md), [mutations](../packages/query/mutations/README.md), [generator](../packages/tooling/codegen/tool/README.md) |
-| Load and update related data | [Queries and transactions](runtime.md) | [Relations](../packages/query/relations/README.md), [request scope](../packages/runtime/integration/README.md), [transactions](../packages/runtime/transactions/scope/tx_tests.blood), [codecs](../packages/runtime/codecs/README.md) |
-| Change a database | [Schema to migration](schema-workflow.md) | [Introspection](../packages/schema/introspect/README.md), [snapshots](../packages/schema/snapshots/README.md), [diff](../packages/schema/diff/README.md), [migrations](../packages/schema/migrate/README.md), [CLI recovery](../packages/tooling/cli/README.md) |
-| Choose a driver | [Adapter performance](adapter-performance.md) | [PostgreSQL](../packages/runtime/postgres/README.md), [version support](postgres.md), [MySQL](../packages/runtime/mysql/README.md), [SQLite](../packages/runtime/sqlite/README.md), [D1](../packages/runtime/d1/README.md), [D1 administration](../packages/schema/d1kit/README.md) |
+| Define and query tables | [Typed SQL workflows](typed-workflows.md) | [Schema](../features/define-schema/schema/README.md), [expressions](../features/typed-queries/expressions/README.md), [SELECT](../features/typed-queries/select/README.md), [mutations](../features/write-records/mutations/README.md), [generator](../features/generate-queries/codegen/tool/README.md) |
+| Load and update related data | [Queries and transactions](runtime.md) | [Relations](../features/load-relations/relations/README.md), [request scope](../features/scope-requests/integration/README.md), [transactions](../features/run-transactions/transactions/scope/tx_tests.blood), [codecs](../shared/codecs/README.md) |
+| Change a database | [Schema to migration](schema-workflow.md) | [Introspection](../features/inspect-schema/introspect/README.md), [snapshots](../features/inspect-schema/snapshots/README.md), [diff](../features/evolve-schema/diff/README.md), [migrations](../features/evolve-schema/migrate/README.md), [CLI recovery](../apps/cli/README.md) |
+| Choose a driver | [Adapter performance](adapter-performance.md) | [PostgreSQL](../drivers/postgres/native/README.md), [version support](postgres.md), [MySQL](../drivers/mysql/native/README.md), [SQLite](../drivers/sqlite/native/README.md), [D1](../drivers/d1/README.md), [D1 administration](../features/evolve-schema/d1/README.md) |
 
 ## Verify and maintain
 
@@ -23,7 +23,7 @@ For code changes, see the [architecture guide](development/architecture.md) and 
 - [Performance results](performance.md) separate prepared reads from broader
   workloads. See [benchmark methods](../benchmarks/README.md) and
   [client comparisons](../comparison/README.md) for reproduction details.
-- [Website build and publication](../site/README.md) covers the playground and reports.
+- [Website build and publication](../apps/site/README.md) covers the playground and reports.
 
 The [Drizzle export inventories](inventory) list upstream symbols. To refresh
 them, run `node tools/maintenance/inventory.cjs <root>` from the checkout with TypeScript

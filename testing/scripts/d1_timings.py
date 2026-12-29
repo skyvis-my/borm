@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print a latency distribution for the BF_D1_TIMINGS file written by packages/runtime/d1/js/harness.mjs.
+"""Print a latency distribution for the BF_D1_TIMINGS file written by drivers/d1/js/harness.mjs.
 
 That file is exactly {"wasmBytes": int, "workload": str, "samples": [number]}, each sample a
 process.hrtime.bigint() delta in nanoseconds; anything else is rejected, not reinterpreted.
