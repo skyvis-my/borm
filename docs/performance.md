@@ -15,8 +15,8 @@ intervals was **+0.67%**.
 
 These are median paired p95 changes on warm, local pgbench data. Each
 client ran the same key on the same connection in alternating order.
-See the [paired confidence intervals](../comparison/parity.md) and the
-[separate comparison with Bun and Drizzle](../comparison/results.md).
+See the [paired confidence intervals](../comparison/measurements/parity.md) and the
+[separate comparison with Bun and Drizzle](../comparison/measurements/results.md).
 These figures exclude writes, concurrent traffic, additional codec work
 and other database engines.
 
@@ -24,7 +24,7 @@ and other database engines.
 
 The [12-workload suite](../benchmarks/README.md) ran 75,600 samples across five
 client paths. All equal-work checks passed. The broader latency and rate
-diagnostic failed on each PostgreSQL major. [Explore the measurements](../benchmarks/results.md)
+diagnostic failed on each PostgreSQL major. [Explore the measurements](../benchmarks/reports/results.md)
 for inserts, bulk writes, JSONB, transactions and large reads. Use
 `make bench-matrix` for PostgreSQL and `make bench-d1` for local D1.
 
@@ -32,5 +32,5 @@ for inserts, bulk writes, JSONB, transactions and large reads. Use
 
 Run `make compare-pg` for Borm, raw Blood pg and Drizzle on Bun against
 the same pgbench data. See the [method and samples](../comparison/README.md)
-and [recorded results](../comparison/results.md).
-Use `make parity-pg` for the [paired p95 gate](../comparison/parity.md) on the same connection across PostgreSQL 17, 18 and 19.
+and [recorded results](../comparison/measurements/results.md).
+Use `make parity-pg` for the [paired p95 gate](../comparison/measurements/parity.md) on the same connection across PostgreSQL 17, 18 and 19.

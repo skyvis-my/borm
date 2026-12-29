@@ -1,0 +1,176 @@
+namespace bf_analysis
+
+/// One cell shape as benchmarks/execution/runner.blood records it: `build` is the plan assembly timed
+/// once per cell and handed unchanged to every arm, `base` is the baseline arm's execution,
+/// and total_ns is their sum. The jitter below lands on both arms of a cell alike.
+@derive(Copy)
+priv struct Shape {
+    build: u64
+    base: u64
+    cells: u64
+}
+
+priv const PER_ROUND: u64 = 10
+
+/// The archived insert_bulk cells record a 32.9 µs median plan build against 341 µs of
+/// execution, a p99 of 85 µs and a tail reaching 478 µs, so every shape below is one this
+/// harness measures on a real run; only the arm's execution is injected.
+priv fn plan(build: u64) -> Shape {
+    Shape { build: build, base: 400000, cells: 60 }
+}
+priv fn plan_cells(shape: Shape, arm_bp: u64, workload: str) -> Vec<Record> {
+    let out: Vec<Record> = []
+    for i in 0..shape.cells {
+        let exec = shape.base + (i % 5) * 400
+        let arm = exec + exec * arm_bp / 10000
+        let round = i / PER_ROUND
+        let iteration = i % PER_ROUND
+        out.push(record_of(workload, round, iteration, "pg_raw", shape.build, exec))
+        out.push(record_of(workload, round, iteration, "pg_raw_typed", shape.build, exec))
+        out.push(record_of(workload, round, iteration, "sql_pg_text", shape.build, arm))
+        out.push(record_of(workload, round, iteration, "sql_pg_prepared", shape.build, exec))
+    }
+    out
+}
+
+priv fn record_of(workload: str, round: u64, iteration: u64, arm: str, build: u64, exec: u64) -> Record {
+    let raw = arm == "pg_raw"
+    Record {
+        workload: workload.clone(), round: round, iteration: iteration, arm: arm.clone(), ok: true,
+        work: [uint(1), uint(1), uint(1), uint(if raw { 0 } else { 7 }), uint(if raw { 1 } else { 32 })],
+        metrics: [(build + exec).to_f64(), exec.to_f64(), build.to_f64(), 80.0, 12.0, 32000.0],
+    }
+}
+
+priv fn gated_on(move gates: std.json.Value, primary: str) -> std.json.Value {
+    let other = if primary == "exec_ns" { "total_ns" } else { "exec_ns" }
+    put(mut gates, "metrics", obj([("primary", string(primary)), ("secondary", strings([other.clone()]))]))
+    gates
+}
+
+priv fn plan_report(gates: std.json.Value, shape: Shape, arm_bp: u64, workload: str) -> std.json.Value fails { AnalysisError } {
+    analyze(plan_cells(shape, arm_bp, workload), fixture_manifest(shape.cells, workload),
+            fixture_gates(gates, workload), Options {})?
+}
+
+priv fn p50(block: std.json.Value) -> f64 {
+    number(get(block, "overhead_pct"), "p50")
+}
+
+priv fn breaches(block: std.json.Value) -> Vec<str> {
+    names(get(block, "breaches"))
+}
+
+priv fn flagged(changes: std.json.Value, arm: str, prefix: str) -> bool {
+    for change in items(changes) {
+        if field(change, "arm") != arm { continue }
+        for flag in names(get(change, "flags")) {
+            if flag.starts_with(prefix) { return true }
+        }
+    }
+    false
+}
+
+test "the gated median is the arm's execution, which no shared plan build can dilute" {
+    let gates = gated_on(budget_gates()?, "exec_ns")
+    let judged = plan_report(gates, plan(250000), 75, "insert_bulk")?
+    let block = workload_block(judged, "sql_pg_text", "insert_bulk")
+    assert field(block, "primary_metric") == "exec_ns"
+    assert p50(block) == 0.75
+    assert field(block, "verdict") == "FAIL"
+    assert breaches(block) == ["p50 overhead +0.750% > limit 0.5%"]
+    assert field(judged, "verdict") == "FAIL"
+
+    let diluted = plan_report(gates, plan(250000), 75, "insert_bulk")?
+    let shown = workload_block(diluted, "sql_pg_text", "insert_bulk")
+    assert p50(get(get(shown, "metrics"), "total_ns")) < 0.5
+    assert field(workload_block(diluted, "sql_pg_prepared", "insert_bulk"), "verdict") == "PASS"
+
+    let old = gated_on(budget_gates()?, "total_ns")
+    let masked = plan_report(old, plan(250000), 75, "insert_bulk")?
+    let pass = workload_block(masked, "sql_pg_text", "insert_bulk")
+    assert p50(pass) > 0.4 && p50(pass) < 0.5
+    assert field(pass, "verdict") == "PASS"
+    assert breaches(pass).is_empty()
+    assert field(masked, "verdict") == "PASS"
+}
+
+test "the throughput clause measures execution, so a shared build cost cannot hide a rate loss" {
+    let gates = gated_on(budget_gates()?, "exec_ns")
+    let block = workload_block(plan_report(gates, plan(250000), 120, "insert_bulk")?,
+                               "sql_pg_text", "insert_bulk")
+    assert field(block, "verdict") == "FAIL"
+    assert has_note(block, "breaches", "throughput ratio")
+    assert has_note(block, "breaches", "p50 overhead")
+
+    let before = workload_block(plan_report(gated_on(budget_gates()?, "total_ns"), plan(250000), 120, "insert_bulk")?,
+                                "sql_pg_text", "insert_bulk")
+    assert !has_note(before, "breaches", "throughput ratio")
+    assert number(get(block, "throughput"), "ratio") < number(get(before, "throughput"), "ratio")
+}
+
+test "moving the shared plan build changes the report, not the verdict" {
+    let exec = gated_on(budget_gates()?, "exec_ns")
+    let total = gated_on(budget_gates()?, "total_ns")
+    let reads: Vec<f64> = []
+    for build in [334u64, 33000, 250000, 478750] {
+        let shape = plan(build)
+        let block = workload_block(plan_report(exec, shape, 75, "insert_bulk")?, "sql_pg_text", "insert_bulk")
+        assert p50(block) == 0.75
+        assert field(block, "verdict") == "FAIL"
+        let aside = workload_block(plan_report(total, shape, 75, "insert_bulk")?, "sql_pg_text", "insert_bulk")
+        assert field(aside, "verdict") == if build < 100000 { "FAIL" } else { "PASS" }
+        if !reads.is_empty() { assert p50(aside) < reads[reads.len() - 1] }
+        reads.push(p50(aside))
+    }
+    assert reads.len() == 4 && reads[0] > 0.74 && reads[3] < 0.35
+}
+
+test "the regression check follows the adapter across runs, not the plan builder" {
+    let gates = gated_on(budget_gates()?, "exec_ns")
+    let clean = plan_report(gates, plan(25000), 0, "insert_bulk")?
+    let regressed = plan_report(gates, plan(250000), 60, "insert_bulk")?
+    let caught = compare(regressed, clean, gates)
+    assert field(caught, "verdict") == "FAIL"
+    assert flagged(get(caught, "changes"), "sql_pg_text", "p50 overhead")
+    assert !flagged(get(caught, "changes"), "sql_pg_prepared", "p50 overhead")
+
+    let buried = compare(plan_report(gated_on(budget_gates()?, "total_ns"), plan(250000), 60, "insert_bulk")?,
+                         plan_report(gated_on(budget_gates()?, "total_ns"), plan(25000), 0, "insert_bulk")?,
+                         gated_on(budget_gates()?, "total_ns"))
+    assert field(buried, "verdict") == "PASS"
+    assert !flagged(get(buried, "changes"), "sql_pg_text", "p50 overhead")
+
+    let still = plan_report(gates, plan(25000), 150, "insert_bulk")?
+    let accused = compare(still, plan_report(gates, plan(400000), 150, "insert_bulk")?, gates)
+    assert field(accused, "verdict") == "PASS"
+    assert !flagged(get(accused, "changes"), "sql_pg_text", "p50 overhead")
+
+    let shift = gated_on(budget_gates()?, "total_ns")
+    let blamed = compare(plan_report(shift, plan(25000), 150, "insert_bulk")?,
+                         plan_report(shift, plan(400000), 150, "insert_bulk")?, shift)
+    assert field(blamed, "verdict") == "FAIL"
+    assert flagged(get(blamed, "changes"), "sql_pg_text", "p50 overhead")
+}
+
+test "an omitted metric choice falls back to the contract and a wrong name is refused" {
+    let bare = budget_gates()?
+    put(mut bare, "metrics", object())
+    let report = plan_report(bare, plan(250000), 75, "insert_bulk")?
+    let metrics = get(get(report, "gates"), "metrics")
+    assert field(metrics, "primary") == PRIMARY_METRIC && field(metrics, "primary") == "exec_ns"
+    assert names(get(metrics, "secondary")) == SECONDARY_METRICS
+    let block = workload_block(report, "sql_pg_text", "insert_bulk")
+    assert field(block, "primary_metric") == "exec_ns"
+    assert keys(block.get("metrics") ?? object()) == ["total_ns"]
+    assert field(block, "verdict") == "FAIL"
+    assert render(report).contains("paired overhead on exec_ns")
+    assert render(report).contains("gates vs pg_raw_typed on exec_ns")
+
+    let wrong = budget_gates()?
+    put(mut wrong, "metrics", obj([("primary", string("wall_ns"))]))
+    let refused = try plan_report(wrong, plan(250000), 75, "insert_bulk")
+    let .Some(error) = refused.err() else { assert false; return }
+    assert error.detail.contains("unknown primary metric 'wall_ns'")
+    assert error.detail.contains("exec_ns") && error.detail.contains("total_ns")
+}

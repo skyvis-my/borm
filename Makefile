@@ -1,10 +1,13 @@
-.PHONY: check native toolchain
+.PHONY: check layout native toolchain
 check: CATALOG_FLAGS = --inspect
-check: native cli-check generated-check sqlite-native oracle acceptance-build catalog compound roundtrip migration-check fixtures eager host-check
-	tools/negative
+check: layout native cli-check generated-check sqlite-native oracle acceptance-build catalog compound roundtrip migration-check fixtures eager host-check
+	tools/verify/negative
+
+layout:
+	tools/maintenance/check-layout
 
 native: ddl
-	BORM_D1_GENERATED=build/notices.sqlite.sql tools/with-postgres --tcp tools/test-native
+	BORM_D1_GENERATED=build/notices.sqlite.sql tools/database/with-postgres --tcp tools/verify/test-native
 	blood check
 	blood lint
 	mkdir -p build
@@ -35,20 +38,20 @@ generator-build: toolchain
 	blood build bf_gen.main -o build/generator
 
 oracle: checks-build
-	tools/with-postgres ./build/flow-checks oracle
+	tools/database/with-postgres ./build/flow-checks oracle
 
 .PHONY: catalog
 catalog: toolchain ddl checks-build
 	mkdir -p build
 	blood build catalog.main -o build/catalog
-	tools/with-postgres --tcp tools/catalog $(CATALOG_FLAGS)
+	tools/database/with-postgres --tcp tools/verify/catalog $(CATALOG_FLAGS)
 
 .PHONY: pg-matrix
 pg-matrix: cli-build acceptance-build checks-build toolchain generated-build ddl eager-build host-build
 	mkdir -p build
 	blood build catalog.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
-	tools/pg-matrix
+	tools/database/pg-matrix
 
 .PHONY: compound
 compound: toolchain ddl checks-build
@@ -68,7 +71,7 @@ ddl: toolchain
 
 .PHONY: introspection
 introspection: toolchain
-	tools/with-postgres --tcp tools/test-native -k bf_introspect
+	tools/database/with-postgres --tcp tools/verify/test-native -k bf_introspect
 
 .PHONY: d1-admin
 d1-admin: ddl
@@ -82,7 +85,7 @@ eager-build: toolchain
 eager: eager-build checks-build
 	blood build catalog.ranked.main -o build/ranked
 	./build/ranked | ./build/flow-checks ranked
-	tools/with-postgres --tcp tools/relations
+	tools/database/with-postgres --tcp tools/verify/relations
 
 .PHONY: host-build host-check
 host-build: toolchain
@@ -90,7 +93,7 @@ host-build: toolchain
 	blood build host_probe.main -o build/host-probe
 
 host-check: host-build
-	tools/with-postgres --tcp ./build/host-probe
+	tools/database/with-postgres --tcp ./build/host-probe
 
 .PHONY: d1-wasm d1-worker
 d1-wasm: toolchain
@@ -108,15 +111,15 @@ sqlite-native: toolchain
 
 .PHONY: schema-diff
 schema-diff: toolchain
-	tools/with-postgres --tcp tools/test-native -k bf_diff
+	tools/database/with-postgres --tcp tools/verify/test-native -k bf_diff
 
 .PHONY: migrations fixtures
 .PHONY: migration-check
 migrations: migration-check
-	tools/with-postgres --tcp tools/test-native -k bf_migrate
+	tools/database/with-postgres --tcp tools/verify/test-native -k bf_migrate
 
 migration-check: ddl acceptance-build
-	tools/with-postgres --tcp ./build/acceptance migrations
+	tools/database/with-postgres --tcp ./build/acceptance migrations
 
 fixtures: toolchain
 	mkdir -p build
@@ -124,7 +127,7 @@ fixtures: toolchain
 	blood build bf_testing.examples.onboarding.main -o build/onboarding
 	blood build bf_testing.examples.d1_stand_in.main -o build/d1-stand-in
 	./build/d1-stand-in
-	tools/with-postgres --tcp tools/run-fixture
+	tools/database/with-postgres --tcp tools/verify/run-fixture
 
 .PHONY: compare-pg
 compare-pg: toolchain
@@ -142,7 +145,7 @@ snapshots: roundtrip
 	blood test -k bf_snapshots
 
 roundtrip: acceptance-build
-	tools/with-postgres --tcp ./build/acceptance roundtrip
+	tools/database/with-postgres --tcp ./build/acceptance roundtrip
 
 .PHONY: codegen generated-build
 generated-build: toolchain
@@ -155,14 +158,14 @@ codegen: generated-check
 .PHONY: generated-check
 generated-check: generated-build generator-build
 	./build/generator generate --config packages/tooling/codegen/fixtures/codegen.json --check
-	tools/with-postgres --tcp ./build/generated-probe
+	tools/database/with-postgres --tcp ./build/generated-probe
 
 .PHONY: cli-check
 cli-check: cli-build acceptance-build
-	tools/test-impact
+	tools/verify/test-impact
 	blood build bf_cli_checks.main -o build/cli-checks
 	./build/cli-checks
-	tools/with-postgres --tcp tools/acceptance cli_flow
+	tools/database/with-postgres --tcp tools/verify/acceptance cli_flow
 
 .PHONY: parity-pg
 parity-pg: toolchain
@@ -180,14 +183,14 @@ parity-tests: toolchain
 
 .PHONY: site
 site: toolchain
-	mkdir -p build/site
+	mkdir -p build/site/assets
 	blood build flow_site.main -o build/flow-site
 	./build/flow-site >build/guide-shell.html
 	python3 site/reference.py <build/guide-shell.html >build/site/guides.html
-	cp site/home.html build/site/index.html
-	cp site/home.css site/home.js build/site/
+	cp site/templates/home.html build/site/index.html
+	cp site/assets/home.css site/assets/home.js build/site/assets/
 	./build/flow-site overview >build/site/overview.html
-	cp site/docs.css site/docs.js site/highlight.js site/search.js site/query.js site/blood-compiler.js site/examples.js build/site/
+	cp site/assets/docs.css site/assets/docs.js site/assets/highlight.js site/assets/search.js site/assets/query.js site/assets/blood-compiler.js site/assets/examples.js build/site/assets/
 	blood build flow_play --emit cdylib --target wasm32-unknown-unknown -o build/site/query.wasm
 	mkdir -p build/site/docs
 	./build/flow-site docs >build/site/docs/index.html.tmp
@@ -199,7 +202,7 @@ bench-build: toolchain
 	blood build bf_bench.main --release -o build/bf-bench
 
 benchmark: bench-build
-	tools/with-postgres --tcp benchmarks/scripts/benchmark
+	tools/database/with-postgres --tcp benchmarks/scripts/benchmark
 
 .PHONY: bench-matrix bench-d1 bench-resources
 .PHONY: bench-pipeline
@@ -230,21 +233,21 @@ bench-resources: toolchain
 mysql-native: toolchain
 	mkdir -p build
 	blood build mysql_example.main -o build/mysql-example
-	tools/with-mysql ./build/mysql-example
+	tools/database/with-mysql ./build/mysql-example
 
 .PHONY: mysql-migrations
 mysql-migrations: cli-build
-	tools/with-mysql packages/tooling/cli/tests/mysql/migrations
-	tools/with-mysql packages/tooling/cli/tests/mysql/diff
+	tools/database/with-mysql packages/tooling/cli/tests/mysql/migrations
+	tools/database/with-mysql packages/tooling/cli/tests/mysql/diff
 
 .PHONY: mysql-push
 mysql-push: cli-build
-	tools/with-mysql packages/tooling/cli/tests/mysql/push
-	tools/with-mysql packages/tooling/cli/tests/mysql/push-recovery
+	tools/database/with-mysql packages/tooling/cli/tests/mysql/push
+	tools/database/with-mysql packages/tooling/cli/tests/mysql/push-recovery
 
 .PHONY: prepare-check dialect-matrix matrix-tests
 prepare-check: toolchain
-	tools/test-prepare
+	tools/verify/test-prepare
 
 matrix-tests:
 	python3 -B -m unittest discover -s testing/scripts
@@ -255,14 +258,14 @@ dialect-matrix:
 .PHONY: cert-d1 cert-sqlite cert-mysql
 cert-d1: cli-build d1-wasm generated-check
 	workerd --version
-	tools/cert-d1
+	tools/database/cert-d1
 
 cert-sqlite: toolchain
 	python3 -B testing/scripts/cert_sqlite.py
 
 cert-mysql: generator-build
 	build/generator generate --group lite --tables packages/tooling/codegen/fixtures/blog.tables.json --queries packages/tooling/codegen/fixtures/lite.queries.json --out build/cert-mysql --mysql
-	tools/with-mysql tools/cert-mysql
+	tools/database/with-mysql tools/database/cert-mysql
 
 # Serialize the benchmarks so compilation and certification do not compete with timing.
 .PHONY: certify-local
@@ -271,7 +274,7 @@ certify-local:
 	$(MAKE) dialect-matrix
 	$(MAKE) bench-matrix
 	$(MAKE) bench-d1
-	tools/local-evidence
+	tools/maintenance/local-evidence
 
 .PHONY: chaos chaos-pg chaos-sqlite
 chaos: chaos-pg
@@ -291,7 +294,7 @@ pool-sweep: bench-build
 	blood build mysql_example.load.main --release -o build/mysql-load
 	blood build catalog.load.main --release -o build/sqlite-load
 	benchmarks/matrix --load
-	tools/with-mysql benchmarks/scripts/load-mysql
+	tools/database/with-mysql benchmarks/scripts/load-mysql
 	benchmarks/scripts/load-sqlite
 	BF_D1_LOAD=1 $(MAKE) d1-worker
 
@@ -308,4 +311,4 @@ pool-mixed-verify:
 bench-stream-rss: toolchain
 	mkdir -p build
 	blood build bf_stream.main --release -o build/bf-stream
-	tools/with-postgres --tcp ./benchmarks/scripts/stream-rss
+	tools/database/with-postgres --tcp ./benchmarks/scripts/stream-rss

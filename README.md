@@ -1,6 +1,6 @@
 # Borm
 
-[Guides](docs/README.md) · [Compatibility](docs/compatibility.md) · [Playground](https://skyvis-my.github.io/borm/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/borm/overview.html#benchmarks) · [Online documentation](https://skyvis-my.github.io/borm/guides.html)
+[Guides](docs/README.md) · [Compatibility](docs/development/compatibility.md) · [Playground](https://skyvis-my.github.io/borm/#playground) · [Interactive benchmarks](https://skyvis-my.github.io/borm/overview.html#benchmarks) · [Online documentation](https://skyvis-my.github.io/borm/guides.html)
 
 Borm is an experimental database toolkit for **Blood 0.0.25**. Build
 typed queries for PostgreSQL, [MySQL 8](packages/runtime/mysql/README.md), SQLite and Cloudflare D1, generate binders
@@ -30,5 +30,5 @@ the underlying driver and derived decoder directly.
 
 - [Use the CLI](packages/tooling/cli/README.md#use-the-checkout-cli) to create and verify a temporary SQLite project.
 - [Plan a migration](docs/schema-workflow.md) or [write typed SQL](docs/typed-workflows.md).
-- [Run local checks](docs/verification.md) with `make check` or select a focused target from the [agent guide](AGENTS.md).
+- [Run local checks](docs/development/verification.md) with `make check` or select a focused target from the [agent guide](AGENTS.md).
 - [Browse the documentation](docs/README.md) for package references, performance results and maintenance workflows.

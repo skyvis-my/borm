@@ -63,7 +63,7 @@ tables and cancel or terminate their own test sessions. Use the disposable runne
 
 ## Allocation budgets
 
-[The budget tests](perf_tests.blood) apply the same 17-allocation ceiling to a
+[The budget tests](queries/perf_tests.blood) apply the same 17-allocation ceiling to a
 single bound key lookup through `pg.Conn.query`, `bf_postgres.query` and
 `bf_postgres.query_sql`. A separate eight-iteration planning loop has a zero
 heap-growth budget. The instrument can omit short string copies. These tests

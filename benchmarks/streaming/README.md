@@ -14,14 +14,14 @@ same thing.
 
 ```sh
 blood build bf_stream.main --release -o build/bf-stream
-tools/with-postgres --tcp benchmarks/scripts/bench-stream            # interleaved matrix
-tools/with-postgres --tcp benchmarks/scripts/bench-stream single     # one arm per process, for RSS attribution
-tools/with-postgres --tcp benchmarks/scripts/bench-stream copy       # one named arm
+tools/database/with-postgres --tcp benchmarks/scripts/bench-stream            # interleaved matrix
+tools/database/with-postgres --tcp benchmarks/scripts/bench-stream single     # one arm per process, for RSS attribution
+tools/database/with-postgres --tcp benchmarks/scripts/bench-stream copy       # one named arm
 make bench-stream-rss                                   # builds, then ./benchmarks/scripts/stream-rss
 ```
 
 `benchmarks/scripts/bench-stream` requires the disposable cluster env (`PGDATA`, `BORM_TEST_URL`) that
-`tools/with-postgres --tcp` sets, creates the `bf_stream` database, and runs
+`tools/database/with-postgres --tcp` sets, creates the `bf_stream` database, and runs
 `BF_STREAM_MODE=all … verify` before any timed pass.
 
 ## Knobs

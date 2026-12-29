@@ -40,6 +40,6 @@ the signed 64-bit maximum.
 
 ### Filtering, ordering and grouped reads
 
-Declare `Field` entries with the public name, column, type, accepted operators and whether sorting is allowed. Build an `Allowlist` once. Use `filtered_by` to add conditions to an existing scope and `ordered_by` to resolve sort keys. PostgreSQL contains searches bind the escaped pattern using `ILIKE`. See [filter examples](filtersort_tests.blood).
+Declare `Field` entries with the public name, column, type, accepted operators and whether sorting is allowed. Build an `Allowlist` once. Use `filtered_by` to add conditions to an existing scope and `ordered_by` to resolve sort keys. PostgreSQL contains searches bind the escaped pattern using `ILIKE`. See [filter examples](conditions/filtersort_tests.blood).
 
 Use `Grouped.new` with grouping projections, or `Grouped.grand` for one total. Append aggregates such as `count_all`, `sum_of` or `sum_zero`. Choose `sum_zero` only when zero is the intended result for an empty input. The caller declares the output row type and must keep it consistent with the projections.

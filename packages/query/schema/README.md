@@ -12,17 +12,17 @@ to exercise generated DDL on a disposable server.
 
 | File | Holds |
 | --- | --- |
-| [table.blood](table.blood) | `Table` — columns, keys, indexes, constraints, comment, `unlogged` |
-| [column.blood](column.blood) | `Column`, `AutoIncrement`, `Generated` |
-| [types.blood](types.blood) | `ScalarType`, `ColumnType` — the closed type vocabulary |
-| [defaults.blood](defaults.blood) | `DefaultValue` — one literal, or a screened raw expression |
-| [constraints.blood](constraints.blood) | `PrimaryKey`, `UniqueConstraint`, `ForeignKey`, `CheckConstraint`, `Index`, `IndexColumn`, actions, methods |
-| [objects.blood](objects.blood) | `EnumType`, `Sequence`, `View`, `CheckOption` |
-| [db.blood](db.blood) | `Db` — the container, creation order, `validate` |
+| [table.blood](model/table.blood) | `Table` — columns, keys, indexes, constraints, comment, `unlogged` |
+| [column.blood](types/column.blood) | `Column`, `AutoIncrement`, `Generated` |
+| [types.blood](types/types.blood) | `ScalarType`, `ColumnType` — the closed type vocabulary |
+| [defaults.blood](types/defaults.blood) | `DefaultValue` — one literal, or a screened raw expression |
+| [constraints.blood](ddl/constraints.blood) | `PrimaryKey`, `UniqueConstraint`, `ForeignKey`, `CheckConstraint`, `Index`, `IndexColumn`, actions, methods |
+| [objects.blood](model/objects.blood) | `EnumType`, `Sequence`, `View`, `CheckOption` |
+| [db.blood](ddl/db.blood) | `Db` — the container, creation order, `validate` |
 | [dialect.blood](dialect.blood) | `Dialect` and its capability metadata |
-| [names.blood](names.blood) | identifier rules and the PostgreSQL byte limit |
-| [json.blood](json.blood) | the export structs and the deterministic encoder |
-| [ddl.blood](ddl.blood) | PostgreSQL and SQLite scripts |
+| [names.blood](model/names.blood) | identifier rules and the PostgreSQL byte limit |
+| [json.blood](model/json.blood) | the export structs and the deterministic encoder |
+| [ddl.blood](ddl/ddl.blood) | PostgreSQL and SQLite scripts |
 | [error.blood](error.blood) | one `Error`, with a stable `code` |
 
 A value is the whole schema: `Db` owns `Vec`s in declaration order and no map, so equality, ordering and
@@ -67,7 +67,7 @@ the typed default without parsing SQL.
 
 `type` comes from a closed grammar: `integer`, `varchar(255)`, `numeric(10,2)`, `timestamptz(6)`,
 `enum:<qualified name>`, and a `[]` suffix for a one-dimensional array. See
-[`ColumnType.token`](types.blood).
+[`ColumnType.token`](types/types.blood).
 
 ### Determinism
 

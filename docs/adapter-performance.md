@@ -31,7 +31,7 @@ For interleaved timing samples, use the same release binary as the RSS target.
 ```sh
 BF_STREAM_ROWS=1000000 BF_STREAM_BATCH=8192 BF_STREAM_ITERATIONS=3 \
   BF_STREAM_ROUNDS=2 BF_STREAM_WARMUP=1 \
-  tools/with-postgres --tcp benchmarks/scripts/bench-stream matrix
+  tools/database/with-postgres --tcp benchmarks/scripts/bench-stream matrix
 ```
 
 The matrix compares a raw cursor fold, a buffered query and text COPY over the same ordered projection. It checks row count, payload bytes, hash and sum. Timings include the consumer's work. COPY's text reader is specialized for this fixture's escape-free labels. The benchmark does not measure model construction, network latency outside loopback, or production concurrency. The output reports nearest-rank percentiles in `build/stream/all`. Use larger samples and a quiet host for release decisions.

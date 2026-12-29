@@ -1,6 +1,6 @@
 # bf_pg_tx
 
-Use this adapter with a leased Blood PostgreSQL connection. For a portable sql.Db scope, use [bf_transactions](../../transactions/tx.blood).
+Use this adapter with a leased Blood PostgreSQL connection. For a portable sql.Db scope, use [bf_transactions](../../transactions/scope/tx.blood).
 
 Call begin with a positive lock timeout and transaction budget in milliseconds. It refuses nested transactions. Keep the lease until commit or rollback. Roll back on exceptions and rejected writes. A failed commit returns Unknown. Reconcile through the application before attempting another write.
 

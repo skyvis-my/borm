@@ -14,7 +14,7 @@ timeout recovery and query results against a handwritten SQL baseline.
 
 ## Transactions
 
-[The transaction examples](../packages/runtime/transactions/tx_tests.blood) show how to provide
+[The transaction examples](../packages/runtime/transactions/scope/tx_tests.blood) show how to provide
 `sql.Db`, `TxState.Live` and `InteractiveTx`, bind values and recover from a failed savepoint.
 Provide one `TxState.Live` per database wiring and include `TxState` in helpers
 that execute scoped statements or batches. Copies of a scope and queued batches
@@ -26,7 +26,7 @@ Use the scope from the transaction handle for every statement in the unit of
 work. Returning commits the outer transaction and failure triggers rollback.
 If savepoint cleanup fails, the transaction must roll back even when the
 callback catches the original error. Start a fresh transaction to retry.
-D1 uses [batch submission](../packages/runtime/transactions/d1.blood) and has no interactive scope.
+D1 uses [batch submission](../packages/runtime/transactions/statements/d1.blood) and has no interactive scope.
 
 ## PostgreSQL value decoding
 

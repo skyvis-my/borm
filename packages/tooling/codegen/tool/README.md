@@ -76,7 +76,9 @@ a diagnostic rather than a silent default.
 
 ## Output
 
-One directory per group, one namespace per directory (`borm_codegen.gen.<group>`):
+Each output group uses one namespace (`borm_codegen.gen.<group>`). Set
+`"query_subdirs": true` in a group config to place query files under
+`queries/<initial>/`. The default is a flat output group.
 
 | File | Contents |
 | --- | --- |

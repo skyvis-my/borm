@@ -35,10 +35,10 @@ groups = {
         "recovery": ("CLI checks and recovery", "packages/tooling/cli/README.md"),
     },
     "Testing and evidence": {
-        "compatibility": ("Compatibility matrix", "docs/compatibility.md"),
+        "compatibility": ("Compatibility matrix", "docs/development/compatibility.md"),
         "fixtures": ("Test fixtures", "testing/README.md"),
-        "checks": ("Local verification", "docs/verification.md"),
-        "certification": ("Dialect certification", "docs/local-certification.md"),
+        "checks": ("Local verification", "docs/development/verification.md"),
+        "certification": ("Dialect certification", "docs/development/local-certification.md"),
         "performance": ("Performance results", "docs/performance.md"),
         "methods": ("Benchmark methods", "benchmarks/README.md"),
         "streaming": ("Streaming benchmarks", "benchmarks/streaming/README.md"),

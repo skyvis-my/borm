@@ -1,6 +1,6 @@
 # bf_d1 — Blood on Cloudflare D1
 
-Scope 10 of `docs/PLAN.md`. A Blood 0.0.25 package that compiles to a `wasm32-unknown-unknown`
+Scope 10 of `docs/development/PLAN.md`. A Blood 0.0.25 package that compiles to a `wasm32-unknown-unknown`
 cdylib and runs **inside a Cloudflare Worker** against the real `env.DB` D1 binding, plus the
 minimal JS host that makes that possible.
 

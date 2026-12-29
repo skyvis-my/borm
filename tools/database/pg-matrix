@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} == --probe ]]; then
+  num=$(psql -XAtc 'SHOW server_version_num')
+  [[ $((num / 10000)) == "$2" ]]
+  export EXPECTED_VERSION="$2.0"
+  echo "PostgreSQL $(psql -XAtc 'SHOW server_version')"
+  BLOOD_NO_VERDICT_CACHE=1 tools/verify/test-native -k bf_postgres -k bf_testing -k bf_transactions -k bf_codecs -k bf_diff -k bf_migrate -k bf_introspect
+  tools/verify/acceptance
+  createdb bf_fixture_migrations
+  BORM_TEST_DSN="${BORM_TEST_DSN/dbname=postgres/dbname=bf_fixture_migrations}" BORM_TEST_URL="${BORM_TEST_URL%/*}/bf_fixture_migrations?sslmode=disable" ./build/acceptance migrations
+  tools/verify/catalog --inspect
+  tools/verify/relations
+  ./build/host-probe
+  ./build/version-probe
+  ./build/generated-probe
+  echo "Passed PostgreSQL $2"
+  exit
+fi
+for major in 17 18 19; do
+  var=PG${major}_BIN
+  bin=${!var:-/usr/lib/postgresql/$major/bin}
+  if [[ ! -x "$bin/postgres" && -z "${!var:-}" ]] && command -v brew >/dev/null; then
+    bin="$(brew --prefix postgresql@"$major")/bin"
+  fi
+  [[ -x "$bin/postgres" ]] || { echo "Set $var to the PostgreSQL $major bin directory" >&2; exit 1; }
+  PATH="$bin:$PATH" tools/database/with-postgres --tcp "$0" --probe "$major"
+done

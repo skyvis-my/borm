@@ -9,15 +9,15 @@ database. Results, raw nanosecond samples and an HTML chart go in
 
 ## Recorded run
 
-[Results](results.md) on Apple M4 Pro with Bun 1.5.0, Drizzle ORM 0.45.4
+[Results](measurements/results.md) on Apple M4 Pro with Bun 1.5.0, Drizzle ORM 0.45.4
 using its Bun SQL adapter, and a Blood 0.0.25 release binary. The
-[compressed samples](samples.tar.gz) contain exact SQL, trial order, client
+[compressed samples](measurements/samples.tar.gz) contain exact SQL, trial order, client
 and server versions and all 324,000 timings. To regenerate the tables from
 the repository root, run
 
 ```sh
 mkdir -p build/comparison
-tar -xzf comparison/samples.tar.gz -C build/comparison
+tar -xzf comparison/measurements/samples.tar.gz -C build/comparison
 blood build compare_pg.report.main --release -o build/compare-report
 ./build/compare-report
 ```
@@ -52,13 +52,13 @@ blood build compare_pg.report.main --release -o build/compare-report
 
 Run `make parity-pg` to measure just raw Blood pg and Borm. It exits
 unsuccessfully if any p95 interval fails to establish the +1% budget.
-[Paired results](parity.md) use the same SQL, binds and pgbench data as the
-three-client run. Use the [paired samples](paired.tar.gz) to reproduce
+[Paired results](measurements/parity.md) use the same SQL, binds and pgbench data as the
+three-client run. Use the [paired samples](measurements/paired.tar.gz) to reproduce
 the statistics without PostgreSQL.
 
 ```sh
 mkdir -p build/comparison
-tar -xzf comparison/paired.tar.gz -C build/comparison
+tar -xzf comparison/measurements/paired.tar.gz -C build/comparison
 blood build compare_pg.parity.main --release -o build/compare-parity
 ./build/compare-parity --gate
 ```

@@ -258,7 +258,7 @@ async function main() {
         JSON.stringify({ before: lastBookmark, after: bookmarkRun.bookmark }))
     }
     if (process.env.BF_D1_LOAD) {
-      const { sweep } = await import("../../../../benchmarks/pools.mjs")
+      const { sweep } = await import("../../../../benchmarks/pools/pools.mjs")
       const version = execFileSync(workerd, ["--version"], { encoding: "utf8" }).match(/workerd ([\d-]+)/)?.[1]
       if (!version) throw Error("unknown workerd version")
       let inserted = 0

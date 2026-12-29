@@ -56,14 +56,14 @@ assert Row.int(row, 1)? == 4_821
 | --- | --- |
 | [lib.blood](lib.blood) | Namespace, `VERSION`, `SQLITE_VERSION` |
 | [error.blood](error.blood) | `Error`, `Kind`, `BindWhy`, `ColumnWhy`, engine mapping, messages |
-| [value.blood](value.blood) | `Value` over the five storage classes, `bsqlite.OwnedVal` conversion |
-| [params.blood](params.blood) | `Plan` / `Slot` — the placeholder scanner and renumberer |
-| [sql.blood](sql.blood) | `Sql` — statement text plus its ordered binds, `Sql.rebind` |
-| [row.blood](row.blood) | `Row`, `Column`, `RowSpec`, `FieldSpec`, positional decoding |
-| [result.blood](result.blood) | `ResultSet`, `one`/`scalar`/`raw`/`map` |
-| [dialect.blood](dialect.blood) | `Dialect`, `Caps`, `Flavor`, quoting, placeholders, bind limits |
+| [value.blood](bindings/value.blood) | `Value` over the five storage classes, `bsqlite.OwnedVal` conversion |
+| [params.blood](bindings/params.blood) | `Plan` / `Slot` — the placeholder scanner and renumberer |
+| [sql.blood](bindings/sql.blood) | `Sql` — statement text plus its ordered binds, `Sql.rebind` |
+| [row.blood](bindings/row.blood) | `Row`, `Column`, `RowSpec`, `FieldSpec`, positional decoding |
+| [result.blood](bindings/result.blood) | `ResultSet`, `one`/`scalar`/`raw`/`map` |
+| [dialect.blood](connection/dialect.blood) | `Dialect`, `Caps`, `Flavor`, quoting, placeholders, bind limits |
 | [d1.blood](d1.blood) | `D1Difference` table with `Evidence` per row |
-| [conn.blood](conn.blood) | `Conn` (linear), `Exec`, transactions, savepoints, engine hatch |
+| [conn.blood](connection/conn.blood) | `Conn` (linear), `Exec`, transactions, savepoints, engine hatch |
 | `*_tests.blood` | 46 tests: params 14, value/row 13, dialect/D1 10, conn 9 |
 
 `package.blood` declares `bsqlite` as the only dependency, with caps `Fs, Clock, Stdio,

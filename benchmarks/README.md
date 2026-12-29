@@ -1,12 +1,12 @@
 # Workload measurements
 
-[Matched round results](results.md) · [Recorded samples](samples.tar.gz)
+[Matched round results](reports/results.md) · [Recorded samples](reports/samples.tar.gz)
 
 The archived run **does not establish parity**. The individual request
 diagnostic returned FAIL on each major. The matched round intervals are
 also wide and some exceed the budget. For example, PostgreSQL 17 SELECT 1
 showed +8.72% median p95 change with a +3.17% to +12.78% interval.
-The [longer paired benchmark](../comparison/parity.md) covers three
+The [longer paired benchmark](../comparison/measurements/parity.md) covers three
 specific prepared reads with a different dataset and protocol.
 
 ## Run from the workspace root
@@ -21,7 +21,7 @@ make bench-resources
 make bench-d1
 ```
 
-The matrix builds a release executable and uses tools/with-postgres to
+The matrix builds a release executable and uses tools/database/with-postgres to
 create and remove a loopback cluster for each major. The benchmark
 recreates its tables in a dedicated bf_matrix database. To run just one
 major, put its bin directory first on PATH and run `make benchmark`.
@@ -34,7 +34,7 @@ directory and pass its path to the summary command from the workspace root.
 
 ```sh
 recorded=$(mktemp -d)
-tar -xzf benchmarks/samples.tar.gz -C "$recorded"
+tar -xzf benchmarks/reports/samples.tar.gz -C "$recorded"
 blood run bf_reports.main -- summary "$recorded"
 ```
 
@@ -136,8 +136,8 @@ query time and RSS. These are local observations, not deployment estimates.
 Run `make pool-sweep` with Node 22+, sqlite3 and the same database binaries,
 Wasm linker and workerd used by `make chaos`. Results go to
 `build/pools/<adapter>-<version>.json`. To repeat the longer validation
-at the [recorded sizes](pool-profile.json), run
-`BF_POOL_PROFILE=benchmarks/pool-profile.json make pool-sweep`.
+at the [recorded sizes](pools/pool-profile.json), run
+`BF_POOL_PROFILE=benchmarks/pools/pool-profile.json make pool-sweep`.
 Replay requires an exact match for the adapter and engine version.
 
 The driver keeps 128 logical clients outstanding, with a FIFO queue and
@@ -181,7 +181,7 @@ still produced errors with concurrent readers on separate handles. The read-only
 separate. Include queue time when interpreting the recorded p95.
 
 Keep each sweep's JSON files in a separate directory. Run
-`node benchmarks/mixed-profile.mjs build/mixed-first build/mixed` to
+`node benchmarks/pools/mixed-profile.mjs build/mixed-first build/mixed` to
 combine runs. Each size is scored by its worst throughput relative to the
 peak for each mix and run, and its worst p95 relative to that mix's best
 p95. Among sizes within 10% of the best throughput score, choose the
@@ -239,7 +239,7 @@ make bench-build
 major=$(postgres --version | awk '{print int($3)}')
 out=$(mktemp -d build/rotation.XXXXXX)
 for shift in 0 1 2 3 4; do
-  BF_BENCH_ARM_SHIFT=$shift BF_BENCH_ITERATIONS=300 tools/with-postgres --tcp benchmarks/scripts/benchmark
+  BF_BENCH_ARM_SHIFT=$shift BF_BENCH_ITERATIONS=300 tools/database/with-postgres --tcp benchmarks/scripts/benchmark
   mkdir "$out/$shift"
   cp "build/bench-$major/manifest.json" "build/bench-$major/samples.jsonl" "$out/$shift/"
 done

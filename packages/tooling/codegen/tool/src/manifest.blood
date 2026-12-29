@@ -55,6 +55,22 @@ pub fn manifest_text(inputs: Map<str, str>, files: Map<str, str>) -> str {
     out
 }
 
+priv fn query_path(file: str) -> str {
+    "queries/${file[2..3]}/$file"
+}
+
+priv fn owned_output(rel: str) -> bool {
+    if !rel.ends_with(".blood") || rel.contains("\\") { return false }
+    let parts = rel.split("/")
+    if parts.len() == 1 { return true }
+    if parts.len() != 3 { return false }
+    let file = parts[2]
+    if !file.starts_with("q_") || file.len() < 9 { return false }
+    let bucket = file.byte(2)
+    let allowed = (bucket >= 97 && bucket <= 122) || (bucket >= 48 && bucket <= 57)
+    allowed && rel == query_path(file)
+}
+
 priv fn apply(out: str, files: Map<str, str>, inputs: Map<str, str>, check: bool, prune: bool, mut diags: Diagnostics) -> Plan needs { std.sys.Fs } {
     let manifest = std.path.join(out, "manifest.json")
     let desired = manifest_text(inputs, files)
@@ -71,6 +87,13 @@ priv fn apply(out: str, files: Map<str, str>, inputs: Map<str, str>, check: bool
     for rel in result.write {
         let full = std.path.join(out, rel)
         let text = files.get(rel) ?? ""
+        let parent = std.path.parent(full) ?? out
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { .. } => {
+                diags.error("write_failed", "$parent: could not create output directory", empty)
+                continue
+            }
+        }
         std.sys.write_text(full, text) catch {
             std.sys.IoError { .. } => diags.error("write_failed", "$full: could not write generated output", empty)
         }
@@ -105,8 +128,7 @@ priv fn plan_outputs(out: str, manifest: str, desired: str, files: Map<str, str>
             if string_field(decoded, "tool") == tool_id {
                 for i in 0..keys.len() {
                     let key = keys[i]
-                    // The generator only creates direct .blood children of the output directory.
-                    if key.ends_with(".blood") && !key.contains("/") && !key.contains("\\") && values[i].is_object() {
+                    if owned_output(key) && values[i].is_object() {
                         owned.insert(key.clone())
                     }
                 }

@@ -1,0 +1,566 @@
+/// The twelve workloads from docs/development/PLAN.md scope 19, as statement plans.
+///
+/// A plan is an ordered list of `Spec`s: rendered SQL text carrying `$1..$n` placeholders, the values
+/// in that same order, and the shape each arm must decode. Every arm runs the *same* specs for a given
+/// sample, so a timing ratio between arms is a ratio between code paths and not between queries.
+///
+/// Plans are pure functions of (workload, sample index, config), which is what makes the interleaved
+/// matrix reproducible. Writes are idempotent: every value written is a deterministic function of the
+/// row's own id, so a sample's result does not depend on how many arms or rounds already touched it.
+namespace bf_bench
+
+/// One statement: text, ordered binds, and the decoder to apply to its result.
+pub struct Spec {
+    pub stmt: bf_postgres.Stmt,
+    pub binds: Binds,
+    /// Literal chunks between the placeholders (`binds.len() + 1` of them), so the `pkg/sql` builder
+    /// can rebuild this exact statement instead of a second, independently written query.
+    pub parts: Vec<str>,
+    pub shape: Shape,
+}
+
+/// How the statement must be classified: `pkg/sql` distinguishes plain queries from DML with
+/// `RETURNING`, and the driver needs to know whether to expect rows at all.
+@derive(Copy, Eq, Show)
+pub enum SpecKind {
+    Select,
+    Returning,
+    Exec,
+}
+
+pub fn Spec.kind(s: Spec) -> SpecKind {
+    if s.shape == Shape.Affected { return SpecKind.Exec }
+    if s.stmt.sql.starts_with("SELECT") { return SpecKind.Select }
+    SpecKind.Returning
+}
+
+pub fn Spec.batch_kind(s: Spec) -> sql.BatchKind {
+    match s.kind() {
+        SpecKind.Select => sql.BatchKind.Query,
+        SpecKind.Returning => sql.BatchKind.Returning,
+        SpecKind.Exec => sql.BatchKind.Exec,
+    }
+}
+
+pub fn Spec.binds_of(s: Spec) -> Vec<pg.Param> { s.binds.to_pg() }
+
+/// Rebuild the statement as a `pkg/sql` `Query` with the given prepare mode.
+pub fn Spec.query(s: Spec, mode: sql.PrepareMode) -> sql.Query fails { BenchError } {
+    sql_query(s.parts.view_of(), s.binds, mode)?
+}
+
+/// Assert that `pkg/sql`'s own renderer reproduces this statement's text and bind count byte for byte.
+pub fn Spec.check_render(s: Spec) -> () fails { BenchError } {
+    let q = s.query(sql.PrepareMode.Auto)?
+    let (text, vals) = try {
+        q.build(sql.Dialect.Postgres)?
+    } catch { e => fail BenchError.Sql(e) }
+    if text != s.stmt.sql {
+        fail BenchError.UnequalWork(
+            "sql render differs from plan text: ${head(text, 120u64)} != ${head(s.stmt.sql, 120u64)}",
+        )
+    }
+    if vals.len() != s.binds.len() {
+        fail BenchError.UnequalWork(
+            "sql render bound ${vals.len()} values, plan has ${s.binds.len()}",
+        )
+    }
+}
+
+/// Statements of one workload run, in order.
+pub struct Plan {
+    pub specs: Vec<Spec>,
+    /// True when the statements must run inside one transaction (tx5).
+    pub tx: bool,
+    /// Statements the arm must issue. The round-trip gate compares this with server-side counts.
+    pub statements: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Workload {
+    Select1,
+    KeyLookup,
+    Rows10,
+    RowsWide,
+    InsertOne,
+    InsertBulk,
+    Join,
+    Nested,
+    Tx5,
+    Jsonb,
+    DynamicFilters,
+    D1Batch,
+}
+
+pub fn Workload.name(w: Workload) -> str {
+    match w {
+        Workload.Select1 => "select_1",
+        Workload.KeyLookup => "key_lookup",
+        Workload.Rows10 => "rows_10",
+        Workload.RowsWide => "rows_1000",
+        Workload.InsertOne => "insert_one",
+        Workload.InsertBulk => "insert_bulk",
+        Workload.Join => "join",
+        Workload.Nested => "nested",
+        Workload.Tx5 => "tx5",
+        Workload.Jsonb => "jsonb",
+        Workload.DynamicFilters => "dynamic_filters",
+        Workload.D1Batch => "d1_batch",
+    }
+}
+
+pub fn Workload.all() -> Vec<Workload> {
+    let out: Vec<Workload> = Vec.with_capacity<Workload>(12u64)
+    out.push(Workload.Select1)
+    out.push(Workload.KeyLookup)
+    out.push(Workload.Rows10)
+    out.push(Workload.RowsWide)
+    out.push(Workload.InsertOne)
+    out.push(Workload.InsertBulk)
+    out.push(Workload.Join)
+    out.push(Workload.Nested)
+    out.push(Workload.Tx5)
+    out.push(Workload.Jsonb)
+    out.push(Workload.DynamicFilters)
+    out.push(Workload.D1Batch)
+    out
+}
+
+/// Number of round trips a correct run needs: one per statement, except `d1_batch`, which must fold
+/// its statements into a single round trip, and `tx5`, which wraps its statements in one transaction.
+pub fn Plan.round_trips(p: Plan, w: Workload) -> u64 {
+    if w == Workload.D1Batch { 1u64 } else if p.tx { p.statements + 2u64 } else { p.statements }
+}
+
+/// Total bound values across the plan, for the manifest and the `$1..$n` self-check.
+pub fn Plan.bind_total(p: Plan) -> u64 {
+    let n: u64 = 0u64
+    for s in p.specs { n += s.binds.len() }
+    n
+}
+
+/// Shape names in statement order, for the manifest.
+/// Shapes in statement order, so an arm with a fixed slot layout can verify it matches the plan.
+pub fn Plan.shape_list(p: Plan) -> Vec<Shape> {
+    let out: Vec<Shape> = Vec.with_capacity<Shape>(p.specs.len())
+    for s in p.specs { out.push(s.shape) }
+    out
+}
+
+/// Assert every statement renders identically through `pkg/sql` and through this harness.
+pub fn Plan.check_renders(p: Plan) -> () fails { BenchError } {
+    for s in p.specs { s.check_render()? }
+}
+
+pub fn Plan.shape_names(p: Plan) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for s in p.specs { out.push(Shape.name(s.shape)) }
+    out
+}
+
+/// Column list used by every user read, so all arms project identical columns in identical order.
+priv const USER_COLS: str = "id, name, score, active"
+priv const ORDER_COLS: str = "id, user_id, amount, status"
+priv const STATUSES: str = "new|paid|shipped|cancelled"
+/// Id ranges that never collide with the seeded rows (`1..users`, `1..users*orders_per_user`).
+priv const INSERT_SLACK: u64 = 16u64
+priv const BULK_BASE: i64 = 1000000i64
+priv const BULK_SLOTS: u64 = 64u64
+
+/// Build the plan for one sample of one workload.
+pub fn plan(w: Workload, iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    match w {
+        Workload.Select1 => select1()?
+        Workload.KeyLookup => key_lookup_plan(iter, cfg)?
+        Workload.Rows10 => rows10_plan(iter, cfg)?
+        Workload.RowsWide => wide_plan(cfg)?
+        Workload.InsertOne => insert_one_plan(iter, cfg)?
+        Workload.InsertBulk => insert_bulk_plan(iter, cfg)?
+        Workload.Join => join_plan(iter, cfg)?
+        Workload.Nested => nested_plan(iter, cfg)?
+        Workload.Tx5 => tx5_plan(iter, cfg)?
+        Workload.Jsonb => jsonb_plan(iter, cfg)?
+        Workload.DynamicFilters => filters_plan(iter, cfg)?
+        Workload.D1Batch => batch_plan(iter, cfg)?
+    }
+}
+
+priv fn select1() -> Plan fails { BenchError } {
+    let d = Draft.new()
+    d.lit("SELECT 1 AS v")
+    single(move d, Shape.Count)?
+}
+
+priv fn key_lookup_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let d = user_select()
+    d.lit(" WHERE id = ")
+    d.bind_int(lookup_id(iter, cfg))
+    single(move d, Shape.User)?
+}
+
+priv fn rows10_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let d = user_select()
+    d.lit(" WHERE id IN (")
+    let lo = range_start(iter, cfg, 10i64)
+    for k in 0u64..10u64 {
+        if k > 0u64 { d.lit(", ") }
+        d.bind_int(lo + k.to_i64())
+    }
+    d.lit(") ORDER BY id")
+    single(move d, Shape.User)?
+}
+
+priv fn wide_plan(cfg: Config) -> Plan fails { BenchError } {
+    let d = user_select()
+    let lo: i64 = 1i64
+    d.lit(" WHERE id >= ")
+    d.bind_int(lo)
+    d.lit(" AND id < ")
+    d.bind_int(lo + cfg.wide_rows.to_i64())
+    d.lit(" ORDER BY id")
+    single(move d, Shape.User)?
+}
+
+priv fn insert_one_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let id = insert_id(iter, cfg)
+    let d = Draft.with_capacity(6)
+    d.lit("INSERT INTO bf_user(id, name, email, score, active, meta) VALUES (")
+    d.bind_int(id)
+    d.lit(", ")
+    d.bind(Bind.Text(user_name(id)))
+    d.lit(", ")
+    d.bind(Bind.Text("u${id}@example.invalid"))
+    d.lit(", ")
+    d.bind_int(score_of(id))
+    d.lit(", ")
+    d.bind_bool(active_of(id))
+    d.lit(", ")
+    d.bind(Bind.Json(user_meta(id)))
+    d.lit(") ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email, score = EXCLUDED.score, active = EXCLUDED.active, meta = EXCLUDED.meta RETURNING ")
+    d.lit(USER_COLS)
+    single(move d, Shape.User)?
+}
+
+priv fn insert_bulk_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let rows: u64 = if cfg.bulk_rows == 0u64 { 1u64 } else { cfg.bulk_rows }
+    if rows > bf_postgres.MAX_TRACKED_PARAMS / 6 {
+        fail BenchError.Config("bulk insert needs six binds per row and exceeds the planner limit")
+    }
+    let d = Draft.with_capacity(rows * 6)
+    d.lit("INSERT INTO bf_order(id, user_id, amount, status, created_ns, payload) VALUES ")
+    for k in 0u64..rows {
+        if k > 0u64 { d.lit(", ") }
+        let id = bulk_id(iter, k, rows)
+        d.lit("(")
+        d.bind_int(id)
+        d.lit(", ")
+        d.bind_int(user_of(id, cfg))
+        d.lit(", ")
+        d.bind_int((id * 31i64) % 1000000i64)
+        d.lit(", ")
+        d.bind_text(status_of(id))
+        d.lit(", ")
+        d.bind_int(1700000000000000000i64 + id * 1000000i64)
+        d.lit(", ")
+        d.bind(Bind.Json(order_payload(id)))
+        d.lit(")")
+    }
+    d.lit(" ON CONFLICT (id) DO UPDATE SET user_id = EXCLUDED.user_id, amount = EXCLUDED.amount, status = EXCLUDED.status, created_ns = EXCLUDED.created_ns, payload = EXCLUDED.payload RETURNING id AS v")
+    single(move d, Shape.Count)?
+}
+
+priv fn join_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let d = Draft.new()
+    d.lit("SELECT u.id, u.name, count(o.id)::bigint AS orders, coalesce(sum(o.amount), 0)::bigint AS amount FROM bf_user u LEFT JOIN bf_order o ON o.user_id = u.id WHERE u.id >= ")
+    let lo = range_start(iter, cfg, 50i64)
+    d.bind_int(lo)
+    d.lit(" AND u.id < ")
+    d.bind_int(lo + 50i64)
+    d.lit(" GROUP BY u.id, u.name ORDER BY u.id")
+    single(move d, Shape.Join)?
+}
+
+/// N+1 baseline: a user read followed by that user's orders, as two separate round trips.
+priv fn nested_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let id = lookup_id(iter, cfg)
+    let a = user_select()
+    a.lit(" WHERE id = ")
+    a.bind_int(id)
+    let b = Draft.new()
+    b.lit("SELECT ")
+    b.lit(ORDER_COLS)
+    b.lit(" FROM bf_order WHERE user_id = ")
+    b.bind_int(id)
+    b.lit(" ORDER BY id")
+    two(move a, Shape.User, move b, Shape.Order, false, 2u64)?
+}
+
+/// Five statements in one transaction: reads, a write, and a re-read that must observe the write.
+priv fn tx5_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let id = lookup_id(iter, cfg)
+    let s1 = Draft.new()
+    s1.lit("SELECT 1 AS v")
+    let s2 = user_select()
+    s2.lit(" WHERE id = ")
+    s2.bind_int(id)
+    let s3 = Draft.new()
+    s3.lit("SELECT count(*) AS v FROM bf_order WHERE user_id = ")
+    s3.bind_int(id)
+    let s4 = Draft.new()
+    s4.lit("UPDATE bf_user SET score = ")
+    s4.bind_int(score_of(id))
+    s4.lit(", active = ")
+    s4.bind_bool(active_of(id))
+    s4.lit(" WHERE id = ")
+    s4.bind_int(id)
+    let s5 = user_select()
+    s5.lit(" WHERE id = ")
+    s5.bind_int(id)
+    let out: Vec<Spec> = Vec.with_capacity<Spec>(5u64)
+    out.push(spec_of(Shape.Count, move s1)?)
+    out.push(spec_of(Shape.User, move s2)?)
+    out.push(spec_of(Shape.Count, move s3)?)
+    out.push(spec_of(Shape.Affected, move s4)?)
+    out.push(spec_of(Shape.User, move s5)?)
+    Plan { specs: move out, tx: true, statements: 5u64 }
+}
+
+/// jsonb: read a window of documents, then write one back.
+priv fn jsonb_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let lo = range_start(iter, cfg, 10i64)
+    let a = Draft.new()
+    a.lit("SELECT id, meta FROM bf_user WHERE id >= ")
+    a.bind_int(lo)
+    a.lit(" AND id < ")
+    a.bind_int(lo + 10i64)
+    a.lit(" ORDER BY id")
+    let b = Draft.new()
+    b.lit("UPDATE bf_user SET meta = ")
+    b.bind_json(user_meta(lo))
+    b.lit(" WHERE id = ")
+    b.bind_int(lo)
+    two(move a, Shape.Json, move b, Shape.Affected, false, 2u64)?
+}
+
+/// Four predicate shapes rotated by sample index, all assembled through the same `Draft`, so the
+/// dynamic arm pays real text assembly per call and the statement text genuinely changes.
+priv fn filters_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let d = user_select()
+    d.lit(" WHERE")
+    let lo = range_start(iter, cfg, 100i64)
+    let hi = lo + 100i64
+    let form = iter % 4u64
+    if form == 0u64 {
+        d.lit(" active = ")
+        d.bind_bool(true)
+        d.lit(" AND id >= ")
+        d.bind_int(lo)
+        d.lit(" AND id < ")
+        d.bind_int(hi)
+    } else if form == 1u64 {
+        // Optional predicate, as a query builder really emits one: the bound value is absent on half
+        // the samples, so this form carries a NULL through both the driver's parameter list and
+        // `pkg/sql`'s value list. The explicit `::bigint` keeps the server's type inference out of the
+        // measurement — an untyped `$1 IS NULL` would be a plan-time question, not a code-path cost.
+        let threshold = score_of(lo) - 5000i64
+        d.lit(" (")
+        optional_score(mut d, iter, threshold)
+        d.lit("::bigint IS NULL OR score > ")
+        d.bind_int(threshold)
+        d.lit(") AND id >= ")
+        d.bind_int(lo)
+        d.lit(" AND id < ")
+        d.bind_int(hi)
+    } else if form == 2u64 {
+        d.lit(" name LIKE ")
+        d.bind_text(like_prefix(lo))
+        d.lit(" AND id >= ")
+        d.bind_int(lo)
+        d.lit(" AND id < ")
+        d.bind_int(hi)
+    } else {
+        d.lit(" (score >= ")
+        d.bind_int(score_of(lo))
+        d.lit(" OR active = ")
+        d.bind_bool(false)
+        d.lit(") AND id >= ")
+        d.bind_int(lo)
+        d.lit(" AND id < ")
+        d.bind_int(hi)
+    }
+    d.lit(" ORDER BY id")
+    single(move d, Shape.User)?
+}
+
+/// Five statements of mixed shapes issued as one round trip (pipeline / batch).
+priv fn batch_plan(iter: u64, cfg: Config) -> Plan fails { BenchError } {
+    let id = lookup_id(iter, cfg)
+    let lo = range_start(iter, cfg, 10i64)
+    let out: Vec<Spec> = Vec.with_capacity<Spec>(5u64)
+
+    let a = Draft.new()
+    a.lit("SELECT 1 AS v")
+    out.push(spec_of(Shape.Count, move a)?)
+
+    let b = user_select()
+    b.lit(" WHERE id = ")
+    b.bind_int(id)
+    out.push(spec_of(Shape.User, move b)?)
+
+    let c = Draft.new()
+    c.lit("SELECT count(*) AS v FROM bf_order WHERE user_id = ")
+    c.bind_int(id)
+    out.push(spec_of(Shape.Count, move c)?)
+
+    let e = user_select()
+    e.lit(" WHERE id IN (")
+    for k in 0u64..10u64 {
+        if k > 0u64 { e.lit(", ") }
+        e.bind_int(lo + k.to_i64())
+    }
+    e.lit(") ORDER BY id")
+    out.push(spec_of(Shape.User, move e)?)
+
+    let f = Draft.new()
+    f.lit("SELECT id, meta FROM bf_user WHERE id = ")
+    f.bind_int(id)
+    out.push(spec_of(Shape.Json, move f)?)
+
+    Plan { specs: move out, tx: false, statements: 5u64 }
+}
+
+/// Draft beginning of every user projection.
+priv fn user_select() -> Draft {
+    let d = Draft.new()
+    d.lit("SELECT ")
+    d.lit(USER_COLS)
+    d.lit(" FROM bf_user")
+    d
+}
+
+priv fn spec_of(shape: Shape, move d: Draft) -> Spec fails { BenchError } {
+    let parts = d.split()?
+    let (stmt, binds) = Draft.finish(move d)?
+    Spec { binds, parts, shape, stmt }
+}
+
+priv fn single(move d: Draft, shape: Shape) -> Plan fails { BenchError } {
+    let s = spec_of(shape, move d)?
+    let out: Vec<Spec> = Vec.with_capacity<Spec>(1u64)
+    out.push(move s)
+    Plan { specs: move out, tx: false, statements: 1u64 }
+}
+
+priv fn two(
+    move a: Draft, sa: Shape, move b: Draft, sb: Shape, tx: bool, n: u64,
+) -> Plan fails { BenchError } {
+    let s1 = spec_of(sa, move a)?
+    let s2 = spec_of(sb, move b)?
+    let out: Vec<Spec> = Vec.with_capacity<Spec>(2u64)
+    out.push(move s1)
+    out.push(move s2)
+    Plan { specs: move out, tx: tx, statements: n }
+}
+
+/// Primary key inside the seeded range, rotated per sample.
+priv fn lookup_id(iter: u64, cfg: Config) -> i64 {
+    if cfg.users == 0u64 { return 1i64 }
+    1i64 + (iter % cfg.users).to_i64()
+}
+
+/// Start of a `len`-wide id window, rotated per sample without ever running past the seeded rows, so
+/// every sample returns the same number of rows.
+priv fn range_start(iter: u64, cfg: Config, len: i64) -> i64 {
+    let total: i64 = cfg.users.to_i64()
+    if total <= len { return 1i64 }
+    let room: u64 = (total - len).to_u64()
+    let off: u64 = if room < 8u64 { iter % room } else { iter % 8u64 }
+    1i64 + off.to_i64()
+}
+
+priv fn insert_id(iter: u64, cfg: Config) -> i64 {
+    cfg.users.to_i64() + 1i64 + (iter % INSERT_SLACK).to_i64()
+}
+
+priv fn bulk_id(iter: u64, k: u64, rows: u64) -> i64 {
+    BULK_BASE + (iter % BULK_SLOTS).to_i64() * rows.to_i64() + k.to_i64()
+}
+
+priv fn user_of(id: i64, cfg: Config) -> i64 {
+    let total: i64 = cfg.users.to_i64()
+    if total <= 0i64 { return 1i64 }
+    1i64 + (id % total)
+}
+
+/// Same formula as the seed, so a write is idempotent and re-reads are stable across arms.
+priv fn score_of(id: i64) -> i64 { (id * 7919i64) % 1000000i64 }
+
+priv fn active_of(id: i64) -> bool { (id % 3i64) != 0i64 }
+
+priv fn status_of(id: i64) -> str {
+    let parts = STATUSES.split("|")
+    let i: u64 = (id % 4i64).to_u64()
+    match parts.get_cloned(i) {
+        .Some(v) => move v,
+        .None => "new",
+    }
+}
+
+/// Byte-identical to the seeded document for this id. `jsonb` reads a window and then rewrites one row
+/// of it, so a payload that differed from the seed would make the first arm in a rotated cell read
+/// different text from the arms that follow it — an ordering artifact, not a code-path difference.
+priv fn user_meta(id: i64) -> str {
+    "{\"n\":${id},\"tags\":[\"alpha\",\"beta\"],\"note\":\"${repeat_x(id % 40i64)}\"}"
+}
+
+priv fn order_payload(id: i64) -> str {
+    "{\"qty\":${1 + (id % 5)},\"sku\":\"sku-${id % 97}\"}"
+}
+
+/// `repeat('x', n)` from the seed script.
+priv fn repeat_x(n: i64) -> str {
+    std.text.repeat("x", if n < 0 { 0u64 } else { n.to_u64() })
+}
+
+/// `'u' || lpad(i::text, 7, '0')` from the seed script, so an upsert does not rename a seeded row.
+priv fn user_name(id: i64) -> str {
+    let digits = std.text.show(id)
+    let s: str = "u"
+    let pad: u64 = if digits.len() >= 7u64 { 0u64 } else { 7u64 - digits.len() }
+    let i: u64 = 0u64
+    while i < pad {
+        s.push("0")
+        i += 1u64
+    }
+    s.push(digits)
+    s
+}
+
+/// Prefix pattern for the `name LIKE` predicate form: with the seed's zero-padded names this matches a
+/// single row, so the arm exercises a real selective text bind rather than matching the whole window.
+priv fn like_prefix(id: i64) -> str {
+    let s = user_name(id)
+    s.push("%")
+    s
+}
+
+/// Force a server error with the same row shape and bind type as a key lookup.
+pub fn chaos_plan() -> Plan fails { BenchError } {
+    let d = user_select()
+    d.lit(" WHERE id = 1 / ")
+    d.bind_int(0i64)
+    single(move d, Shape.User)?
+}
+
+/// This form only runs at indices 1, 5, 9, ... . Alternate by occurrence.
+priv fn optional_score(mut d: Draft, iter: u64, threshold: i64) {
+    if (iter / 4u64) % 2u64 == 0u64 { d.bind_null() } else { d.bind_int(threshold) }
+}
+
+pub fn load_insert() -> Plan fails { BenchError } {
+    let d = Draft.new()
+    d.lit("INSERT INTO bf_load_log(v) VALUES (")
+    d.bind_int(42)
+    d.lit(")")
+    single(move d, Shape.Affected)?
+}

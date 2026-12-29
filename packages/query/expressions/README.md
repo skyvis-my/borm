@@ -1,6 +1,6 @@
 # bf_expressions
 
-Typed SQL expressions for Borm (docs/PLAN.md work area 2): predicates, operators, aliases, named
+Typed SQL expressions for Borm (docs/development/PLAN.md work area 2): predicates, operators, aliases, named
 parameters, functions, aggregates, casts, `CASE`, ordering, safe raw SQL interpolation, identifier
 quoting, and dialect rendering — with the SQL string and the ordered typed binds kept separate.
 
@@ -112,7 +112,7 @@ Tag note: Blood names an interpolator after its namespace, so the tag is `bf_exp
 
 ## Performance
 
-Required by docs/PLAN.md's performance contract, and pinned by tests:
+Required by docs/development/PLAN.md's performance contract, and pinned by tests:
 
 - One buffer per render: `Expr.render` and `SqlBuilder` build the statement text and bind vector in a
   single pass; `SqlBuilder` composes several fragments into one string when a caller wants to avoid

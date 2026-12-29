@@ -64,7 +64,7 @@ and `Plan.junction_rows` for two-hop loads. Include a unique key in the sort ord
 when limiting children per parent. For nested writes, `bf_transactions.Graph`
 passes generated integer keys into child bind slots, checks affected counts, and
 rolls back the unit on failure. Supply `TxState.Live` alongside the database and
-interactive transaction layers. See [graph tests](../packages/runtime/transactions/graph_tests.blood).
+interactive transaction layers. See [graph tests](../packages/runtime/transactions/scope/graph_tests.blood).
 
 PostgreSQL `Cursor.fold` visits bounded batches. A callback can stop early, and a
 row cap of zero allows the full result. Check `Lease.health` after cancellation
@@ -92,5 +92,5 @@ span ID for each statement recorded under the request context. The exporter reje
 duplicate span IDs within a trace in the same batch. It filters sensitive
 attributes and does not contact a collector.
 
-See [local certification](local-certification.md) for matrix scope, required binaries,
+See [local certification](development/local-certification.md) for matrix scope, required binaries,
 release measurements and performance verdicts.

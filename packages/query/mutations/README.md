@@ -1,6 +1,6 @@
 # bf_mutations
 
-Typed mutation builder for docs/PLAN.md scope 4: insert, update, patch, delete, conflict handling,
+Typed mutation builder for docs/development/PLAN.md scope 4: insert, update, patch, delete, conflict handling,
 returning and bulk writes. Standalone Blood `0.0.25` package, no dependencies, no driver, no
 runtime service.
 

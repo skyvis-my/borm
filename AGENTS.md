@@ -24,10 +24,12 @@ for package paths and the local `package.blood` for the compiler name.
 After Blood edits, run `blood check` and `blood test`. Prefer `make native`
 for the full native suite with disposable PostgreSQL, generated DDL and lint.
 Run `make check` for cross-package changes. It includes native checks and
-an intentional compiler rejection. See [verification](docs/verification.md)
+an intentional compiler rejection. See [verification](docs/development/verification.md)
 for engine-specific checks outside that suite.
 
 ## Keep changes scoped
+
+- Keep at most nine tracked files directly in each directory. Run `make layout`.
 
 - Use synthetic data and disposable databases. Keep credentials out of fixtures.
 - Edit [generator inputs](packages/tooling/codegen/fixtures/codegen.json) and regenerate via the

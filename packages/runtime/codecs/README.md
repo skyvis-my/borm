@@ -23,11 +23,11 @@ of Blood's decimal type. `Instant.epoch_micros` returns Unix microseconds.
 Text dates require ISO calendar input. BC dates and infinities are rejected.
 Keep the source row alive while using borrowed array values.
 
-[Examples and server cross-checks](row_tests.blood) compare decoded text
+[Examples and server cross-checks](rows/row_tests.blood) compare decoded text
 with the output of PostgreSQL send functions. Binary array output is
 checked byte for byte, including a NULL element. Run the focused suite
 from the repository root with
-`tools/with-postgres --tcp tools/test-native -k bf_codecs`.
+`tools/database/with-postgres --tcp tools/verify/test-native -k bf_codecs`.
 The three-version matrix runs it uncached via `make pg-matrix`.
 
 This package is opt-in. The generated query example still uses its own

@@ -38,7 +38,7 @@ suite can report "not configured" without importing network layers.
 Refusals and skip messages carry the host and database name but never a
 password: `redact_url` replaces userinfo with `***`.
 
-The [workspace runner](../tools/test-native) creates `bf_fixture_native`
+The [workspace runner](../tools/verify/test-native) creates `bf_fixture_native`
 inside a disposable cluster. The onboarding example gets a separate
 `bf_fixture_example` database.
 

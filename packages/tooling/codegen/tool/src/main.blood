@@ -49,6 +49,7 @@ priv struct Options {
 }
 
 priv struct Group {
+    query_subdirs: bool = false
     mysql: bool = false
     write_models: bool = false
     pg_codecs: bool = false
@@ -224,7 +225,7 @@ priv fn groups_for(opts: Options, mut diags: Diagnostics) -> Vec<Group> needs { 
         }
         let dir = string_field(entry, "out")
         if dir.is_empty() { dir = std.path.join("gen", name) }
-        out.push(Group { mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, pg_wire: field(entry, "pg_wire").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
+        out.push(Group { query_subdirs: field(entry, "query_subdirs").as_bool() ?? false, mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, pg_wire: field(entry, "pg_wire").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
     }
     out
 }
@@ -298,7 +299,8 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
         files.insert("models.blood", emit_models(group.name, tables, listed))
     }
     for query in queries {
-        let rel = "q_${snake(query.query.name)}.blood"
+        let file = "q_${snake(query.query.name)}.blood"
+        let rel = if group.query_subdirs { query_path(file) } else { file }
         files.insert(move rel, emit_query(group.name, query, query.source, mut diags))
     }
     files.insert("metadata.blood", emit_metadata(group.name, tables, queries, listed))
@@ -358,7 +360,9 @@ priv fn print_one(wanted: str, group: str, files: Map<str, str>, mut diags: Diag
     let available: Vec<str> = []
     let query = "q_${snake(wanted)}"
     for rel in sorted_keys(files) {
-        let stem = rel[0..rel.len() - 6]
+        let parts = rel.split("/")
+        let name = parts[parts.len() - 1]
+        let stem = name[0..name.len() - 6]
         if stem == wanted || stem == query {
             write_stdout(files.get(rel) ?? "")
             let report = std.json.object()
