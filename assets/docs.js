@@ -150,7 +150,7 @@ function finish(data){
 function run(){
  worker?.terminate();clearTimeout(timer);last=null;display();$('#run').disabled=true;$('#engine').textContent='Running…';
  try{
- worker=new Worker('query.js');
+ worker=new Worker('assets/query.js');
  worker.onmessage=e=>finish(e.data);
  worker.onerror=()=>finish({system:true,error:'Could not load the local engine. Reload the page to retry.'});
  worker.postMessage({source:editor.value,blood});
