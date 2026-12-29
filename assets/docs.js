@@ -118,3 +118,84 @@ for(const b of all('.copy'))b.onclick=async()=>{
  catch{const r=document.createRange();r.selectNodeContents(element);getSelection().removeAllRanges();getSelection().addRange(r);b.textContent='Selected'}
  setTimeout(()=>b.textContent='Copy',1500)
 };
+
+// Keep the reports readable as tables and use their published values for charts.
+function benchmarkChart(id, title, filters, series, metric) {
+ const article=document.getElementById('docs-'+id);
+ const table=article.querySelector('table');
+ const rows=Array.from(table.tBodies[0].rows,row=>Array.from(row.cells,cell=>cell.textContent));
+ const figure=document.createElement('figure');
+ figure.className='benchmark-chart';
+ const caption=document.createElement('figcaption');
+ caption.textContent=title;
+ const controls=document.createElement('div');
+ const chart=document.createElement('div');
+ chart.setAttribute('aria-live','polite');
+ const selects=filters.map(([name,index])=>{
+  const label=document.createElement('label');
+  label.textContent=name+' ';
+  const select=document.createElement('select');
+  for(const value of new Set(rows.map(row=>row[index]))) select.add(new Option(value));
+  label.append(select);
+  controls.append(label);
+  return select;
+ });
+ function render(){
+  filters.forEach(([,index],i)=>{
+   const select=selects[i], previous=select.value;
+   const eligible=rows.filter(row=>filters.slice(0,i).every(([,prior],j)=>row[prior]===selects[j].value));
+   const values=[...new Set(eligible.map(row=>row[index]))];
+   select.replaceChildren(...values.map(value=>new Option(value)));
+   if(values.includes(previous)) select.value=previous;
+  });
+  const visible=rows.filter(row=>filters.every(([,index],i)=>row[index]===selects[i].value));
+  const bars=visible.flatMap(series);
+  const max=Math.max(...bars.map(([,value])=>Number(value.replaceAll(',',''))),1);
+  chart.replaceChildren(...bars.map(([name,value])=>{
+   const line=document.createElement('div');
+   line.className='benchmark-bar';
+   const label=document.createElement('span');
+   label.textContent=name;
+   const track=document.createElement('span');
+   track.className='benchmark-track';
+   const fill=document.createElement('span');
+   fill.style.width=100*Number(value.replaceAll(',',''))/max+'%';
+   track.append(fill);
+   const result=document.createElement('span');
+   result.textContent=value+' '+metric;
+   line.append(label,track,result);
+   return line;
+  }));
+ }
+ selects.forEach(select=>select.addEventListener('change',render));
+ figure.append(caption,controls,chart);
+ table.before(figure);
+ render();
+}
+benchmarkChart('client-comparison','Prepared read p95 · lower is faster',
+ [['PostgreSQL',0],['Query',1]],row=>[[row[2],row[4]]],'µs');
+benchmarkChart('workload-results','Workload p95 · lower is faster',
+ [['PostgreSQL',0],['Workload',1]],row=>[['Typed raw pg',row[2]],['Borm',row[3]]],'µs');
+benchmarkChart('paired-reads','Paired prepared read p95 · lower is faster',
+ [['PostgreSQL',0],['Query',1]],row=>[['Raw Blood pg',row[2]],['Borm',row[3]]],'µs');
+benchmarkChart('mixed-results','Mixed workload p95 including queue time · lower is faster',
+ [['Adapter',0],['Version',1]],row=>[['80% reads',row[4]],['50% reads',row[6]]],'ms');
+benchmarkChart('mixed-results','Mixed workload throughput · higher is faster',
+ [['Adapter',0],['Version',1]],row=>[['80% reads',row[3]],['50% reads',row[5]]],'req/s');
+
+const performanceGuide=document.getElementById('docs-performance');
+const flow=document.createElement('ol');
+flow.className='benchmark-flow';
+for(const [title,detail] of [
+ ['Same input','Both paths read the same key.'],
+ ['Shared connection','Alternate which path runs first.'],
+ ['Paired blocks','Compare p95 within each block.'],
+ ['Confidence interval','Resample blocks and check the +1% budget.']
+]){
+ const step=document.createElement('li');
+ const label=document.createElement('strong');
+ label.textContent=title;
+ step.append(label,document.createTextNode(detail));
+ flow.append(step);
+}
+performanceGuide.querySelector('h2').after(flow);
