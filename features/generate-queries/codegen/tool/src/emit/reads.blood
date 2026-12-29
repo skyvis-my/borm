@@ -1,0 +1,50 @@
+namespace bf_gen
+
+priv fn emit_reads(group: str, tables: [Table], inputs: str, writes: bool, mut diags: Diagnostics) -> str {
+    let out = header(group, Header { title: "Typed table operations.", inputs: inputs.clone() })
+    for table in tables {
+        if table.columns.is_empty() { continue }
+        let src = Source { path: inputs.clone(), context: "table '${table.name}'" }
+        let keys = repo_key_columns(table, src, mut diags)
+        let model = model_type(table.name)
+        let cols = "${pascal(table.name)}Columns"
+        out.push("pub fn $cols.select(t: $cols) -> borm.Read<$model> {\n")
+        out.push("    let query = bf_select.Select.dynamic<$model>([\n")
+        for col in table.columns {
+            let field = blood_ident(col.name)
+            let method = if col.nullable ?? false { "nulled" } else { "projection" }
+            let alias = if field == col.name { "" } else { ".aliased(${blood_string(field)})" }
+            out.push("        t.$field.$method()$alias.slot,\n")
+        }
+        out.push("    ]).from_table(${blood_string(table.name)})\n    borm.Read<$model> { query }\n}\n\n")
+        if writes {
+            let names: Vec<str> = []
+            let extra = ""
+            let writable = false
+            for col in table.columns {
+                names.push(blood_string(col.name))
+                if !col.read_only { writable = true } else {
+                    // Include server-generated fields in the projection and key checks only.
+                    extra.push("    statement.table.columns.push(bf_mutations.Column { name: ${blood_string(col.name)}, kind: .${mutation_kind(col)}, has_default: true })\n")
+                }
+            }
+            if writable {
+                let returning = std.text.join(names, ", ")
+                out.push("pub fn $cols.insert(t: $cols, data: ${model}Insert) -> $model needs { sql.Db } fails { borm.Error } {\n")
+                out.push("    let statement = data.statement()\n${extra}    statement.returning = .Only([$returning])\n    borm.insert_one<$model>(move statement)?\n}\n\n")
+                if keys.len() == 1 && table.primary_key.len() == 1 {
+                    let key = keys[0]
+                    out.push("pub fn $cols.patch(t: $cols, key: ${key.logical.blood}, data: ${model}Patch) -> $model needs { sql.Db } fails { borm.Error } {\n")
+                    out.push("    let statement = data.statement([bf_mutations.Predicate.cmp(.Eq, ${blood_string(key.name)}, ${bind_of(key, "key")})])\n")
+                    out.push("${extra}    statement.returning = .Only([$returning])\n    borm.update_one<$model>(move statement)?\n}\n\n")
+                }
+            }
+        }
+        if keys.len() == 1 && table.primary_key.len() == 1 {
+            let key = keys[0]
+            out.push("pub fn $cols.find(t: $cols, key: ${key.logical.blood}) -> $model needs { sql.Db } fails { borm.Error } {\n")
+            out.push("    t.select().filter(t.${blood_ident(key.name)}.eq(key)).one()?\n}\n\n")
+        }
+    }
+    "${out.trim()}\n"
+}

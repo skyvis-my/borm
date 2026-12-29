@@ -1,7 +1,9 @@
 # bf_mutations
 
-Typed mutation builder for docs/development/PLAN.md scope 4: insert, update, patch, delete, conflict handling,
-returning and bulk writes. Standalone Blood `0.0.25` package, no dependencies, no driver, no
+Start with [generated inserts and patches](../../typed-queries/borm/README.md#write-a-generated-row) for application code. Use this lower-level builder for dynamic columns, bulk operations or custom conflicts. It checks column names and values against supplied metadata at build time.
+
+The builder supports insert, update, patch, delete, conflict handling,
+returning and bulk writes. Standalone Blood `0.0.26` package, no dependencies, no driver, no
 runtime service.
 
 ```sh

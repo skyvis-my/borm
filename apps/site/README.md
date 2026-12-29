@@ -1,6 +1,6 @@
 # Building the website
 
-Run `make site` from the checkout root with Python 3.9+, Pandoc 3.8+ and Blood 0.0.25 on PATH.
+Run `make site` from the checkout root with Python 3.9+, Pandoc 3.8+ and Blood 0.0.26 on PATH.
 Serve `build/site/` over HTTP. Open the root for the homepage, `guides.html` for the [guides](templates/guide.txt),
 or `overview.html` for the animated overview and benchmarks.
 The older `docs/` URLs redirect to the corresponding guide.

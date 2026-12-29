@@ -42,6 +42,42 @@ BLOOD
     grep -q 'type_mismatch' result
     grep -q 'decoder_tests.blood' result
     rm select/decoder_tests.blood
+    cat >borm/key_tests.blood <<'BLOOD'
+namespace borm
+
+@derive(sql.Row)
+priv struct LookupRow { id: i64 }
+
+priv fn wrong_lookup() needs { sql.Db } fails { Error } {
+    let rows = table<LookupRow>("items").primary_key("id")
+    let _ = rows.find("wrong")?
+}
+BLOOD
+    if blood check >result 2>&1; then
+      echo "Integer lookup accepted a text key" >&2
+      exit 1
+    fi
+    grep -q 'type_mismatch' result
+    grep -q 'key_tests.blood' result
+    rm borm/key_tests.blood
+    cat >borm/field_tests.blood <<'BLOOD'
+namespace borm
+
+priv struct Notices {
+    pub published: Column<bool> = column<bool>("published")
+}
+
+priv fn wrong_filter(notices: Notices) -> bf_select.Fragment {
+    notices.published.eq("true")
+}
+BLOOD
+    if blood check >result 2>&1; then
+      echo "Boolean column accepted a text filter" >&2
+      exit 1
+    fi
+    grep -q 'type_mismatch' result
+    grep -q 'field_tests.blood' result
+    rm borm/field_tests.blood
     sed 's/, 42, lookup)/, "wrong", lookup)/' examples/native/main.blood >bad
     mv bad examples/native/main.blood
     if blood check >result 2>&1; then

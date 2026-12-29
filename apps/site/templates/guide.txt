@@ -2,7 +2,7 @@
 Borm is a typed SQL toolkit for Blood. Run Blood code here, then connect your own project to PostgreSQL, MySQL, SQLite or Cloudflare D1.
 ## Work from the checkout
 Clone the Borm repository and run the examples from the checkout.
-Use Blood 0.0.25, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.
+Use Blood 0.0.26, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.
 ~~~Shell
 git clone https://github.com/skyvis-my/borm.git
 cd borm
@@ -10,8 +10,13 @@ blood --version
 clang --version
 command -v initdb pg_ctl psql createdb
 ~~~
+## Look up a product
+Run the native Blood example in memory with SQLite. It inserts a product and reads it through the Product model without generating source files.
+~~~Shell
+bin/borm quickstart
+~~~
 ## Run the catalog
-Run both commands from the checkout root, the folder containing workspace.blood. The first fetches the pinned packages named in package.lock. The second builds the example, starts a temporary PostgreSQL cluster on loopback, applies build/notices.pg.sql, inserts a notice, reads it back and removes the cluster.
+Run both commands from the checkout root, the folder containing workspace.blood. The first fetches the pinned packages named in package.lock. The second builds the example, starts a temporary PostgreSQL cluster on loopback, applies build/products.pg.sql, inserts a product, reads it back and removes the cluster.
 ~~~Shell
 blood pkg fetch
 make catalog
@@ -21,12 +26,12 @@ Look for this row in the output. The identifier and title come back typed, and t
 {"id":42,"title":"Welcome","detail":null}
 ~~~
 ## Try SQLite
-The in-memory example uses the same notices schema and binds a title containing an apostrophe. No database server is required for this command.
+The in-memory example uses the same products schema and binds a title containing an apostrophe. No database server is required for this command.
 ~~~Shell
 make sqlite-native
 ~~~
 ## If setup fails
-When initdb is missing, put the bin directory of the PostgreSQL installation on PATH. The Makefile stops a target when Blood reports another version, so select 0.0.25 and fetch again. Read build/notices.pg.sql, build/notices.sqlite.sql and build/notices.json for the rendered schema.
+When initdb is missing, put the bin directory of the PostgreSQL installation on PATH. The Makefile stops a target when Blood reports another version, so select 0.0.26 and fetch again. Read build/products.pg.sql, build/products.sqlite.sql and build/products.json for the rendered schema.
 Next, create a disposable project with the CLI and Studio guide, then run the full suite from the checkout with make check.
 # cli||CLI and Studio
 Build a throwaway SQLite project from the terminal, apply a migration and read the result back. Every command runs against a temporary database you can delete when you are done.
@@ -86,50 +91,44 @@ Run borm studio with no flags to serve the browser view on 127.0.0.1, open the a
 ## Solve common problems
 If borm is not found, re-export PATH and run the commands from the folder holding borm.json. init refuses a folder that already has a config; pass --force to replace that file and leave the others untouched. status --exit-code ends with code 4 while migrations are pending and 0 once the database matches, so CI can gate on it. studio --query rejects writes with a read-only notice; add --allow-write only when you mean to change data.
 # schema|Write queries|Schema and mutations
-Define a notices table once, render it for two databases, then insert a row and read back the values the database stored.
+Define a products table once, render it for two databases, then insert a row and read back the values the database stored.
 ## Describe a table
-Columns are held in declaration order. Finish a column, then attach the key and the index to the table.
+Columns stay in declaration order. Mark the primary key on its column and add the named index after the list.
 ~~~Blood
-let notices = bf_schema.Table.new("notices")
-notices.add_column(bf_schema.Column.new("id", bf_schema.ColumnType.int()))
-notices.add_column(bf_schema.Column.new("title", bf_schema.ColumnType.text()))
-let detail = bf_schema.Column.new("detail", bf_schema.ColumnType.text())
-detail.nullable = true
-notices.add_column(detail)
-let priority = bf_schema.Column.new("priority", bf_schema.ColumnType.int())
-priority.default_value = .Some(bf_schema.DefaultValue.integer(0))
-notices.add_column(priority)
-let created = bf_schema.Column.new("created_at", bf_schema.ColumnType.timestamp_tz(6))
-created.default_value = .Some(bf_schema.DefaultValue.raw("current_timestamp"))
-notices.add_column(created)
-notices.set_primary_key(bf_schema.PrimaryKey.of(["id"]))
-notices.add_index(bf_schema.Index.new("notices_title", [bf_schema.IndexColumn.of("title")]))
+let s = bf_schema.builder()
+let products = s.table("products", [
+    s.int("id").primary_key(),
+    s.text("title"),
+    s.text("detail").optional(),
+    s.int("priority").default(0),
+    s.timestamp_tz("created_at", 6).default_now()
+]).index("products_title", ["title"])
 ~~~
-Set each column’s nullability and default before adding it to the table. Here detail can be null, priority defaults to zero and the database supplies the creation time.
+Columns are required by default. Here detail can be null, priority defaults to zero and the database supplies the creation time.
 ## Render the creation script
 Add a copy of the table to the schema. Keep the original for building writes below.
 ~~~Blood
 let schema = bf_schema.Db.new()
-schema.add_table(notices.clone())
+schema.add_table(products.clone())
 let script = schema.ddl(.Postgres)?
 let lite = schema.ddl(.Sqlite)?
 ~~~
 PostgreSQL keeps the written types and names the key after the table and its column.
 ~~~SQL
-CREATE TABLE "notices" (
+CREATE TABLE "products" (
   "id" integer NOT NULL,
   "title" text NOT NULL,
   "detail" text,
   "priority" integer NOT NULL DEFAULT 0,
   "created_at" timestamp(6) with time zone NOT NULL DEFAULT current_timestamp,
-  CONSTRAINT "notices_id_pk" PRIMARY KEY ("id")
+  CONSTRAINT "products_id_pk" PRIMARY KEY ("id")
 );
 
-CREATE INDEX "notices_title" ON "notices" ("title");
+CREATE INDEX "products_title" ON "products" ("title");
 ~~~
 SQLite uses an inline integer primary key and stores the timestamp as text.
 ~~~SQL
-CREATE TABLE "notices" (
+CREATE TABLE "products" (
   "id" integer PRIMARY KEY NOT NULL,
   "title" text NOT NULL,
   "detail" text,
@@ -137,9 +136,9 @@ CREATE TABLE "notices" (
   "created_at" text NOT NULL DEFAULT current_timestamp
 );
 
-CREATE INDEX "notices_title" ON "notices" ("title");
+CREATE INDEX "products_title" ON "products" ("title");
 ~~~
-Run make ddl to compare build/notices.pg.sql and build/notices.sqlite.sql. The same command writes a JSON snapshot to build/notices.json.
+Run make ddl to compare build/products.pg.sql and build/products.sqlite.sql. The same command writes a JSON snapshot to build/products.json.
 ## Check before you emit
 problems returns every way a schema would be refused, in declaration order, and each error carries a stable code and a message. validate returns the first refusal, which is what Db.ddl calls before it writes anything.
 ~~~Blood
@@ -159,24 +158,26 @@ dialect.unsupported :: table schemas is not supported on sqlite
 name.duplicate :: duplicate column name 'id'
 ~~~
 ## Write a row
-Convert the validated table once, then build one statement per dialect. Placeholder numbers come from the bind list as it grows, so the text and the values cannot drift apart.
+Generate the shop group from the products schema with "reads": true. Typed writes are included by default. Blood infers the struct type in .{ ... } from the method parameter and checks the field names and values. The configured sql.Db layer binds them and decodes the returned product.
 ~~~Blood
-let table = borm.schema.writable(notices.clone())?
-let insert = bf_mutations.Insert {
-    table: table.clone()
-    cols: ["id", "title"]
-    rows: [[.Int(42), .Text("O'Brien")]]
-    returning: .Only(["id", "title", "detail"])
-}
-let write = insert.build(.Postgres)?
-let binds = borm.sql_driver.params(write)
+let items = borm_codegen.gen.shop.products
+let saved = items.insert(.{
+    id: 42, title: "O'Brien"
+})?
 ~~~
 ~~~SQL
-INSERT INTO "notices" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail"
+INSERT INTO "products" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail", "priority", "created_at"
 ~~~
-The apostrophe in the title stays in the bound value. SQLite uses ?1 and ?2 for the same two parameters. Leaving priority out lets the database apply its default. Binding an explicit null to detail clears the field.
-## React to a conflict
+The apostrophe stays in the bound value. SQLite uses ?1 and ?2. The database supplies priority and created_at. To clear detail, patch the row by its primary key.
 ~~~Blood
+let edited = items.patch(saved.id, .{
+    detail: .Some(.None)
+})?
+~~~
+## React to a conflict
+For a custom conflict policy, use the lower-level builder with validated schema metadata. Keep raw expressions fixed in application code.
+~~~Blood
+let table = borm.schema.writable(products.clone())?
 let upsert = bf_mutations.Insert {
     table: table.clone()
     cols: ["id", "title"]
@@ -192,7 +193,7 @@ let upsert = bf_mutations.Insert {
 let saved = upsert.build(.Postgres)?
 ~~~
 ~~~SQL
-INSERT INTO "notices" ("id", "title") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "title" = excluded."title", "created_at" = current_timestamp RETURNING "id", "title"
+INSERT INTO "products" ("id", "title") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "title" = excluded."title", "created_at" = current_timestamp RETURNING "id", "title"
 ~~~
 ## Change and remove rows
 Update and Delete bind their values the same way and join their filters with AND.
@@ -204,42 +205,155 @@ let patch = bf_mutations.Update { table: table.clone() }
 let updated = patch.build(.Postgres)?
 ~~~
 ~~~SQL
-UPDATE "notices" SET "title" = $1, "detail" = $2 WHERE "id" = $3
+UPDATE "products" SET "title" = $1, "detail" = $2 WHERE "id" = $3
 ~~~
 Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.
 ## Run the example
-Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/catalog/ddl.blood.
+Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/products/ddl.blood.
+# named-columns||Borm and Drizzle
+Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.
+## What you declare
+Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The separate Notices struct gives you typed handles for fields used in filters and ordering. You can read detail without declaring a handle for it.
+Both examples use explicit SQL to create the disposable database. Neither needs a generation step. The highest ID defines “latest” in this example.
+Blood infers the column types from the fields and the result model from the return type of select. For a shorter declaration, omit new and find. Construct Notices {} and call notices.select().find_by(notices.id, 42)? directly. Any filters you add before find_by still apply.
+## Borm in Blood
+Preview of the native table API. The public main branch does not yet include these Borm helpers. This example uses stock Blood, borm and the in-memory bf_sqlite_layer adapter. On a checkout with the feature, run the example with the following command.
+~~~Shell
+blood run product_example.board.main
+~~~
+~~~Blood
+namespace product_example.board
+
+@derive(sql.Row)
+pub struct Notice {
+    pub id: i64
+    pub title: str
+    pub detail: Option<str>
+    pub published: bool
+}
+
+pub struct Notices {
+    pub id: borm.Column<i64> = borm.column("id")
+    pub title: borm.Column<str> = borm.column("title")
+    pub published: borm.Column<bool> = borm.column("published")
+}
+
+pub fn Notices.new() -> Notices { Notices {} }
+
+pub fn Notices.select(_t: Notices) -> borm.Read<Notice> { borm.select_from("notices") }
+
+pub fn Notices.find(t: Notices, id: i64) -> Notice needs { sql.Db } fails { borm.Error } {
+    t.select().find_by(t.id, id)?
+}
+
+pub fn main() fails { borm.Error, sql.Error } {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script(r#"
+        CREATE TABLE notices (
+          id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+          detail TEXT, published INTEGER NOT NULL
+        );
+        INSERT INTO notices VALUES
+          (41, 'First', NULL, true),
+          (42, 'O''Brien', 'note', true),
+          (43, 'Draft', NULL, false);
+        "#)?
+        let notices = Notices.new()
+        let notice = notices.find(42)?
+        assert notice.detail == .Some("note")
+        let latest = notices.select()
+            .filter(notices.published.eq(true))
+            .order_by(notices.id.desc())
+            .limit(20)
+            .all()?
+        assert latest.len() == 2 && latest[0].id == 42 && latest[1].id == 41
+        assert latest[1].detail.is_none()
+        assert notices.select().filter(notices.title.eq("O'Brien")).one()?.id == notice.id
+    }
+}
+~~~
+## Drizzle in TypeScript
+In an empty directory, save the TypeScript below as notices.ts. Run these commands with Bun.
+~~~Shell
+bun add drizzle-orm@0.45.1
+bun notices.ts
+~~~
+~~~TypeScript
+import { Database } from "bun:sqlite";
+import { strict as assert } from "node:assert";
+import { desc, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+const notices = sqliteTable("notices", {
+  id: integer("id").primaryKey(),
+  title: text("title").notNull(),
+  detail: text("detail"),
+  published: integer("published", { mode: "boolean" }).notNull(),
+});
+type Notice = typeof notices.$inferSelect;
+
+const sqlite = new Database(":memory:");
+const db = drizzle(sqlite);
+sqlite.exec(`
+  CREATE TABLE notices (
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+    detail TEXT, published INTEGER NOT NULL
+  );
+  INSERT INTO notices VALUES
+    (41, 'First', NULL, true),
+    (42, 'O''Brien', 'note', true),
+    (43, 'Draft', NULL, false);
+`);
+
+function find(id: number): Notice {
+  const row = db.select().from(notices).where(eq(notices.id, id)).get();
+  if (!row) throw new Error("Notice not found");
+  return row;
+}
+
+const notice = find(42);
+const latest = db.select().from(notices)
+  .where(eq(notices.published, true))
+  .orderBy(desc(notices.id))
+  .limit(20)
+  .all();
+
+assert.equal(notice.detail, "note");
+assert.deepEqual(latest.map(row => row.id), [42, 41]);
+assert.equal(latest[1].detail, null);
+assert.equal(db.select().from(notices)
+  .where(eq(notices.title, "O'Brien")).get()?.id, notice.id);
+sqlite.close();
+~~~
+## Lookup and type checks
+Borm find_by requires exactly one row. Drizzle get returns the first match or undefined. The primary key guarantees at most one match, and the TypeScript helper throws if the row is missing.
+Both compilers check comparison values against the declared column type. Blood checks the handle you wrote. It cannot verify that the handle matches the row field or database column. Drizzle derives the handle and result type from the same declaration.
+Both programs finish silently when their assertions pass.
 # select||Select and bind
 Build a typed query with a separate list of bound values. The driver matches the projected column names to the fields in your result type.
 ## Define a row
-The catalog maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.
+The product lookup maps SQL NULL to Option. Mark the corresponding expression nullable when building the projection.
 ~~~Blood
 @derive(sql.Row, std.Json)
-pub struct Notice {
+pub struct Product {
     pub id: i64
     pub title: str
     pub detail: Option<str>
 }
 ~~~
 ## Select by key
-Render the typed projection inside a function with sql.Db available. The adapter converts the bind list to driver parameters and the query expects exactly one notice.
+The Product model supplies the SELECT list and decoder. The configured database supplies the dialect. The lookup requires exactly one row.
 ~~~Blood
-pub fn find(id: i64) -> Notice needs { sql.Db } fails { sql.Error, bf_select.Error, std.Overflow } {
-    let key = bf_select.column<i64>("id")
-    let stmt = bf_select.Select.new(bf_select.row3(
-        key.clone(), bf_select.column<str>("title"), bf_select.column<str>("detail").nulled()
-    )).from_table("notices")
-        .r#where(bf_select.compare(key, .Eq, .I64(id)))
-        .render(.Postgres)?
-    let params = borm.sql_driver.select_params(stmt)?
-    sql.query_one<Notice>(stmt.sql, params.view_of())?
+pub fn find_product(id: i64) -> Product needs { sql.Db } fails { borm.Error } {
+    borm.table<Product>("products").primary_key("id").find(id)?
 }
 ~~~
 ## Emitted SQL and binds
 Position i in the bind list fills placeholder i + 1, and the dialect picks the placeholder spelling along with the clauses it accepts.
 ~~~Text
-Postgres  SELECT "id", "title", "detail" FROM "notices" WHERE "id" = $1
-SQLite    SELECT "id", "title", "detail" FROM "notices" WHERE "id" = ?1
+Postgres  SELECT "id", "title", "detail" FROM "products" WHERE "id" = $1
+SQLite    SELECT "id", "title", "detail" FROM "products" WHERE "id" = ?1
 binds     [Bind.I64(42)]
 ~~~
 Values become parameters through compare, in_values and keyset cursors. Limit and offset are written as literals, so a page size adds no bind. A lone filter is emitted bare, and a second one is combined with AND, parenthesized on both sides.
@@ -257,13 +371,13 @@ Accept the endpoints in either order. least and greatest keep the comparison cor
 ~~~Blood
 let low = bf_expressions.least([bf_expressions.bind(first), bf_expressions.bind(last)])?
 let high = bf_expressions.greatest([bf_expressions.bind(first), bf_expressions.bind(last)])?
-let stmt: bf_expressions.Expr = bf_expressions"SELECT id, title, detail FROM notices WHERE title = :title AND id BETWEEN ${low} AND ${high}"
+let stmt: bf_expressions.Expr = bf_expressions"SELECT id, title, detail FROM products WHERE title = :title AND id BETWEEN ${low} AND ${high}"
 let out = stmt.fill_value("title", title)?.render(.Sqlite)?
 ~~~
 ## Read the emitted SQL
-The catalog example prints this for the arguments 42, 41 and O'Brien ✓:
+The products example prints this for the arguments 42, 41 and O'Brien ✓:
 ~~~SQL
-SELECT id, title, detail FROM notices WHERE title = ?1 AND id BETWEEN MIN(?2, ?3) AND MAX(?4, ?5)
+SELECT id, title, detail FROM products WHERE title = ?1 AND id BETWEEN MIN(?2, ?3) AND MAX(?4, ?5)
 ~~~
 Binds follow placeholder order: the text, then 42, 41, 42, 41. Placeholder reuse is unsupported, so each bound appears twice.
 ## Render for PostgreSQL
@@ -277,9 +391,10 @@ Order users by created_at and then id. Start with an empty cursor and a limit of
 ## Fetch the next page
 If the last row has created_at 7 and id 3, pass those values in sort order. The first row of the next page can still have created_at 7, provided its id is greater than 3.
 ~~~Blood
-let created = bf_select.column<i64>("created_at")
-let id = bf_select.column<i64>("id")
-let page = bf_select.Select.new(bf_select.row2(id, created))
+let q = bf_select.builder()
+let created = q.column<i64>("created_at")
+let id = q.column<i64>("id")
+let page = q.select2(id, created)
     .from_table("users")
     .seek([bf_select.SeekKey.asc(created), bf_select.SeekKey.asc(id)],
           [bf_select.Bind.I64(7), bf_select.Bind.I64(3)], 10)?
@@ -305,7 +420,7 @@ Choose a position for nulls to keep PostgreSQL and SQLite in agreement. Without 
 let key = bf_select.SeekKey.asc(bf_select.column<i64>("score")).nulls(.Last)
 ~~~
 # relations||Eager relations
-Fetch related rows in stages. This plan from the catalog example loads the authors, the two newest posts for each author, and the author of every post in three statements, whatever the row count. Run make eager from the checkout to execute it on PostgreSQL.
+Fetch related rows in stages. This plan from the products example loads the authors, the two newest posts for each author, and the author of every post in three statements, whatever the row count. Run make eager from the checkout to execute it on PostgreSQL.
 ## Build a plan
 Register each table with its columns, then name the edges. Each FieldPair maps a parent column to a child column, so a one-to-many edge and its reverse are declared separately. Start with Plan.new and add parent paths before nested paths.
 ~~~Blood
@@ -383,7 +498,7 @@ Use bf_postgres for prepared queries on a native connection. Plan repeated SQL o
 plan takes the statement text and the number of binds, and turns a mismatch into a client-side PlanError instead of a wasted round trip. The connection owns the prepared cache. Reuse one statement for additional keys and pass one value for each positional placeholder.
 ~~~Blood
 let stmt = bf_postgres.plan(
-    "SELECT title FROM notices WHERE id = $1", 1
+    "SELECT title FROM products WHERE id = $1", 1
 )?
 let result = bf_postgres.query(mut conn, stmt, [pg.Param.text("100")])?
 assert result.rows[0][0] == .Some(std.bytes.of_str("first"))
@@ -392,7 +507,7 @@ assert result.rows[0][0] == .Some(std.bytes.of_str("first"))
 Detect the version once per physical connection from the server’s startup parameters. Rebuild the plans after reconnecting. For a proxy that can switch server versions, choose the oldest known profile or .Portable.
 ~~~Blood
 let profile = bf_pg_versions.detect(conn)
-let table = bf_mutations.Table { name: "notices" }
+let table = bf_mutations.Table { name: "products" }
 let plan = bf_pg_versions.plans(profile, table, "id", "title")?
 let change = bf_postgres.plan(plan.change, 2)?
 let updated = bf_postgres.query(mut conn, change, [
@@ -417,7 +532,7 @@ Run make pg-matrix from the checkout. The probe pins an expected major to the ru
 # sqlite||SQLite
 Use the in-process bsqlite engine for a local database. Keep the connection alive until all queries finish and close it on every exit.
 ## Open a database
-This example uses an in-memory database and requires Blood 0.0.25 and the bf_sqlite package. Place the close in defer so failed queries also release the connection. The database disappears when the connection closes, but returned rows own their values.
+This example uses an in-memory database and requires Blood 0.0.26 and the bf_sqlite package. Place the close in defer so failed queries also release the connection. The database disappears when the connection closes, but returned rows own their values.
 ~~~Blood
 provide { std.sys.MemFs } {
     let db = bf_sqlite.Conn.open_memory()?
@@ -447,14 +562,14 @@ Statement.param appends the placeholder for the value it also binds, so the text
 ~~~Blood
 let batch = bf_d1.Batch.new()
 let seed = bf_d1.Statement.meta(
-    "INSERT INTO notices (id, title, detail) VALUES (?1, ?2, ?3)"
+    "INSERT INTO products (id, title, detail) VALUES (?1, ?2, ?3)"
 )
 seed.bind_i64(42)
 seed.bind_text("O'Brien")
 seed.bind_null()
 batch.add(move seed)
 let read = bf_d1.Statement.new(
-    "SELECT title, detail FROM notices WHERE id = ?1"
+    "SELECT title, detail FROM products WHERE id = ?1"
 )
 read.bind_i64(42)
 batch.add(move read)
@@ -487,8 +602,8 @@ import { BfD1, execute } from "./bf_d1.mjs"
 import wasm from "./bf_d1.wasm"
 const bf = await BfD1.load(wasm)
 
-export async function readNotice(env, id) {
-  const req = bf.sqlRequest("SELECT title FROM notices WHERE id = ?1", id)
+export async function readProduct(env, id) {
+  const req = bf.sqlRequest("SELECT title FROM products WHERE id = ?1", id)
   if (req.error) throw new Error(req.error)
   const out = await execute(env.DB, req.bytes)
   if (out.error) throw new Error(out.error)
@@ -504,7 +619,7 @@ The recorded local p95 was 16.681 ms for a 55,727 byte module. No remote D1 serv
 The PostgreSQL workload named d1_batch is a five-statement pipeline on the native driver, not a D1 run. Read the two results separately.
 # codecs||Value codecs
 Use bf_codecs when you need exact decimal text, strongly typed IDs, UUIDs, timestamps, JSON, arrays or byte payloads.
-Add Dep { name: "bf_codecs" } to the package that reads rows. Blood 0.0.25 provides the decimal library, the pg driver is a test dependency only, and generated queries keep their own row representation.
+Add Dep { name: "bf_codecs" } to the package that reads rows. Blood 0.0.26 provides the decimal library, the pg driver is a test dependency only, and generated queries keep their own row representation.
 ## Decode by position
 Supply the type OID and the wire format the server reported for each column. Positions start at zero. Cell.of_text takes a string, Cell.text and Cell.binary take payload bytes and Cell.nil carries none, in either format.
 ~~~Blood
@@ -573,7 +688,7 @@ The callback receives a linear handle. Run every statement through its scope so 
 ~~~Blood
 let changed = bf_transactions.transaction(|mut tx| {
     let q = bf_transactions.Sql.literal(
-        "UPDATE notices SET title = "
+        "UPDATE products SET title = "
     )
     let _ = q.bind("O'Brien")?
     q.push(" WHERE id = ")
@@ -588,7 +703,7 @@ Use transaction_with when the engine defaults are wrong. Options are validated b
 let snapshot = bf_transactions.BeginOptions.serializable_deferrable()
 let total = bf_transactions.transaction_with(snapshot, |mut tx| {
     let q = bf_transactions.Sql.literal(
-        "SELECT count(*) FROM notices"
+        "SELECT count(*) FROM products"
     )
     bf_transactions.Scope.scalar<i64>(tx.scope(), move q)?
 })?
@@ -600,12 +715,12 @@ Catch the failure to carry on. Names are generated and quoted, never caller text
 ~~~Blood
 let kept = bf_transactions.transaction(|mut tx| {
     let draft = bf_transactions.Sql.literal(
-        "INSERT INTO notices(id, title) VALUES(42, 'Draft')"
+        "INSERT INTO products(id, title) VALUES(42, 'Draft')"
     )
     bf_transactions.Scope.run(tx.scope(), move draft)?
     let retried = tx.savepoint(|mut sp| {
         let dup = bf_transactions.Sql.literal(
-            "INSERT INTO notices(id, title) VALUES(42, 'dup')"
+            "INSERT INTO products(id, title) VALUES(42, 'dup')"
         )
         bf_transactions.Scope.run(sp.scope(), move dup)?
         0

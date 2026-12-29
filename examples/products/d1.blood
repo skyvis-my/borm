@@ -1,0 +1,37 @@
+namespace product_example.d1
+
+pub fn main() fails { std.sys.IoError, NotFound, borm.Error } {
+    provide { std.sys.Host, bf_d1kit.HttpTransport.Curl } {
+        let config = bf_d1kit.D1Config {
+            account_id: std.os.env("D1_ACCOUNT_ID")?,
+            database_id: std.os.env("D1_DATABASE_ID")?,
+            api_token: std.os.env("D1_API_TOKEN")?
+        }
+        provide { bf_d1kit.Database.Remote(config), bf_d1kit.QueryDb } {
+            let product = product_example.find_product(42)?
+            std.sys.Stdio.write_out(std.json.encode(product))?
+        }
+    }
+}
+
+test "the shared product lookup executes through D1 REST" {
+    provide { std.sys.Host, bf_d1kit.HttpTransport.FakeD1 } {
+        let schema = bf_schema.Db.new()
+        schema.add_table(product_example.ddl.products())
+        for statement in bf_d1kit.split_statements(schema.ddl(.Sqlite)?) {
+            bf_d1kit.FakeD1Control.run(bf_d1kit.stmt(statement))?
+        }
+        bf_d1kit.FakeD1Control.run(bf_d1kit.stmt(
+            "INSERT INTO products (id, title) VALUES (?1, ?2)",
+            [.Int(42), bf_sqlite.Value.text("O'Brien's desk lamp")]
+        ))?
+        let config = bf_d1kit.D1Config { account_id: "account", database_id: "database", api_token: "local-test-token" }
+        provide { bf_d1kit.Database.Remote(config), bf_d1kit.QueryDb } {
+            let product = product_example.find_product(42)?
+            assert product.id == 42
+            assert product.title == "O'Brien's desk lamp"
+            assert product.detail.is_none()
+        }
+        assert bf_d1kit.FakeD1Control.requests().len() == 1
+    }
+}

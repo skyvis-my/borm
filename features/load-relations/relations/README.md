@@ -1,7 +1,7 @@
 # Eager relations
 
-Run `make eager` for a [native PostgreSQL example](../../../examples/catalog/relations/relations.blood)
-and a [SQLite query check](../../../examples/catalog/relations/ranked.blood). The example
+Run `make eager` for a [native PostgreSQL example](../../../examples/products/relations/relations.blood)
+and a [SQLite query check](../../../examples/products/relations/ranked.blood). The example
 selects authors, the two newest posts for each author and the author of
 each post. The three stages share the caller's SQL service.
 

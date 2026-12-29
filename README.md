@@ -2,7 +2,7 @@
 
 [Guides](docs/README.md) · [Compatibility](docs/development/compatibility.md) · [Interactive benchmarks](https://skyvis-my.github.io/borm/overview.html#benchmarks) · [Online documentation](https://skyvis-my.github.io/borm/guides.html)
 
-Borm is an experimental database toolkit for **Blood 0.0.25**. Build
+Borm is an experimental database toolkit for **Blood 0.0.26**. Build
 typed queries for PostgreSQL, [MySQL 8](drivers/mysql/native/README.md), SQLite and Cloudflare D1, generate binders
 and decoders, and review migrations before applying them.
 
@@ -10,11 +10,45 @@ Blood cryptography and TLS are pre-alpha. Use synthetic data and disposable data
 
 ## Run a typed query
 
-Install Blood 0.0.25 and Clang 16 or later. With Python 3 and Make, run
-`bin/borm quickstart` from the checkout root. It fetches dependencies,
-generates the SQLite example in a temporary directory, checks the generated
-files against the checkout and runs a bound lookup in an in-memory database.
-Expect user 42. No database server is required.
+Declare a Blood model and [query it directly](features/typed-queries/borm/README.md#read-a-blood-model).
+The model supplies the SELECT list and decoder. No generator is required.
+
+```blood
+@derive(sql.Row)
+pub struct Product {
+    pub id: i64
+    pub title: str
+    pub detail: Option<str>
+}
+
+pub fn find_product(id: i64) -> Product needs { sql.Db } fails { borm.Error } {
+    borm.table<Product>("products").primary_key("id").find(id)?
+}
+```
+
+For [named columns](features/typed-queries/borm/README.md#use-named-columns),
+declare the handles you query alongside the model. The
+[notice example](examples/products/notices/table.blood) runs without code generation.
+
+```blood
+let notices = Notices.new()
+let notice = notices.find(42)?
+let latest = notices.select().filter(notices.published.eq(true))
+    .order_by(notices.id.desc()).limit(20).all()?
+```
+
+Run `bin/borm quickstart` with Blood 0.0.26, Clang 16 or later, Python 3 and Make.
+It fetches dependencies and runs the [native example](examples/products/quickstart/main.blood)
+in memory on SQLite. Expect product 42. Use `bin/borm quickstart --generated`
+to check the optional [generated workflow](examples/generated/reads.blood).
+For [generated writes](features/typed-queries/borm/README.md#write-a-generated-row),
+Blood infers the input type from each method.
+
+```blood
+let products = borm_codegen.gen.shop.products
+let saved = products.insert(.{ id: 42, title: "O'Brien" })?
+let edited = products.patch(saved.id, .{ title: .Some("Updated") })?
+```
 
 For a rendering-only example, try the
 [public API](examples/facade/main.blood) without a database.
@@ -36,16 +70,15 @@ For a real database round trip, put PostgreSQL's `initdb`, `psql`, `createdb`,
 make catalog
 ```
 
-This builds [the native example](examples/catalog/main.blood), creates a fresh
-loopback PostgreSQL cluster with a random password, applies DDL from the [Blood schema](examples/catalog/ddl.blood), inserts a row with the [mutation builder](features/write-records/mutations/README.md), reads it back with the [SELECT builder](features/typed-queries/select/README.md) through the Blood SQL pool and removes the cluster.
-It also runs a [parameterized range lookup](examples/catalog/expressions.blood)
+This builds [the native example](examples/products/main.blood), creates a fresh
+loopback PostgreSQL cluster with a random password, applies DDL from the [Blood schema](examples/products/ddl.blood), inserts a row with the [product insert](examples/products/main.blood), reads it back with the [model lookup](features/typed-queries/borm/README.md#read-a-blood-model) through the Blood SQL pool and removes the cluster.
+It also runs a [parameterized range lookup](examples/products/expressions.blood)
 with [typed expressions](features/typed-queries/expressions/README.md).
 Expect `{"id":42,"title":"Welcome","detail":null}` from `make catalog`.
 
-The catalog passes a typed statement to `read_notice`, which requires
-`(i64, str, Option<str>)`. Removing `.nulled()` from the detail projection
-makes that call fail to compile. The derived `Notice` decoder still relies on
-the database round trip to verify field names. For dynamic projections, use
+The shared `find_product` lookup uses the `sql.Db` chosen at setup. Borm
+renders for that database, binds the ID and decodes a `Product`. The
+projection declares the nullable detail as `Option<str>`. For dynamic projections, use
 [`matches` to check width and nullability](features/typed-queries/select/statements/select_tests.blood).
 
 Run `make compound` to check the rendered range lookup and UNION ALL SQL

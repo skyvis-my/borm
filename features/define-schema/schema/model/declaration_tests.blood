@@ -1,0 +1,29 @@
+namespace bf_schema
+
+test "fluent declarations preserve column options and ordered composite keys and indexes" {
+    let code = Column.defaulted("code", ColumnType.varchar(8), DefaultValue.string("x"))
+    let s = builder()
+    let actual = s.table("events", [
+        s.int("tenant").primary_key(),
+        s.text("detail").optional(),
+        s.column(code).primary_key(),
+        s.int("priority").optional().default(-2),
+        s.timestamp_tz("created_at", 3).default_now()
+    ]).index("by_code", ["code", "tenant"]).index("by_time", ["created_at"])
+
+    let expected = Table.new("events")
+    expected.add_column(Column.new("tenant", ColumnType.int()))
+    expected.add_column(Column.optional("detail", ColumnType.text()))
+    expected.add_column(code)
+    let priority = Column.defaulted("priority", ColumnType.int(), DefaultValue.integer(-2))
+    priority.nullable = true
+    expected.add_column(priority)
+    expected.add_column(Column.defaulted("created_at", ColumnType.timestamp_tz(3),
+        DefaultValue.raw("current_timestamp")))
+    expected.set_primary_key(PrimaryKey.of(["tenant", "code"]))
+    expected.add_index(Index.new("by_code", [IndexColumn.of("code"), IndexColumn.of("tenant")]))
+    expected.add_index(Index.new("by_time", [IndexColumn.of("created_at")]))
+    std.test.assert_msg(actual == expected, "declaration must produce the same table model")
+    let unkeyed = s.table("notes", [s.text("body")])
+    std.test.assert_msg(unkeyed.primary_key.is_none(), "no implicit key")
+}

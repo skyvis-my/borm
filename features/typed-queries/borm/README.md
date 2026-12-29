@@ -26,6 +26,125 @@ relation loads. The application supplies the database layer.
 for itself. Applications using the typed query helpers declare `borm` with
 `.Clock` and add the database layer they install at setup.
 
+## Read a Blood model
+
+Use `@derive(sql.Row)` on the [result struct](../../../examples/products/main.blood).
+The table reads the names from `T.columns()` and selects those columns in order.
+The decoder handles nullable fields. This path needs only `borm`, `sql` and your
+database layer. It uses no generated sources or JSON schema.
+
+```blood
+let products = borm.table<Product>("products").primary_key("id")
+let product = products.find(42)?
+let title = borm.column<str>("title")
+let latest = products.select().filter(title.eq("Welcome"))
+    .order_by(products.key.desc()).limit(20).all()?
+```
+
+Use these calls in a function with `needs { sql.Db } fails { borm.Error }`.
+`primary_key` declares an `i64` key. For a text key use
+`.typed_key(borm.column<str>("slug"))`. The key must appear in the model.
+`find` checks its name before execution and requires exactly one row.
+For optional results use `products.select().filter(products.key.eq(id)).optional()?`.
+For a composite key, chain filters for every component.
+
+Blood checks values against the declared handle type. The caller supplies the
+column name and type because `sql.Row` exposes names and decoding only.
+Borm does not inspect the database to verify types or uniqueness. A key lookup
+does not apply tenant filters automatically. Use [scopes](scope/README.md) for
+request-specific visibility rules.
+
+## Use named columns
+
+Declare a small table struct alongside the result model. Give each column you
+want to filter or sort a typed handle. The [notice table](../../../examples/products/notices/table.blood)
+declares handles for `id`, `title` and `published`. Its nullable `detail` field
+only needs to appear on the row model because it is only read.
+
+```blood
+let notices = Notices.new()
+let notice = notices.find(42)?
+let latest = notices.select()
+    .filter(notices.published.eq(true))
+    .order_by(notices.id.desc())
+    .limit(20)
+    .all()?
+```
+
+Blood infers each `borm.column("name")` type from its field and the model in
+`borm.select_from("notices")` from the return type. No stored table is needed.
+For a minimal declaration, use `Notices {}` and call `find_by` directly.
+
+```blood
+pub struct Notices {
+    pub id: borm.Column<i64> = borm.column("id")
+    pub published: borm.Column<bool> = borm.column("published")
+}
+
+pub fn Notices.select(_t: Notices) -> borm.Read<Notice> { borm.select_from("notices") }
+```
+
+```blood
+let notices = Notices {}
+let published = notices.select().filter(notices.published.eq(true))
+let notice = published.find_by(notices.id, 42)?
+```
+
+The [full example](../../../examples/products/notices/table.blood) adds the
+`new()` and `find(id)` conveniences. Existing filters stay in effect during lookup.
+`find_by` checks the column against the model before querying and requires
+exactly one match. Blood checks the argument against the handle type. For
+example, `notices.published.eq("true")` fails to compile. Keep handle types
+aligned with the model when changing the schema.
+
+Run `blood run product_example.board.main` for the [SQLite example](../../../examples/products/notices/main.blood).
+
+## Write a generated row
+
+Generate a table with [the board configuration](../../generate-queries/codegen/fixtures/codegen.json).
+In a function with `needs { sql.Db } fails { borm.Error }`, use its insert and patch types.
+
+```blood
+let notices = borm_codegen.gen.board.notices
+let saved = notices.insert(.{
+    id: 42, title: "O'Brien", published: true
+})?
+let edited = notices.patch(saved.id, .{
+    detail: .Some(.Some("First edition"))
+})?
+```
+
+Blood infers the input struct from the method parameter. The dot in `.{ ... }` is required.
+Each call issues one statement with bound values and requires one returned row.
+The patch uses the declared primary key. Use [scopes](scope/README.md) for
+additional authorization filters. A key alone does not enforce tenant isolation.
+Omit a field to keep its default on insert or leave it unchanged on patch.
+For nullable fields, `.Some(.None)` explicitly writes SQL NULL.
+The compiler checks the generated input type. Regenerate when the schema changes.
+See the [executable example](../../../examples/generated/reads.blood).
+
+## Read a generated table
+
+Enable [generated reads](../../generate-queries/codegen/tool/README.md#typed-table-reads)
+and use the table constant in a function with `needs { sql.Db } fails { borm.Error }`.
+
+```blood
+let notices = borm_codegen.gen.board.notices
+let notice = notices.find(42)?
+let latest = notices.select()
+    .filter(notices.published.eq(true))
+    .order_by(notices.id.desc())
+    .limit(20)
+    .all()?
+```
+
+`find` requires exactly one row. For a missing row that should return `.None`,
+use `notices.select().filter(notices.id.eq(id)).optional()?`. Both `one()` and
+`optional()` reject multiple rows. Only an explicit `limit` truncates results.
+Repeated filters combine with AND. Inspect `read.query.render(.Postgres)?`
+for the SQL and ordered binds before execution. The [running example](../../../examples/generated/reads.blood)
+uses the same reads with PostgreSQL and SQLite.
+
 ## Execute a typed query
 
 Build a `bf_select.Select<Row>` in application code and pass it to
@@ -34,15 +153,19 @@ dialect from the active `sql.Db`, renders the query, converts bound values and
 decodes into the requested `sql.Row` type. The type parameters are the decoded
 record and the builder's projection shape.
 
-The [catalog lookup](../../../examples/catalog/main.blood) runs under
+The [product lookup](../../../examples/products/main.blood) runs under
 `sql.pg.Pooled` in the PostgreSQL example and under `bf_sqlite_layer.Memory`
-in the [SQLite test](../../../examples/catalog/sqlite_tests.blood). Both call
-`catalog.find(42)`. MySQL rendering uses the same dispatch when a
+in the [SQLite test](../../../examples/products/sqlite_tests.blood). Both call
+`product_example.find_product(42)`. MySQL rendering uses the same dispatch when a
 MySQL `sql.Db` layer is supplied.
 
-D1 uses SQLite SQL syntax. Its Worker transport executes asynchronously via
-JavaScript, so the synchronous `sql.Db` helpers currently cover the native
-layers. See the [D1 Worker contract](../../../drivers/d1/README.md).
+Native applications can install `bf_d1kit.QueryDb` over
+`bf_d1kit.Database.Remote` to run the same product lookup through D1 REST.
+Use `blood run product_example.d1.main` with `D1_ACCOUNT_ID`,
+`D1_DATABASE_ID`, and `D1_API_TOKEN` set and a D1 database that already
+contains product 42 under the [Products schema](../../../examples/products/ddl.blood).
+The adapter accepts one SELECT at a time. The
+[Worker binding](../../../drivers/d1/README.md) uses JavaScript for async execution.
 
 ## `fetch`
 

@@ -1,0 +1,67 @@
+namespace borm
+
+pub struct Table<T> {
+    priv name: str
+}
+
+pub fn table<T: sql.Row>(name: str) -> Table<T> {
+    Table<T> { name: name.clone() }
+}
+
+/// Infer the row model from the enclosing function's return type.
+pub fn select_from<T: sql.Row>(name: str) -> Read<T> {
+    table<T>(name).select()
+}
+
+pub fn Table.select<T: sql.Row>(t: Table<T>) -> Read<T> {
+    project_model(t, T.columns())
+}
+
+priv fn project_model<T>(t: Table<T>, names: Vec<str>) -> Read<T> {
+    let slots: Vec<bf_select.Slot> = []
+    for name in names {
+        slots.push(bf_select.Slot { expr: bf_select.Fragment.ident(name) })
+    }
+    Read<T> { query: bf_select.Select.dynamic<T>(move slots).from_table(t.name) }
+}
+
+pub struct Keyed<T, K> {
+    priv source: Table<T>
+    pub key: Column<K>
+}
+
+pub fn Table.primary_key<T>(move t: Table<T>, name: str) -> Keyed<T, i64> {
+    Keyed<T, i64> { source: t, key: column<i64>(name) }
+}
+
+pub fn Table.typed_key<T, K: FilterValue>(move t: Table<T>, key: Column<K>) -> Keyed<T, K> {
+    Keyed<T, K> { source: t, key: key.clone() }
+}
+
+pub fn Keyed.select<T: sql.Row, K>(t: Keyed<T, K>) -> Read<T> {
+    t.source.select()
+}
+
+pub fn Keyed.find<T: sql.Row, K: FilterValue>(t: Keyed<T, K>, key: K) -> T
+    needs { sql.Db } fails { Error } {
+    t.source.find_by(t.key, key)?
+}
+
+/// Require exactly one match using the handle declared on a native table.
+pub fn Table.find_by<T: sql.Row, K: FilterValue>(t: Table<T>, field: Column<K>, value: K) -> T
+    needs { sql.Db } fails { Error } {
+    let names: Vec<str> = T.columns()
+    check_field(names, field.name)?
+    project_model(t, names).filter(field.eq(value)).one()?
+}
+
+priv fn check_field(names: Vec<str>, name: str) fails { Error } {
+    if !names.contains(name) { fail Error.BadColumn { column: name.clone() } }
+}
+
+/// Keep the read's filters and require exactly one matching row.
+pub fn Read.find_by<T: sql.Row, K: FilterValue>(move r: Read<T>, field: Column<K>, value: K) -> T
+    needs { sql.Db } fails { Error } {
+    check_field(T.columns(), field.name)?
+    r.filter(field.eq(value)).one()?
+}

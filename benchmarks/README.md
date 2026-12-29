@@ -12,7 +12,7 @@ three prepared reads with a different dataset and protocol.
 
 ## Run from the workspace root
 
-Use Blood 0.0.25. Install the PostgreSQL binaries for
+Use Blood 0.0.26. Install the PostgreSQL binaries for
 17, 18 and 19, setting PG17_BIN, PG18_BIN and PG19_BIN as needed.
 
 ```sh

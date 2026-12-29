@@ -1,6 +1,6 @@
 # ORM predicate regressions
 
-Run `blood test catalog.local` from the checkout root. The [tests](orm_tests.blood)
+Run `blood test product_example.local` from the checkout root. The [tests](orm_tests.blood)
 render Borm predicates, bind their parameters through the SQLite adapter and
 compare ordered row IDs in a fresh in-memory database.
 

@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SCHEMA_VERSION = 2
-REQUIRED_TOOLCHAIN = "blood 0.0.25"
+REQUIRED_TOOLCHAIN = "blood 0.0.26"
 ROOT = Path(__file__).resolve().parents[2]
 
 DIALECTS = ("postgres", "sqlite", "d1", "mysql")
@@ -149,8 +149,8 @@ MATRIX: dict[str, dict[str, Cell]] = {
         "mysql": live("ordered_binds", "MySQL positional parameters", ("mysql-native",)),
     },
     "ddl_render": {
-        "postgres": live("ddl_render", "PostgreSQL notices DDL", ("ddl",)),
-        "sqlite": live("ddl_render", "SQLite notices DDL", ("ddl",)),
+        "postgres": live("ddl_render", "PostgreSQL products DDL", ("ddl",)),
+        "sqlite": live("ddl_render", "SQLite products DDL", ("ddl",)),
         "d1": live("ddl_render", "D1 CLI migration DDL", ("cert-d1",)),
         "mysql": live("ddl_render", "MySQL migration DDL", ("mysql-migrations",)),
     },

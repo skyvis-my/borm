@@ -1,17 +1,17 @@
 # Native SQLite
 
 Borm uses the pure Blood `bsqlite` engine for in-process queries. The workspace
-pins Blood 0.0.25. Run `make toolchain` to prepare the
+pins Blood 0.0.26. Run `make toolchain` to prepare the
 [patched engine](../engine/README.md) on a fresh checkout. Then run `blood test -k bf_sqlite` for the
 package tests without a database server. Run `make native` for the full suite,
-including the [catalog integration test](../../../examples/catalog/sqlite_tests.blood).
-Run `make sqlite-native` to build and execute the [example](../../../examples/catalog/local.blood).
+including the [catalog integration test](../../../examples/products/sqlite_tests.blood).
+Run `make sqlite-native` to build and execute the [example](../../../examples/products/local.blood).
 
 The [parameter adapter](../adapter/params.blood) converts ordered `sql.Val`
 values for native SQLite. It rejects driver extensions with `sql.Error.Usage`.
 For a local Worker binding, see the [D1 harness](../../d1/js/HARNESS.md).
 
-Use [`catalog.expressions.bounded`](../../../examples/catalog/expressions.blood) for a
+Use [`product_example.expressions.bounded`](../../../examples/products/expressions.blood) for a
 range lookup on this engine. It orders the endpoints in Blood and binds three
 values. The upstream SQLite example using `BETWEEN MIN(?2, ?3) AND MAX(?4, ?5)`
 returns `Unsupported` on this build of `bsqlite`.

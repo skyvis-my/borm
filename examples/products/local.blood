@@ -1,36 +1,33 @@
-namespace catalog.local
+namespace product_example.local
 
-priv fn example() -> catalog.Notice fails { sql.Error, bf_sqlite.Error, bf_mutations.BuildError, bf_expressions.Error, bf_schema.Error, bf_select.Error, std.Overflow } {
+priv fn example() -> product_example.Product fails { sql.Error, bf_sqlite.Error, bf_mutations.BuildError, bf_expressions.Error, bf_schema.Error, bf_select.Error, std.Overflow } {
     provide { std.sys.MemFs } {
         let db = bf_sqlite.Conn.open_memory()?
         defer bf_sqlite.Conn.close(move db)
         let schema = bf_schema.Db.new()
-        schema.add_table(catalog.ddl.notices())
+        schema.add_table(product_example.ddl.products())
         let ddl = schema.ddl(.Sqlite)?
         db.script(ddl)?
-        let insert = bf_mutations.Insert {
-            table: borm.schema.writable(catalog.ddl.notices())?
-            cols: ["id", "title"]
-            rows: [[.Int(42), .Text("O'Brien ✓")]]
-        }
+        let insert = product_example.new_product(42, "O'Brien ✓")?
         let write = insert.build(.Sqlite)?
         let binds = borm.sql_driver.params(write)
         db.run(write.sql, borm.sqlite.params(binds.view_of())?)?
-        let key = bf_select.column<i64>("id")
-        let read = bf_select.Select.new(bf_select.row1(bf_select.column<str>("title")))
-            .from_table("notices")
-            .r#where(bf_select.compare(key, .Eq, .I64(42)))
+        let q = bf_select.builder()
+        let key = q.column<i64>("id")
+        let read = q.select1(q.column<str>("title"))
+            .from_table("products")
+            .r#where(q.compare(key, .Eq, .I64(42)))
             .render(.Sqlite)?
         let args = borm.sql_driver.select_params(read)?
         let title = db.scalar(read.sql, borm.sqlite.params(args.view_of())?)?
         assert title == .Some(bf_sqlite.Value.text("O'Brien ✓"))
-        let query = catalog.expressions.bounded(42, 41, "O'Brien ✓", .Sqlite)?
-        let outside = catalog.expressions.bounded(43, 44, "O'Brien ✓", .Sqlite)?
+        let query = product_example.expressions.bounded(42, 41, "O'Brien ✓", .Sqlite)?
+        let outside = product_example.expressions.bounded(43, 44, "O'Brien ✓", .Sqlite)?
         let empty = db.all(outside.sql, borm.sqlite.params(outside.binds.view_of())?)?
         assert empty.is_empty()
         let rows = db.all(query.sql, borm.sqlite.params(query.binds.view_of())?)?
         let row = rows.one()?
-        catalog.Notice { id: row.int(0)?, title: row.text(1)?, detail: row.opt_text(2)? }
+        product_example.Product { id: row.int(0)?, title: row.text(1)?, detail: row.opt_text(2)? }
     }
 }
 

@@ -7,7 +7,7 @@ layout:
 	tools/maintenance/check-layout
 
 native: ddl
-	BORM_D1_GENERATED=build/notices.sqlite.sql tools/database/with-postgres --tcp tools/verify/postgres native
+	BORM_D1_GENERATED=build/products.sqlite.sql tools/database/with-postgres --tcp tools/verify/postgres native
 	blood check
 	blood lint
 	mkdir -p build
@@ -16,8 +16,8 @@ native: ddl
 
 toolchain:
 	@version=$$(blood --version) && case "$$version" in \
-		"blood 0.0.25"|"blood 0.0.25 "*) ;; \
-		*) echo "Borm requires Blood 0.0.25. Found $$version" >&2; exit 1 ;; \
+		"blood 0.0.26"|"blood 0.0.26 "*) ;; \
+		*) echo "Borm requires Blood 0.0.26. Found $$version" >&2; exit 1 ;; \
 	esac
 	@drivers/sqlite/engine/prepare
 
@@ -47,7 +47,7 @@ catalog-tools:
 
 catalog: catalog-tools toolchain ddl checks-build
 	mkdir -p build
-	blood build catalog.main -o build/catalog
+	blood build product_example.main -o build/catalog
 	tools/database/with-postgres --tcp tools/verify/postgres catalog $(CATALOG_FLAGS)
 
 bulk-plan: catalog-tools toolchain
@@ -58,25 +58,25 @@ bulk-plan: catalog-tools toolchain
 .PHONY: pg-matrix
 pg-matrix: cli-build acceptance-build checks-build toolchain generated-build ddl eager-build host-build
 	mkdir -p build
-	blood build catalog.main -o build/catalog
+	blood build product_example.main -o build/catalog
 	blood build version_probe.main -o build/version-probe
 	tools/database/pg-matrix
 
 .PHONY: compound
 compound: toolchain ddl checks-build
-	blood build catalog.expressions.main -o build/expressions
+	blood build product_example.expressions.main -o build/expressions
 	./build/expressions | ./build/flow-checks expressions
 	mkdir -p build
-	blood build catalog.compound.main -o build/compound
+	blood build product_example.compound.main -o build/compound
 	./build/compound | ./build/flow-checks compound
 
 .PHONY: ddl
 ddl: toolchain
 	mkdir -p build
-	blood build catalog.ddl.main -o build/ddl
-	BORM_FORMAT=postgres ./build/ddl >build/notices.pg.sql
-	BORM_FORMAT=sqlite ./build/ddl >build/notices.sqlite.sql
-	BORM_FORMAT=json ./build/ddl >build/notices.json
+	blood build product_example.ddl.main -o build/ddl
+	BORM_FORMAT=postgres ./build/ddl >build/products.pg.sql
+	BORM_FORMAT=sqlite ./build/ddl >build/products.sqlite.sql
+	BORM_FORMAT=json ./build/ddl >build/products.json
 
 .PHONY: introspection
 introspection: toolchain
@@ -84,15 +84,15 @@ introspection: toolchain
 
 .PHONY: d1-admin
 d1-admin: ddl
-	BORM_D1_GENERATED=build/notices.sqlite.sql blood test -k bf_d1kit
+	BORM_D1_GENERATED=build/products.sqlite.sql blood test -k bf_d1kit
 
 .PHONY: eager-build eager
 eager-build: toolchain
 	mkdir -p build
-	blood build catalog.relations.main -o build/relations
+	blood build product_example.relations.main -o build/relations
 
 eager: eager-build checks-build
-	blood build catalog.ranked.main -o build/ranked
+	blood build product_example.ranked.main -o build/ranked
 	./build/ranked | ./build/flow-checks ranked
 	tools/database/with-postgres --tcp tools/verify/postgres relations
 
@@ -115,7 +115,7 @@ d1-worker: d1-wasm
 .PHONY: sqlite-native
 sqlite-native: toolchain
 	mkdir -p build
-	blood build catalog.local.main -o build/sqlite-catalog
+	blood build product_example.local.main -o build/sqlite-catalog
 	./build/sqlite-catalog
 
 .PHONY: schema-diff
@@ -167,7 +167,8 @@ codegen: generated-check
 	features/generate-queries/codegen/negative/negative.sh
 
 .PHONY: generated-check
-generated-check: generated-build generator-build
+generated-check: generated-build generator-build ddl
+	cmp build/products.json features/generate-queries/codegen/fixtures/reads/products.json
 	./build/generator generate --config features/generate-queries/codegen/fixtures/codegen.json --check
 	tools/database/with-postgres --tcp ./build/generated-probe
 
@@ -312,7 +313,7 @@ chaos-sqlite: toolchain
 pool-sweep: bench-build
 	mkdir -p build/pools
 	blood build mysql_example.load.main --release -o build/mysql-load
-	blood build catalog.load.main --release -o build/sqlite-load
+	blood build product_example.load.main --release -o build/sqlite-load
 	benchmarks/matrix --load
 	tools/database/with-mysql benchmarks/scripts/load-mysql
 	benchmarks/scripts/load-sqlite

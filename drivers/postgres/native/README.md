@@ -1,11 +1,11 @@
 # bf_postgres
 
-Borm’s `bf_postgres` package uses the Blood 0.0.25 `pg` wire driver and `pool`. It covers
+Borm’s `bf_postgres` package uses the Blood 0.0.26 `pg` wire driver and `pool`. It covers
 running statements on a connection the caller owns, pooling, the prepared cache, deadlines,
 cancellation, cursor streaming, `COPY` and pipelining. Query building, migrations and typed decoding
 live in other work areas; this package holds no schema knowledge and does no reflection.
 
-Dependencies come from the released `v0.0.25` tag and are pinned in the [workspace lockfile](../../../package.lock) (`pg`, `pool`, and
+Dependencies come from the released `v0.0.26` tag and are pinned in the [workspace lockfile](../../../package.lock) (`pg`, `pool`, and
 transitively `tls`/`tls.io`). The manifest grants the driver only `.Clock .Fs .Net .Random`, plus the
 `Grant`s `pg` needs for its optional TLS upgrade.
 

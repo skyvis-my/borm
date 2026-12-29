@@ -292,3 +292,19 @@ test "all uses of a numbered key agree or the binder stays scalar or fails" {
         assert !(std.sys.Fs.exists("/build/q/q_collision.blood")?)
     }
 }
+
+test "table reads use the declared scalar key and never part of a composite key" {
+    let diags = Diagnostics {}
+    let input = parsed(r#"[{"name":"pages","columns":["id bigint","slug text","type text null"],"primaryKey":{"columns":["slug"]}},{"name":"links","columns":["id bigint","target bigint"],"primaryKey":{"columns":["id","target"]}},{"name":"logs","columns":["id bigint"]}]"#, "reads.json", mut diags)?
+    let tables = read_tables(input, mut diags)
+    let reads = emit_reads("site", tables, "reads.json", true, mut diags)
+    assert diags.errors == 0
+    assert reads.contains("PagesColumns.find(t: PagesColumns, key: str)")
+    assert reads.contains("t.slug.eq(key)")
+    assert reads.contains("t.type_.nulled().aliased(\"type_\")")
+    assert reads.contains("LinksColumns.select")
+    assert !reads.contains("LinksColumns.find")
+    assert !reads.contains("LinksColumns.patch")
+    assert reads.contains("PagesColumns.patch(t: PagesColumns, key: str")
+    assert !reads.contains("LogsColumns.find")
+}

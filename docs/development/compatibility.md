@@ -1,8 +1,22 @@
 # Compatibility evidence
 
-Borm supports only Blood 0.0.25. The workspace pins this version and
+Borm supports only Blood 0.0.26. The workspace pins this version and
 the Makefile checks the active compiler before building native targets.
 Run `make check` for the library, native examples and database probes.
+
+## Upgrading from Blood 0.0.25
+
+Select Blood 0.0.26, run `make toolchain` to refresh the local SQLite engine,
+then run `blood pkg fetch --frozen` from the checkout root.
+
+Typed streaming callbacks now require `std.Storable` for decoded values in
+PostgreSQL, SQLite, MySQL and D1. PostgreSQL also requires it for the accumulator
+and decoder error, and SQLite for the decoder error. Generic callers must carry
+these bounds when forwarding values to the streaming APIs.
+
+The SQLite adapter reports an unknown column as `sql.Error.Usage`. A query
+that runs successfully but omits a field required by the row decoder still
+returns `sql.Error.Decode`.
 
 ## What the tests establish
 
@@ -50,6 +64,6 @@ and PostgreSQL index spelling. The behavior probes run both variants.
 
 On macOS arm64 with PostgreSQL 14.25, Blood 0.0.25
 resolved six first-party dependencies, checked and linted
-the source, built the native catalog example and returned the expected row
+the source, built the native products example and returned the expected row
 over a local SCRAM-authenticated connection. This exercises `@derive(sql.Row,
 std.Json)`, nullable decoding and the pool. It measures no latency overhead.

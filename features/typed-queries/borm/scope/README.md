@@ -96,7 +96,7 @@ still there, including the bound value, for a caller that hands a `Select` on.
   the column, because skipping a condition would hand back rows the parent read
   excluded. `All` flattens into the list.
 - Nothing here runs a statement. The checks are the rendered text and the bind
-  list; `examples/catalog/relations/relations.blood` (`make eager`) is where a
+  list; `examples/products/relations/relations.blood` (`make eager`) is where a
   scoped plan meets a live database.
 - `renamed` and `to_eager_named` rewrite column paths syntactically. The planner
   and the write builders are what reject a name the table does not declare.

@@ -1,7 +1,15 @@
 # Typed SQL workflows
 
-Run `bin/borm quickstart` with Blood 0.0.25 to fetch dependencies and check a
-generated lookup on an in-memory SQLite database.
+Run `bin/borm quickstart` with Blood 0.0.26 to try a
+[native model lookup](../features/typed-queries/borm/README.md#read-a-blood-model)
+on an in-memory SQLite database. For generated inserts, patches and static SQL,
+run `bin/borm quickstart --generated`.
+
+Start with [typed inserts and patches](../features/typed-queries/borm/README.md#write-a-generated-row).
+The board and shop groups enable table methods with `"reads": true`.
+To refresh the optional shop fixture after editing its schema, run `make ddl`,
+copy `build/products.json` to `features/generate-queries/codegen/fixtures/reads/products.json`,
+then regenerate below. The verification target compares the export with that fixture.
 
 ## Generate and verify
 

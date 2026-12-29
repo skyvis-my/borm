@@ -27,16 +27,23 @@ mkdir -p "$sandbox/features/generate-queries"
 cp -R features/typed-queries/select "$sandbox/features/typed-queries/"
 cp -R features/typed-queries/expressions "$sandbox/features/typed-queries/"
 cp -R features/write-records/mutations "$sandbox/features/write-records/"
+mkdir -p "$sandbox/features/load-relations"
+cp -R features/load-relations/relations "$sandbox/features/load-relations/"
+cp -R features/typed-queries/borm "$sandbox/features/typed-queries/"
+cp -R shared/sql-adapter "$sandbox/shared/"
 cp -R shared/codecs "$sandbox/shared/"
 cp -R features/generate-queries/codegen "$sandbox/features/generate-queries/"
 cat >"$sandbox/workspace.blood" <<'WORKSPACE'
 Workspace {
-    toolchain: "0.0.25",
+    toolchain: "0.0.26",
     members: [
         "features/typed-queries/select",
         "features/typed-queries/expressions",
         "features/write-records/mutations",
         "shared/codecs",
+        "shared/sql-adapter",
+        "features/load-relations/relations",
+        "features/typed-queries/borm",
         "features/generate-queries/codegen",
         "features/generate-queries/codegen/negative"
     ],

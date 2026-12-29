@@ -1,6 +1,6 @@
 # Request scopes and ordered SQL
 
-`bf_integration` is an optional Blood 0.0.25 workspace library. It depends
+`bf_integration` is an optional Blood 0.0.26 workspace library. It depends
 on the native PostgreSQL driver. It does not import Bloodline or require
 a running SkyConnect application.
 

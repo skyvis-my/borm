@@ -1,0 +1,42 @@
+namespace generated_probe
+
+pub fn find(id: i64) -> borm_codegen.gen.board.Notices needs { sql.Db } fails { borm.Error } {
+    borm_codegen.gen.board.notices.find(id)?
+}
+
+priv fn check_reads() needs { sql.Db } fails { borm.Error, sql.Error } {
+    let create = if sql.Db.dialect() is .Postgres { "CREATE TEMP TABLE" } else { "CREATE TABLE" }
+    sql.Db.exec_script("$create notices (id bigint PRIMARY KEY, title text, detail text, published boolean);")?
+    let notices = borm_codegen.gen.board.notices
+    let saved = notices.insert(.{
+        id: 1, title: "O'Brien", published: true
+    })?
+    assert saved.title == "O'Brien" && saved.detail.is_none()
+    let _ = notices.insert(.{
+        id: 2, title: "two", detail: .Some(.Some("extra")), published: true
+    })?
+    let _ = notices.insert(.{
+        id: 3, title: "three", published: false
+    })?
+    let edited = notices.patch(1, .{
+        title: .Some("one")
+    })?
+    assert edited.published && edited.id == 1
+    let row = find(1)?
+    assert row.title == "one" && row.detail.is_none()
+    let rows = notices.select().filter(notices.published.eq(true))
+        .filter(notices.id.ge(1)).order_by(notices.id.desc()).limit(1).all()?
+    assert rows.len() == 1 && rows[0].id == 2
+    assert rows[0].detail == .Some("extra")
+    assert notices.select().filter(notices.title.eq("x' OR true --")).optional()?.is_none()
+    let missing = try find(99)
+    assert missing.is_err()
+    let many = try notices.select().optional()
+    assert many.is_err()
+}
+
+test "generated table reads use the SQLite Db layer" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        check_reads()?
+    }
+}

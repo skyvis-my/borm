@@ -6,9 +6,9 @@ for command options. Run the examples from a configured project.
 ## Run a first query
 
 Run `bin/borm quickstart` with Python 3, Make and the pinned Blood toolchain.
-This checkout command fetches dependencies, checks newly generated SQLite
-sources against the example, then binds an email and decodes one user in
-memory. It leaves project files and configured databases alone.
+It fetches dependencies, inserts a product and looks it up by key in memory
+using a Blood model. Use `bin/borm quickstart --generated` to check generated
+sources and run the generated SQLite examples.
 
 ## Use the checkout CLI
 

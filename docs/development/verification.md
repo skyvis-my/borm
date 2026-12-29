@@ -76,7 +76,7 @@ test alone cannot establish Worker compatibility.
 ## Native SQLite
 
 Run `make sqlite-native` for the [SQLite adapter](../../drivers/sqlite/native/README.md) and the
-[in-memory catalog example](../../examples/catalog/local.blood).
+[in-memory products example](../../examples/products/local.blood).
 It uses Blood’s `bsqlite` engine and needs no separate SQLite server.
 
 ## D1 Worker

@@ -56,6 +56,7 @@ priv struct Group {
     pg_codecs: bool = false
     pg_wire: bool = false
     columns: bool = false
+    reads: bool = false
     strong_ids: bool = false
     name: str
     tables: Vec<str>
@@ -66,6 +67,7 @@ priv struct Group {
 /// Which optional modules one group emits, after merging the command line into the group config.
 @derive(Copy)
 priv struct Modules {
+    writes: bool = false
     mysql: bool = false
     wire: bool = false
     columns: bool = false
@@ -237,7 +239,8 @@ priv fn groups_for(opts: Options, mut diags: Diagnostics) -> Vec<Group> needs { 
         }
         let dir = string_field(entry, "out")
         if dir.is_empty() { dir = std.path.join("gen", name) }
-        out.push(Group { query_subdirs: field(entry, "query_subdirs").as_bool() ?? false, mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? false, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, pg_wire: field(entry, "pg_wire").as_bool() ?? false, repositories: field(entry, "repositories").as_bool() ?? false, columns: field(entry, "columns").as_bool() ?? false, strong_ids: field(entry, "strong_ids").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
+        let reads = field(entry, "reads").as_bool() ?? false
+        out.push(Group { reads, query_subdirs: field(entry, "query_subdirs").as_bool() ?? false, mysql: field(entry, "mysql").as_bool() ?? false, write_models: field(entry, "write_models").as_bool() ?? reads, pg_codecs: field(entry, "pg_codecs").as_bool() ?? false, pg_wire: field(entry, "pg_wire").as_bool() ?? false, repositories: field(entry, "repositories").as_bool() ?? false, columns: field(entry, "columns").as_bool() ?? false, strong_ids: field(entry, "strong_ids").as_bool() ?? false, name: move name, tables: path_list(field(entry, "tables")), queries: path_list(field(entry, "queries")), out: move dir })
     }
     out
 }
@@ -300,14 +303,18 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
     }
     if diags.errors != errors { return .None }
     if diags.errors != errors { return .None }
+    if group.reads && group.strong_ids {
+        diags.add("error", "unsupported_read_shape", "generated reads require scalar keys", Source { path: "" }, .None, "disable strong_ids for this group")
+    }
     if group.repositories && !group.write_models {
         diags.add("error", "repositories_need_write_models", "group '${group.name}' asks for repositories without write models", Source { path: "" }, .None, "a repository inserts and patches through the structs `write_models` emits, so set \"write_models\": true on the group as well")
     }
     let wire = opts.pg_wire || group.pg_wire
     let modules = Modules {
+        writes: group.write_models,
         mysql: opts.mysql || group.mysql,
         wire: wire,
-        columns: group.columns || group.strong_ids,
+        columns: group.reads || group.columns || group.strong_ids,
         strong_ids: group.strong_ids
     }
     check_collisions(group.name, tables, queries, modules, group.repositories, mut diags)
@@ -322,7 +329,10 @@ priv fn run_group(group: Group, opts: Options, mut diags: Diagnostics) -> Option
     let listed = if sources.is_empty() { "none" } else { std.text.join(sources, ", ") }
     let files: Map<str, str> = Map.new()
     if !tables.is_empty() {
-        files.insert("models.blood", emit_models(group.name, tables, listed, owned))
+        files.insert("models.blood", emit_models(group.name, tables, listed, owned, group.reads))
+        if group.reads {
+            files.insert("reads.blood", emit_reads(group.name, tables, listed, group.write_models, mut diags))
+        }
     }
     if modules.columns && !tables.is_empty() {
         files.insert("columns.blood", emit_columns(group.name, tables, listed, owned))
@@ -427,6 +437,15 @@ priv fn check_collisions(group: str, tables: [Table], queries: [CompiledQuery], 
         let owner = "table '${table.name}'"
         claim(group, model_type(table.name), owner, mut registry, mut diags)
         claim(group, "${blood_ident(table.name)}_meta", owner, mut registry, mut diags)
+        if modules.writes {
+            for col in table.columns {
+                if col.read_only { continue }
+                claim(group, "${model_type(table.name)}Insert", "$owner insert", mut registry, mut diags)
+                claim(group, "${model_type(table.name)}Patch", "$owner patch", mut registry, mut diags)
+                claim(group, "${blood_ident(table.name)}_target", "$owner target", mut registry, mut diags)
+                break
+            }
+        }
         if repos {
             claim(group, "${model_type(table.name)}Repo", "$owner repository", mut registry, mut diags)
             claim(group, "decode_${blood_ident(table.name)}", "$owner repository", mut registry, mut diags)

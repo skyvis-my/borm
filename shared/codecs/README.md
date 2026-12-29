@@ -1,6 +1,6 @@
 # PostgreSQL value codecs
 
-Add `Dep { name: "bf_codecs" }` to a workspace package. Blood 0.0.25
+Add `Dep { name: "bf_codecs" }` to a workspace package. Blood 0.0.26
 provides the decimal library. The pg driver is a test dependency only.
 
 Use a reader directly on the value bytes when the wire format is known,

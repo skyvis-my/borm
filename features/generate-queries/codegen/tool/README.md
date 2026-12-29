@@ -47,6 +47,33 @@ blood run bf_gen.main -- generate --group blog \
 | 2 | `--check` found output that does not match its inputs |
 | 3 | bad command line, or `explain` was given a code that does not exist |
 
+## Typed table reads
+
+Set `"reads": true` on a config group. The [board group](../fixtures/codegen.json)
+uses just a [table declaration](../fixtures/reads/notices.json) and an empty
+`queries` list. Run the config command above. This emits `sql.Row` models,
+typed columns, [table methods](../gen/board/reads.blood) and [write models](../gen/board/writes.blood). The package compiling
+the generated files needs `borm`, `sql`, `bf_mutations`, `bf_select` and the `borm_codegen`
+runtime. See the [runtime manifest](../package.blood) for capabilities.
+
+With `"reads": true`, writes are enabled by default. Set `"write_models": false`
+for read-only output. Groups without generated reads can still request standalone
+write models with `"write_models": true`. Use inferred literals for writable tables,
+such as `products.insert(.{ id: 42, title: "Welcome" })?` in the shop group.
+A single primary key column also enables `products.patch(42, .{ title: .Some("Updated") })?`.
+These calls use
+`RETURNING` on PostgreSQL and SQLite. MySQL 8 rejects this operation before
+execution. Use the generated input's `.statement()` for non-returning writes.
+Build failures surface as `borm.Error.Write`. See the [application example](../../../typed-queries/borm/README.md#write-a-generated-row).
+
+Each table gets `select()`. A declared single-column primary key also enables
+`find(key)` with the column's scalar type. For composite keys, chain a filter
+for each component. Groups using `strong_ids` must keep reads disabled.
+Use `eq`, `ne`, `lt`, `le`, `gt` or `ge` with a scalar of the column's type,
+and `asc()` or `desc()` for ordering. Database failures retain their
+`sql.Error` in `borm.Error.Database`. Rendering failures use `Build`, and
+out-of-range parameter conversions use `Overflow`.
+
 ## Inputs
 
 `tables` is `[{name, columns}]`, and a column is either

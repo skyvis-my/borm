@@ -1,6 +1,6 @@
 # Borm implementation and acceptance
 
-Support only Blood 0.0.25 for development, CI, generated code and integration fixtures. Reuse Blood sql, sql.pg, pg, bsqlite and pool when suitable. Keep the public API small and use idiomatic, compiler-tested Blood. Prove derive, type inference, static code generation and asynchronous Workers binding feasibility early. Document compiler limits and provide generated APIs when needed. No external runtime service. Keep any necessary D1 host glue minimal and explicit.
+Support only Blood 0.0.26 for development, CI, generated code and integration fixtures. Reuse Blood sql, sql.pg, pg, bsqlite and pool when suitable. Keep the public API small and use idiomatic, compiler-tested Blood. Prove derive, type inference, static code generation and asynchronous Workers binding feasibility early. Document compiler limits and provide generated APIs when needed. No external runtime service. Keep any necessary D1 host glue minimal and explicit.
 
 Target functional parity with drizzle-orm 0.45.4 and drizzle-kit 0.31.11 for PostgreSQL and D1. Track 1.0.0-rc.6 compatibility separately. Inventory upstream APIs and keep a feature matrix backed by runnable positive and negative fixtures. Consult drizzle-team/drizzle-orm, themixednuts/drizzle-rs, cloudflare/workers-rs, anomalyco/blood, sqlc-dev/sqlc, SQLx, Diesel, Kysely, Atlas and pgx. Respect licenses. Do not claim untested compatibility.
 

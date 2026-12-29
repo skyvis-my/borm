@@ -22,11 +22,12 @@ test "an alias that is not an identifier is refused" {
 }
 
 test "the row shape follows the projections" {
+    let q = builder()
     let typed: Select<(i64, str, i64)> =
-        Select.new(row3(column<i64>("id"), column<str>("email"), count_star()))
-    let agg: Select<(i64, Option<i64>, Option<f64>, Option<str>)> = Select.new(
-        row4(count_star(), sum(column<i64>("score")), avg(column<i64>("score")), min(column<str>("name"))))
-    let outer: Select<Option<i64>> = Select.new(row1(column<i64>("b_id").nulled()))
+        q.select3(column<i64>("id"), column<str>("email"), count_star())
+    let agg: Select<(i64, Option<i64>, Option<f64>, Option<str>)> = q.select4(
+        q.count_star(), q.sum(q.column<i64>("score")), q.avg(q.column<i64>("score")), q.min(q.column<str>("name")))
+    let outer: Select<Option<i64>> = q.select1(column<i64>("b_id").nulled())
     assert agg.from_table("t").render(.Postgres)?.sql ==
         r#"SELECT COUNT(*), SUM("score"), AVG("score"), MIN("name") FROM "t""#
     assert typed.from_table("a").star(.None).render(.Sqlite)?.sql ==
@@ -35,28 +36,29 @@ test "the row shape follows the projections" {
 }
 
 test "widths five through twelve infer their tuple shape" {
-    let r5: Select<(i64, str, bool, f64, Option<i64>)> = Select.new(row5(
+    let q = builder()
+    let r5: Select<(i64, str, bool, f64, Option<i64>)> = q.select5(
         column<i64>("id"),
         column<str>("name"),
         column<bool>("active"),
         column<f64>("score"),
-        column<i64>("deleted_id").nulled()))
-    let r6: Select<(i64, str, bool, f64, Option<i64>, i64)> = Select.new(row6(
+        column<i64>("deleted_id").nulled())
+    let r6: Select<(i64, str, bool, f64, Option<i64>, i64)> = q.select6(
         column<i64>("id"),
         column<str>("name"),
         column<bool>("active"),
         column<f64>("score"),
         column<i64>("deleted_id").nulled(),
-        count_star()))
-    let r7: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>)> = Select.new(row7(
+        count_star())
+    let r7: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>)> = q.select7(
         column<i64>("id"),
         column<str>("name"),
         column<bool>("active"),
         column<f64>("score"),
         column<i64>("deleted_id").nulled(),
         count_star(),
-        sum(column<i64>("score"))))
-    let r8: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>)> = Select.new(row8(
+        sum(column<i64>("score")))
+    let r8: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>)> = q.select8(
         column<i64>("id"),
         column<str>("name"),
         column<bool>("active"),
@@ -64,9 +66,9 @@ test "widths five through twelve infer their tuple shape" {
         column<i64>("deleted_id").nulled(),
         count_star(),
         sum(column<i64>("score")),
-        avg(column<f64>("score"))))
+        avg(column<f64>("score")))
     let r9: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>)> =
-        Select.new(row9(
+        q.select9(
             column<i64>("id"),
             column<str>("name"),
             column<bool>("active"),
@@ -75,9 +77,9 @@ test "widths five through twelve infer their tuple shape" {
             count_star(),
             sum(column<i64>("score")),
             avg(column<f64>("score")),
-            min(column<str>("name"))))
+            min(column<str>("name")))
     let r10: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>, Option<i64>)> =
-        Select.new(row10(
+        q.select10(
             column<i64>("id"),
             column<str>("name"),
             column<bool>("active"),
@@ -87,9 +89,9 @@ test "widths five through twelve infer their tuple shape" {
             sum(column<i64>("score")),
             avg(column<f64>("score")),
             min(column<str>("name")),
-            max(column<i64>("score"))))
+            max(column<i64>("score")))
     let r11: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>, Option<i64>, str)> =
-        Select.new(row11(
+        q.select11(
             column<i64>("id"),
             column<str>("name"),
             column<bool>("active"),
@@ -100,9 +102,9 @@ test "widths five through twelve infer their tuple shape" {
             avg(column<f64>("score")),
             min(column<str>("name")),
             max(column<i64>("score")),
-            qualified<str>("u", "email")))
+            qualified<str>("u", "email"))
     let r12: Select<(i64, str, bool, f64, Option<i64>, i64, Option<i64>, Option<f64>, Option<str>, Option<i64>, str, i64)> =
-        Select.new(row12(
+        q.select12(
             column<i64>("id"),
             column<str>("name"),
             column<bool>("active"),
@@ -114,7 +116,7 @@ test "widths five through twelve infer their tuple shape" {
             min(column<str>("name")),
             max(column<i64>("score")),
             qualified<str>("u", "email"),
-            as_projection<i64>(Slot { expr: Fragment.sql("1") })))
+            as_projection<i64>(Slot { expr: Fragment.sql("1") }))
     assert r5.query.projections.len() == 5
     assert r6.query.projections.len() == 6
     assert r7.query.projections.len() == 7
@@ -240,4 +242,15 @@ priv fn render_failure<Row>(s: Select<Row>, dialect: Dialect) -> str fails { Err
         Error.BadIdentifier { name } => name.clone()
         _ => ?
     }
+}
+
+test "builder keeps same-typed columns and comparison binds in independent orders" {
+    let q = builder()
+    let low = q.qualified<i64>("p", "low")
+    let high = q.qualified<i64>("p", "high")
+    let query = q.select2(high, low).from_aliased("prices", "p")
+        .r#where(q.all_of([q.compare(low, .Ge, .I64(3)), q.compare(high, .Lt, .I64(9))]))
+    let stmt = query.render(.Postgres)?
+    assert stmt.sql == r#"SELECT "p"."high", "p"."low" FROM "prices" AS "p" WHERE ("p"."low" >= $1) AND ("p"."high" < $2)"#
+    assert stmt.binds == [Bind.I64(3), Bind.I64(9)]
 }

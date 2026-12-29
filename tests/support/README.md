@@ -1,6 +1,6 @@
 # Fixture helpers, SQL parity and the D1 boundary
 
-`bf_testing` is a Blood 0.0.25 package under `tests/support/`. It depends on
+`bf_testing` is a Blood 0.0.26 package under `tests/support/`. It depends on
 `sql`, `sql.pg`, `pg`, `bsqlite` and `pool`, and on nothing from the other
 Borm scopes: the schema it applies is synthetic, so a fixture failure
 always points at the fixture layer rather than at a product migration.

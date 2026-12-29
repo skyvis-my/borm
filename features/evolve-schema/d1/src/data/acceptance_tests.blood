@@ -1,6 +1,6 @@
 namespace bf_d1kit
 
-priv fn migrate_and_catalog(files: MigrationSource) -> Vec<Vec<Vec<bf_sqlite.Value>>>
+priv fn migrate_and_catalog(files: MigrationSource, table: str) -> Vec<Vec<Vec<bf_sqlite.Value>>>
     needs { Database, std.sys.Clock } fails { Error } {
     let history = MigrationHistory {}
     let options = PlanOptions { for_d1: true }
@@ -11,29 +11,29 @@ priv fn migrate_and_catalog(files: MigrationSource) -> Vec<Vec<Vec<bf_sqlite.Val
     let catalog: Vec<Vec<Vec<bf_sqlite.Value>>> = []
     for query in [
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_borm_migrations' ORDER BY name",
-        "PRAGMA table_info(notices)",
-        "PRAGMA index_list(notices)",
-        "PRAGMA index_info(notices_title)"
+        "PRAGMA table_info($table)",
+        "PRAGMA index_list($table)",
+        "PRAGMA index_info(${table}_title)"
     ] {
         catalog.push(Database.all(stmt(query))?.raw())
     }
     catalog
 }
 
-priv fn check_catalog_parity(files: MigrationSource, path: str)
+priv fn check_catalog_parity(files: MigrationSource, path: str, table: str)
     needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let local: Vec<Vec<Vec<bf_sqlite.Value>>> = provide { Database.Local(path, false) } {
-        migrate_and_catalog(files)?
+        migrate_and_catalog(files, table)?
     }
     let config = test_d1_config()
     let remote: Vec<Vec<Vec<bf_sqlite.Value>>> = provide { HttpTransport.FakeD1, Database.Remote(config) } {
-        migrate_and_catalog(files)?
+        migrate_and_catalog(files, table)?
     }
     assert local == remote
     assert remote[0].len() == 1
-    assert remote[0][0][0].as_text() == .Some("notices")
+    assert remote[0][0][0].as_text() == .Some(table.clone())
     assert remote[2].len() == 1
-    assert remote[2][0][1].as_text() == .Some("notices_title")
+    assert remote[2][0][1].as_text() == .Some("${table}_title")
 }
 
 test "upstream Drizzle Kit migration produces identical SQLite and D1 catalogs" {
@@ -42,14 +42,14 @@ test "upstream Drizzle Kit migration produces identical SQLite and D1 catalogs" 
         defer std.r#test.TempDir.close_quiet(move tmp)
         let upstream = load_migrations("tests/fixtures/upstream/stable/sqlite")?
         assert upstream.journal_used
-        check_catalog_parity(upstream, tmp.join("kit.sqlite")?)?
+        check_catalog_parity(upstream, tmp.join("kit.sqlite")?, "notices")?
         if std.sys.Env.var("BORM_D1_GENERATED") is .Some(path) {
             let ddl = std.sys.Fs.read_text(path)?
             let source = source([
-                ("0001_notices", ddl.clone()),
-                ("0002_upgrade", "ALTER TABLE notices ADD COLUMN seen INTEGER DEFAULT 0;")
+                ("0001_products", ddl.clone()),
+                ("0002_upgrade", "ALTER TABLE products ADD COLUMN seen INTEGER DEFAULT 0;")
             ])?
-            check_catalog_parity(source, tmp.join("generated.sqlite")?)?
+            check_catalog_parity(source, tmp.join("generated.sqlite")?, "products")?
         }
     }
 }

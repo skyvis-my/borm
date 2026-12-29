@@ -1,0 +1,48 @@
+namespace borm
+
+/// A projection paired with its row decoder.
+pub struct Read<T> {
+    pub query: bf_select.Select<T>
+}
+
+pub fn Read.filter<T>(move r: Read<T>, predicate: bf_select.Fragment) -> Read<T> {
+    r.query = r.query.r#where(predicate)
+    r
+}
+
+pub fn Read.order_by<T>(move r: Read<T>, move order: bf_select.Order) -> Read<T> {
+    r.query = r.query.order(order)
+    r
+}
+
+pub fn Read.limit<T>(move r: Read<T>, n: u64) -> Read<T> {
+    r.query = r.query.limit(n)
+    r
+}
+
+priv fn prepare<T>(r: Read<T>) -> bf_select.Statement needs { sql.Db } fails { Error } {
+    let dialect = read_dialect() catch { e => fail Error.Database(e) }
+    r.query.render(dialect) catch { e => fail Error.Build(e) }
+}
+
+priv fn parameters(stmt: bf_select.Statement) -> Vec<sql.Val> fails { Error } {
+    borm.sql_driver.select_params(stmt) catch { std.Overflow => fail Error.Overflow }
+}
+
+pub fn Read.one<T: sql.Row>(r: Read<T>) -> T needs { sql.Db } fails { Error } {
+    let stmt = prepare(r)?
+    let binds = parameters(stmt)?
+    sql.query_one<T>(stmt.sql, binds.view_of()) catch { e => fail Error.Database(e) }
+}
+
+pub fn Read.optional<T: sql.Row>(r: Read<T>) -> Option<T> needs { sql.Db } fails { Error } {
+    let stmt = prepare(r)?
+    let binds = parameters(stmt)?
+    sql.query_opt<T>(stmt.sql, binds.view_of()) catch { e => fail Error.Database(e) }
+}
+
+pub fn Read.all<T: sql.Row>(r: Read<T>) -> Vec<T> needs { sql.Db } fails { Error } {
+    let stmt = prepare(r)?
+    let binds = parameters(stmt)?
+    sql.query_as<T>(stmt.sql, binds.view_of()) catch { e => fail Error.Database(e) }
+}

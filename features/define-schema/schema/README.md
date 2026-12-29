@@ -1,12 +1,35 @@
 # Borm schema
 
-Define tables, columns, defaults, keys, indexes, constraints, views, sequences and enums in Blood 0.0.25. Run `make ddl` from the repository root to build the [catalog example](../../../examples/catalog/ddl.blood). It writes PostgreSQL and SQLite creation scripts and a JSON snapshot to `build/`. The library requires no host capabilities.
+Define tables, columns, defaults, keys, indexes, constraints, views, sequences and enums in Blood 0.0.26. Run `make ddl` from the repository root to build the [products example](../../../examples/products/ddl.blood). It writes PostgreSQL and SQLite creation scripts and a JSON snapshot to `build/`. The library requires no host capabilities.
 
 Use `db.ddl(.Mysql)?` for MySQL 8 creation scripts. Use an integer primary
 key for auto-incrementing columns. Named enum types, arrays, sequences,
 partial indexes and schema-qualified objects are unsupported. The renderer
 assumes the default MySQL backslash escaping mode. Run `make mysql-native`
 to exercise generated DDL on a disposable server.
+
+## Declare a table
+
+```blood
+let s = bf_schema.builder()
+let products = s.table("products", [
+    s.int("id").primary_key(),
+    s.text("title"),
+    s.text("detail").optional(),
+    s.int("priority").default(0),
+    s.timestamp_tz("created_at", 6).default_now()
+]).index("products_title", ["title"])
+```
+
+Reuse the same builder for multiple tables. Columns are required unless marked `.optional()`. Use `.default(value)` for an
+integer literal and `.default_now()` for the database’s current timestamp.
+Mark multiple columns with `.primary_key()` to form a composite key in
+declaration order. Index columns follow the order in the supplied list.
+
+For other types or defaults, wrap a configured column with
+`s.column(c)` in the same list. The result of `s.table` is an
+ordinary `Table`, so you can still add constraints and validate the schema
+with `Db.validate`. See [declaration.blood](model/declaration.blood).
 
 ## Model
 

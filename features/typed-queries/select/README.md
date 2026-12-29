@@ -1,6 +1,6 @@
 # Typed SELECT
 
-See [the catalog read](../../../examples/catalog/main.blood) for a complete
+See [the catalog read](../../../examples/products/main.blood) for a complete
 query using `bf_select` and `borm.sql_driver.select_params`.
 The builder keeps the SQL and the ordered bind list separate. Pick
 `.Postgres` for numbered dollar placeholders, `.Sqlite` for numbered
@@ -8,6 +8,24 @@ question marks or `.Mysql` for anonymous question marks and backtick-quoted
 names. MySQL refuses `DISTINCT ON` and `FULL JOIN`; an explicit NULL ordering is rewritten there to a
 leading `expr IS [NOT] NULL` sort key, because MySQL 8 has no `NULLS` clause.
 See the [MySQL example](../../../examples/mysql/main.blood). Run `make pg-matrix` and `make compound` at the repository root.
+
+## Build a typed query
+
+```blood
+let q = bf_select.builder()
+let key = q.column<i64>("id")
+let query = q.select3(key, q.column<str>("title"), q.column<str>("detail").nulled())
+    .from_table("products")
+    .r#where(q.compare(key, .Eq, .I64(42)))
+let statement = query.render(.Postgres)?
+```
+
+Reuse `q` across queries. Each call from `q.select1` through `q.select12`
+starts a separate `Select`. The number counts projected expressions.
+For example, `q.select2(a, b)` is shorthand for `Select.new(row2(a, b))`.
+Use `q.qualified` for a table alias, `q.count_star()` for a count and
+`q.all_of` or `q.any_of` to combine predicates. Rendering and execution are
+separate steps.
 
 Projection helpers infer tuple shapes for one to twelve expressions.
 Declare column types and mark nullable results with `.nulled()`, including

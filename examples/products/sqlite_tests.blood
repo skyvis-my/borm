@@ -1,0 +1,39 @@
+namespace product_example.local
+
+test "native SQLite executes schema, mutation, select and expression builders together" {
+    let row = example()?
+    assert row.id == 42
+    assert row.title == "O'Brien ✓"
+    assert row.detail.is_none()
+}
+
+test "the PostgreSQL product lookup also runs through the SQLite Db layer" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        let schema = bf_schema.Db.new()
+        schema.add_table(product_example.ddl.products())
+        sql.Db.exec_script(schema.ddl(.Sqlite)?)?
+        let saved = borm.insert_one<product_example.Saved>(product_example.new_product(42, "O'Brien ✓")?)?
+        assert saved.priority == 0
+        let row = product_example.find_product(42)?
+        assert row.id == 42
+        assert row.title == "O'Brien ✓"
+        assert row.detail.is_none()
+    }
+}
+
+test "model reads use typed predicates, ordering and a text lookup key" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } {
+        sql.Db.exec_script("CREATE TABLE products (id integer PRIMARY KEY, title text UNIQUE, detail text, hidden text); INSERT INTO products VALUES (1, 'draft', NULL, 'x'), (2, 'O''Brien', 'published', 'y'), (3, 'other', NULL, 'z');")?
+        let products = product_example.products()
+        let title = borm.column<str>("title")
+        let by_title = borm.table<product_example.Product>("products").typed_key(title)
+        assert by_title.find("O'Brien")?.id == 2
+        let rows = products.select().filter(products.key.ge(1)).filter(title.ne("other"))
+            .order_by(products.key.desc()).limit(1).all()?
+        assert rows.len() == 1 && rows[0].detail == .Some("published")
+        assert products.select().filter(title.eq("' OR true --")).optional()?.is_none()
+        let wrong = borm.table<product_example.Product>("products").primary_key("hidden")
+        let result = try wrong.find(1)
+        assert result is .Err(.BadColumn { .. })
+    }
+}

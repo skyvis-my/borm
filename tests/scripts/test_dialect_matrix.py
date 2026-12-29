@@ -179,10 +179,10 @@ class SelfCheck(unittest.TestCase):
 
 class Toolchain(unittest.TestCase):
     def test_reported_version_is_recorded_not_inferred(self):
-        runner = all_pass(toolchain="blood 0.0.24")
+        runner = all_pass(toolchain="blood 0.0.25")
         report = dm.build(runner, ("sqlite",), ("ordered_binds",), plan=True)
         self.assertFalse(report["toolchain"]["matches"])
-        self.assertEqual(report["toolchain"]["reported"], "blood 0.0.24")
+        self.assertEqual(report["toolchain"]["reported"], "blood 0.0.25")
 
     def test_required_version_matches_the_makefile_gate(self):
         makefile = (dm.ROOT / "Makefile").read_text(encoding="utf-8")
@@ -247,7 +247,7 @@ class Output(unittest.TestCase):
         self.assertIn('"snapshots"', raw)
 
     def test_toolchain_prefix_collision_fails_even_when_all_targets_pass(self):
-        code, raw, _ = self.run_main(all_pass(toolchain="blood 0.0.250"))
+        code, raw, _ = self.run_main(all_pass(toolchain="blood 0.0.260"))
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(raw)["toolchain"]["matches"])
 
