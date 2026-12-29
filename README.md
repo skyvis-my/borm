@@ -40,7 +40,9 @@ The [generated bindings](examples/products/notices/table_borm.blood) expose
 `notices` in the model's namespace. You can also [write the handles by hand](features/typed-queries/borm/README.md#use-named-columns).
 
 ```blood
-let notice = notices.find(42)?
+let saved = notices.insert(.{ id: 42, title: "O'Brien", published: false })?
+let edited = notices.patch(saved.id, .{ published: .Some(true) })?
+let notice = notices.find(edited.id)?
 let latest = notices.select().filter(notices.published.eq(true))
     .order_by(notices.id.desc()).limit(20).all()?
 ```
@@ -49,14 +51,9 @@ Run `bin/borm quickstart` with Blood 0.0.26, Clang 16 or later, Python 3 and Mak
 It fetches dependencies and runs the [native example](examples/products/quickstart/main.blood)
 in memory on SQLite. Expect product 42. Use `bin/borm quickstart --generated`
 to check the optional [generated workflow](examples/generated/reads.blood).
-For [generated writes](features/typed-queries/borm/README.md#write-a-generated-row),
-Blood infers the input type from each method.
-
-```blood
-let products = borm_codegen.gen.shop.products
-let saved = products.insert(.{ id: 42, title: "O'Brien" })?
-let edited = products.patch(saved.id, .{ detail: borm.set("First edition") })?
-```
+See [generated writes](apps/cli/README.md#insert-patch-and-delete) for nullable
+fields, keyed deletion and the PostgreSQL and SQLite requirements. Add
+`--read-only` to both codegen commands to omit mutations.
 
 For a rendering-only example, try the
 [public API](examples/facade/main.blood) without a database.

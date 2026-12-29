@@ -59,7 +59,7 @@ request-specific visibility rules.
 To declare the fields once, run [borm codegen](../../../apps/cli/README.md#generate-typed-table-handles)
 on the [notice model](../../../examples/products/notices/table.blood).
 The [generated handles](../../../examples/products/notices/table_borm.blood)
-provide the same query API as the handwritten alternative below. Choose one
+include read and write methods. The handwritten alternative below covers reads. Choose one
 approach per table to avoid duplicate constants.
 
 ```blood
@@ -126,30 +126,28 @@ Run `blood run product_example.board.main` for the [SQLite example](../../../exa
 
 ## Write a generated row
 
-Generate a table with [the board configuration](../../generate-queries/codegen/fixtures/codegen.json).
+Run [borm codegen](../../../apps/cli/README.md#insert-patch-and-delete) on the same row model used for reads.
 In a function with `needs { sql.Db } fails { borm.Error }`, use its insert and patch types.
 
 ```blood
-let notices = borm_codegen.gen.board.notices
 let saved = notices.insert(.{
     id: 42, title: "O'Brien", published: true
 })?
-let edited = notices.patch(saved.id, .{
-    detail: borm.set("First edition")
-})?
+let edited = notices.patch(saved.id, .{ detail: borm.set("First edition") })?
+let deleted = notices.delete(edited.id)?
 ```
 
 Blood infers the input struct from the method parameter. The dot in `.{ ... }` is required.
 Each call issues one statement with bound values and requires one returned row.
-The patch uses the declared primary key. Use [scopes](scope/README.md) for
+Patch and delete require a database-enforced unique key. Use [scopes](scope/README.md) for
 additional authorization filters. A key alone does not enforce tenant isolation.
-Omit a field to keep its default on insert or leave it unchanged on patch.
+Supply all non-null fields on insert. Omit a nullable field to use its database default. A patch preserves every omitted field.
 For a nullable field, use `detail: borm.set("First edition")` to store a value
 or `detail: borm.clear()` to write SQL NULL. Both helpers construct the
 nested options expected by the generated input. Existing `.Some(.None)`
 and `.Some(.Some(value))` expressions remain valid.
 The compiler checks the generated input type. Regenerate when the schema changes.
-See the [executable example](../../../examples/generated/reads.blood).
+See the [SQLite and PostgreSQL tests](../../../examples/products/notices/table_tests.blood).
 
 ## Read a generated table
 

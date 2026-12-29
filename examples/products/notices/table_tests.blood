@@ -19,3 +19,44 @@ test "find_by keeps filters already applied to a read" {
         assert bad is .Err(.BadColumn { .. })
     }
 }
+
+priv fn round_trip() needs { sql.Db } fails { sql.Error, borm.Error } {
+    let create = if sql.Db.dialect() is .Postgres { "CREATE TEMP TABLE" } else { "CREATE TABLE" }
+    sql.Db.exec_script("""
+        $create notices (
+            id BIGINT PRIMARY KEY, title TEXT NOT NULL,
+            detail TEXT DEFAULT 'pending', published BOOLEAN NOT NULL
+        );
+    """)?
+    let saved = notices.insert(.{ id: 1, title: "O'Brien", published: false })?
+    assert saved.detail == .Some("pending")
+    let other = notices.insert(.{ id: 2, title: "Draft", detail: borm.clear(), published: false })?
+    assert other.detail.is_none()
+    let edited = notices.patch(1, .{ detail: borm.set("Ready"), published: .Some(true) })?
+    assert edited.title == "O'Brien" && edited.published && edited.detail == .Some("Ready")
+    let empty = try notices.patch(1, .{})
+    assert empty is .Err(.Write(.NoAssignments))
+    let cleared = notices.patch(1, .{ detail: borm.clear() })?
+    assert cleared.detail.is_none() && cleared.published
+    assert notices.delete(1)?.title == "O'Brien"
+    let gone = try notices.find(1)
+    assert gone is .Err(.Database(.NotFound))
+    assert !notices.find(2)?.published
+}
+
+test "row model writes on SQLite" {
+    provide { std.sys.Host, bf_sqlite_layer.Memory } { round_trip()? }
+}
+
+test "row model writes on PostgreSQL" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("BORM_TEST_URL") ?? ""
+        let host = std.sys.Env.var("PGHOST") ?? ""
+        if url.is_empty() || !host.starts_with("/tmp/borm-pg.") || std.sys.Env.var("PGDATA") != .Some("$host/data") {
+            std.test.skip("run tools/database/with-postgres --tcp")
+        }
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { round_trip()? }
+    }
+}

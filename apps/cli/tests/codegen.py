@@ -27,6 +27,13 @@ pub struct Match { pub score: f64 }
     default = output.read_text()
     assert "pub const product_categories:" in default and "pub const matches:" in default
     assert ".find(" not in default and "Fake" not in default
+    assert "ProductCategoryTable.insert(" in default
+    assert ".patch(" not in default and ".delete(" not in default
+    run("--read-only")
+    reads = output.read_text()
+    assert "ProductCategoryTable.select(" in reads and "ProductCategoryInsert" not in reads
+    run("--check", status=2)
+    run()
     opts = ["--key", "ProductCategory=slug", "--table", "ProductCategory=categories"]
     run(*opts, "--check", status=2)
     assert output.read_text() == default
@@ -35,6 +42,10 @@ pub struct Match { pub score: f64 }
     custom = output.read_text()
     assert 'borm.select_from("categories")' in custom and "pub const categories:" in custom
     assert "value: str" in custom and "find_by(t.slug, value)" in custom
+    patch = custom.split("pub struct ProductCategoryPatch {")[1].split("}")[0]
+    assert "pub slug:" not in patch and "pub note: Option<Option<str>>" in patch
+    assert 'row.patch("slug", .Text(key.clone()))' in custom
+    assert 't.writer().delete("slug", .Text(key.clone()))' in custom
     for invalid in (["--key", "ProductCategory=note"], ["--key", "Match=absent"],
                     ["--table", "Match=product_categories"], ["--table", "Match=bad-name"]):
         run(*invalid, status=1)

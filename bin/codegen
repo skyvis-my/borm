@@ -1,4 +1,4 @@
-"""Generate typed Borm read handles from a dedicated Blood model file."""
+"""Generate typed Borm read and write handles from a dedicated Blood model file."""
 import argparse
 from pathlib import Path
 import re
@@ -93,6 +93,57 @@ def plural(name):
     return stem + ("es" if stem.endswith(("s", "x", "z", "ch", "sh")) else "s")
 
 
+KINDS = {"i64": "Int", "str": "Text", "bool": "Bool", "f64": "Float", "Vec<u8>": "Blob"}
+
+
+def bind_value(kind, expr):
+    if kind.startswith("Option<"):
+        some = bind_value(kind[7:-1], "v")
+        return f"match {expr} {{ .Some(v) => {some}, .None => .Null }}"
+    if kind in ("str", "Vec<u8>"):
+        expr += ".clone()"
+    return f".{KINDS[kind]}({expr})"
+
+
+def write_methods(model, fields, table, key):
+    handle = model + "Table"
+    lines = ["", f"priv fn {handle}.writer(_t: {handle}) -> borm.RowWrite<{model}> {{",
+             f'    borm.row_write<{model}>("{table}", [']
+    for field, kind in fields.items():
+        nullable = kind.startswith("Option<")
+        tag = KINDS[kind[7:-1] if nullable else kind]
+        lines.append(f'        .{{ name: "{field}", kind: .{tag}, nullable: {str(nullable).lower()} }},')
+    lines.extend(["    ])", "}"])
+    for action in ("insert", "patch"):
+        patch = action == "patch"
+        if patch and (not key or len(fields) == 1):
+            continue
+        record = model + action.title()
+        lines.extend(["", f"pub struct {record} {{"])
+        body = ["    let row = t.writer()"]
+        for field, kind in fields.items():
+            if patch and field == key:
+                continue
+            optional = patch or kind.startswith("Option<")
+            decl = f"Option<{kind}> = .None" if optional else kind
+            lines.append(f"    pub {field}: {decl}")
+            if optional:
+                body.extend([f"    if data.{field} is .Some(item) {{",
+                             f'        row.bind("{field}", {bind_value(kind, "item")})', "    }"])
+            else:
+                body.append(f'    row.bind("{field}", {bind_value(kind, "data." + field)})')
+        param = f"key: {fields[key]}, " if patch else ""
+        args = f'"{key}", {bind_value(fields[key], "key")}' if patch else ""
+        lines.extend(["}", "", f"pub fn {handle}.{action}(t: {handle}, {param}data: {record}) -> {model}",
+                      "    needs { sql.Db } fails { borm.Error } {", *body,
+                      f"    row.{action}({args})?", "}"])
+    if key:
+        lines.extend(["", f"pub fn {handle}.delete(t: {handle}, key: {fields[key]}) -> {model}",
+                      "    needs { sql.Db } fails { borm.Error } {",
+                      f'    t.writer().delete("{key}", {bind_value(fields[key], "key")})?', "}"])
+    return lines
+
+
 def render(source, args):
     namespace, models = parse(source, args.source)
     tables = overrides(args.table, models)
@@ -105,9 +156,15 @@ def render(source, args):
         key = keys.get(model, "id" if "id" in fields else None)
         if key and (key not in fields or fields[key].startswith("Option<")):
             raise ValueError(f"{model}: key {key} must name a non-null field")
-        if table in names or handle in names or table == handle:
-            raise ValueError(f"{model}: conflicting generated name {table} or {handle}")
-        names.update((table, handle))
+        generated = [table, handle]
+        if not args.read_only:
+            generated.append(model + "Insert")
+            if key and len(fields) > 1:
+                generated.append(model + "Patch")
+        for name in generated:
+            if name in names:
+                raise ValueError(f"{model}: conflicting generated name {name}")
+            names.add(name)
         lines.extend(["", f"pub struct {handle} {{"])
         for field, kind in fields.items():
             init = f'borm.column("{field}")'
@@ -129,6 +186,8 @@ def render(source, args):
                 f"    t.select().find_by(t.{key}, value)?",
                 "}",
             ])
+        if not args.read_only:
+            lines.extend(write_methods(model, fields, table, key))
     return "\n".join(lines) + "\n"
 
 
@@ -137,6 +196,7 @@ def main():
     parser.add_argument("source", type=Path, nargs="?", default=Path("models.blood"), help="model file (default models.blood)")
     parser.add_argument("--table", action="append", default=[], metavar="Model=table", help="SQL table and constant name")
     parser.add_argument("--key", action="append", default=[], metavar="Model=field", help="lookup field (default id when present)")
+    parser.add_argument("--read-only", action="store_true", help="omit mutation types and methods")
     parser.add_argument("--check", action="store_true", help="exit 2 on drift without writing")
     args = parser.parse_args()
     source = args.source

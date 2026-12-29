@@ -78,7 +78,8 @@ borm codegen src/models.blood --table Notice=announcements --key Notice=slug --c
 This writes `src/models_borm.blood` and gives `announcements.find` a
 `str` argument. Repeat flags for other models. For one model, the
 `Notice=` prefix is optional. The table name also names the constant.
-With no `id` or explicit key, the handle has `select()` and no `find()`.
+With no `id` or explicit key, the handle has `select()` and `insert()` only.
+A key-only model has no patchable fields, so it omits `patch()`.
 A key must be non-null. The marker does not enforce uniqueness or add
 tenant filters. Use a scoped read with `find_by` to preserve existing filters.
 
@@ -87,9 +88,43 @@ bindings return exit code 2 without writing. Generation refuses to replace
 a file without its generated header. Regenerate after editing a model and
 remove the old output if you rename the source file.
 
-This command generates read handles only. Use `borm generate` for migrations
-and the [static query generator](../../features/generate-queries/codegen/tool/README.md)
-for SQL binders and generated writes.
+### Insert, patch and delete
+
+The same command generates `NoticeInsert` and `NoticePatch` from `Notice`.
+Blood infers these types from `.{ ... }`. In a function with
+`needs { sql.Db } fails { borm.Error }`, use the same constant for all operations.
+
+```blood
+let draft = notices.insert(.{ id: 42, title: "O'Brien", published: false })?
+let edited = notices.patch(draft.id, .{
+    published: .Some(true),
+    detail: borm.set("First edition")
+})?
+let saved = notices.find(edited.id)?
+let cleared = notices.patch(saved.id, .{ detail: borm.clear() })?
+let removed = notices.delete(cleared.id)?
+```
+
+Each write binds its values and returns the affected `Notice` with one
+`RETURNING` statement on PostgreSQL or SQLite. MySQL 8 lacks this form of
+`RETURNING`. Use `--read-only` to omit all write inputs and methods.
+
+- **Insert** requires every non-null field, including the key. A row model
+  carries no identity or database-default metadata. Omit nullable fields to
+  use their database defaults, or pass `borm.clear()` for explicit SQL NULL.
+- **Patch** leaves omitted fields unchanged. Supply `.Some(value)` for
+  non-null fields and `borm.set(value)` or `borm.clear()` for nullable fields.
+  The input excludes the key. An empty patch fails before execution.
+- **Patch and delete** filter only by the chosen key. Use a database-enforced
+  unique key. A non-unique predicate can modify multiple rows before a
+  returned-row count error. For tenant filters or composite keys use an
+  explicitly scoped mutation.
+
+Use the launcher and Borm runtime from the same revision. With an older
+read-only runtime, pass `--read-only` for both generation and drift checks.
+Use `borm generate` for migrations and the
+[static query generator](../../features/generate-queries/codegen/tool/README.md)
+for custom SQL binders and schema-based inputs.
 
 ## Use the checkout CLI
 

@@ -213,7 +213,7 @@ Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an
 # named-columns||Borm and Drizzle
 Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.
 ## What you declare
-Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The checkout launcher generates typed column handles from that same model. Both examples use explicit SQL to create a disposable database. The highest ID defines “latest” here.
+Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The checkout launcher generates typed columns, insert and patch inputs, and keyed deletion from that same model. Both examples use explicit SQL to create a disposable database. The highest ID defines “latest” here.
 ## Borm in Blood
 Save the model in its own file. The checkout example uses examples/products/notices/table.blood.
 ~~~Blood
@@ -234,23 +234,23 @@ bin/borm codegen examples/products/notices/table.blood --check
 blood run product_example.board.main
 ~~~
 In your own project, put the checkout’s bin directory on PATH. Run borm codegen beside models.blood to generate models_borm.blood. Commit both files. Use borm codegen --check in CI. Missing or stale output returns 2 without writing.
-Notice becomes notices. A non-null id enables find. Without a key you still get select and typed columns. For a second page, use a stable order followed by .limit(20).offset(20). Override names with --table Notice=announcements and --key Notice=slug if your model has a unique slug field. The key marker creates no database constraint. Use find_by on a filtered read to retain tenant filters.
-Keep the following caller in a separate file in the same namespace. You can also handwrite the typed handles to skip generation.
+Notice becomes notices. A non-null id enables find, patch and delete. Without a key you still get select and insert. For a second page, use a stable order followed by .limit(20).offset(20). Override names with --table Notice=announcements and --key Notice=slug if your model has a unique slug field. The key marker creates no database constraint. Use find_by on a filtered read to retain tenant filters.
+Writes use RETURNING on SQLite and PostgreSQL. Pass all non-null fields on insert. Omit a nullable field for its database default, use borm.set(value) to supply it, or borm.clear() to write SQL NULL. On patch, omitted fields stay unchanged. Patch and delete filter only by key. Enforce uniqueness in the database and use scoped statements for tenant restrictions.
+Use the same checkout revision for the launcher and runtime. Add --read-only to both commands for read handles alone. Keep the caller in a separate file in the same namespace.
 ~~~Blood
 namespace product_example.board
 
 pub fn main() fails { borm.Error, sql.Error } {
     provide { std.sys.Host, bf_sqlite_layer.Memory } {
-        sql.Db.exec_script(r#"
-        CREATE TABLE notices (
-          id INTEGER PRIMARY KEY, title TEXT NOT NULL,
-          detail TEXT, published INTEGER NOT NULL
-        );
-        INSERT INTO notices VALUES
-          (41, 'First', NULL, true),
-          (42, 'O''Brien', 'note', true),
-          (43, 'Draft', NULL, false);
-        "#)?
+        sql.Db.exec_script("""
+            CREATE TABLE notices (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                detail TEXT, published BOOLEAN NOT NULL
+            );
+        """)?
+        let _ = notices.insert(.{ id: 41, title: "First", published: true })?
+        let _ = notices.insert(.{ id: 42, title: "O'Brien", published: true, detail: borm.set("note") })?
+        let _ = notices.insert(.{ id: 43, title: "Draft", published: false })?
         let notice = notices.find(42)?
         assert notice.detail == .Some("note")
         assert notices.select().filter(notices.detail.is_not_null()).one()?.id == 42
@@ -262,6 +262,9 @@ pub fn main() fails { borm.Error, sql.Error } {
         assert latest.len() == 2 && latest[0].id == 42 && latest[1].id == 41
         assert latest[1].detail.is_none()
         assert notices.select().filter(notices.title.eq("O'Brien")).one()?.id == notice.id
+        let edited = notices.patch(42, .{ detail: borm.clear() })?
+        assert edited.detail.is_none()
+        assert notices.delete(43)?.title == "Draft"
     }
 }
 ~~~

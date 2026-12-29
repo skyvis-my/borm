@@ -1,0 +1,50 @@
+namespace borm
+
+/// Runtime for generated row writes. Only supplied fields are bound.
+pub struct RowWrite<T> {
+    priv table: bf_mutations.Table
+    priv names: Vec<str> = []
+    priv values: Vec<bf_mutations.Value> = []
+}
+
+pub fn row_write<T>(name: str, move columns: Vec<bf_mutations.Column>) -> RowWrite<T> {
+    RowWrite<T> { table: bf_mutations.Table { name: name.clone(), columns } }
+}
+
+pub fn RowWrite.bind<T>(mut row: RowWrite<T>, name: str, move value: bf_mutations.Value) {
+    row.names.push(name.clone())
+    row.values.push(move value)
+}
+
+pub fn RowWrite.insert<T: sql.Row>(move row: RowWrite<T>) -> T needs { sql.Db } fails { Error } {
+    let rows: Vec<Vec<bf_mutations.Value>> = []
+    if !row.values.is_empty() { rows.push(move row.values) }
+    insert_one<T>(bf_mutations.Insert {
+        table: row.table, cols: row.names, rows, returning: .Only(T.columns())
+    })?
+}
+
+pub fn RowWrite.patch<T: sql.Row>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value) -> T
+    needs { sql.Db } fails { Error } {
+    let sets: Vec<bf_mutations.Assignment> = []
+    let i: u64 = 0
+    for name in row.names {
+        sets.push(bf_mutations.Assignment.set(name, row.values[i].clone()))
+        i += 1
+    }
+    update_one<T>(bf_mutations.Update {
+        table: row.table, sets, returning: .Only(T.columns()),
+        filters: [bf_mutations.Predicate.cmp(.Eq, key, move value)]
+    })?
+}
+
+pub fn RowWrite.delete<T: sql.Row>(move row: RowWrite<T>, key: str, move value: bf_mutations.Value) -> T
+    needs { sql.Db } fails { Error } {
+    let statement = bf_mutations.Delete {
+        table: row.table, returning: .Only(T.columns()),
+        filters: [bf_mutations.Predicate.cmp(.Eq, key, move value)]
+    }
+    let dialect = write_dialect()?
+    let q = statement.build(dialect) catch { e => fail Error.Write(e) }
+    returned<T>(q)?
+}
