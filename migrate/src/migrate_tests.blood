@@ -45,21 +45,21 @@ test "lexical failures and directive conflicts point to source" {
 // The resumable preflight reads the same scanner view the runner binds from, so it has to tell a cursor
 // the batch raises from a cursor merely written about, and from one handed back unchanged.
 test "resumable guard reads the cursor write in code, not in every spelling" {
-    let raised = "UPDATE _bloodflow_backfill_progress SET \"cursor\" = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3"
+    let raised = "UPDATE _borm_backfill_progress SET \"cursor\" = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3"
     assert cursor_write(raised, code_mask(raised, "2_fill")?) == CursorWrite.Advances
-    let held = "UPDATE _bloodflow_backfill_progress SET cursor = cursor WHERE migration_id = :migration_id"
+    let held = "UPDATE _borm_backfill_progress SET cursor = cursor WHERE migration_id = :migration_id"
     assert cursor_write(held, code_mask(held, "2_fill")?) == CursorWrite.Stalled
-    let bound = "UPDATE _bloodflow_backfill_progress p SET p.cursor = :cursor WHERE p.migration_id = :migration_id"
+    let bound = "UPDATE _borm_backfill_progress p SET p.cursor = :cursor WHERE p.migration_id = :migration_id"
     assert cursor_write(bound, code_mask(bound, "2_fill")?) == CursorWrite.Stalled
-    let walked = "UPDATE _bloodflow_backfill_progress AS p SET p.cursor = p.cursor + 1 WHERE migration_id = :migration_id"
+    let walked = "UPDATE _borm_backfill_progress AS p SET p.cursor = p.cursor + 1 WHERE migration_id = :migration_id"
     assert cursor_write(walked, code_mask(walked, "2_fill")?) == CursorWrite.Advances
-    let empty = "UPDATE _bloodflow_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id AND 1 = 0"
+    let empty = "UPDATE _borm_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id AND 1 = 0"
     assert cursor_write(empty, code_mask(empty, "2_fill")?) == CursorWrite.Advances
     let other = "UPDATE progress SET cursor = cursor + 1 WHERE id = 1"
     assert cursor_write(other, code_mask(other, "2_fill")?) == CursorWrite.Missing
-    let quoted = "INSERT INTO audit VALUES ('UPDATE _bloodflow_backfill_progress SET cursor = 9')"
+    let quoted = "INSERT INTO audit VALUES ('UPDATE _borm_backfill_progress SET cursor = 9')"
     assert cursor_write(quoted, code_mask(quoted, "2_fill")?) == CursorWrite.Missing
-    let body = r"CREATE FUNCTION f() RETURNS void AS $$ UPDATE _bloodflow_backfill_progress SET cursor = 9 $$ LANGUAGE sql"
+    let body = r"CREATE FUNCTION f() RETURNS void AS $$ UPDATE _borm_backfill_progress SET cursor = 9 $$ LANGUAGE sql"
     assert cursor_write(body, code_mask(body, "2_fill")?) == CursorWrite.Missing
 }
 
@@ -125,7 +125,7 @@ test "sqlite failed atomic migration rolls back and retries" {
         let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
         assert applied.applied.len() == 1
         assert test_sql(url, "SELECT value FROM kept")? == "a;b"
-        assert test_sql(url, "SELECT attempts FROM _bloodflow_migrations")? == "2"
+        assert test_sql(url, "SELECT attempts FROM _borm_migrations")? == "2"
     }
 }
 
@@ -160,7 +160,7 @@ test "sqlite backfill commits cursor and changes together" {
             -- borm: resumable
             -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
-            UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
+            UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
             """)?
         let partial = try run("apply", "sqlite", url, path, "{\"max_passes\":1}")
@@ -193,7 +193,7 @@ test "sqlite refuses an edited unfinished backfill and keeps resuming the untouc
             -- borm: resumable
             -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
-            UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
+            UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
             """
         write_file(path, "2_fill.sql", fill)?
@@ -225,7 +225,7 @@ test "sqlite refuses an edited unfinished backfill and keeps resuming the untouc
         assert resume.applied[0].resumed
         assert resume.applied[0].passes == .Some(3)
         assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
-        assert test_sql(url, "SELECT kind FROM _bloodflow_migrations WHERE migration_id='2_fill'")? == "resumable"
+        assert test_sql(url, "SELECT kind FROM _borm_migrations WHERE migration_id='2_fill'")? == "resumable"
     }
 }
 
@@ -240,7 +240,7 @@ test "sqlite recovers a rechecksummed backfill that lost its resumable directive
             -- borm: resumable
             -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
-            UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
+            UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 2;
             """
         write_file(path, "2_fill.sql", fill)?
@@ -260,7 +260,7 @@ test "sqlite recovers a rechecksummed backfill that lost its resumable directive
         assert test_sql(url, "SELECT sum(visits) FROM items")? == "1"
         let resolved = std.json.decode<Vec<str>>(run("recover", "sqlite", url, path, "{\"action\":\"mark_applied\",\"migration_id\":\"2_fill\"}")?)?
         assert resolved == ["2_fill"]
-        assert test_sql(url, "SELECT count(*) FROM _bloodflow_backfill_progress")? == "0"
+        assert test_sql(url, "SELECT count(*) FROM _borm_backfill_progress")? == "0"
     }
 }
 
@@ -303,7 +303,7 @@ test "sqlite rejects a resumable file with no cursor update before any write" {
             -- borm: resumable
             -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
-            UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
+            UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1
             WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;
             """)?
         let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
@@ -323,7 +323,7 @@ test "sqlite rejects a commented cursor update in a resumable file" {
         let url = dir.join("test.db")?
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
         let _ = run("apply", "sqlite", url, path, "{}")?
-        let cursor = "UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;"
+        let cursor = "UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;"
         write_file(path, "2_fill.sql", "-- borm: resumable\n-- borm: cursor=0\nUPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;\n-- $cursor\n")?
         let line = try run("apply", "sqlite", url, path, "{}")
         let .Err(line_error) = line else {
@@ -354,7 +354,7 @@ test "sqlite rejects a cursor update quoted as a string in a resumable file" {
         write_file(path, "1_setup.sql", "CREATE TABLE items (id integer primary key, visits int); CREATE TABLE audit (note text); INSERT INTO items VALUES (1,0),(2,0),(3,0);")?
         let _ = run("apply", "sqlite", url, path, "{}")?
         let fill = "-- borm: resumable\n-- borm: cursor=0\nUPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;"
-        write_file(path, "2_fill.sql", "$fill\nINSERT INTO audit VALUES ('UPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id');\n")?
+        write_file(path, "2_fill.sql", "$fill\nINSERT INTO audit VALUES ('UPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1 WHERE migration_id = :migration_id');\n")?
         let rejected = try run("apply", "sqlite", url, path, "{}")
         let .Err(error) = rejected else {
             assert false
@@ -366,7 +366,7 @@ test "sqlite rejects a cursor update quoted as a string in a resumable file" {
         let held = std.json.decode<Status>(run("status", "sqlite", url, path, "{}")?)?
         assert held.pending.contains("2_fill")
         assert held.backfills.is_empty()
-        write_file(path, "2_fill.sql", "$fill\nUPDATE _bloodflow_backfill_progress SET cursor = CAST(:cursor AS integer) + 1\nWHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;\n")?
+        write_file(path, "2_fill.sql", "$fill\nUPDATE _borm_backfill_progress SET cursor = CAST(:cursor AS integer) + 1\nWHERE migration_id = :migration_id AND CAST(:cursor AS integer) < 3;\n")?
         let applied = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
         assert applied.applied[0].migration_id == "2_fill"
         assert test_sql(url, "SELECT group_concat(visits) FROM items")? == "1,1,1"
@@ -429,7 +429,7 @@ test "sqlite rebuild preserves children and rolls back a failed foreign key chec
         assert reason.contains("foreign key check failed")
         assert test_sql(url, "SELECT pid FROM child")? == "1"
         assert test_sql(url, "SELECT id FROM parent")? == "1"
-        assert test_sql(url, "SELECT status FROM _bloodflow_migrations WHERE migration_id='2_invalid'")? == "failed"
+        assert test_sql(url, "SELECT status FROM _borm_migrations WHERE migration_id='2_invalid'")? == "failed"
     }
 }
 
@@ -440,7 +440,7 @@ test "sqlite advisory guard times out without letting a second run change histor
         let path = dir.path()
         let url = dir.join("test.db")?
         write_file(path, "1_setup.sql", "CREATE TABLE example (id int);")?
-        let guard = open("$url.bloodflow.lock", false, false)?
+        let guard = open("$url.borm.lock", false, false)?
         defer { close(move guard) }
         configure(mut guard, 100)?
         begin(mut guard)?
@@ -509,7 +509,7 @@ test "postgres rolls back timeouts and recovers an invalid concurrent index" {
             -- borm: resumable
             -- borm: cursor=0
             INSERT INTO marks SELECT :cursor::integer + 1 WHERE :cursor::integer < 3;
-            UPDATE _bloodflow_backfill_progress SET cursor = (:cursor::integer + 1)::text
+            UPDATE _borm_backfill_progress SET cursor = (:cursor::integer + 1)::text
             WHERE migration_id = :migration_id AND :cursor::integer < 3;
             """)?
         let fill = std.json.decode<ApplyResult>(run("apply", "postgres", scoped, path, "{}")?)?
@@ -529,14 +529,14 @@ test "sqlite finish failure rolls back completion and cursor deletion together" 
         write_file(path, "1_setup.sql", "CREATE TABLE items (id int, visits int); INSERT INTO items VALUES (1,0);")?
         let _ = run("apply", "sqlite", url, path, "{}")?
         let _ = test_sql(url, """
-            CREATE TRIGGER fail_finish BEFORE DELETE ON _bloodflow_backfill_progress
+            CREATE TRIGGER fail_finish BEFORE DELETE ON _borm_backfill_progress
             BEGIN SELECT RAISE(ABORT, 'finish refused'); END;
             """)?
         write_file(path, "2_fill.sql", """
             -- borm: resumable
             -- borm: cursor=0
             UPDATE items SET visits = visits + 1 WHERE id = CAST(:cursor AS integer) + 1;
-            UPDATE _bloodflow_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id;
+            UPDATE _borm_backfill_progress SET cursor = '1' WHERE migration_id = :migration_id;
             """)?
         let failed = try run("apply", "sqlite", url, path, "{}")
         assert failed is .Err(_)
@@ -548,7 +548,7 @@ test "sqlite finish failure rolls back completion and cursor deletion together" 
         let result = std.json.decode<ApplyResult>(run("apply", "sqlite", url, path, "{}")?)?
         assert result.applied[0].resumed
         assert test_sql(url, "SELECT visits FROM items")? == "1"
-        assert test_sql(url, "SELECT count(*) FROM _bloodflow_backfill_progress")? == "0"
+        assert test_sql(url, "SELECT count(*) FROM _borm_backfill_progress")? == "0"
     }
 }
 

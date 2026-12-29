@@ -150,7 +150,7 @@ live database without files.
 A `-- borm: resumable` file backfills in batches. On MySQL it has to be DML over
 InnoDB tables, because only a transactional engine can commit a batch and its cursor
 together. The SQL refers to `:cursor` and `:migration_id`, and writes its next position to
-the backtick-quoted `cursor` column of `_bloodflow_backfill_progress`. A run that stops or
+the backtick-quoted `cursor` column of `_borm_backfill_progress`. A run that stops or
 fails resumes from that cursor on the next `borm migrate` without a recovery
 decision. See [migrations](../migrate/README.md#mysql) for the directives and limits.
 

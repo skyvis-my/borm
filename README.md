@@ -33,14 +33,15 @@ the underlying driver and derived decoder directly.
 - [Run local checks](docs/verification.md) with `make check` or select a focused target from the [agent guide](AGENTS.md).
 - [Browse the documentation](docs/README.md) for package references, performance results and maintenance workflows.
 
-## Upgrading from Bloodflow
+## Upgrading an existing checkout
 
-Use `bin/borm` and change package references from `bloodflow` to `borm`,
-including `bloodflow_codegen` to `borm_codegen`. New projects use `borm.json`
-and `BORM_DB_URL`. Existing projects can keep `bloodflow.json` or
-`bloodflow.config.json` and their configured `dbEnv`. Borm prefers the new
-filenames when both are present in the same directory.
+Use `bin/borm`, the `borm` and `borm_codegen` packages, and a `borm.json`
+or `borm.config.json` project file. New configs default to `BORM_DB_URL`.
+Export fresh snapshots in the `borm.snapshot` format.
 
-Borm reads legacy snapshots and writes `borm.snapshot`. Upgrade readers before
-sharing new snapshots. Keep existing migration tables and SQLite lock files
-in place so migration history and locking continue to work.
+Before upgrading an existing database, stop migration runners and back up the
+database. Rename the existing migration history and backfill progress tables to
+`_borm_migrations` and `_borm_backfill_progress` before running Borm, so completed
+migrations are not replayed. Review existing directives and resumable SQL against
+the [migration guide](migrate/README.md). Editing an applied migration changes
+its checksum.

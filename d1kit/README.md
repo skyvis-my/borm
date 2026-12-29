@@ -68,7 +68,7 @@ value is enabled and explicit `false` or `0` turns it off.
 | `-- d1kit: idempotent` | Allow one replay after the reconciler finds no matching history or schema objects. |
 | `-- d1kit: no-transaction` | Execute statements in autocommit and report partial application if one fails. |
 
-Managed ownership creates `_bloodflow_migrations` in the first transaction and
+Managed ownership creates `_borm_migrations` in the first transaction and
 writes each file's row inside that transaction. Application ownership requires
 an existing table with `name`, `checksum` and `applied_at`. Additional columns
 are preserved and appear in `HistoryRecord.extra`. You can set

@@ -38,14 +38,6 @@ The matrix compares a raw cursor fold, a buffered query and text COPY over the s
 
 ## Streaming to an HTTP client
 
-The optional Bloodline integration lives in the Bloodline checkout under
-`integrations/bloodflow`. Run it from this checkout with PostgreSQL tools,
-Python 3 and Blood 0.0.25 on PATH.
-
-```sh
-BLOODFLOW_ROOT="$PWD" "$BLOODLINE_ROOT/integrations/bloodflow/verify.sh" --bench
-```
-
 For a JSON export, open a read-only transaction and apply your verified role,
 tenant and statement timeout on that same connection. Pass a trusted SELECT
 with unique column names, positional binds, a positive batch size and a

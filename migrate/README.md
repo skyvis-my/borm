@@ -53,12 +53,12 @@ dollar-quoted bodies, and nested block comments.
 
 File-level timeout, lock timeout, and pass limits override the call defaults. Resumable SQL can
 refer to `:cursor` and `:migration_id` and writes its next cursor to
-`_bloodflow_backfill_progress` itself. The cursor is opaque text. Batch SQL and cursor changes
+`_borm_backfill_progress` itself. The cursor is opaque text. Batch SQL and cursor changes
 commit together. The final batch, applied history, and removal of progress commit together.
 MySQL binds both names into the statement text and quotes the column as `` `cursor` `` because
 the word is reserved there.
 
-Every resumable file must update its cursor in `_bloodflow_backfill_progress`.
+Every resumable file must update its cursor in `_borm_backfill_progress`.
 The runner rejects missing updates and straightforward self-assignments before
 running the file. A comment or string containing an update does not count.
 
@@ -69,13 +69,13 @@ Earlier committed batches remain available for recovery.
 
 ## History, locking, and recovery
 
-The existing `_bloodflow_migrations` and `_bloodflow_backfill_progress` tables retain their
+The existing `_borm_migrations` and `_borm_backfill_progress` tables retain their
 schema. MySQL creates them as InnoDB tables, quoting `cursor`. History stores the checksum,
 status, kind, attempts, batch, error, durations, and fixed-width UTC timestamps. Applied files
 are skipped on replay.
 
 PostgreSQL holds the session advisory lock for `borm:migrate` across the run. SQLite
-holds a reserved lock on the adjacent `<database>.bloodflow.lock` file across the run, and
+holds a reserved lock on the adjacent `<database>.borm.lock` file across the run, and
 uses `BEGIN IMMEDIATE` and SQLite's busy timeout for each unit in the database itself. MySQL
 holds a named `GET_LOCK` on the session across the run and sets `innodb_lock_wait_timeout`
 per unit. Keep the lock file in place while any runner may be active. Status takes neither run lock.
@@ -121,7 +121,7 @@ A `resumable` file is the exception. Its batches are transactional DML passes: e
 `BEGIN`, the batch SQL, and `COMMIT` on InnoDB, so committed rows always match their stored
 cursor and a stopped pass leaves nothing to undo. `:cursor` and `:migration_id` are bound into
 the statement text, and the next cursor is written to the backtick-quoted `` `cursor` `` column
-of `_bloodflow_backfill_progress`. `cursor`, `max_passes`, and timeout directives behave as
+of `_borm_backfill_progress`. `cursor`, `max_passes`, and timeout directives behave as
 above, and the next `borm migrate` resumes automatically. Keep DDL out of a resumable
 file; it commits on its own and breaks the pass. Editing the file while a backfill is
 unfinished is reported as drift.
@@ -137,7 +137,7 @@ The final pass leaves the cursor unchanged, which signals completion.
 UPDATE accounts SET normalized_email = LOWER(email)
 WHERE id > :cursor AND id <= :cursor + 1000;
 
-UPDATE _bloodflow_backfill_progress
+UPDATE _borm_backfill_progress
 SET `cursor` = CAST(:cursor + 1000 AS CHAR)
 WHERE migration_id = :migration_id
   AND EXISTS (SELECT 1 FROM accounts WHERE id > :cursor);
