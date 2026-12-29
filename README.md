@@ -8,6 +8,12 @@ and decoders, and review migrations before applying them.
 
 Blood cryptography and TLS are pre-alpha. Use synthetic data and disposable databases.
 
+## Set up with an agent
+
+Paste this instruction into your coding agent or read the [Borm skill](.agents/skills/borm/SKILL.md).
+
+> Set up Borm from https://github.com/skyvis-my/borm and read its Borm skill.
+
 ## Run a typed query
 
 Declare a Blood model and [query it directly](features/typed-queries/borm/README.md#read-a-blood-model).
