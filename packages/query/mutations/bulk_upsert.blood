@@ -1,0 +1,129 @@
+namespace bf_mutations
+
+/// Many rows upserted by one statement, each colliding on its own key.
+///
+/// The statement is an `Insert` whose conflict clause is always `DO UPDATE`, so it is rendered by the
+/// same code path a single-row upsert uses: the tuples, the arbiter, the `excluded.` references and the
+/// bind numbering all come from `insert.blood`, and `Query.prepared` stays a function of shape here too.
+/// What this type adds is the constraint that makes a batch upsert safe to hand request data to.
+///
+/// The three column lists have fixed meanings:
+///
+/// - `cols` is what every row supplies, positionally, exactly as `Insert.cols` does.
+/// - `keys` is the arbiter. It is required and it has to be covered by `cols`: a collision whose
+///   incoming value the statement does not carry is one it cannot describe, so the missing name is
+///   refused instead of being left to the column default. A bare `ON CONFLICT DO UPDATE` is never
+///   rendered, because with no arbiter one batch row may collide on any unique index and rewrite a row
+///   nobody addressed.
+/// - `take` is what a stored row adopts on conflict. Every reference is `excluded.col`, built here, so
+///   no caller text and no caller bind reaches the SET list. A column in `cols` that is not listed
+///   keeps its stored value: that is the default, which is what stops a batch from clearing fields it
+///   did not carry and is the reason a caller has to name what it overwrites.
+///
+/// A column the statement is asked to both collide on and overwrite is refused (`DuplicateColumn`)
+/// rather than resolved per server: whether the old key or the new one wins depends on where the
+/// arbiter is re-evaluated, and a row that moves between batches is not what a batch sync means.
+/// `UnknownColumn` carries a second reading here for the same reason — it names a column absent from
+/// the statement's own list, not only from the table.
+///
+/// `guard` is the optional `WHERE` of `DO UPDATE`, rendered once per statement, so its binds condition
+/// the whole batch rather than one row. A precondition that differs per row belongs in a chunk of one
+/// row, or in `BulkUpdate`, where each row's own values are available. A `.Raw` fragment inside it is
+/// the package-wide escape hatch for trusted constants and still fails `RawPlaceholder` on a marker.
+///
+/// Two rows of one batch carrying the same key is a server error, not a statement: PostgreSQL refuses
+/// an upsert that would affect one stored row twice. Keys are compared by name only, so deduplicating
+/// an incoming batch stays the caller's job. Chunking repeats the clause in every statement, so rows
+/// that land in different chunks collide per statement, which is what one transaction over all chunks
+/// still needs to be true of.
+pub struct BulkUpsert {
+    pub table: Table
+    pub cols: Vec<str> = []
+    /// Row-major: one value per entry of `cols`, in that order.
+    pub rows: Vec<Vec<Value>> = []
+    /// The arbiter, rendered as a named column target. Where rows belong to a scope, naming the scope
+    /// column first is the convention, but the ordering is a caller decision, not a rule checked here.
+    pub keys: Vec<str> = []
+    /// Columns a conflicting row takes from the incoming row. Anything else keeps its stored value.
+    pub take: Vec<str> = []
+    /// A condition on the stored row, so it may name a column outside `cols`.
+    pub guard: Option<Predicate> = .None
+    pub returning: Returning = .Omit
+}
+
+/// Render the whole batch as one statement. Fails `BindLimit` when it needs more binds than `d` allows.
+pub fn BulkUpsert.build(b: BulkUpsert, d: Dialect) -> Query fails { BuildError } {
+    BulkUpsert.build_upto(b, d, d.params_limit())?
+}
+
+/// One statement under a caller's own bind ceiling, for a driver below `d.params_limit()`.
+pub fn BulkUpsert.build_upto(b: BulkUpsert, d: Dialect, limit: u64) -> Query fails { BuildError } {
+    check_upsert(b, d)?
+    b.clone().to_insert().build_upto(d, limit)?
+}
+
+/// One statement per chunk, in row order, each within `d`'s ceiling.
+pub fn BulkUpsert.chunks(b: BulkUpsert, d: Dialect) -> Vec<Query> fails { BuildError } {
+    BulkUpsert.chunks_upto(b, d, d.params_limit())?
+}
+
+pub fn BulkUpsert.chunks_upto(b: BulkUpsert, d: Dialect, limit: u64) -> Vec<Query> fails { BuildError } {
+    check_upsert(b, d)?
+    b.clone().to_insert().chunks_upto(d, limit)?
+}
+
+/// Re-express the batch as the insert it renders to, with the conflict clause attached.
+///
+/// Nothing is checked here. `build`, `build_upto` and the two chunking entry points run `check_upsert`
+/// first, and `Insert` then runs its own column, coverage, row-shape and value checks over the result,
+/// so this states what the batch is rather than offering a way around the checks.
+pub fn BulkUpsert.to_insert(move b: BulkUpsert) -> Insert {
+    let BulkUpsert { table, cols, rows, keys, take, guard, returning } = move b
+    let sets: Vec<Assignment> = []
+    for column in take {
+        sets.push(Assignment.excluded(column))
+    }
+    Insert {
+        table: move table
+        cols: move cols
+        rows: move rows
+        mode: .Plain
+        conflict: .Some(.DoUpdate { target: .Columns(move keys), sets: move sets, check: move guard })
+        returning: move returning
+    }
+}
+
+/// What has to hold before anything is rendered.
+///
+/// The dialect capability is checked first, so a batch headed for a server that cannot spell an upsert
+/// (MySQL 8) reports the missing clause whatever else is wrong with it, instead of a column error for a
+/// statement that would never have had anywhere to run. The list checks run before `Insert`'s own, so a
+/// batch with no arbiter is not reported as a plain insert's empty column list.
+priv fn check_upsert(b: BulkUpsert, d: Dialect) fails { BuildError } {
+    if !d.supports(.OnConflict) { fail .Unsupported { dialect: d, feature: .OnConflict } }
+    if b.cols.len() == 0 { fail .NoColumns }
+    if b.rows.len() == 0 { fail .NoRows }
+    if b.keys.len() == 0 { fail .NoColumns }
+    if b.take.len() == 0 { fail .NoAssignments }
+    check_unique(b.cols)?
+    check_unique(b.keys)?
+    check_unique(b.take)?
+    for c in b.cols {
+        check_column(b.table, c)?
+    }
+    for k in b.keys {
+        check_column(b.table, k)?
+        if !b.cols.contains(k) {
+            let scope = b.table.qualified_name()
+            fail .UnknownColumn { table: scope, column: k.clone() }
+        }
+    }
+    for c in b.take {
+        check_column(b.table, c)?
+        if !b.cols.contains(c) {
+            let incoming = b.table.qualified_name()
+            fail .UnknownColumn { table: incoming, column: c.clone() }
+        }
+        if b.keys.contains(c) { fail .DuplicateColumn { column: c.clone() } }
+    }
+}

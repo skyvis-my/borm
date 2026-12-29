@@ -1,0 +1,172 @@
+namespace bf_mutations
+
+priv fn upsert_fixture() -> BulkUpsert {
+    BulkUpsert {
+        table: users()
+        cols: ["id", "email", "nick"]
+        rows: [
+            [Value.Int(1), Value.Text("ann@example.com"), Value.Text("ann")],
+            [Value.Int(2), Value.Text("bob@example.com"), Value.Null],
+        ]
+        keys: ["id"]
+        take: ["email", "nick"]
+    }
+}
+
+test "a bulk upsert inserts every row and updates the collision from the same values" {
+    let q = upsert_fixture().build(.Postgres)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"nick\") VALUES ($1, $2, $3), ($4, $5, $6) ON CONFLICT (\"id\") DO UPDATE SET \"email\" = excluded.\"email\", \"nick\" = excluded.\"nick\""
+    assert q.binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Text("ann"), Value.Int(2), Value.Text("bob@example.com"), Value.Null]
+    assert upsert_fixture().build(.Sqlite)?.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"nick\") VALUES (?1, ?2, ?3), (?4, ?5, ?6) ON CONFLICT (\"id\") DO UPDATE SET \"email\" = excluded.\"email\", \"nick\" = excluded.\"nick\""
+    assert !q.sql.contains("ann@example.com")
+}
+
+test "a column the batch supplies but does not take keeps the stored value" {
+    let partial = BulkUpsert { take: ["email"], ..upsert_fixture() }
+    let q = partial.build(.Postgres)?
+    assert q.sql.contains("\"email\" = excluded.\"email\"")
+    assert q.sql.contains("excluded.\"nick\"") == false
+    assert q.sql.contains("\"nick\" =") == false
+    assert q.binds.len() == 6
+}
+
+test "a bulk upsert always names its arbiter" {
+    assert (try BulkUpsert { keys: [], ..upsert_fixture() }.build(.Postgres)).err() == .Some(BuildError.NoColumns)
+    assert (try BulkUpsert { cols: [], ..upsert_fixture() }.build(.Postgres)).err() == .Some(BuildError.NoColumns)
+    assert (try BulkUpsert { rows: [], ..upsert_fixture() }.build(.Postgres)).err() == .Some(BuildError.NoRows)
+    assert (try BulkUpsert { take: [], ..upsert_fixture() }.build(.Postgres)).err() == .Some(BuildError.NoAssignments)
+}
+
+test "an arbiter or a taken column the rows do not supply is refused" {
+    let arbiter = try BulkUpsert { keys: ["meta"], ..upsert_fixture() }.build(.Postgres)
+    assert arbiter.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "meta" })
+    let taken = try BulkUpsert { take: ["score"], ..upsert_fixture() }.build(.Postgres)
+    assert taken.err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "score" })
+    let unchecked = BulkUpsert {
+        table: anonymous()
+        cols: ["value"]
+        rows: [[Value.Int(1)]]
+        keys: ["scope"]
+        take: ["value"]
+    }
+    assert (try unchecked.build(.Postgres)).err() == .Some(BuildError.UnknownColumn { table: "audit", column: "scope" })
+}
+
+test "a batch may not overwrite the key it collides on" {
+    let moved = try BulkUpsert { take: ["id", "email"], ..upsert_fixture() }.build(.Postgres)
+    assert moved.err() == .Some(BuildError.DuplicateColumn { column: "id" })
+    let twice = try BulkUpsert { take: ["email", "email"], ..upsert_fixture() }.build(.Postgres)
+    assert twice.err() == .Some(BuildError.DuplicateColumn { column: "email" })
+    let keys = try BulkUpsert { keys: ["id", "id"], ..upsert_fixture() }.build(.Postgres)
+    assert keys.err() == .Some(BuildError.DuplicateColumn { column: "id" })
+}
+
+test "the insert checks still cover the batch" {
+    let missing = try BulkUpsert { cols: ["id", "nick"], take: ["nick"], rows: [[Value.Int(1), Value.Text("a")]], ..upsert_fixture() }.build(.Postgres)
+    assert missing.err() == .Some(BuildError.MissingRequired { column: "email" })
+    let wrong = try BulkUpsert { rows: [[Value.Text("x"), Value.Text("a"), Value.Null]], ..upsert_fixture() }.build(.Postgres)
+    assert wrong.err() == .Some(BuildError.TypeMismatch { column: "id", expected: .Int, found: .Text })
+    let short = try BulkUpsert { rows: [[Value.Int(1), Value.Text("a")]], ..upsert_fixture() }.build(.Postgres)
+    assert short.err() == .Some(BuildError.RowShape { row: 0, expected: 3, found: 2 })
+    let cleared = BulkUpsert { cols: ["id", "email", "nick"], take: ["nick"], ..upsert_fixture() }
+    assert cleared.build(.Postgres)?.binds[2] == Value.Text("ann")
+}
+
+test "a guard conditions the whole statement and binds after the clause" {
+    let watched = BulkUpsert {
+        guard: .Some(Predicate.cmp(.Ne, "status", Value.Text("closed")))
+        returning: .Only(["id"])
+        ..upsert_fixture()
+    }
+    assert (try watched.build(.Postgres)).err() == .Some(BuildError.UnknownColumn { table: "app.users", column: "status" })
+    let owned = BulkUpsert {
+        table: users_with_status()
+        cols: ["id", "email", "status"]
+        rows: [[Value.Int(1), Value.Text("ann@example.com"), Value.Text("draft")]]
+        keys: ["id"]
+        take: ["status"]
+        guard: .Some(Predicate.cmp(.Ne, "status", Value.Text("closed")))
+    }
+    let held = owned.build(.Postgres)?
+    assert held.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"status\") VALUES ($1, $2, $3) ON CONFLICT (\"id\") DO UPDATE SET \"status\" = excluded.\"status\" WHERE \"users\".\"status\" <> $4"
+    assert held.binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Text("draft"), Value.Text("closed")]
+    let smuggled = BulkUpsert { guard: .Some(Predicate.raw("status = $4")), ..upsert_fixture() }
+    assert (try smuggled.build(.Postgres)).err() == .Some(BuildError.RawPlaceholder { sql: "status = $4" })
+}
+
+priv fn users_with_status() -> Table {
+    Table {
+        name: "users"
+        schema: .Some("app")
+        columns: [
+            Column { name: "id", kind: .Int },
+            Column { name: "email", kind: .Text },
+            Column { name: "nick", kind: .Text, nullable: true },
+            Column { name: "score", kind: .Float, nullable: true, has_default: true },
+            Column { name: "meta", kind: .Json, nullable: true, has_default: true },
+            Column { name: "status", kind: .Text, has_default: true },
+        ]
+    }
+}
+
+test "one statement is refused past the ceiling and split below it" {
+    assert (try upsert_fixture().build_upto(.Postgres, 5)).err() == .Some(BuildError.BindLimit { binds: 6, limit: 5 })
+    let parts = upsert_fixture().chunks_upto(.Postgres, 4)?
+    assert parts.len() == 2
+    assert parts[0].sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"nick\") VALUES ($1, $2, $3) ON CONFLICT (\"id\") DO UPDATE SET \"email\" = excluded.\"email\", \"nick\" = excluded.\"nick\""
+    assert parts[0].binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Text("ann")]
+    assert parts[1].binds == [Value.Int(2), Value.Text("bob@example.com"), Value.Null]
+    assert parts[0].sql == parts[1].sql
+    assert upsert_fixture().chunks(.Postgres)?.len() == 1
+    assert (try upsert_fixture().chunks_upto(.Postgres, 2)).err() == .Some(BuildError.ChunkTooSmall { row_binds: 3, limit: 2 })
+}
+
+test "a guarded batch keeps its guard in every chunk" {
+    let watched = BulkUpsert { table: users_with_status(), guard: .Some(Predicate.cmp(.Ne, "status", Value.Text("closed"))), ..upsert_fixture() }
+    let parts = watched.chunks_upto(.Postgres, 4)?
+    assert parts.len() == 2
+    assert parts[0].binds == [Value.Int(1), Value.Text("ann@example.com"), Value.Text("ann"), Value.Text("closed")]
+    assert parts[1].binds == [Value.Int(2), Value.Text("bob@example.com"), Value.Null, Value.Text("closed")]
+    assert parts[0].sql.ends_with("DO UPDATE SET \"email\" = excluded.\"email\", \"nick\" = excluded.\"nick\" WHERE \"users\".\"status\" <> $4")
+}
+
+test "the statement text is a function of shape, not of the rows" {
+    let other = BulkUpsert {
+        rows: [[Value.Int(9), Value.Text("z@example.com"), Value.Null], [Value.Int(8), Value.Text("y@example.com"), Value.Text("y")]]
+        ..upsert_fixture()
+    }
+    assert upsert_fixture().build(.Postgres)?.sql == other.build(.Postgres)?.sql
+    assert Query.prepared(upsert_fixture().build(.Postgres)?) == Prepared { sql: upsert_fixture().build(.Postgres)?.sql, params: 6 }
+    let widened = BulkUpsert { take: ["email"], ..upsert_fixture() }
+    assert widened.build(.Postgres)?.sql != upsert_fixture().build(.Postgres)?.sql
+}
+
+test "mysql refuses the upsert before any column is examined" {
+    let gone = try upsert_fixture().build(.Mysql)
+    assert gone.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict })
+    let broken = try BulkUpsert { keys: [], take: [], ..upsert_fixture() }.build(.Mysql)
+    assert broken.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict })
+    let returning = try BulkUpsert { returning: .All, ..upsert_fixture() }.build(.Mysql)
+    assert returning.err() == .Some(BuildError.Unsupported { dialect: .Mysql, feature: .OnConflict })
+}
+
+test "a composite arbiter is quoted as the statement's own column list" {
+    let pair = BulkUpsert {
+        table: users()
+        cols: ["id", "email", "score"]
+        rows: [[Value.Int(1), Value.Text("ann@example.com"), Value.Float(2.0)]]
+        keys: ["id", "email"]
+        take: ["score"]
+    }
+    let q = pair.build(.Sqlite)?
+    assert q.sql == "INSERT INTO \"app\".\"users\" (\"id\", \"email\", \"score\") VALUES (?1, ?2, ?3) ON CONFLICT (\"id\", \"email\") DO UPDATE SET \"score\" = excluded.\"score\""
+    assert q.binds.len() == 3
+    let quoted = BulkUpsert {
+        table: Table { name: "orders\"x", schema: .Some("app\"z"), columns: [Column { name: "id\"1", kind: .Int }, Column { name: "v", kind: .Int }] }
+        cols: ["id\"1", "v"]
+        rows: [[Value.Int(1), Value.Int(2)]]
+        keys: ["id\"1"]
+        take: ["v"]
+    }
+    assert quoted.build(.Postgres)?.sql == "INSERT INTO \"app\"\"z\".\"orders\"\"x\" (\"id\"\"1\", \"v\") VALUES ($1, $2) ON CONFLICT (\"id\"\"1\") DO UPDATE SET \"v\" = excluded.\"v\""
+}

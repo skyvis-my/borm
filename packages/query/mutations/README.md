@@ -200,3 +200,9 @@ Bulk writes cover inserts. Table metadata is still hand-declared. The
 builder does not support INSERT SELECT, write CTEs or expression conflict
 targets. SQLite rejects an upsert after DEFAULT VALUES. Use raw fragments
 only for trusted SQL constants. Bind application input as values.
+
+### Bulk upserts and guarded changes
+
+Use `BulkUpsert` for rows that share a conflict target and update list. Include every scope column in `keys` when it is part of the unique constraint. Only columns in `take` adopt incoming values. The builder rejects an empty target, key changes and missing input columns. Deduplicate keys before chunking and execute all chunks in one transaction for an atomic result.
+
+PostgreSQL conflict predicates qualify stored columns with the target table name. For optimistic updates, a filtered version bump always expects one affected row, even if the original builder had allowed a whole-table change. Check `Versioned.verify` before committing.

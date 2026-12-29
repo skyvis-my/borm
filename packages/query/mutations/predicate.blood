@@ -146,11 +146,12 @@ priv fn fold_binds(ps: [Predicate]) -> u64 {
 ///
 /// `compound` says `p` is one of at least two predicates joined by the same operator, which is what
 /// decides whether a raw fragment is parenthesised.
-priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Predicate, t: Table, compound: bool) fails { BuildError } {
+priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Predicate, t: Table, compound: bool, qualify: bool = false) fails { BuildError } {
     match p {
         .Cmp(op, column, v) => {
             if v is .Null { fail .NullCompare { column: column.clone(), op, instead: op.null_test() } }
             check_value(t, column, v)?
+            if qualify { sql.push(d.quote(t.name)?); sql.push(".") }
             sql.push(d.quote(column)?)
             sql.push(" ")
             sql.push(op.text())
@@ -168,6 +169,7 @@ priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Pre
                 .None => {}
             }
             check_column(t, column)?
+            if qualify { sql.push(d.quote(t.name)?); sql.push(".") }
             sql.push(d.quote(column)?)
             sql.push(" ")
             sql.push(op.text())
@@ -183,18 +185,19 @@ priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Pre
         }
         .Null { column, negated } => {
             check_column(t, column)?
+            if qualify { sql.push(d.quote(t.name)?); sql.push(".") }
             sql.push(d.quote(column)?)
             if negated { sql.push(" IS NOT NULL") } else { sql.push(" IS NULL") }
         }
-        .And(ps) => render_group(mut sql, mut binds, d, ps, t, " AND ")?,
-        .Or(ps) => render_group(mut sql, mut binds, d, ps, t, " OR ")?,
+        .And(ps) => render_group(mut sql, mut binds, d, ps, t, " AND ", qualify)?,
+        .Or(ps) => render_group(mut sql, mut binds, d, ps, t, " OR ", qualify)?,
         .Not(inner) => {
             // `AND` and `OR` groups already carry their own outer parentheses, so repeating them would
             // print `NOT ((..))`. Any other operand needs the group, because `NOT` binds looser than a
             // comparison and a raw fragment has no known shape at all.
             let grouped = inner is .And(_) || inner is .Or(_)
             if grouped { sql.push("NOT ") } else { sql.push("NOT (") }
-            render_predicate(mut sql, mut binds, d, inner, t, false)?
+            render_predicate(mut sql, mut binds, d, inner, t, false, qualify)?
             if !grouped { sql.push(")") }
         }
         .Raw(raw) => {
@@ -212,7 +215,7 @@ priv fn render_predicate(mut sql: str, mut binds: Vec<Value>, d: Dialect, p: Pre
 /// A composite group is always parenthesised, so a nested `OR` cannot reassociate with the `AND` that
 /// joins the statement's filters. Members are compound only when the group has more than one of them,
 /// so a one-element group still renders its lone raw fragment verbatim inside the group parentheses.
-priv fn render_group(mut sql: str, mut binds: Vec<Value>, d: Dialect, ps: [Predicate], t: Table, sep: str) fails { BuildError } {
+priv fn render_group(mut sql: str, mut binds: Vec<Value>, d: Dialect, ps: [Predicate], t: Table, sep: str, qualify: bool) fails { BuildError } {
     if ps.len() == 0 { fail .EmptyGroup }
     let compound: bool = ps.len() > 1
     sql.push("(")
@@ -220,7 +223,7 @@ priv fn render_group(mut sql: str, mut binds: Vec<Value>, d: Dialect, ps: [Predi
     for p in ps {
         if !first { sql.push(sep) }
         first = false
-        render_predicate(mut sql, mut binds, d, p, t, compound)?
+        render_predicate(mut sql, mut binds, d, p, t, compound, qualify)?
     }
     sql.push(")")
 }
