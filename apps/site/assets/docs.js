@@ -33,6 +33,7 @@ const chartSection=document.createElement('div');
 performanceGuide.querySelector('h1').after(chartHeading,chartSection);
 
 // Keep the reports readable as tables and use their published values for charts.
+const benchmarkControls=new Map();
 function benchmarkChart(id, title, filters, series, metric) {
  const article=document.getElementById('docs-'+id);
  const table=article.querySelector('table');
@@ -44,7 +45,8 @@ function benchmarkChart(id, title, filters, series, metric) {
  const controls=document.createElement('div');
  const chart=document.createElement('div');
  chart.setAttribute('aria-live','polite');
- const selects=filters.map(([name,index])=>{
+ const shared=benchmarkControls.get(id);
+ const selects=shared?.selects ?? filters.map(([name,index])=>{
   const label=document.createElement('label');
   label.textContent=name+' ';
   const select=document.createElement('select');
@@ -63,10 +65,13 @@ function benchmarkChart(id, title, filters, series, metric) {
   });
   const visible=rows.filter(row=>filters.every(([,index],i)=>row[index]===selects[i].value));
   const bars=visible.flatMap(series);
-  const max=Math.max(...bars.map(([,value])=>Number(value.replaceAll(',',''))),1);
-  chart.replaceChildren(...bars.map(([name,value])=>{
+  const highest=Math.max(...bars.map(([,value])=>Number(value.replaceAll(',',''))),1);
+  const magnitude=10**Math.floor(Math.log10(highest));
+  const max=Math.ceil(highest/magnitude)*magnitude;
+  chart.replaceChildren(...bars.map(([name,value],index)=>{
    const line=document.createElement('div');
    line.className='benchmark-bar';
+   line.dataset.series=index%3;
    const label=document.createElement('span');
    label.textContent=name;
    const track=document.createElement('span');
@@ -79,10 +84,27 @@ function benchmarkChart(id, title, filters, series, metric) {
    line.append(label,track,result);
    return line;
   }));
+  const axis=document.createElement('div');
+  axis.className='benchmark-axis';
+  axis.append(...[0,max/2,max].map(value=>{
+   const tick=document.createElement('span');
+   tick.textContent=value.toLocaleString('en');
+   return tick;
+  }));
+  chart.append(axis);
  }
  selects.forEach(select=>select.addEventListener('change',render));
- figure.append(caption,controls,chart);
- chartSection.append(figure);
+ figure.append(caption,chart);
+ if(shared){
+  shared.group.append(figure);
+ }else{
+  const group=document.createElement('div');
+  group.className='benchmark-group';
+  controls.className='benchmark-filters';
+  group.append(controls,figure);
+  chartSection.append(group);
+  benchmarkControls.set(id,{selects,group});
+ }
  render();
 }
 benchmarkChart('client-comparison','Prepared read p95 · lower is faster',
