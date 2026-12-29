@@ -7,7 +7,7 @@ Run `make check` for the library, native examples and database probes.
 ## Upgrading from Blood 0.0.25
 
 Select Blood 0.0.26, run `make toolchain` to refresh the local SQLite engine,
-then run `blood pkg fetch --frozen` from the checkout root.
+then run `blood pkg fetch` from the checkout root. Use `--frozen` after the first fetch.
 
 Typed streaming callbacks now require `std.Storable` for decoded values in
 PostgreSQL, SQLite, MySQL and D1. PostgreSQL also requires it for the accumulator
