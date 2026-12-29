@@ -19,7 +19,7 @@ for package paths and the local `package.blood` for the compiler name.
 | Schema lifecycle | [inspection](features/inspect-schema), [evolution](features/evolve-schema) | introspection, snapshots, schema-diff, migrations |
 | Static queries and CLI | [static queries](features/generate-queries), [CLI](apps/cli), `bin` | codegen, cli-check, mysql-migrations, mysql-push |
 | Examples and test harnesses | examples, testing, fixtures, acceptance, tools | fixtures, matrix-tests |
-| Measurements and website | benchmarks, comparison, site | parity-tests, site |
+| Measurements and website | benchmarks, comparison, apps/site | parity-tests, site |
 
 After Blood edits, run `blood check` and `blood test`. Prefer `make native`
 for the full native suite with disposable PostgreSQL, generated DDL and lint.
