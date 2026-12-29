@@ -1,5 +1,10 @@
 # PostgreSQL performance
 
+Prepared Borm queries can reuse rendered SQL and a statement cache key. The
+paired benchmark measures the remaining execution path against raw Blood pg.
+Its results estimate overhead for the tested queries under local conditions.
+A passing case establishes the 1% p95 budget for that case.
+
 ## Prepared PostgreSQL performance
 
 The December 29, 2026 paired run measured 3.6 million reads against raw
@@ -28,6 +33,10 @@ client paths. All equal-work checks passed. The broader latency and rate
 diagnostic failed on each PostgreSQL major. [Explore the measurements](../benchmarks/reports/results.md)
 for inserts, bulk writes, JSONB, transactions and large reads. Use
 `make bench-matrix` for PostgreSQL and `make bench-d1` for local D1.
+
+## Mixed reads and writes
+
+The [mixed workload results](../benchmarks/pools/mixed-results.md) report throughput and queue-inclusive p95 latency at 128 concurrent callers across PostgreSQL, MySQL, SQLite and local D1.
 
 ## Compare PostgreSQL clients
 

@@ -25,6 +25,116 @@ const iconPaths=[
 'M5 6h14M5 12h14M5 18h14M9 3v6m6 0v6m-5 0v6',
 'M4 12l5 5L20 6'];
 function link(href,name){const a=document.createElement('a');a.href=href;a.textContent=name;return a}
+const performanceGuide=document.getElementById('docs-performance');
+const chartHeading=document.createElement('h2');
+chartHeading.textContent='Benchmark charts';
+chartHeading.id='docs-performance--benchmark-charts';
+const chartSection=document.createElement('div');
+performanceGuide.querySelector('h1').after(chartHeading,chartSection);
+
+// Keep the reports readable as tables and use their published values for charts.
+const benchmarkControls=new Map();
+function benchmarkChart(id, title, filters, series, metric) {
+ const article=document.getElementById('docs-'+id);
+ const table=article.querySelector('table');
+ const rows=Array.from(table.tBodies[0].rows,row=>Array.from(row.cells,cell=>cell.textContent));
+ const figure=document.createElement('figure');
+ figure.className='benchmark-chart';
+ const caption=document.createElement('figcaption');
+ caption.textContent=title;
+ const controls=document.createElement('div');
+ const chart=document.createElement('div');
+ chart.setAttribute('aria-live','polite');
+ const shared=benchmarkControls.get(id);
+ const selects=shared?.selects ?? filters.map(([name,index])=>{
+  const label=document.createElement('label');
+  label.textContent=name+' ';
+  const select=document.createElement('select');
+  for(const value of new Set(rows.map(row=>row[index]))) select.add(new Option(value));
+  label.append(select);
+  controls.append(label);
+  return select;
+ });
+ function render(){
+  filters.forEach(([,index],i)=>{
+   const select=selects[i], previous=select.value;
+   const eligible=rows.filter(row=>filters.slice(0,i).every(([,prior],j)=>row[prior]===selects[j].value));
+   const values=[...new Set(eligible.map(row=>row[index]))];
+   select.replaceChildren(...values.map(value=>new Option(value)));
+   if(values.includes(previous)) select.value=previous;
+  });
+  const visible=rows.filter(row=>filters.every(([,index],i)=>row[index]===selects[i].value));
+  const bars=visible.flatMap(series);
+  const highest=Math.max(...bars.map(([,value])=>Number(value.replaceAll(',',''))),1);
+  const magnitude=10**Math.floor(Math.log10(highest));
+  const max=Math.ceil(highest/magnitude)*magnitude;
+  chart.replaceChildren(...bars.map(([name,value],index)=>{
+   const line=document.createElement('div');
+   line.className='benchmark-bar';
+   line.dataset.series=index%3;
+   if(name==='Borm'||(id==='mixed-results'&&selects[0].value==='bf_postgres')) line.classList.add('benchmark-borm');
+   const label=document.createElement('span');
+   label.textContent=name;
+   const track=document.createElement('span');
+   track.className='benchmark-track';
+   const fill=document.createElement('span');
+   fill.style.width=100*Number(value.replaceAll(',',''))/max+'%';
+   track.append(fill);
+   const result=document.createElement('span');
+   result.textContent=value+' '+metric;
+   line.append(label,track,result);
+   return line;
+  }));
+  const axis=document.createElement('div');
+  axis.className='benchmark-axis';
+  axis.append(...[0,max/2,max].map(value=>{
+   const tick=document.createElement('span');
+   tick.textContent=value.toLocaleString('en');
+   return tick;
+  }));
+  chart.append(axis);
+ }
+ selects.forEach(select=>select.addEventListener('change',render));
+ figure.append(caption,chart);
+ if(shared){
+  shared.group.append(figure);
+ }else{
+  const group=document.createElement('div');
+  group.className='benchmark-group';
+  controls.className='benchmark-filters';
+  group.append(controls,figure);
+  chartSection.append(group);
+  benchmarkControls.set(id,{selects,group});
+ }
+ render();
+}
+benchmarkChart('client-comparison','Prepared read p95 · lower is faster',
+ [['PostgreSQL',0],['Query',1]],row=>[[row[2],row[4]]],'µs');
+benchmarkChart('workload-results','Workload p95 · lower is faster',
+ [['PostgreSQL',0],['Workload',1]],row=>[['Typed raw pg',row[2]],['Borm',row[3]]],'µs');
+benchmarkChart('paired-reads','Paired prepared read p95 · lower is faster',
+ [['PostgreSQL',0],['Query',1]],row=>[['Raw Blood pg',row[2]],['Borm',row[3]]],'µs');
+benchmarkChart('mixed-results','Mixed workload p95 including queue time · lower is faster',
+ [['Adapter',0],['Version',1]],row=>[['80% reads',row[4]],['50% reads',row[6]]],'ms');
+benchmarkChart('mixed-results','Mixed workload throughput · higher is faster',
+ [['Adapter',0],['Version',1]],row=>[['80% reads',row[3]],['50% reads',row[5]]],'req/s');
+
+const flow=document.createElement('ol');
+flow.className='benchmark-flow';
+for(const [title,detail] of [
+ ['Same input','Both paths read the same key.'],
+ ['Shared connection','Alternate which path runs first.'],
+ ['Paired blocks','Compare p95 within each block.'],
+ ['Confidence interval','Resample blocks and check the +1% budget.']
+]){
+ const step=document.createElement('li');
+ const label=document.createElement('strong');
+ label.textContent=title;
+ step.append(label,document.createTextNode(detail));
+ flow.append(step);
+}
+performanceGuide.querySelector('#docs-performance--prepared-postgresql-performance').after(flow);
+
 const entries=[];
 pages.forEach((p,i)=>{
  guides[i].insertAdjacentHTML('afterbegin','<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+(iconPaths[['quickstart','cli','schema','select','relations','codegen','postgres','sqlite','d1','codecs','transactions','migrations','verification'].indexOf(p.id.slice(5))]||iconPaths[5])+'"/></svg>');
@@ -57,7 +167,8 @@ function currentHeading(){
 }
 function show(){
  const hash=location.hash.slice(1);
- if(['benchmarks','toolkit','start','workloads','method'].includes(hash)){location.replace('overview.html#'+hash);return}
+ if(['benchmarks','mixed','workloads','method'].includes(hash)){location.replace('guides.html#docs-performance');return}
+ if(['toolkit','start'].includes(hash)){location.replace('overview.html#'+hash);return}
  if(hash==='content'&&active){window.scrollTo(0,0);$('#content').focus();return}
  const p=pages.find(p=>p.id===hash.split('--')[0])||first,i=pages.indexOf(p);
  if(!p.dataset.highlighted){
