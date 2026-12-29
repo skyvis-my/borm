@@ -1,0 +1,108 @@
+namespace bf_pg_tx
+
+// Retry is only correct when the failed attempt can be proven to have unwound.
+// A deadlock (40P01) or serialization failure (40001) aborts the transaction, so
+// the idempotency reservation taken inside it disappears with it and a second
+// `begin` legitimately claims the command again. Any other fault, and any attempt
+// whose commit outcome is unknown, either needs no retry or would run the command
+// twice.
+
+@derive(Copy, Eq, Show)
+pub enum RetryFault { Deadlock, Serialization, Foreign }
+
+pub fn RetryFault.retryable(f: RetryFault) -> bool {
+    match f { .Deadlock | .Serialization => true, .Foreign => false }
+}
+
+/// Name the fault from a server reply. Client-side errors carry no SQLSTATE: a
+/// closed socket or a refused encode says nothing about lock contention.
+pub fn fault(err: pg.Error) -> RetryFault {
+    match err { .Server(server) => contention(server.code), _ => .Foreign }
+}
+
+priv fn contention(code: str) -> RetryFault {
+    if code == "40P01" { return .Deadlock }
+    if code == "40001" { return .Serialization }
+    .Foreign
+}
+
+/// How the failed attempt closed the transaction. Only `.RolledBack` proves the
+/// connection is idle and the reservation is gone.
+@derive(Copy, Eq, Show)
+pub enum Ended { RolledBack, Unconfirmed, Unknown }
+
+pub fn Ended.retryable(e: Ended) -> bool { e == .RolledBack }
+
+/// Unwind the transaction and confirm it. Only a clean `ROLLBACK` proves the
+/// connection is idle again. A connection-level failure does not: the attempt may
+/// still be holding locks, or the transaction may still be alive on a server the
+/// client can no longer read.
+pub fn rewind(mut db: pg.Conn) -> Ended needs { std.sys.Net, std.sys.Poll } {
+    let empty: Vec<pg.Param> = []
+    let _ = db.exec("ROLLBACK",empty,0,.None) ?? return .Unconfirmed
+    if db.tx_status() == .Idle { .RolledBack } else { .Unconfirmed }
+}
+
+test "only deadlock and serialization codes are contention" {
+    assert contention("40P01") == .Deadlock
+    assert contention("40001") == .Serialization
+    assert contention("40000") == .Foreign
+    assert contention("55P03") == .Foreign
+    assert contention("57014") == .Foreign
+    assert contention("23505") == .Foreign
+    assert contention("") == .Foreign
+    assert contention("40p01") == .Foreign
+    let dead: RetryFault = .Deadlock
+    let serial: RetryFault = .Serialization
+    let other: RetryFault = .Foreign
+    assert dead.retryable() && serial.retryable() && !other.retryable()
+}
+
+test "only a clean rollback confirms the connection idle" {
+    let idle: Ended = .RolledBack
+    let unsure: Ended = .Unconfirmed
+    let undecided: Ended = .Unknown
+    assert idle.retryable() && !unsure.retryable() && !undecided.retryable()
+}
+
+priv const CANCELLED_CODE: str = "57014"
+priv const LOCK_REFUSED_CODE: str = "55P03"
+priv const DEADLOCK_CODE: str = "40P01"
+priv const SERIALIZATION_CODE: str = "40001"
+
+/// What a driver failure says about the budget. Only the server knows that a ceiling it was handed
+/// fired, and that answer separates our own limit, which must not be retried, from contention
+/// between commands, which the caller's existing conflict handling already describes.
+@derive(Copy, Eq, Show)
+pub enum Blame { Statement, Lock, Contention, Other }
+
+/// Classify a SQLSTATE. `57014` is a cancelled statement and `55P03` a refused lock wait, both of
+/// them a ceiling firing; `40P01` and `40001` are deadlock and serialization failures; an empty
+/// code never reached the server.
+pub fn Blame.from(code: str) -> Blame {
+    if code == CANCELLED_CODE { return .Statement }
+    if code == LOCK_REFUSED_CODE { return .Lock }
+    if code == DEADLOCK_CODE || code == SERIALIZATION_CODE { return .Contention }
+    .Other
+}
+
+pub fn Blame.of(err: pg.Error) -> Blame { Blame.from(sqlstate(err)) }
+
+/// True when a stage ceiling, not the data, cut the statement short. Roll back and report what
+/// halt_at says; never resubmit under the same budget.
+pub fn Blame.is_budget(b: Blame) -> bool { b == .Statement || b == .Lock }
+
+priv fn sqlstate(err: pg.Error) -> str {
+    match err { .Server(s) => s.code.clone(), _ => "" }
+}
+
+test "a server timeout is blamed on the budget and contention is not" {
+    assert Blame.from(CANCELLED_CODE) == .Statement
+    assert Blame.from(LOCK_REFUSED_CODE) == .Lock
+    assert Blame.from(DEADLOCK_CODE) == .Contention
+    assert Blame.from(SERIALIZATION_CODE) == .Contention
+    assert !Blame.from("").is_budget()
+    assert !Blame.from("23505").is_budget()
+    assert Blame.of(pg.Error.Server(pg.ServerError { code: CANCELLED_CODE })).is_budget()
+    assert !Blame.of(pg.Error.Closed).is_budget()
+}

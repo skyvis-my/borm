@@ -1,0 +1,59 @@
+namespace bf_pg_tx
+
+// Borm owns identifier quoting, predicates and bind ordering. The PG lease
+// stays with the caller so a command never spans two transaction scopes.
+pub struct Bound {
+    pub sql: str
+    pub params: Vec<pg.Param>
+}
+
+pub fn read<T>(query: bf_select.Select<T>) -> Option<Bound> {
+    let built = query.render(.Postgres) ?? return .None
+    let params: Vec<pg.Param> = []
+    for value in built.binds {
+        match value {
+            .Text(v) => params.push(pg.Param.text(v)),
+            .I64(v) => params.push(pg.Param.text("$v")),
+            .Bool(v) => params.push(pg.Param.text(if v { "true" } else { "false" })),
+            _ => return .None,
+        }
+    }
+    .Some(Bound { sql: built.sql.clone(), params })
+}
+
+priv fn mutation(built: bf_mutations.Query) -> Option<Bound> {
+    let params: Vec<pg.Param> = []
+    for value in built.binds {
+        match value {
+            .Text(v) => params.push(pg.Param.text(v)),
+            .Int(v) => params.push(pg.Param.text("$v")),
+            .Bool(v) => params.push(pg.Param.text(if v { "true" } else { "false" })),
+            _ => return .None,
+        }
+    }
+    .Some(Bound { sql: built.sql.clone(), params })
+}
+
+pub fn insert(query: bf_mutations.Insert) -> Option<Bound> {
+    mutation(query.build(.Postgres) ?? return .None)
+}
+
+pub fn update(query: bf_mutations.Update) -> Option<Bound> {
+    if query.all_rows { return .None }
+    mutation(query.build_strict(.Postgres) ?? return .None)
+}
+
+// A version is a precondition, never a substitute for a resource predicate.
+// Callers must roll back on every decision except Applied.
+pub fn versioned(mut db: pg.Conn, move change: bf_mutations.Update, expected: i64) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx { return .Internal }
+    if !(change.returning is .Omit) || change.all_rows || change.filters.is_empty() || expected < 1 || expected == std.i64.MAX { return .Internal }
+    let guarded = change.bump_version(.Postgres,"version",expected) ?? return .Internal
+    let stmt = mutation(guarded.query) ?? return .Internal
+    let changed = db.exec(stmt.sql,stmt.params,0,.None)?
+    if changed == 1 { return .Applied }
+    if changed == 0 { return .Stale }
+    rollback(mut db)
+    .Internal
+}

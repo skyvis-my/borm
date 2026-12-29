@@ -1,0 +1,46 @@
+namespace bf_pg_tx
+
+@derive(Copy, Eq, Show)
+pub enum WriteResult { Applied, Stale, Conflict, Internal }
+
+@derive(Copy, Eq, Show)
+pub enum Commit { Committed, Unknown, NotActive }
+
+pub fn timeouts(lock_ms: u64, statement_ms: u64) -> Option<Bound> {
+    if lock_ms == 0 || statement_ms == 0 || lock_ms > 2147483647 || statement_ms > 2147483647 { return .None }
+    .Some(Bound {
+        sql: "SELECT set_config('lock_timeout',$1,true), set_config('statement_timeout',$2,true)",
+        params: [pg.Param.text("${lock_ms}ms"),pg.Param.text("${statement_ms}ms")]
+    })
+}
+
+/// Start on an exclusively leased connection. PostgreSQL 17+ also limits total transaction time.
+pub fn begin(mut db: pg.Conn, read_only: bool, lock_ms: u64, budget_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .Idle { return false }
+    let limits = timeouts(lock_ms,budget_ms) ?? return false
+    let empty: Vec<pg.Param> = []
+    let statement = if read_only { "BEGIN READ ONLY" } else { "BEGIN" }
+    errdefer { rollback(mut db) }
+    let _ = db.exec(statement,empty,0,.None)?
+    let _ = db.query("${limits.sql}, CASE WHEN current_setting('transaction_timeout',true) IS NOT NULL THEN set_config('transaction_timeout',$2,true) END",limits.params,0,.None)?
+    true
+}
+
+pub fn rollback(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    if db.tx_status() != .Idle { let _ = rewind(mut db) }
+}
+
+/// A failed COMMIT may have reached the server. Never repeat it here.
+pub fn commit(mut db: pg.Conn) -> Commit needs { std.sys.Net, std.sys.Poll } {
+    if db.tx_status() != .InTx { rollback(mut db); return .NotActive }
+    let empty: Vec<pg.Param> = []
+    let _ = db.exec("COMMIT",empty,0,.None) ?? return .Unknown
+    .Committed
+}
+
+test "timeouts never turn an expired or oversized budget into unlimited work" {
+    assert timeouts(0,10).is_none() && timeouts(1,0).is_none()
+    assert timeouts(1,2147483648).is_none()
+    assert timeouts(1,2147483647).is_some()
+}

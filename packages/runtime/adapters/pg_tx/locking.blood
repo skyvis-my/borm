@@ -1,0 +1,217 @@
+namespace bf_pg_tx
+
+/// One record a command intends to change. `kind` names the table family the way
+/// schema and table names do, `id` the record inside it.
+/// Neither half is ever written into SQL text.
+pub struct Lock {
+    pub kind: str
+    pub id: str
+}
+
+/// Gates for a single command, ordered and de-duplicated. The stored order is the
+/// acquisition order, so connections racing for overlapping records take them in
+/// one agreed sequence instead of forming a wait cycle.
+pub struct Locks {
+    priv keys: Vec<str>
+}
+
+/// Unit separator. It lies outside every accepted component alphabet, so a key
+/// decodes back to exactly one (tenant, kind, id) triple.
+priv const SEP: str = "\u{1f}"
+
+/// Widths follow the command path: the tenant limit `begin_with_budget` enforces,
+/// and record identifiers through `key_valid`, which already bounds them at 128.
+priv const TENANT_MAX: u64 = 96
+priv const KIND_MAX: u64 = 64
+
+/// Gates are taken one statement per record, so this bounds the round trips and the
+/// locks held at once. Every wait also spends part of the transaction budget the
+/// command set, which is why a plan cannot grow without limit.
+priv const LOCK_MAX: u64 = 32
+
+/// Accepted table family spelling. One family written two ways yields two gates for
+/// the same rows, and those writers would not exclude each other, so the alphabet
+/// stays as narrow as an identifier.
+pub fn kind_shape_ok(kind: str) -> bool {
+    if kind.is_empty() || kind.len() > KIND_MAX { return false }
+    let head = kind.byte(0)
+    if !((head >= 'A' && head <= 'Z') || (head >= 'a' && head <= 'z') || head == '_') { return false }
+    for at in 1..kind.len() {
+        let b = kind.byte(at)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Canonical gate key inside one tenant. Every component must already be acceptable
+/// to the command path, so a plan cannot be built from input a receipt would have
+/// refused.
+pub fn lock_key(tenant: str, item: Lock) -> Option<str> {
+    if !identity_shape_ok(tenant,TENANT_MAX) { return .None }
+    if !kind_shape_ok(item.kind) { return .None }
+    if !key_valid(item.id) { return .None }
+    .Some("${tenant}${SEP}${item.kind}${SEP}${item.id}")
+}
+
+/// Order one tenant's gates. A plan is single-tenant by construction: the tenant is
+/// fixed for every key, so naming another tenant's records cannot add them to it.
+/// Sorting happens here, on bytes, before anything is sent, because a cluster's text
+/// collation would otherwise decide whether `Carts` or `carts` is locked first and
+/// two clusters could disagree.
+pub fn lock_plan(tenant: str, want: Vec<Lock>) -> Option<Locks> {
+    if want.is_empty() || want.len() > LOCK_MAX { return .None }
+    let keys: Vec<str> = []
+    for item in want {
+        let .Some(key) = lock_key(tenant,item) else { return .None }
+        keys.push(move key)
+    }
+    keys.sort()
+    keys.dedup()
+    .Some(Locks { keys })
+}
+
+/// Gates the command takes. Never zero: an empty request has no plan.
+pub fn Locks.count(gates: Locks) -> u64 { gates.keys.len() }
+
+/// Key at one position of the acquisition order, for telemetry naming the gate a
+/// request queued behind.
+pub fn Locks.key_at(gates: Locks, at: u64) -> Option<str> {
+    if at >= gates.keys.len() { return .None }
+    .Some(gates.keys[at].clone())
+}
+
+/// Statement taking one gate. `hashtextextended` keeps the whole 64-bit key, and a
+/// collision between two records only adds a wait: both share one lock rather than
+/// each holding none, so exclusion is never lost.
+pub fn lock_stmt(key: str) -> Bound {
+    Bound {
+        sql: "SELECT pg_advisory_xact_lock(hashtextextended($1::text,6845269374496667729))",
+        params: [pg.Param.text(key)]
+    }
+}
+
+/// Take every gate in plan order, waiting for holders to commit or roll back.
+///
+/// Gates are transaction-scoped, so this belongs after `begin` or
+/// `begin_with_budget`, on the connection that opened the transaction: outside a
+/// transaction block each statement would drop its gate at once and the command
+/// would run unprotected. `finish` and `rollback` are the only release path.
+///
+/// A wait past the caller's lock timeout raises 55P03, which aborts the transaction
+/// and reaches the caller as a fault `fault` reports as `.Foreign`, so
+/// `rewind` unwinds the connection before any retry. Row preconditions still belong
+/// to `versioned` and `transition`; this excludes other commands, not writes that
+/// ignore the convention.
+pub fn hold(mut db: pg.Conn, gates: Locks) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx { return .Internal }
+    for at in 0..gates.keys.len() {
+        let stmt = lock_stmt(gates.keys[at])
+        let taken = db.query(stmt.sql,stmt.params,0,.None)?
+        if taken.rows.len() != 1 { return .Internal }
+    }
+    .Applied
+}
+
+test "overlapping plans agree on one byte-ordered gate sequence" {
+    let mine: Vec<Lock> = []
+    mine.push(Lock { kind: "products", id: "sku-9" })
+    mine.push(Lock { kind: "orders", id: "o-1" })
+    mine.push(Lock { kind: "products", id: "sku-10" })
+    mine.push(Lock { kind: "Carts", id: "cart-7f" })
+    let theirs: Vec<Lock> = []
+    theirs.push(Lock { kind: "products", id: "sku-10" })
+    theirs.push(Lock { kind: "orders", id: "o-1" })
+    theirs.push(Lock { kind: "products", id: "sku-9" })
+    theirs.push(Lock { kind: "Carts", id: "cart-7f" })
+    theirs.push(Lock { kind: "products", id: "sku-10" })
+    let first = lock_plan("acme",mine).get()?
+    let second = lock_plan("acme",theirs).get()?
+    assert first.count() == 4 && second.count() == 4
+    let wide = first.count()
+    for at in 0..wide { assert first.key_at(at) == second.key_at(at) }
+    assert first.key_at(0) == .Some("acme\u{1f}Carts\u{1f}cart-7f")
+    assert first.key_at(1) == .Some("acme\u{1f}orders\u{1f}o-1")
+    assert first.key_at(2) == .Some("acme\u{1f}products\u{1f}sku-10")
+    assert first.key_at(3) == .Some("acme\u{1f}products\u{1f}sku-9")
+}
+
+test "repeated cart lines take one gate instead of one per line" {
+    let lines: Vec<Lock> = []
+    lines.push(Lock { kind: "products", id: "sku-1" })
+    lines.push(Lock { kind: "products", id: "sku-1" })
+    lines.push(Lock { kind: "products", id: "sku-1" })
+    let gates = lock_plan("acme",lines).get()?
+    assert gates.count() == 1
+    assert gates.key_at(0) == .Some("acme\u{1f}products\u{1f}sku-1")
+    assert gates.key_at(1).is_none()
+}
+
+test "a separator inside any part cannot quote another tenant's gate" {
+    assert lock_key("acme",Lock { kind: "products", id: "a\u{1f}orders\u{1f}b" }).is_none()
+    assert lock_key("acme\u{1f}globex",Lock { kind: "products", id: "a" }).is_none()
+    assert lock_key("acme",Lock { kind: "products\u{1f}legacy", id: "a" }).is_none()
+    assert lock_key("acme",Lock { kind: "products", id: "a b" }).is_none()
+    assert lock_key("acme",Lock { kind: "products", id: "" }).is_none()
+    assert lock_key("",Lock { kind: "products", id: "a" }).is_none()
+}
+
+test "one record name under two tenants never shares a gate" {
+    let item = Lock { kind: "products", id: "sku-1" }
+    let mine = lock_key("acme",item).get()?
+    let theirs = lock_key("globex",item).get()?
+    assert mine != theirs
+    assert mine.starts_with("acme\u{1f}") && theirs.starts_with("globex\u{1f}")
+    let mixed: Vec<Lock> = []
+    mixed.push(item.clone())
+    mixed.push(Lock { kind: "orders", id: "sku-1" })
+    let gates = lock_plan("acme",mixed).get()?
+    assert gates.count() == 2 && gates.key_at(0) == .Some("acme\u{1f}orders\u{1f}sku-1")
+}
+
+test "empty and oversized gate sets are refused before any lock is taken" {
+    let none: Vec<Lock> = []
+    assert lock_plan("acme",none).is_none()
+    let fills: Vec<Lock> = []
+    let at: u64 = 0
+    while at < LOCK_MAX {
+        fills.push(Lock { kind: "products", id: "sku-$at" })
+        at += 1
+    }
+    assert lock_plan("acme",fills).get()?.count() == LOCK_MAX
+    fills.push(Lock { kind: "products", id: "sku-over" })
+    assert lock_plan("acme",fills).is_none()
+    assert lock_key("acme",Lock { kind: "products", id: "sku-over" }).is_some()
+}
+
+test "table family spellings outside an identifier alphabet build no key" {
+    assert kind_shape_ok("products") && kind_shape_ok("_stock") && kind_shape_ok("A9z_")
+    assert !kind_shape_ok("")
+    assert !kind_shape_ok("9products")
+    assert !kind_shape_ok("product-legacy")
+    assert !kind_shape_ok("market.products")
+    assert !kind_shape_ok("products ")
+    assert lock_key("acme",Lock { kind: "", id: "sku-1" }).is_none()
+}
+
+test "identity limits stay equal to the command path" {
+    let tenant = ""
+    while tenant.len() < TENANT_MAX { tenant.push("a") }
+    let item = Lock { kind: "products", id: "sku-1" }
+    assert lock_key(tenant,item).is_some()
+    tenant.push("a")
+    assert lock_key(tenant,item).is_none()
+    let id = ""
+    while id.len() < 128 { id.push("s") }
+    assert lock_key("acme",Lock { kind: "products", id: id.clone() }).is_some()
+    id.push("s")
+    assert lock_key("acme",Lock { kind: "products", id: id }).is_none()
+}
+
+test "the gate statement carries its key only as a bind" {
+    let stmt = lock_stmt("acme\u{1f}products\u{1f}sku-1")
+    assert stmt.params.len() == 1
+    assert stmt.sql.contains("pg_advisory_xact_lock") && stmt.sql.contains("hashtextextended($1::text")
+    assert !stmt.sql.contains("acme") && !stmt.sql.contains("products") && !stmt.sql.contains("sku-1")
+}

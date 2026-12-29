@@ -1,0 +1,437 @@
+namespace bf_pg_tx
+
+// [[status_change]] and [[transition]] guard one shape of optimistic write: a text status on a row keyed
+// by (tenant,id). Every other column a caller patches repeats the same three filters, the same bump and
+// the same read-back by hand. This module owns that shape for any declared column: the declaration decides
+// what may be written, the version decides when, and a record the caller cannot address is answered apart
+// from one that merely moved on.
+
+/// Widest schema or table name addressed here. PostgreSQL truncates a longer name to 63 bytes, and a
+/// truncated identifier can resolve to a table the caller never named.
+priv const IDENT_LIMIT: u64 = 63
+
+/// Bounds on the two addressing values. The tenant bound is the one [[begin]] holds a command to, so a
+/// record is never addressed by a key longer than the one that reserved the write.
+priv const TENANT_LIMIT: u64 = 96
+priv const ID_LIMIT: u64 = 128
+
+/// Fields one edit may declare or write, and predicates one statement may carry. Both bounds hold the
+/// bind count of a single statement inside the ceiling Borm checks, whatever a request body named.
+priv const FIELD_LIMIT: u64 = 32
+priv const FILTER_LIMIT: u64 = 8
+
+/// Values one membership test may list.
+priv const VALUE_LIMIT: u64 = 16
+
+/// A precondition on a declared column, bound rather than interpolated. [[Edit.scope]] names the rows the
+/// caller may address; [[Edit.guards]] names the state such a row must still hold. The first is read back
+/// with the version and the second is not, and that difference is what lets a refusal answer 404, 409 or
+/// 412 instead of one undifferentiated failure.
+@derive(Eq, Show)
+pub enum Guard {
+    Holds { column: str, value: bf_mutations.Value }
+    Within { column: str, values: Vec<bf_mutations.Value> }
+    Absent { column: str }
+    Present { column: str }
+}
+
+pub fn Guard.holds(column: str, move value: bf_mutations.Value) -> Guard {
+    .Holds { column: column.clone(), value }
+}
+
+/// `column IN (..)`: the state a record may be in before the patch is accepted, when one state is not
+/// enough. An empty list refuses the edit rather than matching nothing.
+pub fn Guard.within(column: str, move values: Vec<bf_mutations.Value>) -> Guard {
+    .Within { column: column.clone(), values }
+}
+
+pub fn Guard.absent(column: str) -> Guard { .Absent { column: column.clone() } }
+
+pub fn Guard.present(column: str) -> Guard { .Present { column: column.clone() } }
+
+/// One patch of one record: the table, the key, the columns the caller may write, the fields it sent and
+/// the two kinds of precondition. A column that is not declared cannot be written, and the key columns are
+/// never declared, so an edit cannot move a row between tenants or step over its own version bump.
+pub struct Edit {
+    pub schema: str
+    pub name: str
+    pub tenant: str
+    pub id: str
+    pub columns: Vec<bf_mutations.Column>
+    pub changes: Vec<bf_mutations.Change> = []
+    pub scope: Vec<Guard> = []
+    pub guards: Vec<Guard> = []
+}
+
+/// The table as the write sees it: the two key columns, then every column the caller declared, then the
+/// version. Names are checked as identifiers because the probe renders them through `bf_select`, which
+/// refuses what the mutation builder would only quote, and the two statements have to describe one row.
+/// The list is never left empty, so Borm's own column and kind checks stay switched on for both.
+priv fn declared(edit: Edit) -> Option<bf_mutations.Table> {
+    if edit.schema.len() > IDENT_LIMIT || edit.name.len() > IDENT_LIMIT { return .None }
+    if !simple_ident(edit.schema) || !simple_ident(edit.name) { return .None }
+    if !identity_shape_ok(edit.tenant,TENANT_LIMIT) || !identity_shape_ok(edit.id,ID_LIMIT) { return .None }
+    if edit.columns.is_empty() || edit.columns.len() > FIELD_LIMIT { return .None }
+    let built: Vec<bf_mutations.Column> = [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text }
+    ]
+    for one in edit.columns {
+        if keyed(one.name) || !simple_ident(one.name) { return .None }
+        for past in built { if past.name == one.name { return .None } }
+        built.push(one.clone())
+    }
+    built.push(bf_mutations.Column { name: "version", kind: .Int })
+    .Some(bf_mutations.Table { name: edit.name.clone(), schema: .Some(edit.schema.clone()), columns: built })
+}
+
+/// The columns this writer owns. A patch naming one would move the row it addresses or undo the bump that
+/// guards it, and a predicate naming one restates what the statement already binds.
+priv fn keyed(column: str) -> bool { column == "tenant" || column == "id" || column == "version" }
+
+/// The declaration a column was written against, or `.None` when the caller did not declare it.
+priv fn listed(edit: Edit, column: str) -> Option<bf_mutations.Column> {
+    for one in edit.columns { if one.name == column { return .Some(one.clone()) } }
+    .None
+}
+
+/// The kinds [[read]] and [[update]] can carry as parameters. Anything else is refused before a statement
+/// is sent, so a patch is never applied and then found impossible to classify. Supporting a further kind
+/// means teaching both converters to bind it first.
+priv fn bindable(value: bf_mutations.Value) -> bool {
+    value is .Text(_) || value is .Int(_) || value is .Bool(_)
+}
+
+/// Build the patch: an ordinary Borm update keyed on (tenant,id), carrying the caller's scope and state
+/// predicates, ready for [[versioned]] to bump and guard. `.None` refuses the request, not the database,
+/// and sends nothing.
+pub fn plan(edit: Edit) -> Option<bf_mutations.Update> {
+    let table = declared(edit) ?? return .None
+    if edit.scope.len() > FILTER_LIMIT || edit.guards.len() > FILTER_LIMIT { return .None }
+    let sets: Vec<bf_mutations.Assignment> = []
+    for one in edit.changes {
+        let .Some(value) = one.value else { continue }
+        let .Some(field) = listed(edit,one.column) else { return .None }
+        for past in sets { if past.column == one.column { return .None } }
+        if value is .Null {
+            // An explicit null is a cleared field. [[update]] cannot bind a null parameter yet, so the
+            // constant is written instead, and the nullability the builder would have checked is checked
+            // here against the declaration the caller supplied.
+            if !field.nullable { return .None }
+            sets.push(bf_mutations.Assignment.raw(one.column.clone(),"NULL"))
+        } else {
+            if !bindable(value) { return .None }
+            sets.push(bf_mutations.Assignment.set(one.column.clone(),value.clone()))
+        }
+    }
+    if sets.is_empty() { return .None }
+    let filters: Vec<bf_mutations.Predicate> = [
+        bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(edit.tenant.clone())),
+        bf_mutations.Predicate.cmp(.Eq,"id",.Text(edit.id.clone()))
+    ]
+    for one in edit.scope { filters.push(bound(edit,one) ?? return .None) }
+    for one in edit.guards { filters.push(bound(edit,one) ?? return .None) }
+    .Some(bf_mutations.Update { table, sets, filters })
+}
+
+/// One guard as a filter on the write side. Membership lists are bounded, and a `.Null` operand is refused
+/// because it matches no row; a null test is [[Guard.absent]] or [[Guard.present]].
+priv fn bound(edit: Edit, one: Guard) -> Option<bf_mutations.Predicate> {
+    match one {
+        .Holds { column, value } => {
+            if listed(edit,column).is_none() || !bindable(value) { return .None }
+            .Some(bf_mutations.Predicate.cmp(.Eq,column.clone(),value.clone()))
+        }
+        .Within { column, values } => {
+            if listed(edit,column).is_none() || values.is_empty() || values.len() > VALUE_LIMIT { return .None }
+            for v in values { if !bindable(v) { return .None } }
+            .Some(bf_mutations.Predicate.list(.In,column.clone(),values.clone()))
+        }
+        .Absent { column } => {
+            if listed(edit,column).is_none() { return .None }
+            .Some(bf_mutations.Predicate.is_null(column.clone()))
+        }
+        .Present { column } => {
+            if listed(edit,column).is_none() { return .None }
+            .Some(bf_mutations.Predicate.is_not_null(column.clone()))
+        }
+    }
+}
+
+/// The same guards as filters on the read side, so the probe answers for exactly the rows the write could
+/// have touched. Only the names are shared, and those were checked once; the values bind again.
+priv fn addressed(one: Guard) -> Option<bf_select.Fragment> {
+    match one {
+        .Holds { column, value } => {
+            let bind = carried(value) ?? return .None
+            .Some(bf_select.compare(bf_select.column<str>(column.clone()),.Eq,move bind))
+        }
+        .Within { column, values } => {
+            let binds: Vec<bf_select.Bind> = []
+            for v in values { binds.push(carried(v) ?? return .None) }
+            .Some(bf_select.in_values(bf_select.column<str>(column.clone()),binds))
+        }
+        .Absent { column } => .Some(bf_select.is_null(bf_select.column<str>(column.clone()))),
+        .Present { column } => .Some(bf_select.is_not_null(bf_select.column<str>(column.clone()))),
+    }
+}
+
+/// The parameter for one bound value, or `.None` for a kind this module does not send.
+priv fn carried(value: bf_mutations.Value) -> Option<bf_select.Bind> {
+    match value {
+        .Text(v) => .Some(.Text(v.clone())),
+        .Int(v) => .Some(.I64(v)),
+        .Bool(v) => .Some(.Bool(v)),
+        _ => .None,
+    }
+}
+
+/// Where the record stands, read through the tenant, the id and the scope, and nothing else. The state
+/// guards stay out: their failure is a conflict over a record the caller may address, and reporting which
+/// one missed would publish the shape of a row to whoever named its id.
+priv fn revision(edit: Edit) -> Option<Bound> {
+    let parts: Vec<bf_select.Fragment> = [
+        bf_select.compare(bf_select.column<str>("tenant"),.Eq,.Text(edit.tenant.clone())),
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(edit.id.clone()))
+    ]
+    for one in edit.scope { parts.push(addressed(one) ?? return .None) }
+    let query = bf_select.Select.new(bf_select.row1(bf_select.column<i64>("version")))
+        .from_table("${edit.schema}.${edit.name}")
+        .r#where(bf_select.all_of(parts))
+    read(query)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Applied, Invalid, Missing, Conflict, Stale, Internal }
+
+/// What a patch that did not land means. `stored` is the version the probe read, or `.None` when the
+/// caller's tenant, id and scope named no record at all. A row standing where the caller read it was
+/// refused a precondition, never beaten in a race.
+pub fn verdict(stored: Option<i64>, expected: i64) -> Outcome {
+    match stored {
+        .None => .Missing,
+        .Some(held) => if held == expected { .Conflict } else { .Stale },
+    }
+}
+
+/// Run a general patch inside the caller's command transaction, after [[begin]] and before [[finish]], and
+/// roll back on every verdict but [[.Applied]]. A patch that lands costs one statement. One that does not
+/// costs a second, and that read is what separates a vanished record from a version that moved on. The
+/// version bound is checked here rather than left to [[versioned]] so an unusable expectation is refused
+/// as a bad request, before a transaction reads anything.
+pub fn apply_edit(mut db: pg.Conn, edit: Edit, expected: i64) -> Outcome
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if expected < 1 || expected == std.i64.MAX { return .Invalid }
+    let action = plan(edit) ?? return .Invalid
+    let landed = versioned(mut db,move action,expected)?
+    if landed == .Applied { return .Applied }
+    if landed != .Stale { return .Internal }
+    let check = revision(edit) ?? return .Internal
+    let found = db.query(check.sql,check.params,0,.None)?
+    if found.rows.is_empty() { return .Missing }
+    if found.rows.len() != 1 { return .Internal }
+    let text = cell(found,0,0) ?? return .Internal
+    let stored = std.num.parse_i64(text) ?? return .Internal
+    verdict(.Some(stored),expected)
+}
+
+priv fn listing() -> Edit {
+    Edit {
+        schema: "market"
+        name: "products"
+        tenant: "private-tenant"
+        id: "private-id"
+        columns: [
+            bf_mutations.Column { name: "title", kind: .Text },
+            bf_mutations.Column { name: "stock", kind: .Int }
+        ]
+        changes: [bf_mutations.Change.to("title",.Text("quiet title")), bf_mutations.Change.keep("stock")]
+        scope: [Guard.holds("stock",.Int(3))]
+        guards: [Guard.holds("title",.Text("draft title"))]
+    }
+}
+
+/// An edit over one nullable column, writing only the value a caller sent.
+priv fn spare(value: bf_mutations.Value) -> Edit {
+    Edit {
+        schema: "market"
+        name: "products"
+        tenant: "t"
+        id: "i"
+        columns: [bf_mutations.Column { name: "title", kind: .Text, nullable: true }]
+        changes: [bf_mutations.Change.to("title",value.clone())]
+    }
+}
+
+/// An edit addressing a record with the four naming values replaced. Everything else stays inside the
+/// rules, so a refusal here is the one field the test moved.
+priv fn aimed(schema: str, name: str, tenant: str, id: str) -> Edit {
+    Edit {
+        schema: schema.clone()
+        name: name.clone()
+        tenant: tenant.clone()
+        id: id.clone()
+        columns: [bf_mutations.Column { name: "title", kind: .Text }]
+        changes: [bf_mutations.Change.to("title",.Text("x"))]
+    }
+}
+
+/// An edit over `wide` declared columns, each written once, guarded by `deep` predicates on the first of
+/// them. One builder covers both bounds, so a refusal says which bound moved.
+priv fn widened(wide: u64, deep: u64) -> Edit {
+    let columns: Vec<bf_mutations.Column> = []
+    let changes: Vec<bf_mutations.Change> = []
+    for at in 0..wide {
+        columns.push(bf_mutations.Column { name: "field${at}", kind: .Int })
+        changes.push(bf_mutations.Change.to("field${at}",.Int(1)))
+    }
+    let scope: Vec<Guard> = []
+    for at in 0..deep { scope.push(Guard.holds("field0",.Int(1))) }
+    Edit { schema: "market", name: "products", tenant: "t", id: "i", columns, changes, scope }
+}
+
+/// An edit over one declared column, carrying the state guards a test names.
+priv fn tested(move guards: Vec<Guard>) -> Edit {
+    Edit {
+        schema: "market"
+        name: "products"
+        tenant: "t"
+        id: "i"
+        columns: [bf_mutations.Column { name: "title", kind: .Text }]
+        changes: [bf_mutations.Change.to("title",.Text("x"))]
+        guards
+    }
+}
+
+test "a general patch binds its key, its scope, its guard and the version it read" {
+    let action = plan(listing()).get()?
+    assert !action.all_rows && action.sets.len() == 1 && action.filters.len() == 4
+    let guarded = plan(listing()).get()?.bump_version(.Postgres,"version",7)?
+    assert guarded.expect_one && guarded.column == "version" && guarded.expected == 7
+    assert guarded.query.binds == [
+        bf_mutations.Value.Text("quiet title"), bf_mutations.Value.Text("private-tenant"),
+        bf_mutations.Value.Text("private-id"), bf_mutations.Value.Int(3),
+        bf_mutations.Value.Text("draft title"), bf_mutations.Value.Int(7)
+    ]
+    assert guarded.query.sql.contains("\"version\" = \"version\" + 1")
+    assert !guarded.query.sql.contains("quiet") && !guarded.query.sql.contains("private-")
+}
+
+test "a patch that writes nothing, or names past what it declared, is refused before anything is sent" {
+    let quiet = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i",
+        columns: [bf_mutations.Column { name: "title", kind: .Text }],
+        changes: [bf_mutations.Change.keep("title")]
+    }
+    assert plan(quiet).is_none()
+    let undeclared = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i",
+        columns: [bf_mutations.Column { name: "title", kind: .Text }],
+        changes: [bf_mutations.Change.to("unit_price",.Int(10))]
+    }
+    assert plan(undeclared).is_none()
+    let blind = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i", columns: [],
+        changes: [bf_mutations.Change.to("title",.Text("x"))]
+    }
+    assert plan(blind).is_none()
+    let twice = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i",
+        columns: [bf_mutations.Column { name: "title", kind: .Text }],
+        changes: [bf_mutations.Change.to("title",.Text("a")), bf_mutations.Change.to("title",.Text("b"))]
+    }
+    assert plan(twice).is_none()
+}
+
+test "the key and the version belong to the writer, and not to the patch" {
+    let moved = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i",
+        columns: [bf_mutations.Column { name: "title", kind: .Text }],
+        changes: [bf_mutations.Change.to("tenant",.Text("other"))]
+    }
+    assert plan(moved).is_none()
+    let rebased = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i",
+        columns: [bf_mutations.Column { name: "title", kind: .Text },
+                  bf_mutations.Column { name: "version", kind: .Int }],
+        changes: [bf_mutations.Change.to("title",.Text("x"))]
+    }
+    assert plan(rebased).is_none()
+    let guarded = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i",
+        columns: [bf_mutations.Column { name: "title", kind: .Text }],
+        changes: [bf_mutations.Change.to("title",.Text("x"))],
+        guards: [Guard.holds("id",.Text("other"))]
+    }
+    assert plan(guarded).is_none()
+}
+
+test "only the parameter kinds this module can bind are accepted" {
+    assert plan(spare(.Bool(true))).is_some()
+    assert plan(spare(.Text("x"))).is_some()
+    assert plan(spare(.Int(1))).is_some()
+    assert plan(spare(.Decimal("1.50"))).is_none()
+    assert plan(spare(.Float(1.5))).is_none()
+    assert plan(spare(.Json("{}"))).is_none()
+    assert plan(spare(.Blob([1u8]))).is_none()
+}
+
+test "an explicit null clears a column the table allows, as a constant and not a parameter" {
+    let stmt = update(plan(spare(.Null)).get()?).get()?
+    assert stmt.params.len() == 2 && stmt.sql.contains("\"title\" = NULL")
+    let fixed = Edit {
+        schema: "market", name: "products", tenant: "t", id: "i",
+        columns: [bf_mutations.Column { name: "title", kind: .Text }],
+        changes: [bf_mutations.Change.clear("title")]
+    }
+    assert plan(fixed).is_none()
+}
+
+test "a membership test is bounded, never empty, and bound by the same kinds as any other predicate" {
+    assert plan(tested([Guard.within("title",[.Text("a"),.Text("b")])])).is_some()
+    assert plan(tested([Guard.within("title",[])])).is_none()
+    assert plan(tested([Guard.within("title",[.Float(1.0)])])).is_none()
+    assert plan(tested([Guard.absent("title")])).is_some()
+    assert plan(tested([Guard.present("nope")])).is_none()
+    assert plan(tested([Guard.present("id")])).is_none()
+    let many: Vec<bf_mutations.Value> = []
+    while many.len() < VALUE_LIMIT + 1 { many.push(.Text("x")) }
+    assert plan(tested([Guard.within("title",many)])).is_none()
+}
+
+test "a name, a tenant or a record this writer cannot address is refused" {
+    assert plan(aimed("market","products","t","i")).is_some()
+    assert plan(aimed("market","products\" OR 1=1 --","t","i")).is_none()
+    assert plan(aimed("","products","t","i")).is_none()
+    assert plan(aimed("market","2products","t","i")).is_none()
+    assert plan(aimed("market","products","t","")).is_none()
+    assert plan(aimed("market","products","t","nested/table")).is_none()
+    let far = ""
+    while far.len() < ID_LIMIT + 1 { far.push("a") }
+    assert plan(aimed("market","products","t",far)).is_none()
+    let wide = ""
+    while wide.len() < IDENT_LIMIT + 1 { wide.push("t") }
+    assert plan(aimed("market",wide,"t","i")).is_none()
+}
+
+test "one edit carries a bounded set of fields and predicates" {
+    assert plan(widened(1,1)).is_some()
+    assert plan(widened(FIELD_LIMIT,FILTER_LIMIT)).is_some()
+    assert plan(widened(FIELD_LIMIT + 1,0)).is_none()
+    assert plan(widened(1,FILTER_LIMIT + 1)).is_none()
+}
+
+test "the probe reads through the scope and never through a state guard" {
+    let check = revision(listing()).get()?
+    assert check.params.len() == 3
+    assert check.sql.contains("version") && check.sql.contains("stock") && check.sql.contains("tenant")
+    assert !check.sql.contains("title") && !check.sql.contains("quiet") && !check.sql.contains("private-")
+}
+
+test "a verdict separates a record that is gone from one that only moved on" {
+    assert verdict(.None,7) == .Missing
+    assert verdict(.Some(7),7) == .Conflict
+    assert verdict(.Some(8),7) == .Stale
+    assert verdict(.Some(6),7) == .Stale
+    assert Outcome.Missing != Outcome.Stale
+}

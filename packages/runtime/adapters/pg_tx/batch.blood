@@ -1,0 +1,273 @@
+namespace bf_pg_tx
+
+// A batch is one command's worth of writes: several statements that have to land
+// together, each reporting the row count its plan promised. The first disagreement
+// rolls the transaction back here rather than leaving a caller to undo statements it
+// cannot see. The transaction still belongs to the caller — begin before, finish
+// after — because only finish commits the command journal, and nothing in a batch
+// commits.
+//
+// No statement in a batch reads. A batch is judged on counts, and the rows it left
+// are read back through read, which is also where a caller gets the document it
+// answers with.
+
+/// Widest number of statements one batch carries. Past this a command holds its row
+/// locks long enough that the payload belongs in several requests, and a caller that
+/// needs more is doing an import rather than a write.
+priv const ACTION_LIMIT: u64 = 64
+
+/// Widest number of rows one batch may promise to move, counted across every action.
+/// It bounds the work one command does under the timeouts begin installs, and it keeps
+/// an expectation inside what a driver can report as a row count.
+priv const ROW_LIMIT: u64 = 1_024
+
+/// Which verb an action applies. Carried so a batch can count each side of a payload
+/// apart, rather than answering with one total that hides which half moved.
+@derive(Copy, Eq, Show)
+pub enum Verb { Create, Revise, Remove }
+
+/// One statement of a batch: the verb it applies, the bound statement Borm rendered
+/// for it, and the affected-row count it has to report. Built by create, revise or
+/// remove, each of which refuses a statement this module could not count.
+pub struct Action {
+    pub verb: Verb
+    pub stmt: Bound
+    pub expect: u64
+}
+
+/// Rows counted per verb.
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub created: u64
+    pub revised: u64
+    pub removed: u64
+}
+
+/// Why a batch never started. Every cause is in the caller's own plan rather than in
+/// what the server held, so none of them may cost a row lock or a round trip.
+@derive(Copy, Eq, Show)
+pub enum BatchError {
+    /// No statement to run. An empty batch is a payload that was lost, not a no-op,
+    /// and answering it as a no-op would tell the caller its writes landed.
+    Empty,
+    /// More statements than one batch carries.
+    Actions { found: u64, limit: u64 },
+    /// More rows promised, across every action, than one batch may move.
+    Rows { found: u64, limit: u64 },
+}
+
+/// The delete half of insert and update. Borm renders it, and a statement that would
+/// empty a table is refused exactly as an unscoped update is: the caller has to name
+/// the rows it means to remove.
+pub fn delete(query: bf_mutations.Delete) -> Option<Bound> {
+    if query.all_rows { return .None }
+    mutation(query.build_strict(.Postgres) ?? return .None)
+}
+
+/// One insert, with the number of rows it has to file. A statement that asks for rows
+/// back is refused: a batch counts, and the caller reads what landed. An upsert with
+/// `DO NOTHING` is allowed, since the count it promises is how the caller says how
+/// many rows were new.
+pub fn create(rows: bf_mutations.Insert, expect: u64) -> Option<Action> {
+    if !(rows.returning is .Omit) { return .None }
+    let stmt = insert(rows) ?? return .None
+    .Some(Action { verb: .Create, stmt, expect })
+}
+
+/// One update, with the number of rows it has to move. The scope rule is stricter than
+/// update's: a batch step must name its rows, because a count checked against a
+/// whole-table statement says nothing about the rows the plan read.
+pub fn revise(change: bf_mutations.Update, expect: u64) -> Option<Action> {
+    if !(change.returning is .Omit) || change.all_rows || change.filters.is_empty() { return .None }
+    let stmt = update(change) ?? return .None
+    .Some(Action { verb: .Revise, stmt, expect })
+}
+
+/// One delete, with the number of rows it has to withdraw.
+pub fn remove(gone: bf_mutations.Delete, expect: u64) -> Option<Action> {
+    if !(gone.returning is .Omit) || gone.all_rows || gone.filters.is_empty() { return .None }
+    let stmt = delete(gone) ?? return .None
+    .Some(Action { verb: .Remove, stmt, expect })
+}
+
+/// The rows a batch promises, counted per verb, with every ceiling checked. Call this
+/// before the first statement runs: a plan that cannot land should cost nothing, and a
+/// handler that keeps the tally can answer with the counts it filed rather than with
+/// the payload it was handed.
+pub fn counted(actions: [Action]) -> Tally fails { BatchError } {
+    if actions.len() == 0 { fail .Empty }
+    if actions.len() > ACTION_LIMIT { fail .Actions { found: actions.len(), limit: ACTION_LIMIT } }
+    let tally = Tally { created: 0, revised: 0, removed: 0 }
+    let total: u64 = 0
+    for action in actions {
+        // The guard keeps `total` at or below the ceiling, so the subtraction below is
+        // never negative and a caller cannot reach the row count of a batch by overflow.
+        if action.expect > ROW_LIMIT - total { fail .Rows { found: std.u64.saturating_add(total,action.expect), limit: ROW_LIMIT } }
+        total += action.expect
+        if action.verb == .Create { tally.created += action.expect }
+        else if action.verb == .Revise { tally.revised += action.expect }
+        else { tally.removed += action.expect }
+    }
+    tally
+}
+
+/// Run every statement in order, checking each row count before the next one starts.
+///
+/// The caller owns the transaction, so a batch that lands is committed by finish and a
+/// batch that does not is rolled back here, before the caller can commit half of it. A
+/// count that disagrees means the rows were not where the plan read them: an update or
+/// a delete that found nothing is stale, and an insert that filed a different number of
+/// rows than it promised collided with something. Either way nothing is left standing.
+/// begin bounds the transaction, and counted bounds every expectation, so a reported
+/// count always fits the number it is checked against.
+pub fn batch(mut db: pg.Conn, actions: [Action]) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, BatchError } {
+    if db.tx_status() != pg.TxStatus.InTx { return .Internal }
+    let _ = counted(actions)?
+    apply_counted(mut db,actions)?
+}
+
+priv fn apply_counted(mut db: pg.Conn, actions: [Action]) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    errdefer { rollback(mut db) }
+    for action in actions {
+        let reported = db.exec(action.stmt.sql,action.stmt.params,0,.None)?
+        if reported < 0 { rollback(mut db); return .Internal }
+        if reported != action.expect.to_i64() {
+            rollback(mut db)
+            if action.verb == .Create { return .Conflict }
+            return .Stale
+        }
+    }
+    .Applied
+}
+
+/// A statement over the price entries one list holds, so the tests below vary counts,
+/// scope and binds rather than the shape of a registry.
+priv fn priced(tenant: str, item: str) -> bf_mutations.Delete {
+    bf_mutations.Delete {
+        table: bf_mutations.Table { schema: .Some("market"), name: "prices", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "pricelist_id", kind: .Text },
+            bf_mutations.Column { name: "product_id", kind: .Text },
+            bf_mutations.Column { name: "price", kind: .Int }
+        ] },
+        filters: [
+            bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(tenant.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"pricelist_id",.Text("spring")),
+            bf_mutations.Predicate.cmp(.Eq,"product_id",.Text(item.clone()))
+        ]
+    }
+}
+
+test "a batch step refuses any statement it could not count" {
+    let kept = remove(priced("private-tenant","tea"),1).get()?
+    assert kept.verb == .Remove && kept.expect == 1
+    assert kept.stmt.sql == "DELETE FROM \"market\".\"prices\" WHERE \"tenant\" = $1 AND \"pricelist_id\" = $2 AND \"product_id\" = $3"
+    assert kept.stmt.params.len() == 3 && !kept.stmt.sql.contains("tea")
+    // A delete that names no rows is a truncate, and every row is not something a count
+    // can describe: all_rows is refused even where filters are present.
+    assert delete(bf_mutations.Delete { table: bf_mutations.Table { schema: .Some("market"), name: "prices" } }).is_none()
+    assert remove(bf_mutations.Delete { filters: priced("t","x").filters, ..priced("t","x") },1).is_some()
+    assert remove(bf_mutations.Delete { all_rows: true, ..priced("t","x") },1).is_none()
+    // Rows asked back are rows the batch was supposed to leave unreadable.
+    assert remove(bf_mutations.Delete { returning: .Only(["id"]), ..priced("t","x") },1).is_none()
+    assert revise(bf_mutations.Update { returning: .All, ..moved() },1).is_none()
+    assert create(entered(1),1).is_some() && create(bf_mutations.Insert { returning: .All, ..entered(1) },1).is_none()
+}
+
+test "a step that cannot be bound is no step at all" {
+    // A bind this driver drops is refused before a batch can carry a statement whose
+    // counts would then describe a write that never ran.
+    let raw = bf_mutations.Predicate.cmp(.Eq,"payload",.Blob([1u8]))
+    assert remove(bf_mutations.Delete { filters: [raw.clone()], ..priced("t","x") },1).is_none()
+    assert revise(bf_mutations.Update { filters: [raw], ..moved() },1).is_none()
+    assert create(bf_mutations.Insert { rows: [[.Blob([1u8])]], ..entered(1) },1).is_none()
+    assert delete(priced("private-tenant","tea")).get()?.params.len() == 3
+}
+
+test "a plan counts each side it promised" {
+    let moved = moved()
+    let actions: Vec<Action> = [
+        create(entered(2),2).get()?,
+        revise(bf_mutations.Update { ..moved },1).get()?,
+        remove(priced("private-tenant","tea"),1).get()?
+    ]
+    assert counted(actions)? == Tally { created: 2, revised: 1, removed: 1 }
+    // One action per side, and a step may promise nothing when it may find nothing.
+    let alone: Vec<Action> = [ remove(priced("t","mint"),0).get()? ]
+    assert counted(alone)? == Tally { created: 0, revised: 0, removed: 0 }
+}
+
+test "an empty batch is a lost payload rather than a no-op" {
+    let none: Vec<Action> = []
+    assert (try counted(none)).err() == .Some(BatchError.Empty)
+}
+
+test "the ceilings refuse a plan before it reaches the server" {
+    let wide: Vec<Action> = []
+    while wide.len() < ACTION_LIMIT {
+        let one = remove(priced("private-tenant","tea${wide.len()}"),1).get()?
+        wide.push(one)
+    }
+    assert counted(wide)? == Tally { created: 0, revised: 0, removed: ACTION_LIMIT }
+    let over = remove(priced("private-tenant","one more"),1).get()?
+    wide.push(over)
+    assert (try counted(wide)).err() == .Some(BatchError.Actions { found: ACTION_LIMIT + 1, limit: ACTION_LIMIT })
+
+    let full: Vec<Action> = [ create(entered(ROW_LIMIT),ROW_LIMIT).get()? ]
+    assert counted(full)? == Tally { created: ROW_LIMIT, revised: 0, removed: 0 }
+    let past: Vec<Action> = [ create(entered(ROW_LIMIT),ROW_LIMIT + 1).get()? ]
+    assert (try counted(past)).err() == .Some(BatchError.Rows { found: ROW_LIMIT + 1, limit: ROW_LIMIT })
+    // Summed across actions, not per action: an absurd single expectation cannot be
+    // reached by splitting it either, since each half still counts.
+    let split: Vec<Action> = [
+        create(entered(1),1).get()?, revise(moved(),ROW_LIMIT - 1).get()?, remove(priced("t","x"),1).get()?
+    ]
+    assert (try counted(split)).err() == .Some(BatchError.Rows { found: ROW_LIMIT + 1, limit: ROW_LIMIT })
+}
+
+/// A one-row insert over the registry's parent row, sized so a test varies its count.
+priv fn entered(rows: u64) -> bf_mutations.Insert {
+    let values: Vec<Vec<bf_mutations.Value>> = []
+    while values.len() < rows {
+        values.push([.Text("private-tenant"),.Text("spring"),.Text("tea"),.Int(1)])
+    }
+    bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("market"), name: "prices", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "pricelist_id", kind: .Text },
+            bf_mutations.Column { name: "product_id", kind: .Text },
+            bf_mutations.Column { name: "price", kind: .Int }
+        ] },
+        cols: ["tenant","pricelist_id","product_id","price"],
+        rows: values
+    }
+}
+
+/// A renumbering of one product's price, addressed by tenant, list and product.
+priv fn moved() -> bf_mutations.Update {
+    bf_mutations.Update {
+        table: bf_mutations.Table { schema: .Some("market"), name: "prices", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "pricelist_id", kind: .Text },
+            bf_mutations.Column { name: "product_id", kind: .Text },
+            bf_mutations.Column { name: "price", kind: .Int }
+        ] },
+        sets: [bf_mutations.Assignment.set("price",.Int(1100))],
+        filters: [
+            bf_mutations.Predicate.cmp(.Eq,"tenant",.Text("private-tenant")),
+            bf_mutations.Predicate.cmp(.Eq,"pricelist_id",.Text("spring")),
+            bf_mutations.Predicate.cmp(.Eq,"product_id",.Text("tea"))
+        ]
+    }
+}
+
+test "a plan that binds no value is still scoped by its predicates" {
+    let rows = create(entered(3),3).get()?
+    assert rows.verb == .Create && rows.stmt.params.len() == 12
+    assert rows.stmt.sql.starts_with("INSERT INTO \"market\".\"prices\"") && rows.stmt.sql.contains("$12")
+    let changed = revise(moved(),1).get()?
+    assert changed.stmt.sql == "UPDATE \"market\".\"prices\" SET \"price\" = $1 WHERE \"tenant\" = $2 AND \"pricelist_id\" = $3 AND \"product_id\" = $4"
+    assert changed.stmt.params.len() == 4 && !changed.stmt.sql.contains("1100")
+}

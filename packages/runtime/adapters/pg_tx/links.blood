@@ -1,0 +1,59 @@
+namespace bf_pg_tx
+
+/// The route owner supplies identifiers. Members and tenant are always bound.
+pub struct Membership {
+    pub schema: str
+    pub table: str
+    pub owner: str
+    pub member: str
+}
+
+@derive(Copy, Eq)
+pub enum LinkMode { Attach, Detach, Replace }
+
+pub fn simple_ident(value: str) -> bool {
+    value.len() <= 63 && !value.contains(".") && bf_select.is_identifier(value)
+}
+
+pub fn Membership.valid(m: Membership) -> bool {
+    simple_ident(m.schema) && simple_ident(m.table) && simple_ident(m.owner) &&
+        simple_ident(m.member) && m.owner != m.member && m.owner != "tenant" && m.member != "tenant"
+}
+
+/// The caller must hold the parent lock. A CSV list is lossless for token-shaped IDs.
+pub fn link_set(mut db: pg.Conn, m: Membership, tenant: str, parent: str, csv: str, mode: LinkMode) -> WriteResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx || !m.valid() || !identity_shape_ok(tenant,96) ||
+        !identity_shape_ok(parent,128) || csv.len() > 65536 { return .Internal }
+    if !csv.is_empty() {
+        let seen: Vec<str> = []
+        for id in csv.split(",") {
+            if !identity_shape_ok(id,128) || seen.contains(id) || seen.len() >= 512 { return .Conflict }
+            seen.push(id.clone())
+        }
+    }
+    let table = "\"${m.schema}\".\"${m.table}\""
+    let owner = m.owner
+    let member = m.member
+    let params = [pg.Param.text(tenant),pg.Param.text(parent),pg.Param.text(csv)]
+    errdefer { bf_pg_tx.rollback(mut db) }
+    if mode != .Detach {
+        let _ = db.exec("INSERT INTO $table (tenant,\"$owner\",\"$member\") SELECT $1,$2,unnest(string_to_array($3,',')) ON CONFLICT (tenant,\"$owner\",\"$member\") DO NOTHING",params,0,.None)?
+    }
+    if mode != .Attach {
+        let exclude = if mode == .Replace { "NOT" } else { "" }
+        let _ = db.exec("DELETE FROM $table WHERE tenant=$1 AND \"$owner\"=$2 AND $exclude (\"$member\"=ANY(string_to_array($3,',')))",params,0,.None)?
+    }
+    .Applied
+}
+
+test "membership columns must be distinct single identifiers" {
+    let m = Membership { schema:"market", table:"pairs", owner:"channel", member:"product" }
+    assert m.valid()
+    m.member = "public.id"
+    assert !m.valid()
+    m.member = "tenant"
+    assert !m.valid()
+    m.member = "channel"
+    assert !m.valid()
+}

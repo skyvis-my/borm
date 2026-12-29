@@ -1,0 +1,140 @@
+namespace bf_pg_tx
+
+// Guards for the arithmetic a write is decided on. The shape is the same in every case: compare the move
+// against what a bound still allows, never against the total the move would produce. A caller-supplied
+// count added to a ledger figure before it is checked is the wrap that turns an overlarge request into an
+// accepted one, so [[room]] subtracts first and every predicate here reads its answer off that.
+//
+// The predicates settle what a request may ask for. [[apply]] carries the same rule into the statement that
+// writes, where the figure a guard compares against is the one the row holds under its own write lock and
+// not the one an earlier read happened to see. The caller keeps owning the transaction: an outcome other
+// than [[Applied]] is a reply to roll back, exactly as with [[begin]].
+
+/// Largest value a `bigint` column holds. A quantity or amount the caller casts to `bigint` has to stay at
+/// or under it; past that the cast is what fails, and a number that cannot name its own column bound is a
+/// bad request rather than a row the writer cannot reach.
+pub const BIGINT_MAX: u64 = 9_223_372_036_854_775_807
+
+/// What a ceiling still has once `used` is counted, never negative and never wrapped. A total already at or
+/// past its ceiling reads as nothing left, which is what a row an earlier writer overdrew leaves behind for
+/// the next one: the shortfall is not room, and the subtraction is never attempted.
+pub fn room(ceiling: u64, used: u64) -> u64 {
+    if used >= ceiling { return 0 }
+    ceiling - used
+}
+
+/// Whether `amount` more fits under `ceiling`, which `used` already sits on. The strict test on `used` is
+/// what refuses a move onto a total with nothing left, including one that was never drawn on, so a writer
+/// cannot record a row that changes nothing and read it back as a completed move.
+pub fn fits(ceiling: u64, used: u64, amount: u64) -> bool {
+    used < ceiling && amount <= room(ceiling, used)
+}
+
+/// Whether a quantity can be taken off `total` without passing zero. The bound here is the floor rather
+/// than a ceiling, so the row is its own limit and an overdraw is refused instead of going negative.
+pub fn holds(total: u64, want: u64) -> bool {
+    want <= total
+}
+
+/// Whether a value can be carried by a `bigint` column. This is the bound a body is checked against, so an
+/// oversized number stays an invalid request on the way in rather than a cast failure on the way to the row.
+pub fn signed(amount: u64) -> bool {
+    amount <= BIGINT_MAX
+}
+
+@derive(Copy, Eq, Show)
+pub enum Move {
+    /// Exactly the rows the caller named moved.
+    Applied,
+    /// The rows are there and the guard carried by the statement said no. Asking for less is the only retry.
+    Refused,
+    /// Nothing matched the keys, so the guard was never reached and nothing moved.
+    Absent,
+    /// More rows moved than the caller named: the keys did not select the single row they claimed to, so
+    /// the statement wrote wider than the caller meant and the transaction has to be rolled back.
+    Clash,
+}
+
+/// Run a statement that carries its own guard and say which of the reasons left nothing behind. A balance
+/// predicate belongs on the write rather than on a read before it because the `WHERE` clause of an update or
+/// an insert-select is evaluated against the row the statement locks, so two moves that each fitted on their
+/// own are refused one after the other instead of both landing against a figure that had already moved.
+/// `wanted` is the row count the keys name, which tells a writer that moved none apart from one that moved
+/// wider than it meant to. The probe is only read when nothing moved, and it is the caller's own key
+/// predicate: a guard that refused and a row that was never there are different answers to the client.
+pub fn apply(mut db: pg.Conn, write: Bound, wanted: i64, probe: Bound) -> Move
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if wanted < 1 || db.tx_status() != pg.TxStatus.InTx { return .Clash }
+    let changed = db.exec(write.sql, write.params, 0, .None)?
+    if changed == wanted { return .Applied }
+    if changed != 0 { rollback(mut db); return .Clash }
+    let held = db.query(probe.sql, probe.params, 0, .None)?
+    if held.rows.is_empty() { return .Absent }
+    .Refused
+}
+
+test "room reads what a ceiling has left and never the wrapped difference" {
+    assert room(2568, 0) == 2568
+    assert room(2568, 1) == 2567
+    assert room(2568, 2567) == 1
+    // At the ceiling there is nothing left, and past it the subtraction is not attempted at all.
+    assert room(2568, 2568) == 0
+    assert room(1000, 1001) == 0
+    assert room(0, 0) == 0
+    assert room(10, std.u64.MAX) == 0
+    assert room(std.u64.MAX, 0) == std.u64.MAX
+    assert room(std.u64.MAX, std.u64.MAX - 1) == 1
+}
+
+test "fits takes a move up to the room left under a ceiling" {
+    assert fits(2568, 0, 2568)
+    assert fits(2568, 0, 1)
+    assert fits(2568, 2567, 1)
+    assert fits(1_000_000, 400_000, 600_000)
+    assert fits(std.u64.MAX, 0, std.u64.MAX)
+    assert fits(std.u64.MAX, std.u64.MAX - 1, 1)
+}
+
+test "fits refuses the unit past a ceiling instead of clipping to it" {
+    assert !fits(2568, 0, 2569)
+    assert !fits(2568, 2567, 2)
+    assert !fits(2568, 2000, 569)
+    assert !fits(1000, 999, 2)
+    assert !fits(std.u64.MAX, std.u64.MAX - 1, 2)
+    assert !fits(std.u64.MAX, std.u64.MAX, std.u64.MAX)
+    // A move larger than the whole ceiling never fits, whatever the total already sits at.
+    for used in [0u64, 1, 999, 1000, std.u64.MAX] {
+        assert !fits(1000, used, 1001)
+    }
+}
+
+test "fits reads a total with no room left as nothing left" {
+    // Nothing under the ceiling was ever recorded, and a row that has been drawn to the last unit.
+    assert !fits(0, 0, 1)
+    assert !fits(1, 1, 1)
+    assert !fits(1000, 1000, 1)
+    // A total an unchecked writer pushed past its ceiling has no room either, including a zero ask.
+    assert !fits(1000, 1001, 1)
+    assert !fits(1000, 1001, 0)
+    assert !fits(10, std.u64.MAX, std.u64.MAX)
+}
+
+test "holds takes a quantity off without passing zero" {
+    assert holds(1, 1)
+    assert holds(2568, 1)
+    assert holds(std.u64.MAX, 0)
+    assert holds(std.u64.MAX, std.u64.MAX)
+    assert !holds(0, 1)
+    assert !holds(1, 2)
+    assert !holds(2567, 2568)
+    assert !holds(1000, std.u64.MAX)
+}
+
+test "signed stops at the largest bigint a column carries" {
+    assert signed(0)
+    assert signed(1)
+    assert signed(BIGINT_MAX)
+    assert BIGINT_MAX.to_i64() == std.i64.MAX
+    assert !signed(BIGINT_MAX + 1)
+    assert !signed(std.u64.MAX)
+}
