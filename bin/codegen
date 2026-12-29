@@ -105,6 +105,29 @@ def bind_value(kind, expr):
     return f".{KINDS[kind]}({expr})"
 
 
+def lookup_methods(model, fields, table, key):
+    # All identifiers have passed IDENT. Values always travel separately.
+    def statement(quote, marker):
+        columns = ", ".join(f"{quote}{name}{quote}" for name in fields)
+        return f"SELECT {columns} FROM {quote}{table}{quote} WHERE {quote}{key}{quote} = {marker}"
+
+    kind = fields[key]
+    tag = {"str": "Text", "Vec<u8>": "Bytes", "i64": "Int", "bool": "Bool", "f64": "Real"}[kind]
+    value = "value.clone()" if kind in ("str", "Vec<u8>") else "value"
+    lines = ["", f"pub fn {model}Table.find(_t: {model}Table, value: {kind}) -> {model}",
+             "    needs { sql.Db } fails { borm.Error } {",
+             "    let query = match sql.Db.dialect() {"]
+    for dialect, quote, marker in [("Postgres", '"', "$1"), ("Sqlite", '"', "?1"), ("Mysql", "`", "?")]:
+        lines.append(f'        .{dialect} => r#"{statement(quote, marker)}"#,')
+    return lines + [
+        "        _ => fail borm.Error.Database(sql.Error.Usage),",
+        "    }",
+        f"    let params: Vec<sql.Val> = [.{tag}({value})]",
+        f"    sql.query_one<{model}>(query, params.view_of()) catch {{ e => fail borm.Error.Database(e) }}",
+        "}",
+    ]
+
+
 def write_methods(model, fields, table, key):
     handle = model + "Table"
     lines = ["", f"priv fn {handle}.writer(_t: {handle}) -> borm.RowWrite<{model}> {{",
@@ -179,13 +202,7 @@ def render(source, args):
             "}",
         ])
         if key:
-            lines.extend([
-                "",
-                f"pub fn {handle}.find(t: {handle}, value: {fields[key]}) -> {model}",
-                "    needs { sql.Db } fails { borm.Error } {",
-                f"    t.select().find_by(t.{key}, value)?",
-                "}",
-            ])
+            lines.extend(lookup_methods(model, fields, table, key))
         if not args.read_only:
             lines.extend(write_methods(model, fields, table, key))
     return "\n".join(lines) + "\n"

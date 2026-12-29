@@ -63,6 +63,13 @@ SQL column names. Use `notices.detail.is_null()` or `is_not_null()` for
 nullable predicates. Run `blood check` to verify the generated names and
 types with the rest of the application.
 
+Generated `find` calls use fixed SQL for PostgreSQL, SQLite and MySQL.
+Only the key value is bound at runtime. Keep a pooled `sql.Db` provider
+at the application boundary. In a Bloodline starter, reuse the existing
+`bloodline_borm.Session(pool)` and keep every Borm package on the same
+revision. A lookup by key does not include authorization predicates.
+Use a scoped read for tenant-specific access.
+
 ### Names and keys
 
 The default is snake case with a simple English plural suffix, so

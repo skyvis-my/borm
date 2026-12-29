@@ -41,7 +41,9 @@ pub struct Match { pub score: f64 }
     run(*opts, "--check")
     custom = output.read_text()
     assert 'borm.select_from("categories")' in custom and "pub const categories:" in custom
-    assert "value: str" in custom and "find_by(t.slug, value)" in custom
+    assert 'FROM "categories" WHERE "slug" = $1' in custom
+    assert 'FROM "categories" WHERE "slug" = ?1' in custom
+    assert 'FROM `categories` WHERE `slug` = ?' in custom
     patch = custom.split("pub struct ProductCategoryPatch {")[1].split("}")[0]
     assert "pub slug:" not in patch and "pub note: Option<Option<str>>" in patch
     assert 'row.patch("slug", .Text(key.clone()))' in custom
