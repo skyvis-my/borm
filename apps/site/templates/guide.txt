@@ -44,7 +44,7 @@ borm --version
 ~~~
 The command prints the version and nothing else.
 ~~~Text
-borm-cli 0.1.0
+borm-cli 0.1.1
 ~~~
 ## Create and inspect a project
 Work inside a fresh temporary folder so the schema files and database stay separate from your own code. init writes a config, an example schema and empty migration directories.
@@ -213,11 +213,11 @@ Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an
 # named-columns||Borm and Drizzle
 Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.
 ## What you declare
-Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The separate Notices struct gives you typed handles for fields used in filters and ordering. You can read detail without declaring a handle for it.
+Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The separate Notices struct gives you typed handles for fields used in filters and ordering. The optional detail handle supports is_null and is_not_null filters.
 Both examples use explicit SQL to create the disposable database. Neither needs a generation step. The highest ID defines “latest” in this example.
-Blood infers the column types from the fields and the result model from the return type of select. For a shorter declaration, omit new and find. Construct Notices {} and call notices.select().find_by(notices.id, 42)? directly. Any filters you add before find_by still apply.
+The typed constant makes notices available throughout the namespace. The primary_key marker records metadata only. For a shorter declaration, omit find and call notices.select().find_by(notices.id, 42)? directly. Any filters you add before find_by still apply.
 ## Borm in Blood
-Preview of the native table API. The public main branch does not yet include these Borm helpers. This example uses stock Blood, borm and the in-memory bf_sqlite_layer adapter. On a checkout with the feature, run the example with the following command.
+Borm v0.1.1 supports typed constants on stock Blood 0.0.26. Use nested calls in field defaults. Inside functions, borm.int("id").primary_key() and borm.text("detail").optional() also work. Run the example with the in-memory bf_sqlite_layer adapter.
 ~~~Shell
 blood run product_example.board.main
 ~~~
@@ -233,12 +233,13 @@ pub struct Notice {
 }
 
 pub struct Notices {
-    pub id: borm.Column<i64> = borm.column("id")
-    pub title: borm.Column<str> = borm.column("title")
-    pub published: borm.Column<bool> = borm.column("published")
+    pub id: borm.Column<i64> = borm.primary_key(borm.int("id"))
+    pub title: borm.Column<str> = borm.text("title")
+    pub detail: borm.Column<Option<str>> = borm.optional(borm.text("detail"))
+    pub published: borm.Column<bool> = borm.boolean("published")
 }
 
-pub fn Notices.new() -> Notices { Notices {} }
+pub const notices: Notices = Notices {}
 
 pub fn Notices.select(_t: Notices) -> borm.Read<Notice> { borm.select_from("notices") }
 
@@ -258,9 +259,9 @@ pub fn main() fails { borm.Error, sql.Error } {
           (42, 'O''Brien', 'note', true),
           (43, 'Draft', NULL, false);
         "#)?
-        let notices = Notices.new()
         let notice = notices.find(42)?
         assert notice.detail == .Some("note")
+        assert notices.select().filter(notices.detail.is_not_null()).one()?.id == 42
         let latest = notices.select()
             .filter(notices.published.eq(true))
             .order_by(notices.id.desc())

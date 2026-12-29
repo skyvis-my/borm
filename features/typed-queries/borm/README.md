@@ -58,11 +58,26 @@ request-specific visibility rules.
 
 Declare a small table struct alongside the result model. Give each column you
 want to filter or sort a typed handle. The [notice table](../../../examples/products/notices/table.blood)
-declares handles for `id`, `title` and `published`. Its nullable `detail` field
-only needs to appear on the row model because it is only read.
+exports a typed constant so callers can use the handles directly.
 
 ```blood
-let notices = Notices.new()
+pub struct Notices {
+    pub id: borm.Column<i64> = borm.primary_key(borm.int("id"))
+    pub title: borm.Column<str> = borm.text("title")
+    pub detail: borm.Column<Option<str>> = borm.optional(borm.text("detail"))
+    pub published: borm.Column<bool> = borm.boolean("published")
+}
+
+pub const notices: Notices = Notices {}
+
+pub fn Notices.select(_t: Notices) -> borm.Read<Notice> { borm.select_from("notices") }
+
+pub fn Notices.find(t: Notices, id: i64) -> Notice needs { sql.Db } fails { borm.Error } {
+    t.select().find_by(t.id, id)?
+}
+```
+
+```blood
 let notice = notices.find(42)?
 let latest = notices.select()
     .filter(notices.published.eq(true))
@@ -71,27 +86,24 @@ let latest = notices.select()
     .all()?
 ```
 
-Blood infers each `borm.column("name")` type from its field and the model in
-`borm.select_from("notices")` from the return type. No stored table is needed.
-For a minimal declaration, use `Notices {}` and call `find_by` directly.
+Blood 0.0.26 requires function calls for these field defaults. In a function
+body you can also write `borm.int("id").primary_key()` and
+`borm.text("detail").optional()`.
+
+Use `int` for i64, `text` for str and `boolean` for bool. Generic
+`borm.column("name")` still infers its type from the field. Use `optional()`
+for a nullable handle and filter with `is_null()` or `is_not_null()`.
+A nullable handle drops the key marker. Column `primary_key()` records
+metadata available through `is_primary_key()`. It creates no database
+constraint. The lookup still names its key explicitly.
+
+To keep existing filters, call `find_by` on the filtered read.
 
 ```blood
-pub struct Notices {
-    pub id: borm.Column<i64> = borm.column("id")
-    pub published: borm.Column<bool> = borm.column("published")
-}
-
-pub fn Notices.select(_t: Notices) -> borm.Read<Notice> { borm.select_from("notices") }
-```
-
-```blood
-let notices = Notices {}
 let published = notices.select().filter(notices.published.eq(true))
 let notice = published.find_by(notices.id, 42)?
 ```
 
-The [full example](../../../examples/products/notices/table.blood) adds the
-`new()` and `find(id)` conveniences. Existing filters stay in effect during lookup.
 `find_by` checks the column against the model before querying and requires
 exactly one match. Blood checks the argument against the handle type. For
 example, `notices.published.eq("true")` fails to compile. Keep handle types

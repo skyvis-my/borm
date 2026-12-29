@@ -31,7 +31,6 @@ declare the handles you query alongside the model. The
 [notice example](examples/products/notices/table.blood) runs without code generation.
 
 ```blood
-let notices = Notices.new()
 let notice = notices.find(42)?
 let latest = notices.select().filter(notices.published.eq(true))
     .order_by(notices.id.desc()).limit(20).all()?
