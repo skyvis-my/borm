@@ -2,7 +2,8 @@
 
 Start with the [typed query example](../README.md#run-a-typed-query) or
 [try the CLI with SQLite](../cli/README.md#use-the-checkout-cli).
-For code changes, use the [package and test map](../AGENTS.md).
+For code changes, see the [architecture guide](architecture.md) and the
+[package and test map](../AGENTS.md).
 
 ## Build an application
 
