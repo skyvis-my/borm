@@ -37,6 +37,8 @@ from a single [Notice model](examples/products/notices/table.blood). Run
 these commands from the checkout root with Python 3.
 
 ```sh
+make toolchain
+blood pkg fetch
 bin/borm codegen examples/products/notices/table.blood
 bin/borm codegen examples/products/notices/table.blood --check
 blood run product_example.board.main
