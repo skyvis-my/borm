@@ -1,23 +1,20 @@
 # borm
 
-The `borm` package is the intended entry point for applications. It carries three
-things: [`lib.blood`](lib.blood) exports `fetch`,
-[`scope/`](scope/README.md) exports the typed scopes that hold a request's
-visibility rules, and [`app/`](app/README.md) exports `App` — one request's tenant
+The `borm` package is the intended entry point for applications. It provides
+execution helpers in [`query.blood`](query.blood) and [`lib.blood`](lib.blood),
+typed scopes in [`scope/`](scope/README.md) that hold a request's
+visibility rules, and `App` in [`app/`](app/README.md) — one request's tenant
 as a value that cannot be built without it and renders only scoped. Builders,
 schema helpers and driver bridges still live in their own packages.
 
-Do not read `borm.sql_driver`, `borm.schema` or `borm.sqlite` as members of this
-package. Each dotted name is a separate dependency with its own manifest, and
-declaring `borm` does not bring in any of them. The scopes are the exception in
-one direction only: `borm` depends on `bf_select`, `bf_mutations` and
-`bf_relations` because a scope has to reach all three, so importing `borm` pulls
-those builder packages in and still pulls in no adapter. `app/` sits on the same
-three and re-exports none of them.
+Each dotted package has its own manifest. The query helpers use
+`borm.sql_driver` to convert binds. Scopes use `bf_select`, `bf_mutations`
+and `bf_relations` to apply one visibility policy across reads, writes and
+relation loads. The application supplies the database layer.
 
 | Package | Source | Declared as | Provides |
 | --- | --- | --- | --- |
-| `borm` | [`features/typed-queries/borm`](lib.blood) | `Dep { name: "borm" }` | `fetch`, `Scope`, `Tenant`, `Policy` in [`scope/`](scope/README.md), and `App` in [`app/`](app/README.md) |
+| `borm` | [`features/typed-queries/borm`](lib.blood) | `Dep { name: "borm", caps: [.Clock] }` | `query_all`, `query_one`, `query_opt`, `fetch`, `Scope`, `Tenant`, `Policy` in [`scope/`](scope/README.md), and `App` in [`app/`](app/README.md) |
 | `bf_select` | [`features/typed-queries/select`](../select/README.md) | `Dep { name: "bf_select" }` | `Select`, `Projection`, `compare`, `render` |
 | `bf_expressions` | [`features/typed-queries/expressions`](../expressions/README.md) | `Dep { name: "bf_expressions", caps: [.Clock] }` | fragments, predicates, raw SQL, dialect rendering |
 | `borm.sql_driver` | [`shared/sql-adapter`](../../../shared/sql-adapter) | `Dep { name: "borm.sql_driver", caps: [.Clock] }` | `select_params`, `params`, `load` |
@@ -26,11 +23,26 @@ three and re-exports none of them.
 | `sql` | Blood standard distribution | `Dep { name: "sql", source: .Blood, caps: [.Clock] }` | `sql.Val`, `sql.Db`, decoding |
 
 `.Clock` on `borm.sql_driver` and `bf_expressions` is the ceiling `sql` declares
-for itself; the builders are pure. A read needs `borm`, `borm.sql_driver` and
-`sql` — no driver package, because the driver bridge hands `sql.Val` values to
-the host `sql.Db` in scope. `borm` brings `bf_select` with it now, and
-`bf_mutations` and `bf_relations` with the scopes. Writes still add
-`borm.schema`, and any driver you open yourself.
+for itself. Applications using the typed query helpers declare `borm` with
+`.Clock` and add the database layer they install at setup.
+
+## Execute a typed query
+
+Build a `bf_select.Select<Row>` in application code and pass it to
+`borm.query_all`, `borm.query_one` or `borm.query_opt`. Each helper gets the
+dialect from the active `sql.Db`, renders the query, converts bound values and
+decodes into the requested `sql.Row` type. The type parameters are the decoded
+record and the builder's projection shape.
+
+The [catalog lookup](../../../examples/catalog/main.blood) runs under
+`sql.pg.Pooled` in the PostgreSQL example and under `bf_sqlite_layer.Memory`
+in the [SQLite test](../../../examples/catalog/sqlite_tests.blood). Both call
+`catalog.find(42)`. MySQL rendering uses the same dispatch when a
+MySQL `sql.Db` layer is supplied.
+
+D1 uses SQLite SQL syntax. Its Worker transport executes asynchronously via
+JavaScript, so the synchronous `sql.Db` helpers currently cover the native
+layers. See the [D1 Worker contract](../../../drivers/d1/README.md).
 
 ## `fetch`
 
@@ -93,9 +105,8 @@ What `borm` did take on is [`scope/`](scope/README.md) and
 [`app/`](app/README.md), and the reason is the
 exception to that rule. A visibility policy is not a builder — it is one value
 that has to reach the read, the write and every eager level of a relation load,
-and no single one of those packages owns it. Putting it in `borm` is why the
-package now declares three dependencies instead of none: `borm` depends on the
-builders it scopes over, and still re-exports none of them. Callers name the
+and no single one of those packages owns it. Putting it in `borm` makes the
+facade depend on the builders it scopes over. Callers name the
 package a type comes from (`bf_select.Dialect`, `bf_mutations.Update`,
 `bf_relations.Eager`) and hand it to a `Scope`. `App` is the same value with the
 render step attached, and owns no type of the builders' either: it returns
