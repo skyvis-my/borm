@@ -71,7 +71,8 @@ applyTheme();
 <a href="#docs-streaming">Streaming benchmarks</a>
 <a href="#docs-comparison">PostgreSQL comparisons</a><h3>Resources</h3><a href="overview.html">Project overview ↗</a></nav>
 <main id="content" tabindex="-1"><div class="crumb"><span>Docs</span> <i>›</i> <span id="category"></span></div>
-<article id='docs-quickstart'><h1>Quickstart</h1><p>Borm is a typed SQL toolkit for Blood. Run Blood code here, then connect your own project to PostgreSQL, MySQL, SQLite or Cloudflare D1.</p><h2>Work from the checkout</h2><p>Clone the Borm repository and run the examples from the checkout.</p><p>Use Blood 0.0.26, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>git clone https://github.com/skyvis-my/borm.git
+<article id='docs-quickstart'><h1>Quickstart</h1><p>Borm is a typed SQL toolkit for Blood. Run Blood code here, then connect your own project to PostgreSQL, MySQL, SQLite or Cloudflare D1.</p><h2>Set up with an agent</h2><p>Paste this instruction into your coding agent. The integration guide is in .agents/skills/borm/SKILL.md.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>Set up Borm from https://github.com/skyvis-my/borm and read its Borm skill.
+</code></pre></div><h2>Work from the checkout</h2><p>Clone the Borm repository and run the examples from the checkout.</p><p>Use Blood 0.0.26, Clang 16 or newer, the SQLite command-line client, OpenSSL and a local PostgreSQL installation. Run as a regular user. Keep the data disposable because Blood cryptography and TLS are pre-alpha.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>git clone --branch v0.2.0 https://github.com/skyvis-my/borm.git
 cd borm
 blood --version
 clang --version
@@ -84,7 +85,7 @@ make catalog
 </code></pre></div><h2>If setup fails</h2><p>When initdb is missing, put the bin directory of the PostgreSQL installation on PATH. The Makefile stops a target when Blood reports another version, so select 0.0.26 and fetch again. Read build/products.pg.sql, build/products.sqlite.sql and build/products.json for the rendered schema.</p><p>Next, create a disposable project with the CLI and Studio guide, then run the full suite from the checkout with make check.</p><div class="related"><a href="#docs-compatibility">Compatibility matrix →</a><a href="#docs-typed-sql">Typed SQL workflows →</a><a href="#docs-lifecycle">Schema workflow →</a></div></article><article id='docs-cli'><h1>CLI and Studio</h1><p>Build a throwaway SQLite project from the terminal, apply a migration and read the result back. Every command runs against a temporary database you can delete when you are done.</p><h2>Check the CLI</h2><p>Run these commands from the checkout. Install sqlite3 and psql on PATH.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>make cli-build
 export PATH="$PWD/bin:$PATH"
 borm --version
-</code></pre></div><p>The command prints the version and nothing else.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>borm-cli 0.1.1
+</code></pre></div><p>The command prints the version and nothing else.</p><div class='sample'><div class='cap'>Text<button class='copy'>Copy</button></div><pre><code>borm-cli 0.2.0
 </code></pre></div><h2>Create and inspect a project</h2><p>Work inside a fresh temporary folder so the schema files and database stay separate from your own code. init writes a config, an example schema and empty migration directories.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>cd "$(mktemp -d)"
 export BORM_DB_URL=dev.db
 borm init --dialect sqlite
@@ -151,8 +152,8 @@ let saved = items.insert(.{
     id: 42, title: "O'Brien"
 })?
 </code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>INSERT INTO "products" ("id", "title") VALUES ($1, $2) RETURNING "id", "title", "detail", "priority", "created_at"
-</code></pre></div><p>The apostrophe stays in the bound value. SQLite uses ?1 and ?2. The database supplies priority and created_at. To clear detail, patch the row by its primary key.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let edited = items.patch(saved.id, .{
-    detail: .Some(.None)
+</code></pre></div><p>The apostrophe stays in the bound value. SQLite uses ?1 and ?2. The database supplies priority and created_at. On a patch, omit detail to keep its current value, use borm.set("First edition") to replace it, or use borm.clear() to write SQL NULL.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let edited = items.patch(saved.id, .{
+    detail: borm.clear()
 })?
 </code></pre></div><h2>React to a conflict</h2><p>For a custom conflict policy, use the lower-level builder with validated schema metadata. Keep raw expressions fixed in application code.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>let table = borm.schema.writable(products.clone())?
 let upsert = bf_mutations.Insert {
@@ -175,8 +176,7 @@ let saved = upsert.build(.Postgres)?
     .filter(bf_mutations.Predicate.cmp(.Eq, "id", .Int(42)))
 let updated = patch.build(.Postgres)?
 </code></pre></div><div class='sample'><div class='cap'>SQL<button class='copy'>Copy</button></div><pre><code>UPDATE "products" SET "title" = $1, "detail" = $2 WHERE "id" = $3
-</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/products/ddl.blood.</p><div class="related"><a href="#docs-tables">Tables and constraints →</a><a href="#docs-writes">Mutation API →</a></div></article><article id='docs-named-columns'><h1>Borm and Drizzle</h1><p>Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.</p><h2>What you declare</h2><p>Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The separate Notices struct gives you typed handles for fields used in filters and ordering. The optional detail handle supports is_null and is_not_null filters.</p><p>Both examples use explicit SQL to create the disposable database. Neither needs a generation step. The highest ID defines “latest” in this example.</p><p>The typed constant makes notices available throughout the namespace. The primary_key marker records metadata only. For a shorter declaration, omit find and call notices.select().find_by(notices.id, 42)? directly. Any filters you add before find_by still apply.</p><h2>Borm in Blood</h2><p>Borm v0.1.1 supports typed constants on stock Blood 0.0.26. Use nested calls in field defaults. Inside functions, borm.int("id").primary_key() and borm.text("detail").optional() also work. Run the example with the in-memory bf_sqlite_layer adapter.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>blood run product_example.board.main
-</code></pre></div><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>namespace product_example.board
+</code></pre></div><p>Check the filter before executing an update or delete. The builder permits statements without a filter, which affect every row.</p><h2>Run the example</h2><p>Run make catalog for a temporary PostgreSQL cluster or make sqlite-native for an in-memory database. Both exercises use the schema in examples/products/ddl.blood.</p><div class="related"><a href="#docs-tables">Tables and constraints →</a><a href="#docs-writes">Mutation API →</a></div></article><article id='docs-named-columns'><h1>Borm and Drizzle</h1><p>Both examples open an in-memory SQLite database, insert three notices and find notice 42. The latest published notices come back in order 42, 41. Notice 43 is a draft. The title lookup checks that an apostrophe survives parameter binding.</p><h2>What you declare</h2><p>Drizzle infers Notice from the SQLite table declaration. Borm derives the SELECT list and decoder from Notice. The checkout launcher generates typed columns, insert and patch inputs, and keyed deletion from that same model. Both examples use explicit SQL to create a disposable database. The highest ID defines “latest” here.</p><h2>Borm in Blood</h2><p>Save the model in its own file. The checkout example uses examples/products/notices/table.blood.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>namespace product_example.board
 
 @derive(sql.Row)
 pub struct Notice {
@@ -185,34 +185,22 @@ pub struct Notice {
     pub detail: Option&lt;str&gt;
     pub published: bool
 }
-
-pub struct Notices {
-    pub id: borm.Column&lt;i64&gt; = borm.primary_key(borm.int("id"))
-    pub title: borm.Column&lt;str&gt; = borm.text("title")
-    pub detail: borm.Column&lt;Option&lt;str&gt;&gt; = borm.optional(borm.text("detail"))
-    pub published: borm.Column&lt;bool&gt; = borm.boolean("published")
-}
-
-pub const notices: Notices = Notices {}
-
-pub fn Notices.select(_t: Notices) -&gt; borm.Read&lt;Notice&gt; { borm.select_from("notices") }
-
-pub fn Notices.find(t: Notices, id: i64) -&gt; Notice needs { sql.Db } fails { borm.Error } {
-    t.select().find_by(t.id, id)?
-}
+</code></pre></div><p>From the checkout root, generate table_borm.blood next to the model and run the SQLite example. The launcher uses Python 3. The generated code uses Blood 0.0.26.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>bin/borm codegen examples/products/notices/table.blood
+bin/borm codegen examples/products/notices/table.blood --check
+blood run product_example.board.main
+</code></pre></div><p>In your own project, put the checkout’s bin directory on PATH. Run borm codegen beside models.blood to generate models_borm.blood. Commit both files. Use borm codegen --check in CI. Missing or stale output returns 2 without writing.</p><p>Notice becomes notices. A non-null id enables find, patch and delete. Without a key you still get select and insert. For a second page, use a stable order followed by .limit(20).offset(20). Override names with --table Notice=announcements and --key Notice=slug if your model has a unique slug field. The key marker creates no database constraint. Use find_by on a filtered read to retain tenant filters.</p><p>Writes use RETURNING on SQLite and PostgreSQL. Pass all non-null fields on insert. Omit a nullable field for its database default, use borm.set(value) to supply it, or borm.clear() to write SQL NULL. On patch, omitted fields stay unchanged. Patch and delete filter only by key. Enforce uniqueness in the database and use scoped statements for tenant restrictions.</p><p>Use the same checkout revision for the launcher and runtime. Add --read-only to both commands for read handles alone. Keep the caller in a separate file in the same namespace.</p><div class='sample'><div class='cap'>Blood<button class='copy'>Copy</button></div><pre><code>namespace product_example.board
 
 pub fn main() fails { borm.Error, sql.Error } {
     provide { std.sys.Host, bf_sqlite_layer.Memory } {
-        sql.Db.exec_script(r#"
-        CREATE TABLE notices (
-          id INTEGER PRIMARY KEY, title TEXT NOT NULL,
-          detail TEXT, published INTEGER NOT NULL
-        );
-        INSERT INTO notices VALUES
-          (41, 'First', NULL, true),
-          (42, 'O''Brien', 'note', true),
-          (43, 'Draft', NULL, false);
-        "#)?
+        sql.Db.exec_script("""
+            CREATE TABLE notices (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                detail TEXT, published BOOLEAN NOT NULL
+            );
+        """)?
+        let _ = notices.insert(.{ id: 41, title: "First", published: true })?
+        let _ = notices.insert(.{ id: 42, title: "O'Brien", published: true, detail: borm.set("note") })?
+        let _ = notices.insert(.{ id: 43, title: "Draft", published: false })?
         let notice = notices.find(42)?
         assert notice.detail == .Some("note")
         assert notices.select().filter(notices.detail.is_not_null()).one()?.id == 42
@@ -224,6 +212,9 @@ pub fn main() fails { borm.Error, sql.Error } {
         assert latest.len() == 2 &amp;&amp; latest[0].id == 42 &amp;&amp; latest[1].id == 41
         assert latest[1].detail.is_none()
         assert notices.select().filter(notices.title.eq("O'Brien")).one()?.id == notice.id
+        let edited = notices.patch(42, .{ detail: borm.clear() })?
+        assert edited.detail.is_none()
+        assert notices.delete(43)?.title == "Draft"
     }
 }
 </code></pre></div><h2>Drizzle in TypeScript</h2><p>In an empty directory, save the TypeScript below as notices.ts. Run these commands with Bun.</p><div class='sample'><div class='cap'>Shell<button class='copy'>Copy</button></div><pre><code>bun add drizzle-orm@0.45.1
@@ -2609,6 +2600,56 @@ make mysql-migrations</code></pre></div>
 <p>Build the CLI with <code>make cli-build</code> and run <code>./build/borm &lt;command&gt; --help</code> for command options. Run the examples from a configured project.</p>
 <h2 id="docs-recovery--run-a-first-query">Run a first query</h2>
 <p>Run <code>bin/borm quickstart</code> with Python 3, Make and the pinned Blood toolchain. It fetches dependencies, inserts a product and looks it up by key in memory using a Blood model. Use <code>bin/borm quickstart --generated</code> to check generated sources and run the generated SQLite examples.</p>
+<h2 id="docs-recovery--generate-typed-table-handles">Generate typed table handles</h2>
+<p>Use the checkout launcher with Python 3 and a Blood 0.0.26 project that depends on <code>borm</code> and <code>sql</code>. Add the checkout's <code>bin</code> directory to PATH. The standalone <code>build/borm</code> binary handles migrations. The launcher handles <code>codegen</code> before building that binary and needs no database connection.</p>
+<p>Put one or more public row models in a dedicated <code>models.blood</code> file. Keep functions and other declarations in separate files in the same namespace.</p>
+<div class="sample"><div class="cap">blood<button class="copy">Copy</button></div><pre><code>namespace board
+
+@derive(sql.Row)
+pub struct Notice {
+    pub id: i64
+    pub title: str
+    pub detail: Option&lt;str&gt;
+    pub published: bool
+}</code></pre></div>
+<p>Run these commands from the directory containing the file.</p>
+<div class="sample"><div class="cap">sh<button class="copy">Copy</button></div><pre><code>borm codegen
+borm codegen --check
+blood check</code></pre></div>
+<p>Commit <code>models.blood</code> and the adjacent <code>models_borm.blood</code> together. The generated file exports <code>NoticeTable</code> and a typed constant <code>notices</code>. A caller in the same namespace can now write</p>
+<div class="sample"><div class="cap">blood<button class="copy">Copy</button></div><pre><code>pub fn find(id: i64) -&gt; Notice needs { sql.Db } fails { borm.Error } {
+    notices.find(id)?
+}
+
+pub fn latest() -&gt; Vec&lt;Notice&gt; needs { sql.Db } fails { borm.Error } {
+    notices.select().filter(notices.published.eq(true))
+        .order_by(notices.id.desc()).limit(20).all()?
+}</code></pre></div>
+<p>The generator reads source directly so it can regenerate missing bindings before the project compiles. It accepts <code>//</code> comments, a derive list containing <code>sql.Row</code> (for example <code>@derive(sql.Row, std.Json)</code>), and public fields of type <code>i64</code>, <code>str</code>, <code>bool</code>, <code>f64</code>, <code>Vec&lt;u8&gt;</code> or a single <code>Option</code> around one of those types. Field names are SQL column names. Use <code>notices.detail.is_null()</code> or <code>is_not_null()</code> for nullable predicates. Run <code>blood check</code> to verify the generated names and types with the rest of the application.</p>
+<p>Generated <code>find</code> calls use fixed SQL for PostgreSQL, SQLite and MySQL. Only the key value is bound at runtime. Keep a pooled <code>sql.Db</code> provider at the application boundary. In a Bloodline starter, reuse the existing <code>bloodline_borm.Session(pool)</code> and keep every Borm package on the same revision. A lookup by key does not include authorization predicates. Use a scoped read for tenant-specific access.</p>
+<h3 id="docs-recovery--names-and-keys">Names and keys</h3>
+<p>The default is snake case with a simple English plural suffix, so <code>Notice</code> becomes <code>notices</code> and <code>ProductCategory</code> becomes <code>product_categories</code>. Override irregular names or a different unique lookup field explicitly. For example, for a model with a non-null <code>slug: str</code> field, run</p>
+<div class="sample"><div class="cap">sh<button class="copy">Copy</button></div><pre><code>borm codegen src/models.blood --table Notice=announcements --key Notice=slug
+borm codegen src/models.blood --table Notice=announcements --key Notice=slug --check</code></pre></div>
+<p>This writes <code>src/models_borm.blood</code> and gives <code>announcements.find</code> a <code>str</code> argument. Repeat flags for other models. For one model, the <code>Notice=</code> prefix is optional. The table name also names the constant. With no <code>id</code> or explicit key, the handle has <code>select()</code> and <code>insert()</code> only. A key-only model has no patchable fields, so it omits <code>patch()</code>. A key must be non-null. The marker does not enforce uniqueness or add tenant filters. Use a scoped read with <code>find_by</code> to preserve existing filters.</p>
+<p>Run <code>--check</code> in CI with the same source and overrides. Missing or stale bindings return exit code 2 without writing. Generation refuses to replace a file without its generated header. Regenerate after editing a model and remove the old output if you rename the source file.</p>
+<h3 id="docs-recovery--insert-patch-and-delete">Insert, patch and delete</h3>
+<p>The same command generates <code>NoticeInsert</code> and <code>NoticePatch</code> from <code>Notice</code>. Blood infers these types from <code>.{ ... }</code>. In a function with <code>needs { sql.Db } fails { borm.Error }</code>, use the same constant for all operations.</p>
+<div class="sample"><div class="cap">blood<button class="copy">Copy</button></div><pre><code>let draft = notices.insert(.{ id: 42, title: &quot;O&#39;Brien&quot;, published: false })?
+let edited = notices.patch(draft.id, .{
+    published: .Some(true),
+    detail: borm.set(&quot;First edition&quot;)
+})?
+let saved = notices.find(edited.id)?
+let cleared = notices.patch(saved.id, .{ detail: borm.clear() })?
+let removed = notices.delete(cleared.id)?</code></pre></div>
+<p>Each write binds its values and returns the affected <code>Notice</code> with one <code>RETURNING</code> statement on PostgreSQL or SQLite. MySQL 8 lacks this form of <code>RETURNING</code>. Use <code>--read-only</code> to omit all write inputs and methods.</p>
+<ul>
+<li><strong>Insert</strong> requires every non-null field, including the key. A row model carries no identity or database-default metadata. Omit nullable fields to use their database defaults, or pass <code>borm.clear()</code> for explicit SQL NULL.</li>
+<li><strong>Patch</strong> leaves omitted fields unchanged. Supply <code>.Some(value)</code> for non-null fields and <code>borm.set(value)</code> or <code>borm.clear()</code> for nullable fields. The input excludes the key. An empty patch fails before execution.</li>
+<li><strong>Patch and delete</strong> filter only by the chosen key. Use a database-enforced unique key. A non-unique predicate can modify multiple rows before a returned-row count error. For tenant filters or composite keys use an explicitly scoped mutation.</li>
+</ul>
+<p>Use the launcher and Borm runtime from the same revision. With an older read-only runtime, pass <code>--read-only</code> for both generation and drift checks. Use <code>borm generate</code> for migrations and the <a href="#docs-generator">static query generator</a> for custom SQL binders and schema-based inputs.</p>
 <h2 id="docs-recovery--use-the-checkout-cli">Use the checkout CLI</h2>
 <p>Start in the checkout root with <code>sqlite3</code> and <code>psql</code> on PATH. This example uses a temporary SQLite project.</p>
 <div class="sample"><div class="cap">sh<button class="copy">Copy</button></div><pre><code>make cli-build
