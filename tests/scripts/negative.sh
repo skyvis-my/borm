@@ -15,11 +15,14 @@ if [[ ${1:-} == --native ]]; then
     trap 'rm -rf "$tmp"' EXIT
     mkdir "$tmp/examples"
     cp -R features/typed-queries/{borm,select} features/write-records/mutations features/load-relations/relations "$tmp/"
+    cp -R shared/{codecs,sql-adapter} "$tmp/"
     cp -R examples/native "$tmp/examples/"
+    sed -e 's/\["sql.pg", "tls"\]/["pg", "tls"]/' \
+        -e 's/^    members:.*/    members: ["borm", "select", "mutations", "relations", "codecs", "sql-adapter", "examples\/native"]/' workspace.blood >"$tmp/workspace.blood"
     cd "$tmp"
     # Let Blood select the temporary workspace instead of the caller's store.
     unset BLOOD_DB
-    printf 'Workspace { toolchain: "0.0.25", members: ["borm", "select", "mutations", "relations", "examples/native"] }\n' >workspace.blood
+    blood pkg lock --offline
     cat >select/decoder_tests.blood <<'BLOOD'
 namespace bf_select
 
