@@ -1,0 +1,42 @@
+# Eager relations
+
+Run `make eager` for a [native PostgreSQL example](../../../examples/catalog/relations.blood)
+and a [SQLite query check](../../../examples/catalog/ranked.blood). The example
+selects authors, the two newest posts for each author and the author of
+each post. The three stages share the caller's SQL service.
+
+For MySQL 8, pass `.Mysql` to `Loader.new` or `Plan.query_at`. Composite keys
+use row-value comparisons. Bind each anonymous `?` in the order returned
+by `Query.values()`. The native [MySQL adapter](../../runtime/mysql/README.md) exposes
+direct execution. The service-based loader requires a separate `sql.Db` provider.
+
+1. Register the tables and one or many edges with `Schema`. Each
+   `FieldPair` maps a parent column to a child column.
+2. Start with `Plan.new`. Add parent paths before nested paths using
+   `eager`. Use `Eager.only` for a narrower projection. The planner
+   retains the join keys on both sides.
+3. Call `borm.sql_driver.load(plan)?` inside a provided `sql.Db`.
+   Use the existing transaction layer when reads need a consistent snapshot.
+4. Check `run.stats.by_stage` and `run.audit`. Use `level` to borrow
+   children, or `one` and `many` to get owned results. Accessing an
+   unloaded edge returns an error without issuing a query.
+
+The loader skips stages with no matching keys and deduplicates non-null
+keys. A capped stage uses a single LIMIT for one parent key and a window
+partitioned by the foreign key for multiple keys. Choose an order ending
+in a unique tie breaker. Index the foreign key and ordering columns.
+
+## Limits
+
+The dynamic SQL adapter accepts null, integer, real, boolean and text
+values. It rejects binary and extended values. Relation declarations
+use unqualified table names and explicit column lists. Model many-to-many
+relations through two edges. The loader splits distinct parent keys across
+queries after reserving parameters for filters. Each query uses at most
+32,766 parameters on SQLite and 65,535 elsewhere. SQLite composite keys
+also have a 500-tuple cap to limit expression depth. Use
+`Loader.with_bind_limit` for connections with a lower limit.
+
+The adapter combines each stage's results in memory, so keep parent pages
+bounded. If you drive the loader directly, concatenate the results of all
+queries for a stage and feed them once.

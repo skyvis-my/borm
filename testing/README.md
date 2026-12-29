@@ -70,7 +70,7 @@ From the workspace root, use these targets.
   example against SQLite and a disposable PostgreSQL database.
 - `make pg-matrix` runs the fixture and driver suites on PostgreSQL 17, 18
   and 19 without cached verdicts.
-- `make d1-worker` exercises [the separate local Worker harness](../d1/README.md).
+- `make d1-worker` exercises [the separate local Worker harness](../packages/runtime/d1/README.md).
 
 ## What this does not cover
 

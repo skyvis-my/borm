@@ -30,8 +30,8 @@ for engine-specific checks outside that suite.
 ## Keep changes scoped
 
 - Use synthetic data and disposable databases. Keep credentials out of fixtures.
-- Edit [generator inputs](codegen/fixtures/codegen.json) and regenerate via the
-  [generator guide](codegen/tool/README.md). Verify with `make codegen`.
+- Edit [generator inputs](packages/tooling/codegen/fixtures/codegen.json) and regenerate via the
+  [generator guide](packages/tooling/codegen/tool/README.md). Verify with `make codegen`.
 - Keep package details beside the code. Link cross-package guides from the
   [docs index](docs/README.md). Distinguish planned features from tested behavior.
 - Search tracked files with `git grep`. Ignore local output in `build/` and

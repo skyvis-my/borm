@@ -35,7 +35,7 @@ capacity from measured concurrency and the server's connection budget.
 ## PostgreSQL versions
 
 Run `make pg-matrix` to test PostgreSQL 17, 18 and 19. Each major runs
-the [native driver tests](../postgres/README.md) against a fresh database with
+the [native driver tests](../packages/runtime/postgres/README.md) against a fresh database with
 test verdict caching disabled. The runner finds
 Homebrew and Debian installations or accepts `PG17_BIN`, `PG18_BIN` and
 `PG19_BIN`. Each variable names the directory containing that major's
@@ -51,18 +51,18 @@ test alone cannot establish Worker compatibility.
 
 ## Native SQLite
 
-Run `make sqlite-native` for the [SQLite adapter](../sqlite/README.md) and the
+Run `make sqlite-native` for the [SQLite adapter](../packages/runtime/sqlite/README.md) and the
 [in-memory catalog example](../examples/catalog/local.blood).
 It uses Blood’s `bsqlite` engine and needs no separate SQLite server.
 
 ## D1 Worker
 
 Run `make d1-worker` with Node.js, `wasm-ld` and `workerd` on PATH.
-The [Worker harness](../d1/README.md) exercises a local D1 binding with
+The [Worker harness](../packages/runtime/d1/README.md) exercises a local D1 binding with
 disposable data. It requires no Cloudflare credentials.
 
 ## D1 administration
 
-Run `make d1-admin` for [D1 migration and catalog checks](../d1kit/README.md).
+Run `make d1-admin` for [D1 migration and catalog checks](../packages/schema/d1kit/README.md).
 The suite uses disposable SQLite files and a simulated HTTP endpoint.
 It does not require Cloudflare credentials.

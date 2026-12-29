@@ -11,7 +11,7 @@ Run `make check` for the library, native examples and database probes.
 | Generic dispatch | Typed id and inferred row, one callback per call | Propagates a missing row and rejects a string id | `make native`, `tools/negative` |
 | JSON derive | Compiled Notice encoder | No JSON validation claim | `make native` |
 | PostgreSQL | Default, null, bound Unicode, returning, update and delete | Duplicate key and required field, recovery via savepoint | `make oracle`, upstream SQL only |
-| [MySQL 8](../mysql/README.md) | Creation DDL, prepared CRUD, rollback, binary and Unicode round trips | Bind-count mismatch and connection reuse | `make mysql-native`, disposable MySQL 8.0 |
+| [MySQL 8](../packages/runtime/mysql/README.md) | Creation DDL, prepared CRUD, rollback, binary and Unicode round trips | Bind-count mismatch and connection reuse | `make mysql-native`, disposable MySQL 8.0 |
 | SQLite | Same probes on an in-memory database | Same constraints and recovery | `make oracle`, upstream SQL only |
 | D1 | Bound parameters, atomic batches, sessions and bookmarks | Rollback and preflight rejection | `make d1-worker` on local workerd only |
 

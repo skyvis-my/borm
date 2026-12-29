@@ -18,7 +18,7 @@ Keep point reads on the ordinary prepared query path. Use the following opt-in A
 
 ## Other adapters
 
-- **MySQL** — `Conn.stream` and `Conn.stream_as` deliver one row at a time. A zero prefetch uses unbuffered client reads. Positive prefetch requests a server cursor. Check the [driver guide](../mysql/README.md) for cleanup and connector behavior.
+- **MySQL** — `Conn.stream` and `Conn.stream_as` deliver one row at a time. A zero prefetch uses unbuffered client reads. Positive prefetch requests a server cursor. Check the [driver guide](../packages/runtime/mysql/README.md) for cleanup and connector behavior.
 - **SQLite** — `Conn.stream_each` decodes and visits one row per step. `Conn.prepared` scopes a single compiled statement to repeated executions. Wrap related writes in a transaction if they must succeed together.
 - **D1** — `bf_d1.repeated.Rows` validates repeated SQL and packs bind sets within the configured limits. Each atomic batch commits independently. For reads, create a `bf_d1.Keyset` with a lower bound, a positive limit and `done: false`. Call `request` with SQL such as `SELECT id, title FROM items WHERE id > ?1 ORDER BY id LIMIT ?2`. Send the statement in a session, then call `consume` on the response. Continue with the returned session until done. Use a unique, immutable, JS-safe integer key. Bookmarks maintain session ordering across pages and do not freeze a snapshot.
 

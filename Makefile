@@ -98,7 +98,7 @@ d1-wasm: toolchain
 	blood build bf_d1 $(D1_BUILD_FLAGS) --emit cdylib --target wasm32-unknown-unknown -o build/bf_d1.wasm
 
 d1-worker: d1-wasm
-	node d1/js/harness.mjs
+	node packages/runtime/d1/js/harness.mjs
 
 .PHONY: sqlite-native
 sqlite-native: toolchain
@@ -154,7 +154,7 @@ codegen: generated-check
 
 .PHONY: generated-check
 generated-check: generated-build generator-build
-	./build/generator generate --config codegen/fixtures/codegen.json --check
+	./build/generator generate --config packages/tooling/codegen/fixtures/codegen.json --check
 	tools/with-postgres --tcp ./build/generated-probe
 
 .PHONY: cli-check
@@ -218,7 +218,7 @@ bench-matrix: bench-build
 
 bench-d1: D1_BUILD_FLAGS = --release
 bench-d1: d1-wasm
-	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node d1/js/harness.mjs
+	BF_D1_TIMINGS="$(CURDIR)/build/d1-samples.json" node packages/runtime/d1/js/harness.mjs
 	python3 -B testing/scripts/d1_timings.py build/d1-samples.json >build/d1-summary.json
 
 bench-resources: toolchain
@@ -234,13 +234,13 @@ mysql-native: toolchain
 
 .PHONY: mysql-migrations
 mysql-migrations: cli-build
-	tools/with-mysql cli/tests/mysql/migrations
-	tools/with-mysql cli/tests/mysql/diff
+	tools/with-mysql packages/tooling/cli/tests/mysql/migrations
+	tools/with-mysql packages/tooling/cli/tests/mysql/diff
 
 .PHONY: mysql-push
 mysql-push: cli-build
-	tools/with-mysql cli/tests/mysql/push
-	tools/with-mysql cli/tests/mysql/push-recovery
+	tools/with-mysql packages/tooling/cli/tests/mysql/push
+	tools/with-mysql packages/tooling/cli/tests/mysql/push-recovery
 
 .PHONY: prepare-check dialect-matrix matrix-tests
 prepare-check: toolchain
@@ -261,7 +261,7 @@ cert-sqlite: toolchain
 	python3 -B testing/scripts/cert_sqlite.py
 
 cert-mysql: generator-build
-	build/generator generate --group lite --tables codegen/fixtures/blog.tables.json --queries codegen/fixtures/lite.queries.json --out build/cert-mysql --mysql
+	build/generator generate --group lite --tables packages/tooling/codegen/fixtures/blog.tables.json --queries packages/tooling/codegen/fixtures/lite.queries.json --out build/cert-mysql --mysql
 	tools/with-mysql tools/cert-mysql
 
 # Serialize the benchmarks so compilation and certification do not compete with timing.
@@ -302,7 +302,7 @@ pool-mixed:
 
 .PHONY: pool-mixed-verify
 pool-mixed-verify:
-	BF_POOL_PROFILE=adapters/mixed-pools.json $(MAKE) pool-mixed
+	BF_POOL_PROFILE=packages/runtime/adapters/mixed-pools.json $(MAKE) pool-mixed
 
 .PHONY: bench-stream-rss
 bench-stream-rss: toolchain
