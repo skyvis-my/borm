@@ -26,9 +26,18 @@ pub fn find_product(id: i64) -> Product needs { sql.Db } fails { borm.Error } {
 }
 ```
 
-For [named columns](features/typed-queries/borm/README.md#use-named-columns),
-declare the handles you query alongside the model. The
-[notice example](examples/products/notices/table.blood) runs without code generation.
+For direct column access, [generate typed table handles](apps/cli/README.md#generate-typed-table-handles)
+from a single [Notice model](examples/products/notices/table.blood). Run
+these commands from the checkout root with Python 3.
+
+```sh
+bin/borm codegen examples/products/notices/table.blood
+bin/borm codegen examples/products/notices/table.blood --check
+blood run product_example.board.main
+```
+
+The [generated bindings](examples/products/notices/table_borm.blood) expose
+`notices` in the model's namespace. You can also [write the handles by hand](features/typed-queries/borm/README.md#use-named-columns).
 
 ```blood
 let notice = notices.find(42)?

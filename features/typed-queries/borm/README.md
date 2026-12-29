@@ -56,9 +56,11 @@ request-specific visibility rules.
 
 ## Use named columns
 
-Declare a small table struct alongside the result model. Give each column you
-want to filter or sort a typed handle. The [notice table](../../../examples/products/notices/table.blood)
-exports a typed constant so callers can use the handles directly.
+To declare the fields once, run [borm codegen](../../../apps/cli/README.md#generate-typed-table-handles)
+on the [notice model](../../../examples/products/notices/table.blood).
+The [generated handles](../../../examples/products/notices/table_borm.blood)
+provide the same query API as the handwritten alternative below. Choose one
+approach per table to avoid duplicate constants.
 
 ```blood
 pub struct Notices {

@@ -10,6 +10,87 @@ It fetches dependencies, inserts a product and looks it up by key in memory
 using a Blood model. Use `bin/borm quickstart --generated` to check generated
 sources and run the generated SQLite examples.
 
+## Generate typed table handles
+
+Use the checkout launcher with Python 3 and a Blood 0.0.26 project that
+depends on `borm` and `sql`. Add the checkout's `bin` directory to PATH.
+The standalone `build/borm` binary handles migrations. The launcher handles
+`codegen` before building that binary and needs no database connection.
+
+Put one or more public row models in a dedicated `models.blood` file.
+Keep functions and other declarations in separate files in the same namespace.
+
+```blood
+namespace board
+
+@derive(sql.Row)
+pub struct Notice {
+    pub id: i64
+    pub title: str
+    pub detail: Option<str>
+    pub published: bool
+}
+```
+
+Run these commands from the directory containing the file.
+
+```sh
+borm codegen
+borm codegen --check
+blood check
+```
+
+Commit `models.blood` and the adjacent `models_borm.blood` together.
+The generated file exports `NoticeTable` and a typed constant `notices`.
+A caller in the same namespace can now write
+
+```blood
+pub fn find(id: i64) -> Notice needs { sql.Db } fails { borm.Error } {
+    notices.find(id)?
+}
+
+pub fn latest() -> Vec<Notice> needs { sql.Db } fails { borm.Error } {
+    notices.select().filter(notices.published.eq(true))
+        .order_by(notices.id.desc()).limit(20).all()?
+}
+```
+
+The generator reads source directly so it can regenerate missing bindings
+before the project compiles. It accepts `//` comments, the exact derive
+shown above, and public fields of type `i64`, `str`, `bool`, `f64`,
+`Vec<u8>` or a single `Option` around one of those types. Field names are
+SQL column names. Use `notices.detail.is_null()` or `is_not_null()` for
+nullable predicates. Run `blood check` to verify the generated names and
+types with the rest of the application.
+
+### Names and keys
+
+The default is snake case with a simple English plural suffix, so
+`Notice` becomes `notices` and `ProductCategory` becomes `product_categories`.
+Override irregular names or a different unique lookup field explicitly.
+For example, for a model with a non-null `slug: str` field, run
+
+```sh
+borm codegen src/models.blood --table Notice=announcements --key Notice=slug
+borm codegen src/models.blood --table Notice=announcements --key Notice=slug --check
+```
+
+This writes `src/models_borm.blood` and gives `announcements.find` a
+`str` argument. Repeat flags for other models. For one model, the
+`Notice=` prefix is optional. The table name also names the constant.
+With no `id` or explicit key, the handle has `select()` and no `find()`.
+A key must be non-null. The marker does not enforce uniqueness or add
+tenant filters. Use a scoped read with `find_by` to preserve existing filters.
+
+Run `--check` in CI with the same source and overrides. Missing or stale
+bindings return exit code 2 without writing. Generation refuses to replace
+a file without its generated header. Regenerate after editing a model and
+remove the old output if you rename the source file.
+
+This command generates read handles only. Use `borm generate` for migrations
+and the [static query generator](../../features/generate-queries/codegen/tool/README.md)
+for SQL binders and generated writes.
+
 ## Use the checkout CLI
 
 Start in the checkout root with `sqlite3` and `psql` on PATH. This example uses a temporary SQLite project.
