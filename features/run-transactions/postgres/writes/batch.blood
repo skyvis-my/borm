@@ -145,7 +145,7 @@ pub fn counted(actions: [Action]) -> Tally fails { BatchError } {
 /// begin bounds the transaction, and counted bounds every expectation, so a reported
 /// count always fits the number it is checked against.
 pub fn batch(mut db: pg.Conn, actions: [Action]) -> WriteResult
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, BatchError } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, BatchError } {
     if db.tx_status() != pg.TxStatus.InTx { return .Internal }
     let _ = counted(actions)?
     apply_counted(mut db,actions)?
@@ -183,7 +183,7 @@ priv fn capped(ms: u64) -> Option<Bound> {
 /// commit canceled for the last millisecond of a batch turns work that landed into an outcome nobody
 /// can prove either way, and only the batch knows how tightly it drew the ceiling down.
 pub fn batch_with_budget(mut db: pg.Conn, actions: [Action], started: u64, budget_ms: u64) -> WriteResult
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, BatchError } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { pg.Error, BatchError } {
     if db.tx_status() != .InTx { return .Internal }
     let _ = counted(actions)?
     errdefer { rollback(mut db) }
@@ -204,7 +204,7 @@ pub fn batch_with_budget(mut db: pg.Conn, actions: [Action], started: u64, budge
 /// One statement, with the count it promised checked before the next one is worth starting. A count
 /// that disagrees unwinds the transaction here, because the rows were not where the plan read them.
 priv fn apply_one(mut db: pg.Conn, action: Action) -> WriteResult
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let reported = db.exec(action.stmt.sql,action.stmt.params,0,.None)?
     if reported < 0 { rollback(mut db); return .Internal }
     if reported != action.expect.to_i64() {
@@ -217,7 +217,7 @@ priv fn apply_one(mut db: pg.Conn, action: Action) -> WriteResult
 }
 
 priv fn apply_counted(mut db: pg.Conn, actions: [Action]) -> WriteResult
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     errdefer { rollback(mut db) }
     for action in actions {
         let outcome = apply_one(mut db,action)?
