@@ -43,19 +43,19 @@ pub fn accepts_loopback(config: pg.Config) -> bool {
 
 /// Open a loopback-only database, as the baseline does for its synthetic local cluster. A host that
 /// needs TLS or a remote host builds the `pg.Config` itself and calls `open_with`.
-pub fn connect(url: str) -> Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DbError } {
+pub fn connect(url: str) -> Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } fails { DbError } {
     let config = try { pg.Config.from_url(url)? } catch { _ => fail .Config }
     if !accepts_loopback(config) { fail .Config }
     config.sslmode = .Disable
     open_with(mut config)?
 }
 
-pub fn open_with(mut config: pg.Config) -> Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DbError } {
+pub fn open_with(mut config: pg.Config) -> Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } fails { DbError } {
     let conn = try { pg.connect(config)? } catch { error => fail db_error(error) }
     Db { conn: move conn, notes: [], statements: 0 }
 }
 
-pub fn close(move db: Db) needs { std.sys.Net, std.sys.Poll } {
+pub fn close(move db: Db) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Db { conn, .. } = move db
     conn.close()
 }
@@ -100,7 +100,7 @@ priv fn Db.collect(mut db: Db, digest: u64) {
 }
 
 /// Runs a parameterized query. Fields are in SQL order, with SQL NULL represented as `.None`.
-pub fn Db.query(mut db: Db, sql: str, params: Vec<str>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.query(mut db: Db, sql: str, params: Vec<str>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     let bound = bind_params(params)?
     let result = try { db.conn.query(sql, bound, 0, .None)? } catch { error => fail db_error(error) }
     db.collect(statement_digest(sql))
@@ -109,7 +109,7 @@ pub fn Db.query(mut db: Db, sql: str, params: Vec<str>) -> Vec<Vec<Option<str>>>
 }
 
 /// Runs one parameterized statement and returns the affected-row count.
-pub fn Db.exec(mut db: Db, sql: str, params: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.exec(mut db: Db, sql: str, params: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     let bound = bind_params(params)?
     let count = try { db.conn.exec(sql, bound, 0, .None)? } catch { error => fail db_error(error) }
     db.collect(statement_digest(sql))
@@ -121,7 +121,7 @@ pub fn Db.exec(mut db: Db, sql: str, params: Vec<str>) -> u64 needs { std.sys.Ne
 /// Runs a plan whose parameters the caller bound with `Ordered.bind`. This is how a statement that
 /// must carry SQL NULL — a scope reset, a nullable column — reaches the server, since the ordered
 /// text path has no way to say "no value".
-pub fn Db.binds(mut db: Db, plan: Ordered, params: Vec<pg.Param>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.binds(mut db: Db, plan: Ordered, params: Vec<pg.Param>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     let result = try { db.conn.query(plan.sql, params, 0, .None)? } catch { error => fail db_error(error) }
     db.collect(statement_digest(plan.sql))
     db.statements += 1
@@ -129,7 +129,7 @@ pub fn Db.binds(mut db: Db, plan: Ordered, params: Vec<pg.Param>) -> Vec<Vec<Opt
 }
 
 /// Switch the session role behind the tenancy guard and report who the server answered as.
-pub fn Db.assume_role(mut db: Db, tenancy: Tenancy) -> str needs { std.sys.Net, std.sys.Poll } fails { DbError, ScopeError, pg.Error } {
+pub fn Db.assume_role(mut db: Db, tenancy: Tenancy) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError, ScopeError, pg.Error } {
     let stmt = tenancy.set_role()?
     db.script(stmt)?
     let rows = db.query("select current_user", [])?
@@ -140,7 +140,7 @@ pub fn Db.assume_role(mut db: Db, tenancy: Tenancy) -> str needs { std.sys.Net, 
 
 /// Ask a supervisor connection to interrupt the backend holding `target_pid`. The statement is an
 /// ordered single bind, so the pid never appears in SQL text.
-pub fn Db.cancel(mut supervisor: Db, plan: Ordered, target_pid: u32) -> bool needs { std.sys.Net, std.sys.Poll } fails { DbError, OrderedError } {
+pub fn Db.cancel(mut supervisor: Db, plan: Ordered, target_pid: u32) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError, OrderedError } {
     let bound = plan.bind(cancel_binds(target_pid))?
     let rows = supervisor.binds(plan, bound)?
     if rows.is_empty() { return false }
@@ -149,14 +149,14 @@ pub fn Db.cancel(mut supervisor: Db, plan: Ordered, target_pid: u32) -> bool nee
 }
 
 /// Runs trusted, static multi-statement SQL such as a migration.
-pub fn Db.script(mut db: Db, sql: str) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.script(mut db: Db, sql: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     let _ = try { db.conn.simple_query(sql)? } catch { error => fail db_error(error) }
     db.collect(statement_digest(sql))
     db.statements += 1
 }
 
 /// Query through a plan the host prepared once. Numbering and arity are checked before the round trip.
-pub fn Db.plan_query(mut db: Db, plan: Ordered, params: Vec<str>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.plan_query(mut db: Db, plan: Ordered, params: Vec<str>) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     if plan.arity != params.len() { fail .Parameter }
     let bound = bind_params(params)?
     let result = try { db.conn.query(plan.sql, bound, 0, .None)? } catch { error => fail db_error(error) }
@@ -166,7 +166,7 @@ pub fn Db.plan_query(mut db: Db, plan: Ordered, params: Vec<str>) -> Vec<Vec<Opt
 }
 
 /// Statement through a plan the host prepared once.
-pub fn Db.plan_exec(mut db: Db, plan: Ordered, params: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.plan_exec(mut db: Db, plan: Ordered, params: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     if plan.arity != params.len() { fail .Parameter }
     let bound = bind_params(params)?
     let count = try { db.conn.exec(plan.sql, bound, 0, .None)? } catch { error => fail db_error(error) }
@@ -176,13 +176,13 @@ pub fn Db.plan_exec(mut db: Db, plan: Ordered, params: Vec<str>) -> u64 needs { 
     count.to_u64()
 }
 
-pub fn Db.begin(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.begin(mut db: Db) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     if !(db.conn.tx_status() is .Idle) { fail .Transaction }
     db.script("BEGIN")?
     if !(db.conn.tx_status() is .InTx) { fail .Transaction }
 }
 
-pub fn Db.commit(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.commit(mut db: Db) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     if !(db.conn.tx_status() is .InTx) { fail .Transaction }
     let result = try { db.conn.simple_query("COMMIT")? } catch { error => fail db_error(error) }
     db.collect(statement_digest("COMMIT"))
@@ -192,7 +192,7 @@ pub fn Db.commit(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError
     }
 }
 
-pub fn Db.rollback(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn Db.rollback(mut db: Db) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     if db.conn.is_closed() { fail .Connection }
     if db.conn.tx_status() is .Idle { return }
     db.script("ROLLBACK")?
@@ -254,7 +254,7 @@ pub fn schema_sql() -> str {
 }
 
 /// Install the fixture schema. Trusted static SQL, so it goes through `script`.
-pub fn install_schema(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn install_schema(mut db: Db) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     db.script(schema_sql())?
 }
 
@@ -309,7 +309,7 @@ pub fn complex_sql() -> str {
 
 /// Create, read, update, delete on the synthetic tables through the planned path, returning what
 /// each read saw.
-pub fn crud_pass(mut db: Db, plans: CrudPlans, deal_id: str, tenant: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn crud_pass(mut db: Db, plans: CrudPlans, deal_id: str, tenant: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     let created = db.plan_exec(plans.insert, [deal_id.clone(), tenant.clone(), "harbour walk", "{\"status\":\"draft\"}"])?
     if created != 1 { fail .Transaction }
     let before = db.plan_query(plans.select, [deal_id.clone(), tenant.clone()])?
@@ -362,7 +362,7 @@ pub fn guest_schema_sql() -> str {
     ], " ")
 }
 
-pub fn install_guest_schema(mut db: Db) needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn install_guest_schema(mut db: Db) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     db.script(guest_schema_sql())?
 }
 
@@ -392,7 +392,7 @@ pub fn GuestPlans.build() -> GuestPlans fails { OrderedError } {
 
 /// Queue, deliver, then dead-letter one guest notice, reading it back through the typed projection
 /// after each change. Returns what each read decoded to.
-pub fn guest_notice_pass(mut db: Db, plans: GuestPlans, deal_id: str, side: str) -> Vec<GuestNotice> needs { std.sys.Net, std.sys.Poll } fails { DbError, NoticeError } {
+pub fn guest_notice_pass(mut db: Db, plans: GuestPlans, deal_id: str, side: str) -> Vec<GuestNotice> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError, NoticeError } {
     let revision = "1"
     let read: Vec<GuestNotice> = []
     db.plan_exec(plans.queue, [deal_id.clone(), revision.clone(), side.clone(), "queued"])?
@@ -407,7 +407,7 @@ pub fn guest_notice_pass(mut db: Db, plans: GuestPlans, deal_id: str, side: str)
 }
 
 /// One projection read, as positional text columns.
-pub fn peek_notice(mut db: Db, plan: Ordered, deal_id: str, revision: str, side: str) -> Vec<Option<str>> needs { std.sys.Net, std.sys.Poll } fails { DbError } {
+pub fn peek_notice(mut db: Db, plan: Ordered, deal_id: str, revision: str, side: str) -> Vec<Option<str>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { DbError } {
     let rows = db.plan_query(plan, [deal_id.clone(), revision.clone(), side.clone()])?
     if rows.is_empty() { return [] }
     rows[0].clone()

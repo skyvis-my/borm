@@ -23,7 +23,7 @@ also runs this example.
 ## Documentation examples
 
 Run `make docs-test` to reproduce the documentation job on pushes and pull requests.
-Install Blood 0.0.26, Python 3.10+, PostgreSQL, MySQL 8, SQLite, Node.js, Bun
+Install Blood 0.0.27, Python 3.10+, PostgreSQL, MySQL 8, SQLite, Node.js, Bun
 and Pandoc. The job needs network access to fetch packages. It builds a temporary
 checkout and starts disposable database servers.
 

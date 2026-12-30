@@ -10,6 +10,11 @@ provider and query conventions. Keep existing compatible pins and use the
 application's `sql.Db` provider. These examples use Blood 0.0.26 and Borm v0.3.0.
 Use the same Borm revision for the runtime, additional Borm packages and codegen.
 
+The development workspace uses Blood 0.0.27. Keep the released example below
+on its matching compiler. For a 0.0.27 consumer, select a compatible Borm
+revision and qualify root grants with the source of the granted package.
+For PostgreSQL, provide `tls.Tls` and `crypto.Crypto` at the application root.
+
 ## Standalone Blood application
 
 Merge the following entries into the consuming package. Preserve its name,

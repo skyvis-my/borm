@@ -1,7 +1,7 @@
 # Fixture helpers, SQL parity and the D1 boundary
 
-`bf_testing` is a Blood 0.0.26 package under `tests/support/`. It depends on
-`sql`, `sql.pg`, `pg`, `bsqlite` and `pool`, and on nothing from the other
+`bf_testing` is a Blood 0.0.27 package under `tests/support/`. It depends on
+`sql`, `sql.pg`, `pg`, `bsqlite`, `pool`, `tls` and `crypto`, and on nothing from the other
 Borm scopes: the schema it applies is synthetic, so a fixture failure
 always points at the fixture layer rather than at a product migration.
 
@@ -24,7 +24,23 @@ assertion compares.
 
 ## Disposable databases
 
-A SQLite fixture is a temp directory holding one database file. The file
+Use `SqliteFixture.memory()` for an empty SQLite database. To reuse setup,
+call `bootstrap()`, insert any seed rows, then call `snapshot()` outside a
+transaction. Each `SqliteFixture.memory(image)` opens an independent writable
+copy. Its `path` is empty. Close each fixture, including the seed.
+
+```blood
+let seed = SqliteFixture.memory()?
+defer { SqliteFixture.close(move seed) }
+seed.bootstrap()?
+let image = seed.snapshot()?
+let copy = SqliteFixture.memory(image)?
+defer { SqliteFixture.close(move copy) }
+assert copy.has_table(USERS)?
+```
+
+For persistence and cleanup tests, `SqliteFixture.tempfile(prefix)` creates
+a temp directory holding one database file. The file
 materialises on the first write and is removed by `close`, including on the
 failure path. `SqliteFixture.with` scopes a fixture to a closure so no call
 path can leak the handle.

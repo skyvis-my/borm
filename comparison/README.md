@@ -1,6 +1,6 @@
 # Prepared reads on pgbench data
 
-Run `make compare-pg` from the repository root with Blood 0.0.26, Bun
+Run `make compare-pg` from the repository root with Blood 0.0.27, Bun
 and PostgreSQL 17, 18 and 19 including pgbench. Set `PG17_BIN`, `PG18_BIN` and
 `PG19_BIN` to override Homebrew or Debian paths. The runner creates a fresh
 loopback cluster per version and removes it on exit. It does not use a project

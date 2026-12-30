@@ -1,6 +1,6 @@
 # Borm schema
 
-Define tables, columns, defaults, keys, indexes, constraints, views, sequences and enums in Blood 0.0.26. Run `make ddl` from the repository root to build the [products example](../../../examples/products/ddl.blood). It writes PostgreSQL and SQLite creation scripts and a JSON snapshot to `build/`. The library requires no host capabilities.
+Define tables, columns, defaults, keys, indexes, constraints, views, sequences and enums in Blood 0.0.27. Run `make ddl` from the repository root to build the [products example](../../../examples/products/ddl.blood). It writes PostgreSQL and SQLite creation scripts and a JSON snapshot to `build/`. The library requires no host capabilities.
 
 Use `db.ddl(.Mysql)?` for MySQL 8 creation scripts. Use an integer primary
 key for auto-incrementing columns. Named enum types, arrays, sequences,

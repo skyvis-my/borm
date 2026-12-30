@@ -107,7 +107,7 @@ pub fn Pool.open_checked_reset(url: str, config: pool.Config, move policy: Reset
 /// Fails with `pool.Error.Full` at capacity and `pool.Error.Closed` once the pool is closed. A
 /// connection taken from the idle set has already been reset for this borrower (`Reset`); one the pool
 /// opens has never been used at all.
-pub fn Pool.acquire(mut p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+pub fn Pool.acquire(mut p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } fails { pool.Error, pg.Error } {
     match move p.inner.acquire(std.perf.now_ns())? {
         .Reused{ value, ticket } => Lease { conn: move value, ticket: move ticket },
         .Create{ ticket } => {
@@ -128,7 +128,7 @@ pub fn Pool.acquire(mut p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.
 
 /// Runs `body` on a leased connection and returns it, resetting the session for the next borrower, or
 /// retiring the connection if `body` failed.
-pub fn Pool.with<T, E>(mut p: Pool, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error, E } {
+pub fn Pool.with<T, E>(mut p: Pool, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } fails { pool.Error, pg.Error, E } {
     let lease: Lease = p.acquire()?
     let healthy: bool = false
     defer {
@@ -142,14 +142,14 @@ pub fn Pool.with<T, E>(mut p: Pool, body: |mut pg.Conn| -> T from { body } fails
 /// Hands a lease back, keeping the connection for reuse while it is usable.
 ///
 /// The pool applies the configured reset policy before making the connection available. A reset that fails retires the connection instead.
-pub fn Pool.release(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pool.release(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     p.ret(move lease, true)
 }
 
 /// Hands a lease back and retires its connection, so nothing further runs on it.
 ///
 /// No reset runs: the connection is closed rather than pooled, so its session state is already gone.
-pub fn Pool.discard(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pool.discard(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     p.ret(move lease, false)
 }
 
@@ -160,7 +160,7 @@ pub fn Pool.discard(mut p: Pool, move lease: Lease) needs { std.sys.Net, std.sys
 /// trip runs, so the connection is not returned to the idle set while it is still half-read. A
 /// connection the probe found reusable is then reset like any other release, and a reset that fails
 /// retires it: the verdict comes back `Health.Unreachable`, because the next borrower will not get it.
-pub fn Pool.settle(mut p: Pool, move lease: Lease) -> Health needs { std.sys.Net, std.sys.Poll } {
+pub fn Pool.settle(mut p: Pool, move lease: Lease) -> Health needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Lease { conn, ticket } = move lease
     let verdict: Health = probe(mut conn)
     let kept: bool = p.stow(move ticket, move conn, verdict.is_reusable())
@@ -168,7 +168,7 @@ pub fn Pool.settle(mut p: Pool, move lease: Lease) -> Health needs { std.sys.Net
 }
 
 /// Check local health before attempting a reset.
-priv fn Pool.ret(mut p: Pool, move lease: Lease, healthy: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn Pool.ret(mut p: Pool, move lease: Lease, healthy: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Lease { conn, ticket } = move lease
     let usable: bool = healthy && health_of(conn).is_reusable()
     let _ = p.stow(move ticket, move conn, usable)
@@ -181,7 +181,7 @@ priv fn Pool.ret(mut p: Pool, move lease: Lease, healthy: bool) needs { std.sys.
 /// is applied: `usable` already means no transaction is open, which is what PostgreSQL requires of
 /// `DISCARD ALL`. A connection going back to a closed pool is never handed to anyone, so it is not
 /// cleaned first. True when the connection was pooled.
-priv fn Pool.stow(mut p: Pool, move ticket: pool.LeaseTicket, move conn: pg.Conn, usable: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn Pool.stow(mut p: Pool, move ticket: pool.LeaseTicket, move conn: pg.Conn, usable: bool) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let kept: bool = if usable && p.is_open() { p.wipe(mut conn) } else { usable }
     if !kept { p.broken += 1 }
     let spill: Option<pg.Conn> = p.inner.release_if_healthy(move ticket, move conn, kept, std.perf.now_ns())
@@ -194,7 +194,7 @@ priv fn Pool.stow(mut p: Pool, move ticket: pool.LeaseTicket, move conn: pg.Conn
 
 /// Discards the previous borrower's session state under this pool's policy. False retires `conn`, and
 /// is the only way `reset_failures` grows.
-priv fn Pool.wipe(mut p: Pool, mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn Pool.wipe(mut p: Pool, mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let clean: bool = reset_session(mut conn, p.reset) && health_of(conn).is_reusable()
     if !clean { p.reset_failures += 1 }
     clean
@@ -209,7 +209,7 @@ priv fn Pool.wipe(mut p: Pool, mut conn: pg.Conn) -> bool needs { std.sys.Net, s
 /// `Reset.Params` takes the other branch of that rule — the server keeps its statements, so the client
 /// keeps naming them. `Reset.Custom` is the case neither branch can settle by tag alone, so its cache
 /// is dropped explicitly after the statement succeeds.
-pub fn reset_session(mut conn: pg.Conn, policy: Reset) -> bool needs { std.sys.Net, std.sys.Poll } {
+pub fn reset_session(mut conn: pg.Conn, policy: Reset) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     match policy {
         .None => true,
         .Params => reset_stmt(mut conn, "RESET ALL"),
@@ -223,7 +223,7 @@ pub fn reset_session(mut conn: pg.Conn, policy: Reset) -> bool needs { std.sys.N
 }
 
 /// One reset round trip: true when the statement came back without a server or socket error.
-priv fn reset_stmt(mut conn: pg.Conn, sql: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn reset_stmt(mut conn: pg.Conn, sql: str) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let made: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut conn, sql)
     match move made {
         .Ok(_) => true,
@@ -232,7 +232,7 @@ priv fn reset_stmt(mut conn: pg.Conn, sql: str) -> bool needs { std.sys.Net, std
 }
 
 /// Closes every connection in `conns`, draining the vector as it goes.
-priv fn close_all(move conns: Vec<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_all(move conns: Vec<pg.Conn>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     for conn in move conns {
         pg.Conn.close(move conn)
     }
@@ -242,7 +242,7 @@ priv fn close_all(move conns: Vec<pg.Conn>) needs { std.sys.Net, std.sys.Poll } 
 pub fn Pool.stats(p: Pool) -> pool.Stats { p.inner.stats() }
 
 /// Closes the connections whose idle time or age has expired and returns how many were retired.
-pub fn Pool.evict(mut p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll } {
+pub fn Pool.evict(mut p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let stale: Vec<pg.Conn> = p.inner.evict_expired(std.perf.now_ns())
     let retired: u64 = stale.len()
     close_all(move stale)
@@ -250,7 +250,7 @@ pub fn Pool.evict(mut p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Closes the pool and every connection it still holds.
-pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Pool { inner, url: _, reset: _, created: _, broken: _, reset_failures: _ } = move p
     close_all(move inner.close())
     close_all(move inner.into_idle())
@@ -260,32 +260,32 @@ pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
 pub fn Pool.is_open(p: Pool) -> bool { !p.inner.is_closed() }
 
 /// Runs a statement on a leased connection and returns rows affected.
-pub fn Pool.exec(mut p: Pool, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+pub fn Pool.exec(mut p: Pool, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } fails { pool.Error, pg.Error } {
     p.with<u64, pg.Error>(|mut conn: pg.Conn| -> u64 { exec(mut conn, stmt, params)? })?
 }
 
 /// Queries on a leased connection. See `Pool.exec`.
-pub fn Pool.query(mut p: Pool, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pool.Error, pg.Error } {
+pub fn Pool.query(mut p: Pool, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } fails { pool.Error, pg.Error } {
     p.with<pg.QueryResult, pg.Error>(|mut conn: pg.Conn| -> pg.QueryResult { query(mut conn, stmt, params)? })?
 }
 
 /// Runs statements on a leased connection, then hands it back with `Pool.release`.
-pub fn Lease.exec(mut l: Lease, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+pub fn Lease.exec(mut l: Lease, stmt: Stmt, params: [pg.Param]) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     exec(mut l.conn, stmt, params)?
 }
 
 /// Queries through a leased connection.
-pub fn Lease.query(mut l: Lease, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+pub fn Lease.query(mut l: Lease, stmt: Stmt, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     query(mut l.conn, stmt, params)?
 }
 
 /// Scan-and-run in one step through a leased connection.
-pub fn Lease.query_sql(mut l: Lease, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+pub fn Lease.query_sql(mut l: Lease, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     query_sql(mut l.conn, sql, params)?
 }
 
 /// The simple query protocol through a leased connection.
-pub fn Lease.raw(mut l: Lease, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+pub fn Lease.raw(mut l: Lease, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     raw(mut l.conn, sql)?
 }
 
@@ -302,7 +302,7 @@ pub fn Lease.is_sane(l: Lease) -> bool { is_usable(l.conn) }
 pub fn Lease.health(l: Lease) -> Health { health_of(l.conn) }
 
 /// Asks the server before deciding: one probe statement on the leased connection. See `Pool.settle`.
-pub fn Lease.probe(mut l: Lease) -> Health needs { std.sys.Net, std.sys.Poll } { probe(mut l.conn) }
+pub fn Lease.probe(mut l: Lease) -> Health needs { std.sys.Net, std.sys.Poll, tls.Tls } { probe(mut l.conn) }
 
 /// Rolls back a transaction the cancelled statement abandoned and probes what is left.
-pub fn Lease.recover(mut l: Lease) -> Health needs { std.sys.Net, std.sys.Poll } { recover(mut l.conn) }
+pub fn Lease.recover(mut l: Lease) -> Health needs { std.sys.Net, std.sys.Poll, tls.Tls } { recover(mut l.conn) }

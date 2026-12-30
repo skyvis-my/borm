@@ -28,17 +28,29 @@ pub fn to_owned_vals(vals: [sql.Val]) -> Vec<bsqlite.OwnedVal> fails { BindError
     out
 }
 
-/// Disposable SQLite database: a real SQLite file inside a private temp directory.
+/// Disposable SQLite database: in memory or inside a private temp directory.
 ///
-/// Everything the fixture writes lives under a `std.r#test.TempDir`, so it cannot leak into the
+/// Everything a file-backed fixture writes lives under a `std.r#test.TempDir`, so it cannot leak into the
 /// checkout, and `close` removes the directory. Teardown is best-effort: the OS reclaims the parent
 /// temp root regardless, so a removal failure is not surfaced to callers.
 ///
 /// This is SQLite. It is never evidence about D1 — see `SqliteFixture.coverage`.
 pub linear struct SqliteFixture {
     priv db: bsqlite.Database
-    priv dir: std.r#test.TempDir
+    priv dir: Option<std.r#test.TempDir>
     pub path: str
+}
+
+/// Open an independent writable copy. An empty image starts a blank database.
+/// In-memory fixtures have no filesystem path.
+pub fn SqliteFixture.memory(image: [u8] = []) -> SqliteFixture needs { std.sys.Fs } fails { FixtureError } {
+    let db = bsqlite.Database.open_memory(image, .Exclusive) catch { e => fail FixtureError.Sqlite(e) }
+    SqliteFixture { db: db, dir: .None, path: "" }
+}
+
+/// Export a committed database image. The engine refuses active transactions.
+pub fn SqliteFixture.snapshot(mut f: SqliteFixture) -> Vec<u8> needs { std.sys.Fs } fails { FixtureError } {
+    f.db.export_bytes() catch { e => fail FixtureError.Sqlite(e) }
 }
 
 /// Create a temp directory and open a throwaway database inside it.
@@ -47,7 +59,7 @@ pub fn SqliteFixture.tempfile(prefix: str) -> SqliteFixture needs { std.sys.Env,
     errdefer { SqliteFixture.dispose_dir(dir) }
     let file = dir.join("fixture.sqlite") catch { e => fail FixtureError.Io(e) }
     let db = bsqlite.Database.open_rw(file) catch { e => fail FixtureError.Sqlite(e) }
-    SqliteFixture { db: db, dir: dir, path: file }
+    SqliteFixture { db: db, dir: .Some(dir), path: file }
 }
 
 /// Remove the temp directory. `close` paths cannot fail, so a refusal is reported to stderr instead:
@@ -142,10 +154,13 @@ pub fn SqliteFixture.with<T, E>(prefix: str, body: |mut SqliteFixture| -> T from
     body(mut f)?
 }
 
-/// Close the database and remove the temp directory.
+/// Close the database and remove its temp directory, if any.
 pub fn SqliteFixture.close(move f: SqliteFixture) needs { std.sys.Fs, std.sys.Stdio } {
     let SqliteFixture { db, dir, path } = move f
     bsqlite.Database.close(db)
-    SqliteFixture.dispose_dir(dir)
+    match move dir {
+        .Some(tmp) => SqliteFixture.dispose_dir(move tmp)
+        .None => ()
+    }
     let _ = path
 }

@@ -1,13 +1,13 @@
 # bf_d1 — Blood on Cloudflare D1
 
-Scope 10 of `docs/development/PLAN.md`. A Blood 0.0.26 package that compiles to a `wasm32-unknown-unknown`
+Scope 10 of `docs/development/PLAN.md`. A Blood 0.0.27 package that compiles to a `wasm32-unknown-unknown`
 cdylib and runs **inside a Cloudflare Worker** against the real `env.DB` D1 binding, plus the
 minimal JS host that makes that possible.
 
 Use `batch.exec(sql, binds)` for changes only and `batch.query(sql, binds)` for positional rows. Both queue statements until submission. Preflight checks placeholders and limits.
 
 ```
-package.blood      manifest: name bf_d1, workspace toolchain 0.0.26, ffi symbols bf_d1_*
+package.blood      manifest: name bf_d1, workspace toolchain 0.0.27, ffi symbols bf_d1_*
 src/value.blood    D1's storage classes, and the only type set that crosses the boundary
 src/sql.blood      ?NNN scanner, validation, densification, statement counting
 src/statement.blood  Statement, Returns, Batch, BatchMode

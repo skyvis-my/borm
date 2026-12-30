@@ -1,7 +1,7 @@
 namespace bf_postgres
 
 test "a cursor reads a result set in bounded batches" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let seed: pg.Conn = test_conn()?
         defer pg.Conn.close(move seed)
@@ -36,7 +36,7 @@ test "a cursor reads a result set in bounded batches" {
 }
 
 test "aborting a half-read cursor leaves no transaction open" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let seed: pg.Conn = test_conn()?
         defer pg.Conn.close(move seed)
@@ -62,7 +62,7 @@ test "aborting a half-read cursor leaves no transaction open" {
 }
 
 test "a refused cursor hands its connection back untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let seed: pg.Conn = test_conn()?
         defer pg.Conn.close(move seed)
@@ -103,7 +103,7 @@ test "a refused cursor hands its connection back untouched" {
 
 /// Reads until the cursor is drained or `limit` batches have been taken, then commits and returns the
 /// batch sizes, the column names, the row count and the connection `finish` handed back.
-priv fn drain(move cur: Cursor, limit: u64) -> (Vec<u64>, Vec<str>, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn drain(move cur: Cursor, limit: u64) -> (Vec<u64>, Vec<str>, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let sizes: Vec<u64> = []
     let names: Vec<str> = []
     let rows: u64 = 0
@@ -134,13 +134,13 @@ priv fn drain(move cur: Cursor, limit: u64) -> (Vec<u64>, Vec<str>, u64, pg.Conn
 }
 
 /// Rolls back a cursor the caller can no longer use, so a failing fetch does not strand the socket.
-priv fn abandon(move cur: Cursor) needs { std.sys.Net, std.sys.Poll } {
+priv fn abandon(move cur: Cursor) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let held: pg.Conn = cur.abort()
     pg.Conn.close(move held)
 }
 
 /// Takes exactly one batch and abandons the cursor, returning what the batch held.
-priv fn peek(move cur: Cursor) -> (u64, u64, bool, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn peek(move cur: Cursor) -> (u64, u64, bool, pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let made: Result<pg.QueryResult, pg.Error> = try cur.fetch()
     let first: pg.QueryResult = match move made {
         .Ok(res) => res,
@@ -156,7 +156,7 @@ priv fn peek(move cur: Cursor) -> (u64, u64, bool, pg.Conn) needs { std.sys.Net,
 }
 
 test "a fold drains a cursor in bounded batches and returns a live connection" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let seed: pg.Conn = test_conn()?
         defer pg.Conn.close(move seed)
@@ -186,7 +186,7 @@ test "a fold drains a cursor in bounded batches and returns a live connection" {
 }
 
 test "a fold that stops early hands back a connection with nothing open" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let seed: pg.Conn = test_conn()?
         defer pg.Conn.close(move seed)
@@ -234,7 +234,7 @@ test "a fold that stops early hands back a connection with nothing open" {
 }
 
 test "a fold bounded by a row cap stops at the cap" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let seed: pg.Conn = test_conn()?
         defer pg.Conn.close(move seed)
@@ -262,7 +262,7 @@ test "a fold bounded by a row cap stops at the cap" {
 }
 
 test "a fold whose fetch fails rolls the cursor back and returns the connection" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let seed: pg.Conn = test_conn()?
         defer pg.Conn.close(move seed)
@@ -310,7 +310,7 @@ priv fn row_u64(row: Vec<Option<Vec<u8>>>, col: u64) -> u64 {
 }
 
 /// A fold that ended cleanly: accumulator, row count, batch count and the connection back.
-priv fn expect_done(move made: Fold<u64>, expected: FoldEnd) -> (u64, u64, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn expect_done(move made: Fold<u64>, expected: FoldEnd) -> (u64, u64, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     match move made {
         .Done{ acc, rows, batches, end, conn } => {
             assert end == expected
@@ -325,7 +325,7 @@ priv fn expect_done(move made: Fold<u64>, expected: FoldEnd) -> (u64, u64, u64, 
 }
 
 /// A cleanly ended fold over a `Vec<u64>` accumulator, checking it stopped early.
-priv fn expect_vec(move made: Fold<Vec<u64>>) -> (Vec<u64>, u64, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn expect_vec(move made: Fold<Vec<u64>>) -> (Vec<u64>, u64, u64, pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     match move made {
         .Done{ acc, rows, batches, end, conn } => {
             assert end is .Early
@@ -340,7 +340,7 @@ priv fn expect_vec(move made: Fold<Vec<u64>>) -> (Vec<u64>, u64, u64, pg.Conn) n
 }
 
 /// A fold whose stream failed: the partial fold, the error and the connection it rolled back with.
-priv fn expect_failed(move made: Fold<u64>) -> (u64, u64, u64, pg.Error, pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+priv fn expect_failed(move made: Fold<u64>) -> (u64, u64, u64, pg.Error, pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     match move made {
         .Done{ acc, rows, batches, end, conn } => {
             pg.Conn.close(move conn)
@@ -352,7 +352,7 @@ priv fn expect_failed(move made: Fold<u64>) -> (u64, u64, u64, pg.Error, pg.Conn
 }
 
 test "cursor refusal preserves a caller transaction and savepoint" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let stmt = Stmt.of("SELECT 1")?
         let conn = test_conn()?

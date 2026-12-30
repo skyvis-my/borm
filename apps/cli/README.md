@@ -12,7 +12,7 @@ sources and run the generated SQLite examples.
 
 ## Generate typed table handles
 
-Use the checkout launcher with Python 3 and a Blood 0.0.26 project that
+Use the checkout launcher with Python 3 and a Blood 0.0.27 project that
 depends on `borm` and `sql`. Add the checkout's `bin` directory to PATH.
 The standalone `build/borm` binary handles migrations. The launcher handles
 `codegen` before building that binary and needs no database connection.

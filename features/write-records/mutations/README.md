@@ -9,7 +9,7 @@ to catch an omitted filter. For upserts, `borm.schema.on_primary_key` takes the
 schema table and explicit assignments.
 
 The builder supports insert, update, patch, delete, conflict handling,
-returning and bulk writes. Standalone Blood `0.0.26` package, no dependencies, no driver, no
+returning and bulk writes. Standalone Blood `0.0.27` package, no dependencies, no driver, no
 runtime service.
 
 ```sh

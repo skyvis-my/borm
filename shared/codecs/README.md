@@ -1,6 +1,6 @@
 # PostgreSQL value codecs
 
-Add `Dep { name: "bf_codecs" }` to a workspace package. Blood 0.0.26
+Add `Dep { name: "bf_codecs" }` to a workspace package. Blood 0.0.27
 provides the decimal library. The pg driver is a test dependency only.
 
 For text-format inputs use `row.push_text("balance", 1700, "1.10")`. Use `row.push_null("note", 25, .Text)` for SQL NULL. Both preserve the column OID for decoding.

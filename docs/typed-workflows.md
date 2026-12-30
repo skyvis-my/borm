@@ -1,6 +1,6 @@
 # Typed SQL workflows
 
-Run `bin/borm quickstart` with Blood 0.0.26 to try a
+Run `bin/borm quickstart` with Blood 0.0.27 to try a
 [native model lookup](../features/typed-queries/borm/README.md#read-a-blood-model)
 on an in-memory SQLite database. For generated inserts, patches and static SQL,
 run `bin/borm quickstart --generated`.

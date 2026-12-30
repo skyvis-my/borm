@@ -13,7 +13,7 @@ external package. The upstream [MIT license](LICENSE) covers both packages.
 
 ## Correlated predicates
 
-Stock Blood 0.0.26 can lift a single equality into a lookup. When that fails,
+Stock Blood 0.0.27 fails both correlation tests below. It can lift a single equality into a lookup. When that fails,
 the [planner patch](correlation.patch) lets single-source SELECTs use the
 existing per-row executor for correlated `EXISTS` and `NOT EXISTS` in WHERE.
 The scan collects candidate rows. The executor binds each child result before

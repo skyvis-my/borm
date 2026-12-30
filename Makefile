@@ -35,8 +35,8 @@ native: ddl
 
 toolchain:
 	@version=$$(blood --version) && case "$$version" in \
-		"blood 0.0.26"|"blood 0.0.26 "*) ;; \
-		*) echo "Borm requires Blood 0.0.26. Found $$version" >&2; exit 1 ;; \
+		"blood 0.0.27"|"blood 0.0.27 "*) ;; \
+		*) echo "Borm requires Blood 0.0.27. Found $$version" >&2; exit 1 ;; \
 	esac
 	@drivers/sqlite/engine/prepare
 

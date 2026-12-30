@@ -23,7 +23,7 @@ priv fn configured() -> bool needs { std.sys.Env } {
 }
 
 /// Opens a connection to the disposable database.
-priv fn test_conn() -> pg.Conn needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+priv fn test_conn() -> pg.Conn needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, tls.Tls, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto } fails { pg.Error } {
     match test_url() {
         .Some(url) => connect(url)?,
         .None => fail pg.Error.Config("BF_PG_TEST_URL is not set")
@@ -40,7 +40,7 @@ priv fn url_or_fail() -> str needs { std.sys.Env } fails { pg.Error } {
 
 /// Creates the two fixture tables this test owns. `who` is a short lowercase tag, so tests that the
 /// runner executes in parallel cannot collide on a table name.
-priv fn setup(mut conn: pg.Conn, who: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn setup(mut conn: pg.Conn, who: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     assert safe_tag(who)
     let results: Vec<pg.QueryResult> = raw(mut conn, "drop table if exists bf_kv_${who}; create table bf_kv_${who} (k text primary key, v bigint not null, note text); insert into bf_kv_${who} (k, v, note) values ('a', 1, 'first'), ('b', 2, null), ('c', 3, 'third'); drop table if exists bf_types_${who}; create table bf_types_${who} (id bigint primary key, label text, flag boolean, score bigint);")?
     assert results.len() == 5
@@ -59,7 +59,7 @@ priv fn safe_tag(who: str) -> bool {
 }
 
 test "integration tests have a disposable database" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         assert configured()
         let conn: pg.Conn = test_conn()?
         defer pg.Conn.close(move conn)
@@ -123,7 +123,7 @@ priv fn plan_error(sql: str, binds: u64) -> Option<PlanError> {
 }
 
 /// The `pg.Error` a one-shot query reports, if it reported one.
-priv fn query_sql_error(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> Option<pg.Error> needs { std.sys.Net, std.sys.Poll } {
+priv fn query_sql_error(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> Option<pg.Error> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let made: Result<pg.QueryResult, pg.Error> = try query_sql(mut conn, sql, params)
     match move made {
         .Ok(res) => {
@@ -135,7 +135,7 @@ priv fn query_sql_error(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> Opti
 }
 
 /// The `pg.Error` an `exec` reported, if it reported one.
-priv fn exec_sql_error(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> Option<pg.Error> needs { std.sys.Net, std.sys.Poll } {
+priv fn exec_sql_error(mut conn: pg.Conn, sql: str, params: [pg.Param]) -> Option<pg.Error> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let made: Result<u64, pg.Error> = try exec_sql(mut conn, sql, params)
     match move made {
         .Ok(rows) => {

@@ -4,7 +4,7 @@ Typed SQL expressions for Borm (docs/development/PLAN.md work area 2): predicate
 parameters, functions, aggregates, casts, `CASE`, ordering, safe raw SQL interpolation, identifier
 quoting, and dialect rendering — with the SQL string and the ordered typed binds kept separate.
 
-- Language/toolchain: Blood `0.0.26` (`BLOOD_TOOLCHAIN=0.0.26 blood test|check|lint`).
+- Language/toolchain: Blood `0.0.27` (`BLOOD_TOOLCHAIN=0.0.27 blood test|check|lint`).
 - Dependency: the Blood `sql` package only (`sql.Val`, `sql.ToVal`, `sql.Dialect`, `sql.DialectCaps`,
   `sql.validate_ident`, `sql.MAX_IDENT_LEN`, `sql.Query`). No other runtime dependency, no host access.
 - Package: `package.blood` declares `caps: [.Clock]` because `sql` requires it; this package's own code

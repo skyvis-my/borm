@@ -11,7 +11,7 @@ missing cases. This is a regression indicator. For release coverage, assess
 the [full workflows](../../../docs/development/project-goals.md) separately
 for each promised engine and version.
 
-Run from the checkout root with Bash, jq, Blood 0.0.26 and the
+Run from the checkout root with Bash, jq, Blood 0.0.27 and the
 [local prerequisites](../../../docs/development/verification.md).
 
 ```sh

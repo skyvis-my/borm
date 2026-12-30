@@ -117,7 +117,7 @@ let latest = notices.select()
     .all()?
 ```
 
-Blood 0.0.26 requires function calls for these field defaults. In a function
+Blood 0.0.27 requires function calls for these field defaults. In a function
 body you can also write `borm.int("id").primary_key()` and
 `borm.text("detail").optional()`.
 

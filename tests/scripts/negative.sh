@@ -17,8 +17,7 @@ if [[ ${1:-} == --native ]]; then
     cp -R features/define-schema/schema features/typed-queries/{borm,select} features/write-records/mutations features/load-relations/relations "$tmp/"
     cp -R shared/{codecs,sql-adapter} "$tmp/"
     cp -R examples/native "$tmp/examples/"
-    sed -e 's/\["sql.pg", "tls"\]/["pg", "tls"]/' \
-        -e 's/^    members:.*/    members: ["borm", "schema", "select", "mutations", "relations", "codecs", "sql-adapter", "examples\/native"]/' workspace.blood >"$tmp/workspace.blood"
+    sed 's/^    members:.*/    members: ["borm", "schema", "select", "mutations", "relations", "codecs", "sql-adapter", "examples\/native"]/' workspace.blood >"$tmp/workspace.blood"
     cd "$tmp"
     # Let Blood select the temporary workspace instead of the caller's store.
     unset BLOOD_DB

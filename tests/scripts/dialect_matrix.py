@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SCHEMA_VERSION = 2
-REQUIRED_TOOLCHAIN = "blood 0.0.26"
+REQUIRED_TOOLCHAIN = "blood 0.0.27"
 ROOT = Path(__file__).resolve().parents[2]
 
 DIALECTS = ("postgres", "sqlite", "d1", "mysql")

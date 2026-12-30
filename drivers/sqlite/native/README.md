@@ -1,7 +1,7 @@
 # Native SQLite
 
 Borm uses the pure Blood `bsqlite` engine for in-process queries. The workspace
-pins Blood 0.0.26. Run `make toolchain` to prepare the
+pins Blood 0.0.27. Run `make toolchain` to prepare the
 [patched engine](../engine/README.md) on a fresh checkout. Then run `blood test -k bf_sqlite` for the
 package tests without a database server. Run `make native` for the full suite,
 including the [catalog integration test](../../../examples/products/sqlite_tests.blood).
@@ -68,7 +68,7 @@ assert Row.int(row, 1)? == 4_821
 | `*_tests.blood` | Bindings, rows, dialects, connections, streaming, prepared statements and failure handling |
 
 `package.blood` declares `bsqlite` as the only dependency, with caps `Fs, Clock, Stdio,
-Env`; tests run under `std.sys.MemFs` except the file-backed one, which uses
+Env, Random`; tests run under `std.sys.MemFs` except the file-backed one, which uses
 `std.r#test.TempDir` (prefix `bf-sqlite`) and deletes it on exit. No test touches a
 pre-existing database, and no test needs a server.
 

@@ -1,13 +1,18 @@
 # bf_postgres
 
-Borm’s `bf_postgres` package uses the Blood 0.0.26 `pg` wire driver and `pool`. It covers
+Borm’s `bf_postgres` package uses the Blood 0.0.27 `pg` wire driver and `pool`. It covers
 running statements on a connection the caller owns, pooling, the prepared cache, deadlines,
 cancellation, cursor streaming, `COPY` and pipelining. Query building, migrations and typed decoding
 live in other work areas; this package holds no schema knowledge and does no reflection.
 
-Dependencies come from the released `v0.0.26` tag and are pinned in the [workspace lockfile](../../../package.lock) (`pg`, `pool`, and
-transitively `tls`/`tls.io`). The manifest grants the driver only `.Clock .Fs .Net .Random`, plus the
-`Grant`s `pg` needs for its optional TLS upgrade.
+Dependencies come from the released `v0.0.27` tag and are pinned in the [workspace lockfile](../../../package.lock) (`pg`, `pool`, `crypto`, `tls` and transitive `tls.io`). The manifest grants the driver only `.Clock .Fs .Net .Random`, plus the
+workspace grant for `pg` to use `tls.io`.
+
+Provide `tls.Tls` at the application root for connection I/O and
+`crypto.Crypto` for connection setup, including SCRAM. Disposable plaintext
+tests use `tls.Disabled` with `sslmode=disable`. Examples using
+`crypto.Unaudited` or `tls.Unaudited` are for development only.
+Blood 0.0.27 marks those providers as unaudited and unsuitable for production.
 
 See [Choosing an adapter execution path](../../../docs/adapter-performance.md) for typed cursor reads, binary COPY, adaptive admission and bulk operations.
 

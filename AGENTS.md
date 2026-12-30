@@ -1,6 +1,6 @@
 # Working on Borm
 
-Run commands from the checkout root. Check Blood 0.0.26 with `make toolchain`.
+Run commands from the checkout root. Check Blood 0.0.27 with `make toolchain`.
 On a fresh checkout, run `blood pkg fetch`. See the [quickstart](README.md#run-a-typed-query)
 for prerequisites. Use `blood guide` for language rules, `blood guide std`
 for signatures and `blood guide list` for topics.

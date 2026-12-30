@@ -23,7 +23,7 @@ test "tempfile fixture materialises its file on first write and deletes it on cl
 
 test "bootstrap applies the synthetic schema" {
     provide { std.sys.Host } {
-        let f = SqliteFixture.tempfile("bf-schema")?
+        let f = SqliteFixture.memory()?
         errdefer { SqliteFixture.close(move f) }
         let applied = f.bootstrap()?
         assert applied == 5
@@ -37,7 +37,7 @@ test "bootstrap applies the synthetic schema" {
 
 test "ordered ?1 ?2 binds round-trip in position order" {
     provide { std.sys.Host } {
-        let f = SqliteFixture.tempfile("bf-binds")?
+        let f = SqliteFixture.memory()?
         errdefer { SqliteFixture.close(move f) }
         f.bootstrap()?
         let binds = BindList.new()
@@ -59,7 +59,7 @@ test "ordered ?1 ?2 binds round-trip in position order" {
 
 test "a bare placeholder is refused before any sqlite call" {
     provide { std.sys.Host } {
-        let f = SqliteFixture.tempfile("bf-bare")?
+        let f = SqliteFixture.memory()?
         errdefer { SqliteFixture.close(move f) }
         match try f.exec_ordered("SELECT * FROM bf_users WHERE email = ?", [sql.Val.Text("x")]) {
             .Err(FixtureError.Bind(BindError.BarePlaceholder { at })) => assert at == QUESTION_OFFSET
@@ -71,7 +71,7 @@ test "a bare placeholder is refused before any sqlite call" {
 
 test "bind count mismatch is refused" {
     provide { std.sys.Host } {
-        let f = SqliteFixture.tempfile("bf-count")?
+        let f = SqliteFixture.memory()?
         errdefer { SqliteFixture.close(move f) }
         match try f.exec_ordered("UPDATE bf_users SET name = ?1 WHERE email = ?2", [sql.Val.Text("x")]) {
             .Err(FixtureError.Bind(BindError.CountMismatch { placeholders, binds })) => {
@@ -86,7 +86,7 @@ test "bind count mismatch is refused" {
 
 test "unique constraint failures surface as sqlite errors" {
     provide { std.sys.Host } {
-        let f = SqliteFixture.tempfile("bf-uniq")?
+        let f = SqliteFixture.memory()?
         errdefer { SqliteFixture.close(move f) }
         f.bootstrap()?
         let one = [sql.Val.Text("dup@example.com"), sql.Val.Text("One")]
@@ -119,7 +119,7 @@ test "scoped with() tears the fixture down" {
 
 test "coverage never books a sqlite run as d1 evidence" {
     provide { std.sys.Host } {
-        let f = SqliteFixture.tempfile("bf-cov")?
+        let f = SqliteFixture.memory()?
         errdefer { SqliteFixture.close(move f) }
         assert f.coverage(Backend.Sqlite) == Coverage.Live
         assert f.coverage(Backend.D1) == Coverage.SqliteStandIn
@@ -139,5 +139,23 @@ test "ext values are refused rather than guessed" {
     match try to_owned_vals([ext]) {
         .Err(BindError.BarePlaceholder { at }) => assert at == 0
         _ => std.test.fail_msg("ext value was converted")
+    }
+}
+
+test "restoring a SQLite image isolates both schema and row changes" {
+    provide { std.sys.Host } {
+        let seed = SqliteFixture.memory()?
+        defer { SqliteFixture.close(move seed) }
+        seed.bootstrap()?
+        seed.exec("INSERT INTO ${USERS} (email, name) VALUES ('seed@example.com', 'Seed')")?
+        let image = seed.snapshot()?
+        let first = SqliteFixture.memory(image)?
+        defer { SqliteFixture.close(move first) }
+        first.exec("DELETE FROM ${USERS}")?
+        first.exec("CREATE TABLE extra (id INTEGER)")?
+        let second = SqliteFixture.memory(image)?
+        defer { SqliteFixture.close(move second) }
+        assert second.scalar_i64("SELECT COUNT(*) FROM ${USERS}", [])? == .Some(1)
+        assert !second.has_table("extra")?
     }
 }

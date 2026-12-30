@@ -1,6 +1,6 @@
 # Local dialect and performance checks
 
-Use Blood 0.0.26 and Python 3.10+ from the checkout root. Fetch locked
+Use Blood 0.0.27 and Python 3.10+ from the checkout root. Fetch locked
 dependencies with `blood pkg fetch`. The full run needs PostgreSQL 17, 18 and
 19, MySQL 8.0, SQLite, jq, Node.js, workerd and wasm-ld. Select the PostgreSQL
 binaries with PG17_BIN, PG18_BIN and PG19_BIN. Set MYSQL_80_BIN for MySQL and

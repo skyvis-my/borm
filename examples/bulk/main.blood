@@ -72,19 +72,19 @@ priv fn test_url() -> Option<str> needs { std.sys.Env } {
 }
 
 /// Connection-local tables disappear when the example disconnects.
-priv fn create(mut conn: pg.Conn, table: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn create(mut conn: pg.Conn, table: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let ddl: str = "CREATE TEMP TABLE $table (id bigint NOT NULL PRIMARY KEY, label text NOT NULL, flag boolean NOT NULL, score double precision, note text, payload bytea)"
     let _ = bf_postgres.raw(mut conn, ddl) catch { err => fail .Driver(err) }
 }
 
-priv fn drop(mut conn: pg.Conn, table: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn drop(mut conn: pg.Conn, table: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let _ = bf_postgres.raw(mut conn, "DROP TABLE IF EXISTS pg_temp.$table") catch { err => fail .Driver(err) }
 }
 
 /// Every stored row, in the server's own text rendering, ordered by `id`. Comparing these is what proves
 /// the dispatched plan wrote the same values as the row-by-row path, not merely the same number of rows:
 /// the columns are chosen so each one exercises a different way an encoding could quietly differ.
-priv fn snapshot(mut conn: pg.Conn, table: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn snapshot(mut conn: pg.Conn, table: str) -> Vec<Vec<Option<Vec<u8>>>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let res: pg.QueryResult = bf_postgres.query_sql(mut conn, "SELECT id, label, flag, score, note, payload FROM pg_temp.$table ORDER BY id", [])?
     res.rows
 }
@@ -115,7 +115,7 @@ pub struct Summary {
 /// rows with `RETURNING` are declined to `.MultiValue` and, at `CHUNK_BINDS` to a statement, come back as
 /// one chunk per row that `apply` holds inside a transaction. The reference path uses
 /// `bf_postgres.bulk_insert`. All three have to leave the same stored text in the same number of rows.
-pub fn demo(mut conn: pg.Conn) -> Summary needs { std.sys.Net, std.sys.Poll } fails { Error, bf_mutations.BuildError, pg.Error } {
+pub fn demo(mut conn: pg.Conn) -> Summary needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error, bf_mutations.BuildError, pg.Error } {
     create(mut conn, COPY_TABLE)?
     create(mut conn, CHUNKED_TABLE)?
     create(mut conn, DIRECT_TABLE)?
@@ -159,7 +159,7 @@ pub fn demo(mut conn: pg.Conn) -> Summary needs { std.sys.Net, std.sys.Poll } fa
 
 /// Connect to the disposable cluster, run `demo`, and print the counts as one JSON line.
 pub fn main() fails { Error, bf_mutations.BuildError, pg.Error, std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let url: str = test_url() ?? fail pg.Error.Config("bulk plan example: point BF_PG_TEST_URL or BORM_TEST_URL at a disposable cluster (tools/database/with-postgres --tcp, or make bulk-plan)")
         let conn = bf_postgres.connect(url)?
         defer conn.close()

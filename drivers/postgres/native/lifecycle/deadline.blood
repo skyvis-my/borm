@@ -28,7 +28,7 @@ pub fn Deadline.remaining_ms(d: Deadline) -> u64 {
 pub fn Deadline.passed(d: Deadline) -> bool { std.perf.now_ns() >= d.at_ns }
 
 /// Sets the session-wide statement timeout in milliseconds; `0` removes the limit.
-pub fn set_timeout(mut conn: pg.Conn, ms: u64) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+pub fn set_timeout(mut conn: pg.Conn, ms: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let _ = raw(mut conn, "SET statement_timeout = ${ms}")?
 }
 
@@ -37,17 +37,17 @@ pub fn set_timeout(mut conn: pg.Conn, ms: u64) needs { std.sys.Net, std.sys.Poll
 /// Requires an idle connection: `BEGIN; SET LOCAL statement_timeout` travels as a single simple query,
 /// and the limit is dropped by the matching `COMMIT`/`ROLLBACK`, so no clean-up statement is needed.
 /// A statement the server cuts off fails with SQLSTATE 57014, which `query_cancelled` recognises.
-pub fn with_timeout<T, E>(mut conn: pg.Conn, ms: u64, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+pub fn with_timeout<T, E>(mut conn: pg.Conn, ms: u64, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, E } {
     bounded<T, E>(mut conn, ms, body)?
 }
 
 /// Runs `body` in a transaction bounded by the time left to `deadline`. See `with_timeout`.
-pub fn with_deadline<T, E>(mut conn: pg.Conn, deadline: Deadline, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+pub fn with_deadline<T, E>(mut conn: pg.Conn, deadline: Deadline, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, E } {
     bounded<T, E>(mut conn, deadline.remaining_ms(), body)?
 }
 
 /// The bounded transaction block both entry points run: one trip opens it, one closes it.
-priv fn bounded<T, E>(mut conn: pg.Conn, ms: u64, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll } fails { pg.Error, E } {
+priv fn bounded<T, E>(mut conn: pg.Conn, ms: u64, body: |mut pg.Conn| -> T from { body } fails E) -> T needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, E } {
     if ms == 0 { fail pg.Error.Protocol("bf_postgres: a deadline of 0 ms means no limit") }
     if !is_usable(conn) { fail pg.Error.Protocol("bf_postgres: deadlines need an idle connection") }
     let _ = raw(mut conn, "BEGIN; SET LOCAL statement_timeout = ${ms}")?
@@ -62,7 +62,7 @@ priv fn bounded<T, E>(mut conn: pg.Conn, ms: u64, body: |mut pg.Conn| -> T from 
 }
 
 /// Issues `sql` and discards the outcome, used for clean-up that must not mask the original error.
-priv fn quiet(mut conn: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll } {
+priv fn quiet(mut conn: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let outcome: Result<Vec<pg.QueryResult>, pg.Error> = try raw(mut conn, sql)
     match move outcome {
         .Ok(_) => (),

@@ -247,7 +247,7 @@ class Output(unittest.TestCase):
         self.assertIn('"snapshots"', raw)
 
     def test_toolchain_prefix_collision_fails_even_when_all_targets_pass(self):
-        code, raw, _ = self.run_main(all_pass(toolchain="blood 0.0.260"))
+        code, raw, _ = self.run_main(all_pass(toolchain="blood 0.0.270"))
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(raw)["toolchain"]["matches"])
 

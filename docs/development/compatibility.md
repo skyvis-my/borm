@@ -1,12 +1,12 @@
 # Compatibility evidence
 
-Borm supports only Blood 0.0.26. The workspace pins this version and
+Borm supports only Blood 0.0.27. The workspace pins this version and
 the Makefile checks the active compiler before building native targets.
 Run `make check` for the library, native examples and database probes.
 
 ## Upgrading from Blood 0.0.25
 
-Select Blood 0.0.26, run `make toolchain` to refresh the local SQLite engine,
+Select Blood 0.0.27, run `make toolchain` to refresh the local SQLite engine,
 then run `blood pkg fetch` from the checkout root. Use `--frozen` after the first fetch.
 
 Typed streaming callbacks now require `std.Storable` for decoded values in

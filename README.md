@@ -2,7 +2,7 @@
 
 [Guides](docs/README.md) · [Compatibility](docs/development/compatibility.md) · [Benchmarks](https://skyvis-my.github.io/borm/guides.html#docs-performance) · [Online documentation](https://skyvis-my.github.io/borm/guides.html)
 
-Borm is an experimental database toolkit for **Blood 0.0.26**. Build
+Borm is an experimental database toolkit for **Blood 0.0.27**. Build
 typed queries for PostgreSQL, [MySQL 8](drivers/mysql/native/README.md), SQLite and Cloudflare D1, generate binders
 and decoders, and review migrations before applying them.
 
@@ -78,7 +78,7 @@ let latest = notices.select().filter(notices.published.eq(true))
     .order_by(notices.id.desc()).limit(20).all()?
 ```
 
-Run `bin/borm quickstart` with Blood 0.0.26, Clang 16 or later, Python 3 and Make.
+Run `bin/borm quickstart` with Blood 0.0.27, Clang 16 or later, Python 3 and Make.
 It checks the toolchain, fetches dependencies and runs the
 [native example](examples/products/quickstart/main.blood) in memory on SQLite.
 Expect product 42. Use `bin/borm quickstart --generated`

@@ -6,20 +6,20 @@ namespace bf_postgres
 /// function, `17` runs. The three wrappers in this file take their binds from the caller so the count
 /// covers the round trip alone, and all three measure `17` — the bf_postgres paths add no allocation.
 @budget(max_heap_allocs: 17)
-priv fn direct_run(mut conn: pg.Conn, sql: str, id: u64, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn direct_run(mut conn: pg.Conn, sql: str, id: u64, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let rows: u64 = pg.Conn.query(mut conn, sql, params, id, .Auto)?.rows.len()
     rows
 }
 
 /// The same call through `query` on a planned `Stmt`, under the driver's own floor.
 @budget(max_heap_allocs: 17)
-priv fn static_run(mut conn: pg.Conn, stmt: Stmt, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn static_run(mut conn: pg.Conn, stmt: Stmt, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     query(mut conn, stmt, params)?.rows.len()
 }
 
 /// The same call through the one-shot path, which scans and keys the text on every execution.
 @budget(max_heap_allocs: 17)
-priv fn dynamic_run(mut conn: pg.Conn, sql: str, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+priv fn dynamic_run(mut conn: pg.Conn, sql: str, move params: Vec<pg.Param>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     query_sql(mut conn, sql, params)?.rows.len()
 }
 
@@ -38,7 +38,7 @@ priv fn plan_only(sql: str, binds: u64) -> u64 fails { PlanError } {
 }
 
 test "the static path costs no more than the driver call it forwards to" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let bare_conn: pg.Conn = test_conn()?
         defer pg.Conn.close(move bare_conn)
@@ -59,7 +59,7 @@ test "the static path costs no more than the driver call it forwards to" {
 }
 
 test "the one-shot path pays for planning on every call" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let conn: pg.Conn = test_conn()?
         defer pg.Conn.close(move conn)
@@ -85,7 +85,7 @@ test "planning is cpu only and the static path repeats it for free" {
 }
 
 test "replanning the same statement is what the static path avoids" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
         if !configured() { return }
         let conn: pg.Conn = test_conn()?
         defer pg.Conn.close(move conn)

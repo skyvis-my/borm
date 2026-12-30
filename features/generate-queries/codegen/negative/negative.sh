@@ -36,7 +36,7 @@ cp -R shared/codecs "$sandbox/shared/"
 cp -R features/generate-queries/codegen "$sandbox/features/generate-queries/"
 cat >"$sandbox/workspace.blood" <<'WORKSPACE'
 Workspace {
-    toolchain: "0.0.26",
+    toolchain: "0.0.27",
     members: [
         "features/define-schema/schema",
         "features/typed-queries/select",
@@ -50,8 +50,7 @@ Workspace {
         "features/generate-queries/codegen/negative"
     ],
     grants: [
-        Grant { via: ["pg", "tls"], caps: [.Fs] }
-        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["pg", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 WORKSPACE

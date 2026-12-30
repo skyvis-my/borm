@@ -27,7 +27,7 @@ pub enum CursorOpen {
 /// `BEGIN` goes out as one simple-protocol message and `DECLARE` as one extended-protocol statement,
 /// which is what lets the cursor read `$n` binds: PostgreSQL refuses several commands in one prepared
 /// statement. Each declaration has a unique name, so bypass the cache. Each `fetch` costs one message.
-pub fn Cursor.open(move conn: pg.Conn, stmt: Stmt, params: [pg.Param], batch: u64) -> CursorOpen needs { std.sys.Net, std.sys.Poll } {
+pub fn Cursor.open(move conn: pg.Conn, stmt: Stmt, params: [pg.Param], batch: u64) -> CursorOpen needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let held: pg.Conn = move conn
     // PostgreSQL accepts a nested BEGIN with a warning. A subsequent
     // finish or abort would then end the caller's outer transaction.
@@ -92,7 +92,7 @@ pub fn Cursor.open(move conn: pg.Conn, stmt: Stmt, params: [pg.Param], batch: u6
 }
 
 /// Reads the next batch. Empty `rows` means the cursor is exhausted, which `is_drained` also reports.
-pub fn Cursor.fetch(mut c: Cursor) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+pub fn Cursor.fetch(mut c: Cursor) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     if c.drained { return empty_result() }
     let results: Vec<pg.QueryResult> = pg.Conn.simple_query(mut c.conn, c.fetch_sql)?
     let next: Result<pg.QueryResult, std.NotFound> = try results.pop()
@@ -123,7 +123,7 @@ pub fn Cursor.rows(c: Cursor) -> u64 { c.rows }
 pub fn Cursor.is_drained(c: Cursor) -> bool { c.drained }
 
 /// Closes the cursor and commits, handing the connection back for further use.
-pub fn Cursor.finish(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+pub fn Cursor.finish(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let Cursor { conn, name, fetch_sql, columns, rows, drained, batch } = move c
     let held: pg.Conn = move conn
     let closed: str = "CLOSE ${name}"
@@ -140,7 +140,7 @@ pub fn Cursor.finish(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Pol
 }
 
 /// Rolls the cursor's transaction back and hands the connection back, ignoring clean-up failures.
-pub fn Cursor.abort(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Poll } {
+pub fn Cursor.abort(move c: Cursor) -> pg.Conn needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Cursor { conn, name, fetch_sql, columns, rows, drained, batch } = move c
     let held: pg.Conn = move conn
     let _ = (name, fetch_sql, columns, rows, drained, batch)
@@ -165,7 +165,7 @@ pub fn Cursor.fold<A>(
     move init: A,
     max_rows: u64,
     step: |mut A, move Vec<Option<Vec<u8>>>| -> Step from { step }
-) -> Fold<A> needs { std.sys.Net, std.sys.Poll } {
+) -> Fold<A> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let acc: A = move init
     let rows: u64 = 0
     let batches: u64 = 0
